@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#ifdef UKE_KERNEL_BUILD
+#include <ntddk.h>
+typedef UINT8  uke_bt_u8;
+typedef UINT16 uke_bt_u16;
+typedef UINT32 uke_bt_u32;
+#else
+#include <stdint.h>
+typedef uint8_t  uke_bt_u8;
+typedef uint16_t uke_bt_u16;
+typedef uint32_t uke_bt_u32;
+#endif
+
+/* H4 UART packet types */
+#define UKE_BT_H4_CMD               0x01U
+#define UKE_BT_H4_ACL               0x02U
+#define UKE_BT_H4_SCO               0x03U
+#define UKE_BT_H4_EVT               0x04U
+#define UKE_BT_IBS_WAKE_IND         0xFDU
+#define UKE_BT_IBS_SLEEP_IND        0xFEU
+#define UKE_BT_IBS_WAKE_ACK         0xFCU
+
+/* HCI events & opcodes */
+#define UKE_BT_EVT_CMD_COMPLETE     0x0EU
+#define UKE_BT_EVT_CMD_STATUS       0x0FU
+#define UKE_BT_EVT_VENDOR           0xFFU
+
+#define UKE_BT_OP_HCI_RESET         0x0C03U
+#define UKE_BT_OP_READ_BD_ADDR      0x1009U
+#define UKE_BT_OP_QCA_EDL           0xFC00U
+#define UKE_BT_OP_QCA_PRE_SHUTDOWN  0xFC08U
+#define UKE_BT_OP_QCA_WRITE_BD_ADDR 0xFC14U
+#define UKE_BT_OP_QCA_DISABLE_LOG   0xFC17U
+#define UKE_BT_OP_QCA_SET_BAUD      0xFC48U
+
+/* QCA EDL sub-opcodes */
+#define UKE_BT_EDL_PATCH_VER_REQ    0x19U
+#define UKE_BT_EDL_PATCH_TLV_REQ    0x1EU
+#define UKE_BT_EDL_GET_BUILD_INFO   0x20U
+#define UKE_BT_EDL_PATCH_CONFIG     0x28U
+#define UKE_BT_EDL_MAX_SEG_SIZE     243U
+
+#define UKE_BT_EDL_TAG_BD_ADDR      2U
+#define UKE_BT_EDL_TAG_HCI          17U
+#define UKE_BT_EDL_TAG_DEEP_SLEEP   27U
+
+#define UKE_BT_DL_MODE_NONE         0U
+#define UKE_BT_DL_MODE_SKIP_VSE     1U
+#define UKE_BT_DL_MODE_SKIP_CC      2U
+#define UKE_BT_DL_MODE_SKIP_VSE_CC  3U
+
+/* QCA baudrate codes (btqca.h) */
+#define UKE_BT_QCA_BAUD_115200      0x00U
+#define UKE_BT_QCA_BAUD_230400      0x05U
+#define UKE_BT_QCA_BAUD_460800      0x07U
+#define UKE_BT_QCA_BAUD_921600      0x0AU
+#define UKE_BT_QCA_BAUD_1000000     0x0BU
+#define UKE_BT_QCA_BAUD_2000000     0x0DU
+#define UKE_BT_QCA_BAUD_3000000     0x0EU
+#define UKE_BT_QCA_BAUD_3200000     0x11U
+
+#define UKE_BT_MAX_HCI_PKT_LEN      2048U
+
+typedef struct _UKE_BT_SOC_VER {
+    uke_bt_u32 ProductId;
+    uke_bt_u16 PatchVer;
+    uke_bt_u16 RomVer;
+    uke_bt_u32 SocId;
+    uke_bt_u32 SocVerCombined;
+    uke_bt_u8  RomVerByte;
+} UKE_BT_SOC_VER;
+
+typedef enum _UKE_BT_H4_STATE {
+    UkeBtH4Type = 0,
+    UkeBtH4Hdr  = 1,
+    UkeBtH4Body = 2
+} UKE_BT_H4_STATE;
+
+typedef struct _UKE_BT_H4_PARSER {
+    UKE_BT_H4_STATE State;
+    uke_bt_u8       PktType;
+    uke_bt_u32      HdrNeed;
+    uke_bt_u32      ExpectedLen;
+    uke_bt_u32      Pos;
+    uke_bt_u32      IbsIgnored;
+    uke_bt_u32      SyncDrops;
+    uke_bt_u8       Buf[UKE_BT_MAX_HCI_PKT_LEN];
+} UKE_BT_H4_PARSER;
+
+typedef void (*UKE_BT_H4_PKT_CB)(
+    void *Context,
+    uke_bt_u8 PktType,
+    const uke_bt_u8 *Payload,
+    uke_bt_u32 PayloadLen
+);
+
+void UkeBtH4ParserInit(UKE_BT_H4_PARSER *Parser);
+
+void UkeBtH4ParserFeed(
+    UKE_BT_H4_PARSER *Parser,
+    const uke_bt_u8 *Bytes,
+    uke_bt_u32 Len,
+    UKE_BT_H4_PKT_CB Callback,
+    void *Context
+);
+
+int UkeBtBaudToQcaCode(uke_bt_u32 BaudRate, uke_bt_u8 *OutCode);
+
+uke_bt_u32 UkeBtBuildHciCmd(
+    uke_bt_u16 Opcode,
+    const uke_bt_u8 *Params,
+    uke_bt_u8 ParamLen,
+    uke_bt_u8 *OutWire,
+    uke_bt_u32 OutCap
+);
+
+uke_bt_u32 UkeBtBuildEdlVerReq(uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
+uke_bt_u32 UkeBtBuildSetBaudCmd(uke_bt_u8 QcaBaudCode, uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
+uke_bt_u32 UkeBtBuildPatchConfigCmd(uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
+uke_bt_u32 UkeBtBuildTlvSegCmd(const uke_bt_u8 *Seg, uke_bt_u8 SegLen, uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
+uke_bt_u32 UkeBtBuildDisableLogCmd(uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
+uke_bt_u32 UkeBtBuildHciResetCmd(uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
+uke_bt_u32 UkeBtBuildGetBuildInfoCmd(uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
+uke_bt_u32 UkeBtBuildWriteBdAddrCmd(const uke_bt_u8 BdAddr[6], uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
+uke_bt_u32 UkeBtBuildPreShutdownCmd(uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
+
+int UkeBtParseCmdComplete(
+    const uke_bt_u8 *EvtPayload,
+    uke_bt_u32 EvtLen,
+    uke_bt_u16 ExpectedOpcode,
+    const uke_bt_u8 **OutReturnParams,
+    uke_bt_u32 *OutReturnLen
+);
+
+int UkeBtParseSocVersionResp(
+    const uke_bt_u8 *EvtPayload,
+    uke_bt_u32 EvtLen,
+    UKE_BT_SOC_VER *OutVer
+);
+
+int UkeBtInspectRampatch(
+    const uke_bt_u8 *FwData,
+    uke_bt_u32 FwLen,
+    uke_bt_u8 *OutIsElf,
+    uke_bt_u8 *OutDlMode
+);
+
+int UkeBtPatchNvmBuffer(
+    uke_bt_u8 *NvmData,
+    uke_bt_u32 NvmLen,
+    uke_bt_u8 QcaBaudCode,
+    int DisableSleepAndIbs,
+    uke_bt_u8 OutNvmBdAddr[6],
+    uke_bt_u32 *OutTagsPatched
+);

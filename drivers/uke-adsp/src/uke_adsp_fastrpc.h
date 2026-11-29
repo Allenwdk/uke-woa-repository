@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "uke_adsp_ioctl.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define UKE_FASTRPC_INIT_HANDLE             1U
+#define UKE_FASTRPC_STATIC_HANDLE_LISTENER  3U
+#define UKE_FASTRPC_RMID_INIT_ATTACH        0U
+#define UKE_FASTRPC_RMID_INIT_RELEASE       1U
+
+#define UKE_FASTRPC_ALIGN                   128U
+#define UKE_FASTRPC_PAGE_SIZE               4096U
+#define UKE_FASTRPC_MAX_FDLIST              16U
+#define UKE_FASTRPC_MAX_CRCLIST             64U
+#define UKE_FASTRPC_PD_NOTIFY_CTX           0xABCDABCDULL
+
+#define UKE_FASTRPC_SMQ_MSG_BYTES           40U
+#define UKE_FASTRPC_SMQ_RSP_MIN_BYTES       12U
+
+typedef struct _UKE_FASTRPC_SMQ_MSG {
+    INT32  ClientId;
+    INT32  Tid;
+    UINT64 Ctx;
+    UINT32 Handle;
+    UINT32 Sc;
+    UINT64 Addr;
+    UINT64 Size;
+} UKE_FASTRPC_SMQ_MSG;
+
+typedef struct _UKE_FASTRPC_SMQ_RSP {
+    UINT64 Ctx;
+    INT32  Retval;
+    UINT32 IsPdNotify;
+} UKE_FASTRPC_SMQ_RSP;
+
+typedef struct _UKE_FASTRPC_PACK_PLAN {
+    UINT32 InBufs;
+    UINT32 OutBufs;
+    UINT32 TotalBufs;
+    UINT32 PktSize;
+    UINT32 DmaOff[UKE_FASTRPC_MAX_BUFS];
+    UINT32 DmaLen[UKE_FASTRPC_MAX_BUFS];
+} UKE_FASTRPC_PACK_PLAN;
+
+UINT64 UkeFastRpcMakeCtx(UINT32 Seq, UINT32 CtxIdx, UINT32 PdType);
+
+int UkeFastRpcPackInvoke(
+    UINT8 *DmaVa,
+    UINT64 DmaBaseIova,
+    UINT32 DmaCapacity,
+    INT32 WireClientId,
+    INT32 Tid,
+    UINT64 Ctx,
+    UINT32 Handle,
+    UINT32 Sc,
+    const UINT32 BufLen[UKE_FASTRPC_MAX_BUFS],
+    const UINT32 BufOff[UKE_FASTRPC_MAX_BUFS],
+    const UINT8 *InData,
+    UINT32 InDataLen,
+    UINT8 OutMsgWire[UKE_FASTRPC_SMQ_MSG_BYTES],
+    UKE_FASTRPC_PACK_PLAN *OutPlan
+);
+
+int UkeFastRpcUnpackOutbufs(
+    const UINT8 *DmaVa,
+    UINT32 DmaCapacity,
+    const UKE_FASTRPC_PACK_PLAN *Plan,
+    const UINT32 BufOff[UKE_FASTRPC_MAX_BUFS],
+    UINT8 *OutData,
+    UINT32 OutDataCap
+);
+
+int UkeFastRpcParseRsp(
+    const UINT8 *Wire,
+    UINT32 WireLen,
+    UKE_FASTRPC_SMQ_RSP *OutRsp
+);
+
+#ifdef __cplusplus
+}
+#endif

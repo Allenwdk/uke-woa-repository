@@ -1,0 +1,57 @@
+; SPDX-License-Identifier: MIT
+;
+; uke_battery.inf
+; Xiaomi Pad 7 SM7675 SPMI PM7550BA BCL-v5 Battery Miniport Driver
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Battery
+ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider    = %ManufacturerName%
+CatalogFile = uke_battery.cat
+DriverVer   = 11/28/2026,1.0.0.8
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+uke_battery.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = UkeBattery_Device,NTarm64.10.0...16299
+
+[UkeBattery_Device.NTarm64.10.0...16299]
+%UkeBattery.DeviceDesc% = UkeBattery_Install, UKE\SPMI_BATTERY
+
+[UkeBattery_Install.NT]
+CopyFiles = UkeBattery_CopyFiles
+
+[UkeBattery_CopyFiles]
+uke_battery.sys
+
+[UkeBattery_Install.NT.Services]
+AddService = uke_battery,0x00000002,UkeBattery_Service_Inst
+
+[UkeBattery_Service_Inst]
+DisplayName    = %UkeBattery.SVCDESC%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\uke_battery.sys
+
+[UkeBattery_Install.NT.Wdf]
+KmdfService = uke_battery, UkeBattery_wdfsect
+
+[UkeBattery_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ManufacturerName      = "UKE Project"
+DiskName              = "UKE SPMI Battery Installation Disk"
+UkeBattery.DeviceDesc = "Xiaomi Pad 7 PM7550BA BCL Battery"
+UkeBattery.SVCDESC    = "UKE SPMI Battery KMDF/BattC Driver"

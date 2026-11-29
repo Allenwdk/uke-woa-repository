@@ -1,0 +1,67 @@
+; SPDX-License-Identifier: MIT
+;
+; uke_touch_hid.inf
+; Clean-room Novatek NT36532 SPI + VHF Touchscreen Driver for Xiaomi Pad 7 (xiaomi-uke)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ProviderName%
+DriverVer   = 11/27/2026,1.0.0.3
+CatalogFile = uke_touch_hid.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+uke_touch_hid.sys = 1
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%ManufacturerName% = UkeTouchModels,NTarm64.10.0...16299
+
+[UkeTouchModels.NTarm64.10.0...16299]
+%UkeTouch.DeviceDesc% = UkeTouch_Inst, ACPI\UKET0001
+
+[UkeTouch_Inst.NT]
+CopyFiles = UkeTouch_CopyFiles
+
+[UkeTouch_CopyFiles]
+uke_touch_hid.sys,,,0x00000100
+
+[UkeTouch_Inst.NT.HW]
+AddReg = UkeTouch_HW_AddReg
+
+[UkeTouch_HW_AddReg]
+HKR,,"LowerFilters",0x00010000,"vhf"
+
+[UkeTouch_Inst.NT.Services]
+AddService = uke_touch_hid, 0x00000002, UkeTouch_Service_Inst
+
+[UkeTouch_Service_Inst]
+DisplayName    = %UkeTouch.ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\uke_touch_hid.sys
+
+[UkeTouch_Inst.NT.Wdf]
+KmdfService = uke_touch_hid, UkeTouch_WdfSect
+
+[UkeTouch_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName          = "UKE WoA Project"
+ManufacturerName      = "Xiaomi-UKE Community"
+DiskName              = "UKE NT36532 SPI Touchscreen HID Driver Disk"
+UkeTouch.DeviceDesc   = "UKE Novatek NT36532 Touchscreen (SPI + VHF)"
+UkeTouch.ServiceDesc  = "UKE NT36532 SPI Touchscreen VHF Driver"

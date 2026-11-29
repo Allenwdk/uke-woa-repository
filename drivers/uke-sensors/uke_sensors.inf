@@ -1,0 +1,64 @@
+; SPDX-License-Identifier: MIT
+;
+; uke_sensors.inf
+; Clean-room SM7675 ADSP SSC (QMI Service 400) -> Windows SensorsCx UMDF 2.33 Driver
+; Target: Xiaomi Pad 7 (xiaomi-uke / SM7675) Windows 11 ARM64
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Sensor
+ClassGuid   = {5175D334-C371-4806-B3BA-71FD53C9258D}
+Provider    = %ManufacturerName%
+CatalogFile = uke_sensors.cat
+DriverVer   = 11/28/2026,1.0.0.16
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+uke_sensors.dll = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64.10.0...16299
+
+[Standard.NTARM64.10.0...16299]
+%DeviceDesc% = UkeSensors_Inst, ROOT\UKESENSORS0
+%DeviceDesc% = UkeSensors_Inst, ACPI\UKES0005
+
+[UkeSensors_Inst.NT]
+Include   = WUDFRD.inf
+Needs     = WUDFRD.NT
+CopyFiles = UkeSensors_CopyFiles
+
+[UkeSensors_CopyFiles]
+uke_sensors.dll
+
+[UkeSensors_Inst.NT.HW]
+Include = WUDFRD.inf
+Needs   = WUDFRD.NT.HW
+
+[UkeSensors_Inst.NT.Services]
+Include = WUDFRD.inf
+Needs   = WUDFRD.NT.Services
+
+[UkeSensors_Inst.NT.Wdf]
+UmdfService              = uke_sensors, UkeSensors_WdfInstall
+UmdfServiceOrder         = uke_sensors
+UmdfFileObjectPolicy     = AllowNullAndUnknownFileObjects
+UmdfFsContextUsePolicy   = CannotUseFsContexts
+
+[UkeSensors_WdfInstall]
+UmdfLibraryVersion       = 2.33.0
+ServiceBinary            = %13%\uke_sensors.dll
+UmdfExtensions           = SensorsCx0102
+
+[Strings]
+ManufacturerName  = "Xiaomi Pad 7 WoA Project"
+DiskName          = "UKE Sensors Driver Disk"
+DeviceDesc        = "Xiaomi Pad 7 ADSP SSC Sensor Hub"
+WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"

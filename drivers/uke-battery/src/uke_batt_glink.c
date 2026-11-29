@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: MIT
+#include "uke_batt_glink.h"
+
+static void PutLe32(uke_u8 *p, uke_u32 v)
+{
+    p[0] = (uke_u8)(v & 0xFFU);
+    p[1] = (uke_u8)((v >> 8U) & 0xFFU);
+    p[2] = (uke_u8)((v >> 16U) & 0xFFU);
+    p[3] = (uke_u8)((v >> 24U) & 0xFFU);
+}
+
+static uke_u32 GetLe32(const uke_u8 *p)
+{
+    return ((uke_u32)p[0]) | (((uke_u32)p[1]) << 8U) |
+           (((uke_u32)p[2]) << 16U) | (((uke_u32)p[3]) << 24U);
+}
+
+uke_u32 UkePmicBuildGetPropReq(uke_u32 opcode, uke_u32 propId, uke_u8 outBuf[UKE_PMIC_REQ_BYTES])
+{
+    PutLe32(outBuf + 0U, UKE_PMIC_GLINK_OWNER_BATTMGR);
+    PutLe32(outBuf + 4U, UKE_PMIC_GLINK_TYPE_REQ);
+    PutLe32(outBuf + 8U, opcode);
+    PutLe32(outBuf + 12U, 0U);      /* battery_id = 0 */
+    PutLe32(outBuf + 16U, propId);
+    PutLe32(outBuf + 20U, 0U);
+    return UKE_PMIC_REQ_BYTES;
+}
+
+uke_u32 UkePmicBuildSetPropReq(uke_u32 opcode, uke_u32 propId, uke_u32 value, uke_u8 outBuf[UKE_PMIC_REQ_BYTES])
+{
+    PutLe32(outBuf + 0U, UKE_PMIC_GLINK_OWNER_BATTMGR);
+    PutLe32(outBuf + 4U, UKE_PMIC_GLINK_TYPE_REQ);
+    PutLe32(outBuf + 8U, opcode);
+    PutLe32(outBuf + 12U, 0U);      /* battery_id = 0 */
+    PutLe32(outBuf + 16U, propId);
+    PutLe32(outBuf + 20U, value);
+    return UKE_PMIC_REQ_BYTES;
+}
+
+/* Matches Pad 7 qti_battery_charger.ko battery_chg_notify_enable byte-for-byte */
+uke_u32 UkePmicBuildEnableNotifyReq(uke_u8 outBuf[UKE_PMIC_NOTIFY_REQ_BYTES])
+{
+    PutLe32(outBuf + 0U, UKE_PMIC_GLINK_OWNER_BATTMGR);
+    PutLe32(outBuf + 4U, UKE_PMIC_GLINK_TYPE_NOTIFY);
+    PutLe32(outBuf + 8U, UKE_PMIC_OP_ENABLE_NOTIFY);
+    PutLe32(outBuf + 12U, 0U);
+    PutLe32(outBuf + 16U, 0U);
+    PutLe32(outBuf + 20U, 0U);
+    PutLe32(outBuf + 24U, 0U);
+    return UKE_PMIC_NOTIFY_REQ_BYTES;
+}
+
+int UkePmicParsePropRsp(
+    const uke_u8 *buf,
+    uke_u32 len,
+    uke_u32 expectOpcode,
+    uke_u32 expectProp,
+    uke_i32 *outValue
+)
+{
+    uke_u32 owner, type, opcode, prop, val, rc;
+
+    if (buf == 0 || outValue == 0 || len < 24U) {
+        return 0;
+    }
+    owner  = GetLe32(buf + 0U);
+    type   = GetLe32(buf + 4U);
+    opcode = GetLe32(buf + 8U);
+    prop   = GetLe32(buf + 12U);
+    val    = GetLe32(buf + 16U);
+    rc     = GetLe32(buf + 20U);
+
+    if (owner != UKE_PMIC_GLINK_OWNER_BATTMGR || type != UKE_PMIC_GLINK_TYPE_REQ ||
+        opcode != expectOpcode || prop != expectProp || rc != 0U) {
+        return 0;
+    }
+    *outValue = (uke_i32)val;
+    return 1;
+}
+
+int UkePmicParseSetRsp(
+    const uke_u8 *buf,
+    uke_u32 len,
+    uke_u32 expectOpcode,
+    uke_u32 expectProp
+)
+{
+    uke_u32 owner, type, opcode, prop, rc;
+
+    if (buf == 0 || len < 16U) {
+        return 0;
+    }
+    owner  = GetLe32(buf + 0U);
+    type   = GetLe32(buf + 4U);
+    opcode = GetLe32(buf + 8U);
+    if (owner != UKE_PMIC_GLINK_OWNER_BATTMGR || type != UKE_PMIC_GLINK_TYPE_REQ ||
+        opcode != expectOpcode) {
+        return 0;
+    }
+    if (len >= 24U) {
+        prop = GetLe32(buf + 12U);
+        rc   = GetLe32(buf + 20U);
+        return (prop == expectProp && rc == 0U) ? 1 : 0;
+    }
+    rc = GetLe32(buf + 12U);
+    return (rc == 0U) ? 1 : 0;
+}
+
+/*
+ * Exact Xiaomi Pad 7 OEM UI SoC algorithm (from qti_battery_charger.ko battery_psy_get_prop):
+ *   1. Integer truncation of ADSP 0.01% BATT_PROP_CAPACITY: pct = raw / 100 (NOT +50 rounding).
+ *   2. Shutdown-voltage guard (DTS qcom,shutdown-voltage=3150 mV + 50 mV = 3200 mV):
+ *      if pct == 0 while Vbat > 3200 mV, hold lastNonZeroSoc (or 1%) to prevent false 0% shutdown.
+ */
+uke_u32 UkePmicComputeOemSocPercent(uke_u32 rawCentiPct, uke_u32 voltageMv, uke_u32 lastNonZeroSoc)
+{
+    uke_u32 pct;
+
+    if (rawCentiPct > 10000U) {
+        rawCentiPct = 10000U;
+    }
+    pct = rawCentiPct / 100U;
+    if (pct == 0U && voltageMv > UKE_PMIC_SHUTDOWN_GUARD_MV) {
+        return (lastNonZeroSoc > 0U && lastNonZeroSoc <= 100U) ? lastNonZeroSoc : 1U;
+    }
+    return pct;
+}
+
+/*
+ * Safe OEM mi,thermal charge-current mitigation table for Pad 7 45W dual-SMB1393 charging:
+ *   mi,thermal = "8200,7200,6800,6400,6000,5600,5200,4800,4400,3300,2600,..." (mA)
+ *   < 40.0 C -> level 0 (8200 mA battery-side ceiling)
+ *   40..42 C -> level 2 (6800 mA)
+ *   42..44 C -> level 6 (5200 mA)
+ *   >= 44 C  -> level 10 (2600 mA thermal protection)
+ */
+uke_u32 UkePmicSelectThermalLevel(uke_i32 tempCentiC, uke_u32 tempValid)
+{
+    if (tempValid == 0U || tempCentiC < 4000) {
+        return 0U;
+    }
+    if (tempCentiC < 4200) {
+        return 2U;
+    }
+    if (tempCentiC < 4400) {
+        return 6U;
+    }
+    return 10U;
+}
+
+uke_u32 UkePmicIsFastChargeActive(const UKE_PMIC_BATT_DATA *d)
+{
+    if (d == 0 || d->UsbOnline == 0U) {
+        return 0U;
+    }
+    if (d->FastchgMode > 0U || d->ApdoMaxWatts >= 18U || d->AdapterWatts >= 15U ||
+        d->AdapterMv >= 8000U) {
+        return 1U;
+    }
+    if (d->UsbRealType == UKE_USB_REAL_TYPE_PD ||
+        d->UsbRealType == UKE_USB_REAL_TYPE_PD_DRP ||
+        d->UsbRealType == UKE_USB_REAL_TYPE_PD_PPS ||
+        d->UsbRealType == UKE_USB_REAL_TYPE_HVDCP ||
+        d->UsbRealType == UKE_USB_REAL_TYPE_HVDCP_3 ||
+        d->UsbRealType == UKE_USB_REAL_TYPE_HVDCP_3P5) {
+        return 1U;
+    }
+    return 0U;
+}
+
+uke_u32 UkePmicGetAdapterInputMw(const UKE_PMIC_BATT_DATA *d)
+{
+    const uke_u32 needed = (1U << 12) | (1U << 13) | (1U << 14);
+    if (d == 0 || d->UsbOnline == 0U || (d->ValidMask & needed) != needed) {
+        return 0U;
+    }
+    return (uke_u32)(((uke_u64)d->AdapterMv * d->AdapterMa + 500ULL) / 1000ULL);
+}
+
+void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId, uke_i32 val)
+{
+    if (d == 0) {
+        return;
+    }
+    if (opcode == UKE_PMIC_OP_BATTERY_GET) {
+        switch (propId) {
+        case UKE_PMIC_BATT_PROP_STATUS:
+            if (val >= 0 && val <= 4) { d->Status = (uke_u32)val; d->ValidMask |= (1U << 0); }
+            break;
+        case UKE_PMIC_BATT_PROP_PRESENT:
+            d->Present = (val != 0) ? 1U : 0U;
+            d->ValidMask |= (1U << 1);
+            break;
+        case UKE_PMIC_BATT_PROP_CHARGE_TYPE:
+            if (val >= 0 && val <= 8) { d->ChargeType = (uke_u32)val; d->ValidMask |= (1U << 18); }
+            break;
+        case UKE_PMIC_BATT_PROP_CAPACITY:
+            if (val >= 0 && val <= 10000) {
+                uke_u32 vbat = ((d->ValidMask & (1U << 3)) != 0U) ? d->VoltageMv : 0U;
+                uke_u32 pct = UkePmicComputeOemSocPercent((uke_u32)val, vbat, d->LastNonZeroSoc);
+                d->SocCentiPct = (uke_u32)val;
+                d->SocPercent = pct;
+                if ((uke_u32)val >= 100U && pct > 0U) {
+                    d->LastNonZeroSoc = pct;
+                }
+                d->ValidMask |= (1U << 2);
+            }
+            break;
+        case UKE_PMIC_BATT_PROP_SOH:
+            if (val >= 0 && val <= 100) {
+                d->SohPercent = (uke_u32)val;
+                d->ValidMask |= (1U << 16);
+            }
+            break;
+        case UKE_PMIC_BATT_PROP_VOLTAGE_OCV:
+            if (val >= 2500000 && val <= 5500000) {
+                d->OcvMv = (uke_u32)(val / 1000);
+                d->ValidMask |= (1U << 17);
+            }
+            break;
+        case UKE_PMIC_BATT_PROP_VOLTAGE_NOW:
+            if (val >= 2500000 && val <= 5500000) {
+                d->VoltageMv = (uke_u32)(val / 1000);
+                d->ValidMask |= (1U << 3);
+                if ((d->ValidMask & (1U << 2)) != 0U) {
+                    d->SocPercent = UkePmicComputeOemSocPercent(d->SocCentiPct, d->VoltageMv, d->LastNonZeroSoc);
+                }
+            }
+            break;
+        case UKE_PMIC_BATT_PROP_CURRENT_NOW:
+            if ((uke_u32)val != 0x80000000U) {
+                /* Firmware reports discharge-positive uA; convert to charge-positive mA */
+                d->CurrentMa = (uke_i32)(-((uke_i64)val) / 1000LL);
+                d->ValidMask |= (1U << 4);
+            }
+            break;
+        case UKE_PMIC_BATT_PROP_THERMAL_LEVEL:
+            if (val >= 0 && val <= 32) {
+                d->ThermalLevel = (uke_u32)val;
+                d->ValidMask |= (1U << 19);
+            }
+            break;
+        case UKE_PMIC_BATT_PROP_CHG_CTRL_LIM:
+            if (val >= 0) {
+                d->ChgCtrlLimMa = (val >= 100000) ? (uke_u32)(val / 1000) : (uke_u32)val;
+                d->ValidMask |= (1U << 20);
+            }
+            break;
+        case UKE_PMIC_BATT_PROP_TEMP:
+            if (val >= -4000 && val <= 9000) {
+                d->TempCentiC = val;
+                d->TempValid = 1U;
+                d->ValidMask |= (1U << 5);
+            }
+            break;
+        case UKE_PMIC_BATT_PROP_CHARGE_COUNTER:
+            if (val >= 0) {
+                /* SM7675 ADSP reports remaining mAh directly (<100000), or uAh on older targets */
+                d->ChargeMah = (val >= 100000) ? (uke_u32)(val / 1000) : (uke_u32)val;
+                d->ValidMask |= (1U << 6);
+            }
+            break;
+        case UKE_PMIC_BATT_PROP_CYCLE_COUNT:
+            if (val >= 0 && val < 100000) { d->Cycles = (uke_u32)val; d->ValidMask |= (1U << 7); }
+            break;
+        case UKE_PMIC_BATT_PROP_FULL_DESIGN:
+            if (val > 0) { d->DesignMah = (uke_u32)(val / 1000); d->ValidMask |= (1U << 8); }
+            break;
+        case UKE_PMIC_BATT_PROP_FULL_CHARGE:
+            if (val > 0) { d->FullMah = (uke_u32)(val / 1000); d->ValidMask |= (1U << 9); }
+            break;
+        case UKE_PMIC_BATT_PROP_TIME_TO_EMPTY:
+            d->TimeToEmptySec = (val > 0 && val < 360000) ? val : -1;
+            d->ValidMask |= (1U << 10);
+            break;
+        case UKE_PMIC_BATT_PROP_TIME_TO_FULL:
+            d->TimeToFullSec = (val > 0 && val < 360000) ? val : -1;
+            d->ValidMask |= (1U << 11);
+            break;
+        default:
+            break;
+        }
+    } else if (opcode == UKE_PMIC_OP_USB_GET) {
+        switch (propId) {
+        case UKE_PMIC_USB_PROP_ONLINE:
+            if (val == 0 || val == 1) {
+                d->UsbOnline = (uke_u32)val;
+                d->ValidMask |= (1U << 12);
+            }
+            break;
+        case UKE_PMIC_USB_PROP_VOLTAGE_NOW:
+            d->AdapterMv = (val > 0) ? (uke_u32)(val / 1000) : 0U;
+            d->ValidMask |= (1U << 13);
+            break;
+        case UKE_PMIC_USB_PROP_VOLTAGE_MAX:
+            d->AdapterMaxMv = (val > 0) ? (uke_u32)(val / 1000) : 0U;
+            d->ValidMask |= (1U << 21);
+            break;
+        case UKE_PMIC_USB_PROP_CURRENT_NOW:
+            if ((uke_u32)val != 0x80000000U) {
+                d->AdapterMa = (uke_u32)((val < 0 ? -val : val) / 1000);
+                d->ValidMask |= (1U << 14);
+            }
+            break;
+        case UKE_PMIC_USB_PROP_CURRENT_MAX:
+            if (val >= 0) {
+                d->AdapterMaxMa = (uke_u32)(val / 1000);
+                d->ValidMask |= (1U << 22);
+            }
+            break;
+        case UKE_PMIC_USB_PROP_INPUT_CURR_LIMIT:
+            if (val >= 0) {
+                d->InputLimitMa = (uke_u32)(val / 1000);
+                d->ValidMask |= (1U << 31);
+            }
+            break;
+        case UKE_PMIC_USB_PROP_TYPE:
+            d->UsbType = (val >= 0) ? (uke_u32)val : 0U;
+            d->ValidMask |= (1U << 15);
+            break;
+        case UKE_PMIC_USB_PROP_REAL_TYPE:
+            d->UsbRealType = (val >= 0) ? (uke_u32)val : 0U;
+            d->ValidMask |= (1U << 23);
+            break;
+        default:
+            break;
+        }
+        d->AdapterWatts = (UkePmicGetAdapterInputMw(d) + 500U) / 1000U;
+    } else if (opcode == UKE_PMIC_OP_XM_GET) {
+        switch (propId) {
+        case UKE_PMIC_XM_PROP_FASTCHG_MODE:
+            if (val >= 0) { d->FastchgMode = (uke_u32)val; d->ValidMask |= (1U << 24); }
+            break;
+        case UKE_PMIC_XM_PROP_APDO_MAX:
+            if (val >= 0) { d->ApdoMaxWatts = (uke_u32)val; d->ValidMask |= (1U << 25); }
+            break;
+        case UKE_PMIC_XM_PROP_PD_VERIFED:
+            d->PdVerified = (val != 0) ? 1U : 0U;
+            d->ValidMask |= (1U << 26);
+            break;
+        case UKE_PMIC_XM_PROP_FG1_FASTCHARGE:
+            d->Fg1Fastcharge = (val != 0) ? 1U : 0U;
+            d->ValidMask |= (1U << 27);
+            break;
+        case UKE_PMIC_XM_PROP_FG1_RSOC:
+            if (val >= 0 && val <= 10000) { d->Fg1RsocCentiPct = (uke_u32)val; d->ValidMask |= (1U << 28); }
+            break;
+        case UKE_PMIC_XM_PROP_SOC_DECIMAL:
+            if (val >= 0 && val < 100) { d->SocDecimal = (uke_u32)val; d->ValidMask |= (1U << 29); }
+            break;
+        case UKE_PMIC_XM_PROP_PDO2:
+            d->Pdo2 = (uke_u32)val;
+            d->ValidMask |= (1U << 30);
+            break;
+        case UKE_PMIC_XM_PROP_CP_MODE:
+            d->ChargePumpMode = (uke_u32)val;
+            d->ChargePumpValidMask |= 1U << 0;
+            break;
+        case UKE_PMIC_XM_PROP_CP_BUS_CURRENT:
+            d->ChargePumpMainCurrentRaw = (uke_u32)val;
+            d->ChargePumpValidMask |= 1U << 1;
+            break;
+        case UKE_PMIC_XM_PROP_CP_SLAVE_CURRENT:
+            d->ChargePumpSlaveCurrentRaw = (uke_u32)val;
+            d->ChargePumpValidMask |= 1U << 2;
+            break;
+        case UKE_PMIC_XM_PROP_CP_BUS_VOLTAGE:
+            d->ChargePumpBusVoltageRaw = (uke_u32)val;
+            d->ChargePumpValidMask |= 1U << 3;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/* Matches qti_battery_charger.ko battery_psy_get_prop signed 0.1 C rounding -> tenths of Kelvin */
+uke_u32 UkePmicCentiCToTenthsKelvin(uke_i32 centiC)
+{
+    uke_i32 roundBias = (centiC > 0) ? 5 : ((centiC < 0) ? -5 : 0);
+    uke_i32 tenthsC = (centiC + roundBias) / 10;
+    uke_i32 tenthsK = tenthsC + 2732;
+    return (tenthsK > 0) ? (uke_u32)tenthsK : 2732U;
+}

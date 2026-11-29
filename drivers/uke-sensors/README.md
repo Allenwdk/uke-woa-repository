@@ -1,0 +1,35 @@
+# uke-sensors
+
+**Status:** `PARTIAL`  
+**License:** MIT  
+**Role:** ADSP SSC sensor hub  
+**Device IDs:** `ACPI\UKES0005`
+
+## Verification
+
+Host tests pass; PnP status 0; accelerometer/gyro and front ALS report data. Rear SIP1328 has no independent SUID; dynamic response is open.
+
+## Limits
+
+Depends on ADSP/SSC firmware and sensor configuration from the device's own firmware partition.
+
+## Build
+
+Prerequisites: MSVC 14.51, WDK/SDK 10.0.26100, Python 3.11+.
+
+```powershell
+$env:UKE_MSVC_DIR = "C:\path\to\VC\Tools\MSVC\14.51.36231"
+$env:UKE_WDK_ROOT = "C:\path\to\wdk-toolchain"
+$env:UKE_SDK_DIR  = "C:\Program Files (x86)\Windows Kits\10"  # optional
+python build.py
+```
+
+Outputs: `out/x64` (host tests), `out/arm64` (driver), `out/pkg` (INF/CAT).
+
+## Scope
+
+ADSP SSC sensor hub driver (QMI, TFTP, FastRPC).
+
+## 中文摘要
+
+ADSP SSC 传感器中枢驱动（QMI、TFTP、FastRPC）。

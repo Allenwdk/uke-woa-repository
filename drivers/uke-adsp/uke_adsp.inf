@@ -1,0 +1,54 @@
+; SPDX-License-Identifier: MIT
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+DriverVer   = 11/28/2026,1.0.0.12
+CatalogFile = uke_adsp.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+uke_adsp.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64.10.0...22000
+
+[Standard.NTARM64.10.0...22000]
+%UkeAdsp.DeviceDesc% = UkeAdsp_Device, ROOT\UKEADSP0
+%UkeAdsp.DeviceDesc% = UkeAdsp_Device, ACPI\UKEA0000
+
+[UkeAdsp_Device.NT]
+CopyFiles = UkeAdsp_CopyFiles
+
+[UkeAdsp_CopyFiles]
+uke_adsp.sys
+
+[UkeAdsp_Device.NT.Services]
+AddService = uke_adsp,%SPSVCINST_ASSOCSERVICE%,UkeAdsp_Service_Inst
+
+[UkeAdsp_Service_Inst]
+DisplayName    = %UkeAdsp.SvcDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\uke_adsp.sys
+
+[UkeAdsp_Device.NT.Wdf]
+KmdfService = uke_adsp, UkeAdsp_wdfsect
+
+[UkeAdsp_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName       = "UKE WoA"
+DiskName               = "Xiaomi Pad 7 ADSP Subsystem Driver Disk"
+UkeAdsp.DeviceDesc     = "Xiaomi Pad 7 SM7675 ADSP Core Subsystem (PIL/GLINK/GPR/QRTR)"
+UkeAdsp.SvcDesc        = "Xiaomi Pad 7 ADSP Core Subsystem Driver"

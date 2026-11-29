@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: MIT
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "uke_kbd_proto.h"
+
+static void TestNanosicAuditExtensions(int *passCount, int *failCount)
+{
+    uke_u8 frame[UKE_KBD_I2C_READ_LEN];
+    uke_u8 cmd[UKE_KBD_I2C_CMD_WRITE_LEN];
+    UKE_KBD_PARSED_REPORT rep;
+    UKE_KBD_VENDOR_INFO vinfo;
+    uke_u32 off;
+    int got;
+    uke_u32 i;
+
+    /* 1. ValidateFrameHeader: bit7 masked 0xD7 + valid subtype 0x4A/0x5B/0x6C */
+    for (i = 0U; i < sizeof(frame); ++i) frame[i] = 0U;
+    frame[0] = 0xD7U;
+    frame[2] = 0x4AU;
+    frame[3] = 0x05U;
+    if (UkeKbdValidateFrameHeader(frame, 12U) == 1 &&
+        UkeKbdValidateFrameHeader(frame, 3U) == 0) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+
+    /* 2. Multi-packet frame: Consumer (0x06, wire 5B -> HID 3B) + KBD (0x05, 9B) + Mouse (0x02, 8B) + TP (0x19, 21B) */
+    for (i = 0U; i < sizeof(frame); ++i) frame[i] = 0U;
+    frame[0] = 0x57U;
+    frame[1] = 0x2CU;
+    frame[2] = 0x39U;
+    /* Consumer at offset 3 (wire stride 5B, report len 3B) */
+    frame[3] = 0x06U; frame[4] = 0xE9U; frame[5] = 0x00U; frame[6] = 0xAAU; frame[7] = 0xBBU;
+    /* Keyboard at offset 8 (9B) */
+    frame[8] = 0x05U; frame[9] = 0x02U; frame[11] = 0x04U;
+    /* Mouse at offset 17 (8B) */
+    frame[17] = 0x02U; frame[18] = 0x01U; frame[19] = 0x0AU;
+    /* Touchpad at offset 25 (21B -> ends at 46, followed by 0x00 padding) */
+    frame[25] = 0x19U; frame[26] = 0x01U; frame[45] = 0x01U;
+
+    off = UKE_KBD_I2C_FRAME_HDR_LEN;
+    got = UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off, &rep, &vinfo);
+    if (got && rep.ReportId == 0x06U && rep.ReportLength == 3U && rep.Data[1] == 0xE9U && off == 8U) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+    got = UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off, &rep, &vinfo);
+    if (got && rep.ReportId == 0x05U && rep.ReportLength == 9U && rep.Data[3] == 0x04U && off == 17U) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+    got = UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off, &rep, &vinfo);
+    if (got && rep.ReportId == 0x02U && rep.ReportLength == 8U && rep.Data[2] == 0x0AU && off == 25U) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+    got = UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off, &rep, &vinfo);
+    if (got && rep.ReportId == 0x19U && rep.ReportLength == 21U && rep.Data[20] == 0x01U && off == 46U) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+    got = UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off, &rep, &vinfo);
+    if (got == 0) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+
+    /* 3. Vendor packets (0x22 16B Pogo+Hall, 0x23 32B Version) skipped + decoded, trailing KBD extracted */
+    for (i = 0U; i < sizeof(frame); ++i) frame[i] = 0U;
+    for (i = 0U; i < sizeof(vinfo); ++i) ((uke_u8 *)&vinfo)[i] = 0U;
+    frame[0] = 0x57U;
+    frame[2] = 0x5BU;
+    /* Pogo vendor 0x22 at offset 3 (16B): sub[2..4]={0x38,0x80,0xA2}, sub[9]=0x43 (Conn=1,PogoOk=1,Pwr=1) */
+    frame[3] = 0x22U; frame[5] = 0x38U; frame[6] = 0x80U; frame[7] = 0xA2U; frame[12] = 0x43U;
+    /* Hall vendor 0x22 at offset 19 (16B): sub[2..4]={0x38,0x80,0xA4}, sub[8]=0x01 (Near) */
+    frame[19] = 0x22U; frame[21] = 0x38U; frame[22] = 0x80U; frame[23] = 0xA4U; frame[27] = 0x01U;
+    /* Version vendor 0x23 at offset 35 (32B): sub[2..4]={0x18,0x80,0x01}, sub[7..10]="V1.2" */
+    frame[35] = 0x23U; frame[37] = 0x18U; frame[38] = 0x80U; frame[39] = 0x01U;
+    frame[42] = 'V'; frame[43] = '1'; frame[44] = '.'; frame[45] = '2';
+
+    off = UKE_KBD_I2C_FRAME_HDR_LEN;
+    got = UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off, &rep, &vinfo);
+    if (got == 0 &&
+        vinfo.HasPogoStatus && vinfo.Connected && vinfo.PogoOk && vinfo.Power &&
+        vinfo.HasHallStatus && vinfo.HallNear &&
+        vinfo.HasFwVersion && vinfo.FwVersionHdr == 0x322E3156U) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+
+    /* 4. Vendor 0x22 before KBD 0x05 still yields KBD via single-packet wrapper & frame iterator */
+    for (i = 0U; i < sizeof(frame); ++i) frame[i] = 0U;
+    frame[0] = 0x57U; frame[2] = 0x6CU;
+    frame[3] = 0x22U; frame[5] = 0x38U; frame[6] = 0x80U; frame[7] = 0xA2U; frame[12] = 0x01U;
+    frame[19] = 0x05U; frame[22] = 0x28U; /* Enter */
+    if (UkeKbdParseI2cPacket(frame, sizeof(frame), &rep) && rep.ReportId == 0x05U && rep.Data[3] == 0x28U) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+
+    /* 5. Truncated Consumer fallback (6B total frame) and truncated vendor/HID rejection */
+    for (i = 0U; i < sizeof(frame); ++i) frame[i] = 0U;
+    frame[0] = 0x57U; frame[2] = 0x39U;
+    frame[3] = 0x06U; frame[4] = 0xCDU; frame[5] = 0x00U;
+    if (UkeKbdParseI2cPacket(frame, 6U, &rep) && rep.ReportId == 0x06U && rep.ReportLength == 3U && rep.Data[1] == 0xCDU) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+    frame[3] = 0x22U;
+    if (UkeKbdParseI2cPacket(frame, 10U, &rep) == 0) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+
+    /* 6. Exact 67B Nanosic_803_firmware_version_read + Nanosic_i2c_write command layout */
+    for (i = 0U; i < sizeof(cmd); ++i) cmd[i] = 0xFFU;
+    UkeKbdBuildVersionQueryCmd(cmd, sizeof(cmd));
+    if (cmd[0] == 0x4CU && cmd[1] == 0x32U && cmd[2] == 0x00U &&
+        cmd[3] == 0x4FU && cmd[4] == 0x30U && cmd[5] == 0x80U &&
+        cmd[6] == 0x18U && cmd[7] == 0x01U && cmd[8] == 0x00U &&
+        cmd[9] == 0x18U && cmd[10] == 0x00U && cmd[66] == 0x00U) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+
+    /* 7. Vendor 0x24 / 0x26 invokes specified_packets_detect semantics and halts parsing */
+    {
+        UKE_KBD_VENDOR_INFO v24;
+        UKE_KBD_VENDOR_INFO v26;
+        for (i = 0U; i < sizeof(frame); ++i) frame[i] = 0U;
+        for (i = 0U; i < sizeof(v24); ++i) {
+            ((uke_u8 *)&v24)[i] = 0U;
+            ((uke_u8 *)&v26)[i] = 0U;
+        }
+        frame[0] = 0x57U; frame[2] = 0x39U;
+        frame[3] = 0x24U; frame[5] = 0x38U; frame[6] = 0x80U; frame[7] = 0xA2U; frame[12] = 0x43U;
+        frame[20] = 0x05U; frame[23] = 0x28U; /* Must NOT be parsed after 0x24 */
+        off = UKE_KBD_I2C_FRAME_HDR_LEN;
+        got = UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off, &rep, &v24);
+
+        frame[3] = 0x26U; frame[5] = 0x38U; frame[6] = 0x80U; frame[7] = 0xA4U; frame[11] = 0x01U;
+        {
+            uke_u32 off2 = UKE_KBD_I2C_FRAME_HDR_LEN;
+            int got2 = UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off2, &rep, &v26);
+            if (got == 0 && off == sizeof(frame) && v24.HasPogoStatus && v24.Connected &&
+                got2 == 0 && off2 == sizeof(frame) && v26.HasHallStatus && v26.HallNear) {
+                (*passCount)++;
+            } else {
+                (*failCount)++;
+            }
+        }
+    }
+    {
+        /* 8. Nanosic 803 ROM bootloader image validation, checksum, header & data packets */
+        static uke_u8 fakeFw[UKE_KBD_FW_SLICE_OFFSET + UKE_KBD_FW_HDR_LEN + 600U];
+        const uke_u8 *slice = 0;
+        uke_u32 binLen = 0U;
+        uke_u8 hdrPkt[UKE_KBD_BOOT_HDR_I2C_LEN];
+        uke_u8 datPkt[UKE_KBD_BOOT_DATA_I2C_LEN];
+        uke_u32 chunkLen = 0U;
+        uke_u8 sum8 = 0U;
+
+        memset(fakeFw, 0, sizeof(fakeFw));
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 0] = 0x4EU;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 1] = 0x41U;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 2] = 0x4EU;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 3] = 0x4FU;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 21] = 0x11U;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 30] = 0x22U;
+        /* binLen = 600 (0x00000258) at slice+48 */
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 48] = 0x58U;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 49] = 0x02U;
+        /* Put two known 32-bit words at payload start: 0x04030201 + 0x08070605 = 0x0C0A0806 */
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 64] = 0x01U;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 65] = 0x02U;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 66] = 0x03U;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 67] = 0x04U;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 68] = 0x05U;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 69] = 0x06U;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 70] = 0x07U;
+        fakeFw[UKE_KBD_FW_SLICE_OFFSET + 71] = 0x08U;
+
+        if (UkeKbdValidateFwImage(fakeFw, (uke_u32)sizeof(fakeFw), &slice, &binLen) == 1 &&
+            slice == (fakeFw + UKE_KBD_FW_SLICE_OFFSET) && binLen == 600U &&
+            UkeKbdComputeBootChecksum32(slice + 64U, binLen) == 0x0C0A0806U) {
+            (*passCount)++;
+        } else {
+            (*failCount)++;
+        }
+
+        if (UkeKbdBuildBootHeaderPkt(slice, binLen, hdrPkt, sizeof(hdrPkt)) == 1 &&
+            hdrPkt[0] == 0x5CU && hdrPkt[1] == 0x06U && hdrPkt[2] == 0x4EU &&
+            hdrPkt[9] == 0x40U && hdrPkt[10] == 0x81U &&
+            hdrPkt[11] == 0x45U && hdrPkt[12] == 0x23U &&
+            hdrPkt[15] == 0x40U &&
+            hdrPkt[19] == 0x58U && hdrPkt[20] == 0x02U &&
+            hdrPkt[23] == 0x11U && hdrPkt[32] == 0x22U &&
+            hdrPkt[54] == 0x06U && hdrPkt[55] == 0x08U && hdrPkt[56] == 0x0AU && hdrPkt[57] == 0x0CU) {
+            for (i = 2U; i < 65U; ++i) sum8 = (uke_u8)(sum8 + hdrPkt[i]);
+            if (hdrPkt[65] == sum8) {
+                (*passCount)++;
+            } else {
+                (*failCount)++;
+            }
+        } else {
+            (*failCount)++;
+        }
+
+        if (UkeKbdBuildBootDataPkt(slice + 64U, binLen, 0U, datPkt, sizeof(datPkt), &chunkLen) == 1 &&
+            chunkLen == 503U && datPkt[0] == 0x5CU && datPkt[1] == 0x07U &&
+            datPkt[2] == 0x00U && datPkt[5] == 0x00U &&
+            datPkt[8] == 0x01U && datPkt[9] == 0xF7U &&
+            datPkt[10] == 0x01U && datPkt[13] == 0x04U &&
+            UkeKbdBuildBootDataPkt(slice + 64U, binLen, 503U, datPkt, sizeof(datPkt), &chunkLen) == 1 &&
+            chunkLen == 97U && datPkt[4] == 0x01U && datPkt[5] == 0xF7U && datPkt[9] == 97U) {
+            (*passCount)++;
+        } else {
+            (*failCount)++;
+        }
+    }
+
+    /* 9. Nanosic host power/touchpad/status/version/backlight commands & A2/01 vendor decoding */
+    {
+        uke_u8 hcmd[UKE_KBD_I2C_CMD_WRITE_LEN];
+        UKE_KBD_VENDOR_INFO vi2;
+        uke_u32 off2;
+        int ok = 1;
+
+        ok &= (UkeKbdBuildHostCmd1(hcmd, sizeof(hcmd), 0x31U, 0x38U, 0x25U, 0x01U) == 1 && hcmd[10] == 0x5EU);
+        ok &= (UkeKbdBuildHostCmd1(hcmd, sizeof(hcmd), 0x31U, 0x38U, 0x25U, 0x00U) == 1 && hcmd[10] == 0x5DU);
+        ok &= (UkeKbdBuildHostCmd1(hcmd, sizeof(hcmd), 0x31U, 0x38U, 0x21U, 0x01U) == 1 && hcmd[10] == 0x5AU);
+        ok &= (UkeKbdBuildHostCmd1(hcmd, sizeof(hcmd), 0x31U, 0x38U, 0xA1U, 0x01U) == 1 && hcmd[10] == 0xDAU);
+        ok &= (UkeKbdBuildHostCmd1(hcmd, sizeof(hcmd), 0x30U, 0x38U, 0x01U, 0x00U) == 1 && hcmd[10] == 0x38U);
+        ok &= (UkeKbdBuildHostCmd1(hcmd, sizeof(hcmd), 0x31U, 0x38U, 0x23U, 0x3CU) == 1 && hcmd[10] == 0x97U);
+
+        memset(frame, 0, sizeof(frame));
+        memset(&vi2, 0, sizeof(vi2));
+        frame[0] = 0x57U; frame[2] = 0x39U;
+        /* A2 Pogo status = 0x33 -> Connected=1, PogoOk=1, ScreenActive=1, Power=1 */
+        frame[3] = 0x23U; frame[5] = 0x38U; frame[6] = 0x80U; frame[7] = 0xA2U; frame[12] = 0x33U;
+        /* Kbd/TP version at offset 35: 0x0139 / 0x0008 */
+        frame[35] = 0x23U; frame[37] = 0x38U; frame[38] = 0x80U; frame[39] = 0x01U;
+        frame[41] = 0x39U; frame[42] = 0x01U; frame[43] = 0x08U; frame[44] = 0x00U;
+        off2 = UKE_KBD_I2C_FRAME_HDR_LEN;
+        (void)UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off2, &rep, &vi2);
+        ok &= (vi2.HasPogoStatus && vi2.PogoRawStatus == 0x33U && vi2.Connected && vi2.PogoOk && vi2.Power && vi2.ScreenActive);
+        ok &= (vi2.HasKbdVersion && vi2.KbdVersion == 0x0139U && vi2.TpVersion == 0x0008U);
+
+        if (ok) {
+            (*passCount)++;
+        } else {
+            (*failCount)++;
+        }
+    }
+    /* 10. PTP ScanTime, Feature 0x19/0x1B/0x1C, Touchpad->Mouse synth & CapsLock LED parser */
+    {
+        uke_u8 rawTp[21];
+        uke_u8 ptpOut[UKE_KBD_REPORT_LEN_TP_PTP];
+        uke_u8 mouseOut[UKE_KBD_REPORT_LEN_MOUSE];
+        uke_u8 tapClick = 0U;
+        UKE_KBD_TP_MOUSE_STATE st;
+        uke_u8 fbuf[UKE_KBD_TP_FEATURE_LEN];
+        uke_u32 flen = 0U;
+        uke_u8 caps = 0U;
+        uke_u8 led2[2] = { 0x05U, 0x02U };
+        uke_u8 ledOff[2] = { 0x05U, 0x00U };
+        uke_u8 led1[1] = { 0x02U };
+        int ok = 1;
+
+        memset(rawTp, 0, sizeof(rawTp));
+        rawTp[0] = 0x19U;
+        rawTp[2] = 0x07U; rawTp[3] = 0x01U; /* Tip|InRange|Conf, cid=1 */
+        rawTp[4] = 0x64U; rawTp[5] = 0x00U; /* x=100 */
+        rawTp[6] = 0xC8U; rawTp[7] = 0x00U; /* y=200 */
+        rawTp[20] = 0x01U;
+
+        ok &= (UkeKbdBuildPtpReport(rawTp, 0x1234U, ptpOut, sizeof(ptpOut)) == 1 &&
+               ptpOut[0] == 0x19U && ptpOut[1] == 0x00U &&
+               ptpOut[2] == 0x03U && ptpOut[3] == 0x01U &&
+               ptpOut[20] == 0x01U && ptpOut[21] == 0x34U && ptpOut[22] == 0x12U);
+
+        ok &= (UkeKbdBuildFeatureReport(0x1DU, 0x03U, 0x03U, fbuf, sizeof(fbuf), &flen) == 1 &&
+               flen == 2U && fbuf[0] == 0x1DU && fbuf[1] == 0x03U);
+        ok &= (UkeKbdBuildFeatureReport(0x1EU, 0x03U, 0x03U, fbuf, sizeof(fbuf), &flen) == 1 &&
+               flen == 257U && fbuf[0] == 0x1EU && fbuf[1] == 0xFCU && fbuf[256] == 0xCCU);
+        ok &= (UkeKbdBuildFeatureReport(0x1BU, 0x03U, 0x03U, fbuf, sizeof(fbuf), &flen) == 1 &&
+               flen == 2U && fbuf[0] == 0x1BU && fbuf[1] == 0x03U);
+        ok &= (UkeKbdBuildFeatureReport(0x1CU, 0x00U, 0x03U, fbuf, sizeof(fbuf), &flen) == 1 &&
+               flen == 2U && fbuf[0] == 0x1CU && fbuf[1] == 0x03U);
+
+        memset(&st, 0, sizeof(st));
+        /* Touch down at t=100ms (x=100, y=200) -> no movement yet */
+        ok &= (UkeKbdSynthMouseFromTp(&st, rawTp, 100U, mouseOut, &tapClick) == 0 && tapClick == 0U);
+        /* Move to x=108 (+8 -> dx=12), y=208 (+8 -> dy=8) at t=110ms (pure linear 1:1 isotropic) */
+        rawTp[4] = 108U; rawTp[6] = 208U;
+        ok &= (UkeKbdSynthMouseFromTp(&st, rawTp, 110U, mouseOut, &tapClick) == 1 &&
+               mouseOut[0] == 0x02U && mouseOut[1] == 0x00U &&
+               mouseOut[2] == 12U && mouseOut[3] == 0U &&
+               mouseOut[4] == 8U && mouseOut[5] == 0U);
+        /* Fast swipe to x=128 (+20 -> dx=30), y=228 (+20 -> dy=20) at t=115ms (no acceleration jump) */
+        rawTp[4] = 128U; rawTp[6] = 228U;
+        ok &= (UkeKbdSynthMouseFromTp(&st, rawTp, 115U, mouseOut, &tapClick) == 1 &&
+               mouseOut[2] == 30U && mouseOut[3] == 0U &&
+               mouseOut[4] == 20U && mouseOut[5] == 0U);
+        /* Physical clickpad press -> btn=0x01 */
+        rawTp[1] = 0x01U;
+        ok &= (UkeKbdSynthMouseFromTp(&st, rawTp, 120U, mouseOut, &tapClick) == 1 && mouseOut[1] == 0x01U);
+        /* Release finger & button -> btn=0x00, no tapClick because physical click happened */
+        memset(rawTp, 0, sizeof(rawTp));
+        rawTp[0] = 0x19U;
+        ok &= (UkeKbdSynthMouseFromTp(&st, rawTp, 130U, mouseOut, &tapClick) == 1 &&
+               mouseOut[1] == 0x00U && tapClick == 0U);
+
+        /* Quick 1-finger tap -> tapClick == 0x01 */
+        rawTp[2] = 0x07U; rawTp[3] = 0x02U; rawTp[4] = 50U; rawTp[6] = 50U; rawTp[20] = 1U;
+        (void)UkeKbdSynthMouseFromTp(&st, rawTp, 500U, mouseOut, &tapClick);
+        memset(rawTp, 0, sizeof(rawTp)); rawTp[0] = 0x19U;
+        (void)UkeKbdSynthMouseFromTp(&st, rawTp, 580U, mouseOut, &tapClick);
+        ok &= (tapClick == 0x01U);
+
+        /* CapsLock LED parser */
+        ok &= (UkeKbdParseLedOutputReport(0x05U, led2, 2U, &caps) == 1 && caps == 1U);
+        ok &= (UkeKbdParseLedOutputReport(0x05U, ledOff, 2U, &caps) == 1 && caps == 0U);
+        ok &= (UkeKbdParseLedOutputReport(0x05U, led1, 1U, &caps) == 1 && caps == 1U);
+
+        /* Backlight stepping, Fn combo filter (Space/Backspace/Arrows), Caps release edge & 0x2E LED ACK */
+        {
+            UKE_KBD_FN_STATE fnSt;
+            uke_u8 krep[9];
+            uke_u8 cyc = 0U, capsRel = 0U;
+            UKE_KBD_VENDOR_INFO viAck;
+            uke_u32 offAck;
+
+            memset(&fnSt, 0, sizeof(fnSt));
+            ok &= (UkeKbdStepBacklightLevel(0x00U, 0) == 0x1EU);
+            ok &= (UkeKbdStepBacklightLevel(0x1EU, 0) == 0x3CU);
+            ok &= (UkeKbdStepBacklightLevel(0x3CU, 0) == 0x64U);
+            ok &= (UkeKbdStepBacklightLevel(0x64U, 0) == 0x00U);
+
+            /* Fn (0x71) + Space (0x2C) -> cycle backlight once, strip both keys */
+            memset(krep, 0, sizeof(krep));
+            krep[0] = 0x05U; krep[3] = 0x71U; krep[4] = 0x2CU;
+            ok &= (UkeKbdFilterKeyReport(&fnSt, krep, &cyc, &capsRel) == 1 && cyc == 1U && krep[3] == 0U && krep[4] == 0U);
+            /* Holding Fn+Space does not re-trigger cycle */
+            krep[3] = 0x71U; krep[4] = 0x2CU;
+            ok &= (UkeKbdFilterKeyReport(&fnSt, krep, &cyc, &capsRel) == 1 && cyc == 0U);
+
+            /* Fn + Backspace (0x2A) -> Delete (0x4C) */
+            memset(krep, 0, sizeof(krep));
+            krep[0] = 0x05U; krep[3] = 0x71U; krep[4] = 0x2AU;
+            ok &= (UkeKbdFilterKeyReport(&fnSt, krep, &cyc, &capsRel) == 1 && krep[3] == 0x4CU && krep[4] == 0U);
+
+            /* Fn + Left/Right/Up/Down -> Home/End/PageUp/PageDown */
+            memset(krep, 0, sizeof(krep)); krep[0] = 0x05U; krep[3] = 0x71U; krep[4] = 0x50U;
+            ok &= (UkeKbdFilterKeyReport(&fnSt, krep, &cyc, &capsRel) == 1 && krep[3] == 0x4AU);
+            memset(krep, 0, sizeof(krep)); krep[0] = 0x05U; krep[3] = 0x71U; krep[4] = 0x4FU;
+            ok &= (UkeKbdFilterKeyReport(&fnSt, krep, &cyc, &capsRel) == 1 && krep[3] == 0x4DU);
+            memset(krep, 0, sizeof(krep)); krep[0] = 0x05U; krep[3] = 0x71U; krep[4] = 0x52U;
+            ok &= (UkeKbdFilterKeyReport(&fnSt, krep, &cyc, &capsRel) == 1 && krep[3] == 0x4BU);
+            memset(krep, 0, sizeof(krep)); krep[0] = 0x05U; krep[3] = 0x71U; krep[4] = 0x51U;
+            ok &= (UkeKbdFilterKeyReport(&fnSt, krep, &cyc, &capsRel) == 1 && krep[3] == 0x4EU);
+
+            /* CapsLock down then up -> outCapsReleased == 1 */
+            memset(krep, 0, sizeof(krep)); krep[0] = 0x05U; krep[3] = 0x39U;
+            (void)UkeKbdFilterKeyReport(&fnSt, krep, &cyc, &capsRel);
+            ok &= (capsRel == 0U);
+            memset(krep, 0, sizeof(krep)); krep[0] = 0x05U;
+            (void)UkeKbdFilterKeyReport(&fnSt, krep, &cyc, &capsRel);
+            ok &= (capsRel == 1U);
+
+            /* 0x2E LED ACK vendor packet */
+            memset(frame, 0, sizeof(frame));
+            memset(&viAck, 0, sizeof(viAck));
+            frame[0] = 0x57U; frame[2] = 0x39U;
+            frame[3] = 0x22U; frame[5] = 0x38U; frame[6] = 0x80U; frame[7] = 0x2EU; frame[9] = 0x00U;
+            offAck = UKE_KBD_I2C_FRAME_HDR_LEN;
+            (void)UkeKbdParseI2cFrameNext(frame, sizeof(frame), &offAck, &rep, &viAck);
+            ok &= (viAck.HasLedAck == 1U);
+        }
+
+        if (ok) {
+            (*passCount)++;
+        } else {
+            (*failCount)++;
+        }
+    }
+}
+
+int main(void)
+{
+    UKE_KBD_PARSED_REPORT rep;
+    uke_u8 pkt[68];
+    uke_u8 feat[UKE_KBD_TP_FEATURE_LEN];
+    uke_u32 featLen = 0U;
+
+    assert(sizeof(g_UkeKbdHidDescriptor) == UKE_KBD_HID_DESC_LEN);
+    assert(g_UkeKbdHidDescriptor[0] == 0x05U && g_UkeKbdHidDescriptor[UKE_KBD_HID_DESC_LEN - 1U] == 0xC0U);
+
+    /* 1. Keyboard Report (0x05, 9B) */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x57U;
+    pkt[2] = 0x39U;
+    pkt[3] = 0x05U;
+    pkt[4] = 0x02U; /* Left Shift */
+    pkt[6] = 0x04U; /* Key 'A' */
+    assert(UkeKbdParseI2cPacket(pkt, sizeof(pkt), &rep) == 1);
+    assert(rep.ReportId == 0x05U && rep.ReportLength == 9U);
+    assert(rep.Data[1] == 0x02U && rep.Data[3] == 0x04U);
+
+    /* 2. Mouse Report (0x02, 8B) */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0xD7U; /* bit 7 ignored */
+    pkt[2] = 0x4AU;
+    pkt[3] = 0x02U;
+    pkt[4] = 0x01U; /* Left button */
+    assert(UkeKbdParseI2cPacket(pkt, sizeof(pkt), &rep) == 1);
+    assert(rep.ReportId == 0x02U && rep.ReportLength == 8U && rep.Data[1] == 0x01U);
+
+    /* 3. Precision Touchpad Report (0x19, 21B) */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x57U;
+    pkt[2] = 0x5BU;
+    pkt[3] = 0x19U;
+    pkt[23] = 0x01U; /* Contact count */
+    assert(UkeKbdParseI2cPacket(pkt, sizeof(pkt), &rep) == 1);
+    assert(rep.ReportId == 0x19U && rep.ReportLength == 21U && rep.Data[20] == 0x01U);
+
+    /* 4. Consumer Control Report (0x06, 3B) */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x57U;
+    pkt[2] = 0x6CU;
+    pkt[3] = 0x06U;
+    pkt[4] = 0xE9U; /* Volume Up */
+    assert(UkeKbdParseI2cPacket(pkt, sizeof(pkt), &rep) == 1);
+    assert(rep.ReportId == 0x06U && rep.ReportLength == 3U && rep.Data[1] == 0xE9U);
+
+    /* 5. Reject invalid magic/subtype */
+    pkt[0] = 0x58U;
+    assert(UkeKbdParseI2cPacket(pkt, sizeof(pkt), &rep) == 0);
+    pkt[0] = 0x57U;
+    pkt[2] = 0x40U;
+    assert(UkeKbdParseI2cPacket(pkt, sizeof(pkt), &rep) == 0);
+
+    /* 6. Touchpad Feature report (258B ContactCountMax=3) */
+    assert(UkeKbdBuildFeatureReport(0x19U, 0x00U, 0x03U, feat, sizeof(feat), &featLen) == 1);
+    assert(featLen == 258U && feat[0] == 0x19U && feat[1] == 3U);
+
+    {
+        int extPass = 0;
+        int extFail = 0;
+        TestNanosicAuditExtensions(&extPass, &extFail);
+        if (extFail != 0 || extPass != 17) {
+            printf("UKE_KBD_HOST_TEST=FAIL (extPass=%d extFail=%d)\n", extPass, extFail);
+            return 1;
+        }
+        printf("UKE_KBD_HOST_TEST=PASS (%d assertions passed)\n", 11 + extPass);
+    }
+    return 0;
+}

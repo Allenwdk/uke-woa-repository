@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: MIT
+#include "uke_battery_hw.h"
+
+typedef struct _UKE_OCV_POINT {
+    uke_u32 OcvMv;
+    uke_u32 SocPct;
+} UKE_OCV_POINT;
+
+/*
+ * 4.41 V HV Li-poly OCV->SOC fallback table (used only before ADSP PMIC GLINK attaches),
+ * anchored to live Pad 7 OEM fuel-gauge readings: 3863 mV=41%, 3882 mV=49%, 4130 mV=85%.
+ */
+static const UKE_OCV_POINT g_UkeOcvTable[] = {
+    { 3400U,   0U },
+    { 3550U,   5U },
+    { 3680U,  10U },
+    { 3740U,  20U },
+    { 3800U,  30U },
+    { 3863U,  41U },
+    { 3882U,  49U },
+    { 3940U,  60U },
+    { 4010U,  70U },
+    { 4085U,  80U },
+    { 4130U,  85U },
+    { 4215U,  90U },
+    { 4390U, 100U }
+};
+
+int UkeBclDecodeVbatMv(uke_u8 digMajor, const uke_u8 rawBytes[2], uke_u32 *outMv)
+{
+    if (rawBytes == 0 || outMv == 0) {
+        return 0;
+    }
+
+    if (digMajor <= 4U) {
+        uke_u32 raw8 = (uke_u32)rawBytes[0];
+        if (raw8 == UKE_BCL_VBAT_INVALID_V4) {
+            return 0;
+        }
+        *outMv = (raw8 * 49827U) / 1000U;
+        return 1;
+    } else {
+        uke_u32 raw16 = ((uke_u32)rawBytes[0]) | (((uke_u32)rawBytes[1]) << 8U);
+        if (raw16 == UKE_BCL_VBAT_INVALID_V5) {
+            return 0;
+        }
+        *outMv = (uke_u32)(((uke_u64)raw16 * 194637ULL) / 1000000ULL);
+        return 1;
+    }
+}
+
+int UkeBclDecodeIbatMa(
+    uke_u8 digMajor,
+    uke_u8 subtype,
+    uke_u32 ibatScaleFactor,
+    const uke_u8 rawBytes[2],
+    uke_i32 *outMa
+)
+{
+    uke_i64 factor;
+
+    if (rawBytes == 0 || outMa == 0) {
+        return 0;
+    }
+
+    factor = (ibatScaleFactor != 0U) ? (uke_i64)ibatScaleFactor : (uke_i64)UKE_BCL_DEFAULT_IBAT_SCALE_FACTOR;
+
+    if (digMajor >= 5U) {
+        uke_u16 u16Val = (uke_u16)(((uke_u16)rawBytes[0]) | (((uke_u16)rawBytes[1]) << 8U));
+        uke_i32 raw16 = (uke_i32)((uke_i64)(uke_i32)(signed short)u16Val);
+        uke_i64 mult = (subtype >= 3U) ? 61037LL : 366220LL;
+        if (raw16 == 0) {
+            *outMa = 0;
+            return 1;
+        }
+        *outMa = (uke_i32)(((uke_i64)raw16 * mult) / 1000000LL);
+        return 1;
+    } else {
+        uke_i32 raw8 = (uke_i32)(signed char)rawBytes[0];
+        uke_i64 mult = (digMajor == 4U) ? 93753LL : 78127LL;
+        if (rawBytes[0] == 0U) {
+            *outMa = 0;
+            return 1;
+        }
+        *outMa = (uke_i32)(((uke_i64)raw8 * factor * mult) / 10000LL);
+        return 1;
+    }
+}
+
+uke_u32 UkeBattEstimateOcvMv(uke_u32 vbatMv, uke_i32 ibatMa)
+{
+    /*
+     * BCL ibatMa convention (matches bcl_pmic5.ko):
+     *   ibatMa < 0 -> charging (Vbat > Ocv, subtract |I|*Rint)
+     *   ibatMa > 0 -> discharging (Vbat < Ocv, add I*Rint)
+     */
+    uke_i64 ocv = (uke_i64)vbatMv + (((uke_i64)ibatMa * (uke_i64)UKE_BATT_RINT_MOHM) / 1000LL);
+    if (ocv < 3000LL) {
+        ocv = 3000LL;
+    } else if (ocv > 4500LL) {
+        ocv = 4500LL;
+    }
+    return (uke_u32)ocv;
+}
+
+uke_u32 UkeBattOcvToSocPercent(uke_u32 ocvMv)
+{
+    const uke_u32 n = (uke_u32)(sizeof(g_UkeOcvTable) / sizeof(g_UkeOcvTable[0]));
+    uke_u32 i;
+
+    if (ocvMv <= g_UkeOcvTable[0].OcvMv) {
+        return g_UkeOcvTable[0].SocPct;
+    }
+    if (ocvMv >= g_UkeOcvTable[n - 1U].OcvMv) {
+        return g_UkeOcvTable[n - 1U].SocPct;
+    }
+
+    for (i = 0U; i + 1U < n; ++i) {
+        uke_u32 v0 = g_UkeOcvTable[i].OcvMv;
+        uke_u32 v1 = g_UkeOcvTable[i + 1U].OcvMv;
+        if (ocvMv >= v0 && ocvMv <= v1) {
+            uke_u32 s0 = g_UkeOcvTable[i].SocPct;
+            uke_u32 s1 = g_UkeOcvTable[i + 1U].SocPct;
+            uke_u32 dv = v1 - v0;
+            if (dv == 0U) {
+                return s0;
+            }
+            return s0 + (((ocvMv - v0) * (s1 - s0)) / dv);
+        }
+    }
+    return 100U;
+}
+
+uke_u32 UkeBattCapacityMwh(uke_u32 fullMwh, uke_u32 socCentiPct)
+{
+    uke_u32 clampedSoc = (socCentiPct > 10000U) ? 10000U : socCentiPct;
+    /* Round up at the mWh boundary so Windows' percentage truncation cannot
+     * turn an exact gauge percentage into the preceding whole percent. */
+    return (uke_u32)((((uke_u64)fullMwh * clampedSoc) + 9999ULL) / 10000ULL);
+}
+
+uke_u32 UkeBattEstimateRuntimeSeconds(
+    uke_u32 capacityMwh, uke_u32 powerState, uke_i32 rateMw, uke_i32 atRateMw, uke_i32 gaugeSeconds)
+{
+    const uke_u32 unknown = 0xFFFFFFFFU; /* BATTERY_UNKNOWN_TIME */
+    uke_i32 drainMw = atRateMw;
+    uke_u64 seconds;
+
+    if (atRateMw >= 0) {
+        if (atRateMw != 0 || (powerState & UKE_BATT_DISCHARGING) == 0U) {
+            return unknown;
+        }
+        drainMw = rateMw;
+    }
+    if (drainMw >= 0) {
+        return gaugeSeconds > 0 ? (uke_u32)gaugeSeconds : unknown;
+    }
+    seconds = ((uke_u64)capacityMwh * 3600ULL) / (uke_u64)(-(uke_i64)drainMw);
+    return seconds < unknown ? (uke_u32)seconds : unknown;
+}
+
+void UkeBattComputeWinStatus(
+    uke_u32 vbatMv,
+    uke_i32 ibatMa,
+    uke_u32 socPct,
+    uke_u32 *outPowerState,
+    uke_u32 *outCapacityMwh,
+    uke_i32 *outRateMw
+)
+{
+    uke_u32 clampedSoc = (socPct > 100U) ? 100U : socPct;
+    uke_u32 capMwh = UkeBattCapacityMwh(UKE_BATT_FULL_CAP_MWH, clampedSoc * 100U);
+    /* Windows BATTERY_STATUS.Rate sign: >0 charging, <0 discharging (opposite of BCL ibatMa) */
+    uke_i32 rateMw = (uke_i32)((-(uke_i64)ibatMa * (uke_i64)vbatMv) / 1000LL);
+    uke_u32 state;
+
+    if (ibatMa < -UKE_BATT_CHG_THRESHOLD_MA) {
+        state = UKE_BATT_POWER_ON_LINE;
+        if (clampedSoc < 100U) {
+            state |= UKE_BATT_CHARGING;
+        }
+    } else if (ibatMa > UKE_BATT_CHG_THRESHOLD_MA) {
+        state = UKE_BATT_DISCHARGING;
+        if (clampedSoc <= 5U) {
+            state |= UKE_BATT_CRITICAL;
+        }
+    } else {
+        state = (vbatMv >= 4350U) ? UKE_BATT_POWER_ON_LINE : UKE_BATT_DISCHARGING;
+    }
+
+    if (outPowerState != 0) {
+        *outPowerState = state;
+    }
+    if (outCapacityMwh != 0) {
+        *outCapacityMwh = capMwh;
+    }
+    if (outRateMw != 0) {
+        *outRateMw = rateMw;
+    }
+}
+
+static uke_u32 UkeBattChargerPowerState(
+    uke_u32 usbPresent,
+    uke_u32 chargerActive,
+    uke_u32 netDischarging,
+    uke_u32 socPct
+)
+{
+    if (usbPresent == 0U || netDischarging != 0U) {
+        uke_u32 flags = UKE_BATT_DISCHARGING;
+        if (usbPresent != 0U) {
+            flags |= UKE_BATT_POWER_ON_LINE;
+        }
+        if (socPct <= 5U) {
+            flags |= UKE_BATT_CRITICAL;
+        }
+        return flags;
+    }
+    if (chargerActive != 0U && socPct < 100U) {
+        return UKE_BATT_POWER_ON_LINE | UKE_BATT_CHARGING;
+    }
+    return UKE_BATT_POWER_ON_LINE;
+}
+
+void UkeBattFilterUpdate(
+    UKE_BATT_FILTER_STATE *state,
+    uke_u32 vbatMv,
+    uke_i32 ibatMa,
+    uke_u32 hwChargerValid,
+    uke_u32 hwUsbPresent,
+    uke_u32 hwChgrActive,
+    uke_u32 *outOcvMv,
+    uke_u32 *outSocPct,
+    uke_u32 *outPowerState,
+    uke_u32 *outCapacityMwh,
+    uke_i32 *outRateMw
+)
+{
+    uke_u32 rawOcv = UkeBattEstimateOcvMv(vbatMv, ibatMa);
+    uke_u32 filtOcv;
+    uke_i32 filtIbat;
+    uke_u32 targetSoc;
+    uke_u32 capMwh;
+    uke_i32 rateMw;
+
+    if (state == 0) {
+        uke_u32 rawSoc = UkeBattOcvToSocPercent(rawOcv);
+        if (outOcvMv != 0) {
+            *outOcvMv = rawOcv;
+        }
+        if (outSocPct != 0) {
+            *outSocPct = rawSoc;
+        }
+        UkeBattComputeWinStatus(vbatMv, ibatMa, rawSoc, outPowerState, outCapacityMwh, outRateMw);
+        return;
+    }
+
+    if (state->Initialized == 0U) {
+        state->FilteredOcvMv16 = rawOcv * 16U;
+        state->FilteredIbatMa16 = ibatMa * 16;
+        state->StableSocPercent = UkeBattOcvToSocPercent(rawOcv);
+        if (hwChargerValid != 0U) {
+            state->StablePowerState = UkeBattChargerPowerState(
+                hwUsbPresent, hwChgrActive != 0U || ibatMa < -50, ibatMa > 150, state->StableSocPercent);
+        } else {
+            UkeBattComputeWinStatus(vbatMv, ibatMa, state->StableSocPercent, &state->StablePowerState, 0, 0);
+        }
+        state->ConsecChgSamples = 0U;
+        state->ConsecDischgSamples = 0U;
+        state->PollsSinceSocStep = 0U;
+        state->Initialized = 1U;
+        filtOcv = rawOcv;
+        filtIbat = ibatMa;
+    } else {
+        /* Low-pass filter OCV (alpha=1/8) and IBAT (alpha=1/4) to reject transient load spikes. */
+        state->FilteredOcvMv16 = ((state->FilteredOcvMv16 * 7U) + (rawOcv * 16U) + 4U) / 8U;
+        state->FilteredIbatMa16 = ((state->FilteredIbatMa16 * 3) + (ibatMa * 16)) / 4;
+        filtOcv = (state->FilteredOcvMv16 + 8U) / 16U;
+        filtIbat = state->FilteredIbatMa16 / 16;
+
+        if (ibatMa < -150) {
+            state->ConsecChgSamples++;
+            state->ConsecDischgSamples = 0U;
+        } else if (ibatMa > 150) {
+            state->ConsecDischgSamples++;
+            state->ConsecChgSamples = 0U;
+        } else {
+            state->ConsecChgSamples = 0U;
+            state->ConsecDischgSamples = 0U;
+        }
+
+        if (hwChargerValid != 0U) {
+            state->StablePowerState = UkeBattChargerPowerState(
+                hwUsbPresent, hwChgrActive != 0U || filtIbat < -50,
+                state->ConsecDischgSamples >= 2U && filtIbat > 50, state->StableSocPercent);
+        } else {
+            /* Fallback hysteresis on IBAT when hardware charger registers are unavailable. */
+            if (filtIbat < -150 || state->ConsecChgSamples >= 2U) {
+                state->StablePowerState = UKE_BATT_POWER_ON_LINE;
+                if (state->StableSocPercent < 100U) {
+                    state->StablePowerState |= UKE_BATT_CHARGING;
+                }
+            } else if (filtIbat > 150 || state->ConsecDischgSamples >= 2U) {
+                state->StablePowerState = UKE_BATT_DISCHARGING;
+                if (state->StableSocPercent <= 5U) {
+                    state->StablePowerState |= UKE_BATT_CRITICAL;
+                }
+            } else if ((state->StablePowerState & UKE_BATT_POWER_ON_LINE) != 0U) {
+                state->StablePowerState = UKE_BATT_POWER_ON_LINE;
+                if (state->StableSocPercent < 100U && filtIbat < -50) {
+                    state->StablePowerState |= UKE_BATT_CHARGING;
+                }
+            } else {
+                state->StablePowerState = UKE_BATT_DISCHARGING;
+                if (state->StableSocPercent <= 5U) {
+                    state->StablePowerState |= UKE_BATT_CRITICAL;
+                }
+            }
+        }
+
+        /* Rate-limited SOC with 3% reverse deadband to eliminate bouncing percentages. */
+        targetSoc = UkeBattOcvToSocPercent(filtOcv);
+        state->PollsSinceSocStep++;
+        if ((state->StablePowerState & UKE_BATT_DISCHARGING) != 0U) {
+            if (targetSoc < state->StableSocPercent && state->PollsSinceSocStep >= 8U) {
+                state->StableSocPercent--;
+                state->PollsSinceSocStep = 0U;
+            } else if (targetSoc >= (state->StableSocPercent + 3U) && state->PollsSinceSocStep >= 10U) {
+                state->StableSocPercent++;
+                state->PollsSinceSocStep = 0U;
+            }
+            if (state->StableSocPercent <= 5U) {
+                state->StablePowerState |= UKE_BATT_CRITICAL;
+            } else {
+                state->StablePowerState &= ~UKE_BATT_CRITICAL;
+            }
+        } else {
+            if (targetSoc > state->StableSocPercent && state->PollsSinceSocStep >= 6U) {
+                state->StableSocPercent++;
+                state->PollsSinceSocStep = 0U;
+            } else if ((targetSoc + 3U) <= state->StableSocPercent && state->PollsSinceSocStep >= 10U) {
+                state->StableSocPercent--;
+                state->PollsSinceSocStep = 0U;
+            }
+            if (state->StableSocPercent >= 100U) {
+                state->StablePowerState &= ~UKE_BATT_CHARGING;
+            }
+        }
+    }
+
+    capMwh = UkeBattCapacityMwh(UKE_BATT_FULL_CAP_MWH, state->StableSocPercent * 100U);
+    rateMw = (uke_i32)((-(uke_i64)filtIbat * (uke_i64)vbatMv) / 1000LL);
+    if ((state->StablePowerState & UKE_BATT_CHARGING) != 0U && rateMw < 0) {
+        rateMw = 0; /* Keep Windows BATTERY_STATUS.Rate non-negative while actively charging */
+    }
+
+    if (outOcvMv != 0) {
+        *outOcvMv = filtOcv;
+    }
+    if (outSocPct != 0) {
+        *outSocPct = state->StableSocPercent;
+    }
+    if (outPowerState != 0) {
+        *outPowerState = state->StablePowerState;
+    }
+    if (outCapacityMwh != 0) {
+        *outCapacityMwh = capMwh;
+    }
+    if (outRateMw != 0) {
+        *outRateMw = rateMw;
+    }
+}

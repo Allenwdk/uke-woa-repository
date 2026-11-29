@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: MIT
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "uke_adsp_proto.h"
+#include "uke_adsp_fastrpc.h"
+
+static int gPass = 0;
+static int gFail = 0;
+
+#define CHECK(cond, msg) do { \
+    if (cond) { gPass++; } \
+    else { gFail++; fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); } \
+} while (0)
+
+static UINT8 *ReadWholeFile(const char *path, UINT32 *outLen)
+{
+    FILE *f = fopen(path, "rb");
+    long sz;
+    UINT8 *buf;
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return NULL; }
+    buf = (UINT8 *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return NULL; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf); fclose(f); return NULL;
+    }
+    fclose(f);
+    *outLen = (UINT32)sz;
+    return buf;
+}
+
+static void Wr32(UINT8 *b, UINT32 off, UINT32 v)
+{
+    b[off + 0] = (UINT8)(v & 0xFFU);
+    b[off + 1] = (UINT8)((v >> 8U) & 0xFFU);
+    b[off + 2] = (UINT8)((v >> 16U) & 0xFFU);
+    b[off + 3] = (UINT8)((v >> 24U) & 0xFFU);
+}
+
+static UINT32 Rd32(const UINT8 *b, UINT32 off)
+{
+    return (UINT32)b[off] | ((UINT32)b[off + 1] << 8U) |
+           ((UINT32)b[off + 2] << 16U) | ((UINT32)b[off + 3] << 24U);
+}
+
+/* Build a mock 256 KiB SMEM image with TOC + (APPS=0, ADSP=2) partition + Global partition */
+static void InitMockSmem(UINT8 *smem, UINT32 smemSize)
+{
+    UINT32 tocOff = smemSize - 0x1000U;
+    memset(smem, 0, smemSize);
+    Wr32(smem, tocOff + 0U, 0x434F5424U); /* $TOC */
+    Wr32(smem, tocOff + 4U, 1U);
+    Wr32(smem, tocOff + 8U, 2U); /* 2 partitions */
+
+    /* Entry 0: APPS(0) <-> ADSP(2) at 0x1000, size 0x20000 */
+    Wr32(smem, tocOff + 32U + 0U, 0x1000U);
+    Wr32(smem, tocOff + 32U + 4U, 0x20000U);
+    Wr32(smem, tocOff + 32U + 12U, 0U | (2U << 16U));
+    Wr32(smem, tocOff + 32U + 16U, 64U);
+    Wr32(smem, 0x1000U + 0U, 0x54525024U); /* $PRT */
+    Wr32(smem, 0x1000U + 4U, 0U | (2U << 16U));
+    Wr32(smem, 0x1000U + 8U, 0x20000U);
+    Wr32(smem, 0x1000U + 12U, 32U);
+    Wr32(smem, 0x1000U + 16U, 0x20000U);
+
+    /* Entry 1: Global(0xFFFE, 0xFFFE) at 0x21000, size 0x10000 */
+    Wr32(smem, tocOff + 32U + 48U + 0U, 0x21000U);
+    Wr32(smem, tocOff + 32U + 48U + 4U, 0x10000U);
+    Wr32(smem, tocOff + 32U + 48U + 12U, 0xFFFEFFFEU);
+    Wr32(smem, tocOff + 32U + 48U + 16U, 64U);
+    Wr32(smem, 0x21000U + 0U, 0x54525024U);
+    Wr32(smem, 0x21000U + 4U, 0xFFFEFFFEU);
+    Wr32(smem, 0x21000U + 8U, 0x10000U);
+    Wr32(smem, 0x21000U + 12U, 32U);
+    Wr32(smem, 0x21000U + 16U, 0x10000U);
+}
+
+static UINT32 gIpccKicks = 0U;
+static void MockIpccKick(void *ctx, UINT16 client, UINT16 sig)
+{
+    (void)ctx; (void)client; (void)sig;
+    gIpccKicks++;
+}
+
+static UINT32 gChUpMask = 0U;
+static UINT32 gLastRxCh = 0xFFFFFFFFU;
+static UINT32 gLastRxLen = 0U;
+static UINT8  gLastRxBuf[1024];
+
+static void OnChState(void *ctx, UINT32 chIdx, UINT32 isUp)
+{
+    (void)ctx;
+    if (isUp) gChUpMask |= (1U << chIdx);
+    else      gChUpMask &= ~(1U << chIdx);
+}
+
+static void OnChRx(void *ctx, UINT32 chIdx, const UINT8 *data, UINT32 len)
+{
+    (void)ctx;
+    gLastRxCh  = chIdx;
+    gLastRxLen = len;
+    if (len <= sizeof(gLastRxBuf)) memcpy(gLastRxBuf, data, len);
+}
+
+static UINT8  gQrtrLastTx[1024];
+static UINT32 gQrtrLastTxLen = 0U;
+static UINT32 gQrtrTxCount = 0U;
+
+static UINT32 MockQrtrTx(void *ctx, const UINT8 *wire, UINT32 len)
+{
+    (void)ctx;
+    gQrtrTxCount++;
+    gQrtrLastTxLen = len;
+    if (len <= sizeof(gQrtrLastTx)) memcpy(gQrtrLastTx, wire, len);
+    return UKE_ADSP_OK;
+}
+
+static void TestRealMdtFiles(void)
+{
+    UINT32 dtbLen = 0U, adspLen = 0U;
+    UINT8 *dtbData = ReadWholeFile("../../firmware/adsp_dtb.mdt", &dtbLen);
+    UINT8 *adspData = ReadWholeFile("../../firmware/adsp.mdt", &adspLen);
+    UKE_ADSP_ELF_PLAN plan;
+
+    CHECK(dtbData != NULL && dtbLen > 52U, "Load real adsp_dtb.mdt");
+    if (dtbData) {
+        UINT32 err = UkeAdspParseMdt(dtbData, dtbLen, UKE_ADSP_DTB_CARVEOUT_BASE, UKE_ADSP_DTB_CARVEOUT_SIZE, &plan);
+        CHECK(err == UKE_ADSP_OK, "Parse real adsp_dtb.mdt");
+        CHECK(plan.PhNum == 3U && plan.LoadableCount == 1U, "adsp_dtb has 3 phdrs, 1 loadable seg");
+        CHECK(plan.RelocSize <= UKE_ADSP_DTB_CARVEOUT_SIZE, "adsp_dtb fits in 512 KiB carveout");
+        free(dtbData);
+    }
+
+    CHECK(adspData != NULL && adspLen > 52U, "Load real adsp.mdt");
+    if (adspData) {
+        UINT32 err = UkeAdspParseMdt(adspData, adspLen, UKE_ADSP_CARVEOUT_BASE, UKE_ADSP_CARVEOUT_SIZE, &plan);
+        CHECK(err == UKE_ADSP_OK, "Parse real adsp.mdt (53 phdrs)");
+        CHECK(plan.PhNum == 53U && plan.LoadableCount == 51U, "adsp.mdt has 53 phdrs, 51 loadable segs");
+        CHECK(plan.MinPa == 0x9D400000U, "adsp.mdt MinPa == 0x9D400000");
+        CHECK(plan.RelocSize <= UKE_ADSP_CARVEOUT_SIZE, "adsp.mdt fits in 69 MiB carveout");
+        /* Segment 51 is BSS (filesz == 0, NeedsFile == 0) */
+        {
+            UINT32 i, foundBss = 0U;
+            for (i = 0U; i < plan.LoadableCount; ++i) {
+                if (plan.Segments[i].Index == 51U && plan.Segments[i].NeedsFile == 0U) {
+                    foundBss = 1U;
+                }
+            }
+            CHECK(foundBss == 1U, "adsp.mdt segment 51 detected as BSS (NeedsFile=0)");
+        }
+        free(adspData);
+    }
+}
+
+static void TestSmp2pAndGlink(void)
+{
+    static UINT8 smem[0x40000];
+    UINT8 tcsr[16];
+    UKE_ADSP_PROTO_OPS ops = { 0, MockIpccKick, 0 };
+    UKE_ADSP_SMP2P_CTX p2p;
+    UKE_ADSP_GLINK_CTX glink;
+    static UINT8 pool0[4 * 256];
+    static UINT8 pool1[4 * 256];
+    UINT32 found = 0U, slaveVal = 0U;
+    UINT32 rxOff = 0U, rxSz = 0U, existed = 0U;
+
+    memset(tcsr, 0, sizeof(tcsr));
+    InitMockSmem(smem, sizeof(smem));
+
+    /* SMP2P outbound */
+    CHECK(UkeAdspSmp2pInit(&p2p, smem, sizeof(smem), tcsr, sizeof(tcsr), 0, 0, &ops) == UKE_ADSP_OK, "SMP2P init out 429");
+    CHECK(Rd32(smem, p2p.OutOffset) == UKE_ADSP_SMP2P_MAGIC, "SMP2P magic $SMP");
+    CHECK(UkeAdspSmp2pPollIn(&p2p, &found, &slaveVal) == UKE_ADSP_OK && found == 0U, "SMP2P in absent initially");
+
+    /* Simulate ADSP creating inbound SMP2P 443 with READY|HANDOVER (0x6) */
+    CHECK(UkeAdspSmemAllocUncached(smem, sizeof(smem), tcsr, sizeof(tcsr), &ops,
+                                   UKE_ADSP_SMEM_HOST_ADSP, UKE_ADSP_SMEM_ITEM_SMP2P_IN,
+                                   UKE_ADSP_SMP2P_ITEM_BYTES, &rxOff, &rxSz, &existed) == UKE_ADSP_OK, "Alloc mock SMP2P in 443");
+    Wr32(smem, rxOff + 0x00U, UKE_ADSP_SMP2P_MAGIC);
+    Wr32(smem, rxOff + 0x04U, 1U | (1U << 8U));
+    Wr32(smem, rxOff + 0x08U, 2U | (0U << 16U));
+    Wr32(smem, rxOff + 0x0CU, 16U | (1U << 16U));
+    memcpy(smem + rxOff + 0x14U, "slave-kernel", 13);
+    Wr32(smem, rxOff + 0x24U, UKE_ADSP_SMP2P_BIT_READY | UKE_ADSP_SMP2P_BIT_HANDOVER);
+
+    CHECK(UkeAdspSmp2pPollIn(&p2p, &found, &slaveVal) == UKE_ADSP_OK, "SMP2P poll in");
+    CHECK(found == 1U && slaveVal == 6U, "SMP2P detects READY|HANDOVER (0x6)");
+
+    /* Multi-channel GLINK init */
+    CHECK(UkeAdspGlinkInit(&glink, smem, sizeof(smem), tcsr, sizeof(tcsr), 0, 0, &ops) == UKE_ADSP_OK, "GLINK init");
+    CHECK(UkeAdspGlinkRegisterChannel(&glink, 0U, "IPCRTR", 0U, 256U, 4U, pool0, OnChState, OnChRx, 0) == UKE_ADSP_OK, "Reg IPCRTR");
+    CHECK(UkeAdspGlinkRegisterChannel(&glink, 1U, "adsp_apps", 1U, 256U, 4U, pool1, OnChState, OnChRx, 0) == UKE_ADSP_OK, "Reg adsp_apps");
+
+    /* Create mock ADSP RX FIFO 480 and inject VERSION + OPEN("IPCRTR") + OPEN_ACK(2) + OPEN("adsp_apps") + RX_INTENT */
+    CHECK(UkeAdspSmemAllocUncached(smem, sizeof(smem), tcsr, sizeof(tcsr), &ops,
+                                   UKE_ADSP_SMEM_HOST_ADSP, UKE_ADSP_SMEM_ITEM_GLINK_RX,
+                                   0x4000U, &rxOff, &rxSz, &existed) == UKE_ADSP_OK, "Alloc mock GLINK RX 480");
+    {
+        UINT32 pos = 0U;
+        /* CMD_VERSION(1, 0x9) */
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_VERSION | (1U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 0x9U);
+        pos += 8U;
+        /* CMD_OPEN(rcid=5, "IPCRTR") */
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_OPEN | (5U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 7U);
+        memcpy(smem + rxOff + pos + 8U, "IPCRTR\0", 7);
+        pos += 16U;
+        /* CMD_OPEN_ACK(lcid=1) */
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_OPEN_ACK | (1U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 0U);
+        pos += 8U;
+        /* CMD_OPEN(rcid=6, "adsp_apps") */
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_OPEN | (6U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 10U);
+        memcpy(smem + rxOff + pos + 8U, "adsp_apps\0", 10);
+        pos += 24U;
+        /* CMD_OPEN_ACK(lcid=2) */
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_OPEN_ACK | (2U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 0U);
+        pos += 8U;
+        /* CMD_RX_INTENT(rcid=6, count=1, size=512, riid=10) */
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_RX_INTENT | (6U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 1U);
+        Wr32(smem, rxOff + pos + 8U, 512U);
+        Wr32(smem, rxOff + pos + 12U, 10U);
+        pos += 16U;
+        /* CMD_TX_DATA(rcid=6, liid=1, len=4, left=0, "ABCD") */
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_TX_DATA | (6U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 1U);
+        Wr32(smem, rxOff + pos + 8U, 4U);
+        Wr32(smem, rxOff + pos + 12U, 0U);
+        memcpy(smem + rxOff + pos + 16U, "ABCD", 4);
+        pos += 24U;
+        Wr32(smem, glink.DescOffset + 0x0CU, pos);
+    }
+
+    CHECK(UkeAdspGlinkPollRx(&glink) == UKE_ADSP_OK, "GLINK PollRx");
+    CHECK(glink.VersionAgreed == 1U, "GLINK version agreed");
+    CHECK(UkeAdspGlinkGetUpMask(&glink) == 0x3U, "Both IPCRTR & adsp_apps UP (mask 0x3)");
+    CHECK(gLastRxCh == 1U && gLastRxLen == 4U && memcmp(gLastRxBuf, "ABCD", 4) == 0, "GLINK TX_DATA callback delivered");
+    {
+        const UINT8 testMsg[8] = { 1,2,3,4,5,6,7,8 };
+        CHECK(UkeAdspGlinkTrySend(&glink, 1U, testMsg, 8U) == UKE_ADSP_OK, "GLINK TrySend on adsp_apps");
+    }
+}
+
+static void TestGprAndQrtrServloc(void)
+{
+    UKE_GPR_PACKET txp, rxp;
+    UINT8 buf[64];
+    UINT32 n;
+    UKE_ADSP_QRTR_CTX qrtr;
+    UKE_ADSP_QRTR_SVC_ENTRY ent;
+
+    memset(&txp, 0, sizeof(txp));
+    txp.DstDomain = UKE_GPR_DOMAIN_ADSP;
+    txp.SrcDomain = UKE_GPR_DOMAIN_APPS;
+    txp.SrcPort   = 0x2000U;
+    txp.DstPort   = UKE_GPR_PORT_APM;
+    txp.Token     = 42U;
+    txp.Opcode    = UKE_GPR_OP_APM_GET_SPF_STATE;
+    n = UkeGprEncode(buf, sizeof(buf), &txp, 0, 0);
+    CHECK(n == 24U, "GPR encode GET_SPF_STATE == 24 B");
+    CHECK(UkeGprDecode(buf, n, &rxp) == UKE_ADSP_OK, "GPR decode roundtrip");
+    CHECK(rxp.Opcode == UKE_GPR_OP_APM_GET_SPF_STATE && rxp.Token == 42U && rxp.DstDomain == 2U, "GPR fields match");
+
+    /* QRTR + QCOM_SERVLOC + TFTP(4096) */
+    UkeAdspQrtrInit(&qrtr, MockQrtrTx, 0, 0);
+    CHECK(UkeAdspQrtrStart(&qrtr) == UKE_ADSP_OK, "QRTR start sends HELLO + SERVLOC(64) + TFTP(4096)");
+    CHECK(gQrtrTxCount == 3U, "QRTR start emitted 3 packets");
+
+    /* Inject ADSP HELLO + NEW_SERVER(SSC=400, inst=1, node=5, port=17) */
+    {
+        UINT8 pkt[52];
+        memset(pkt, 0, sizeof(pkt));
+        Wr32(pkt, 0, 1U); Wr32(pkt, 4, UKE_ADSP_QRTR_TYPE_HELLO);
+        Wr32(pkt, 8, 5U); Wr32(pkt, 12, UKE_ADSP_QRTR_PORT_CTRL);
+        Wr32(pkt, 20, 20U); Wr32(pkt, 24, UKE_ADSP_QRTR_NODE_BCAST); Wr32(pkt, 28, UKE_ADSP_QRTR_PORT_CTRL);
+        Wr32(pkt, 32, UKE_ADSP_QRTR_TYPE_HELLO);
+        CHECK(UkeAdspQrtrReceive(&qrtr, pkt, 52U) == UKE_ADSP_OK && qrtr.HelloReceived == 1U && qrtr.RemoteNode == 5U, "QRTR HELLO rx");
+
+        Wr32(pkt, 4, UKE_ADSP_QRTR_TYPE_NEW_SERVER);
+        Wr32(pkt, 32, UKE_ADSP_QRTR_TYPE_NEW_SERVER);
+        Wr32(pkt, 36, 400U); /* SSC QMI 400 */
+        Wr32(pkt, 40, 1U);
+        Wr32(pkt, 44, 5U);
+        Wr32(pkt, 48, 17U);
+        CHECK(UkeAdspQrtrReceive(&qrtr, pkt, 52U) == UKE_ADSP_OK, "QRTR NEW_SERVER(400) rx");
+        CHECK(UkeAdspQrtrLookup(&qrtr, 400U, 0xFFFFFFFFU, &ent) == UKE_ADSP_OK && ent.Node == 5U && ent.Port == 17U, "QRTR lookup SSC 400");
+    }
+
+    /* Inject SERVREG_LOC GET_DOMAIN_LIST("avs/audio") to port 1 */
+    {
+        UINT8 qmiReq[32];
+        UINT8 qrtrPkt[64];
+        const char *svc = "avs/audio";
+        UINT32 slen = (UINT32)strlen(svc);
+        UINT32 qmiLen = 7U + 3U + slen;
+        UINT32 wireLen = 32U + ((qmiLen + 3U) & ~3U);
+        memset(qmiReq, 0, sizeof(qmiReq));
+        qmiReq[0] = 0U; /* QMI_REQUEST */
+        qmiReq[1] = 7U; qmiReq[2] = 0U; /* txn = 7 */
+        qmiReq[3] = 0x21U; qmiReq[4] = 0U; /* GET_DOMAIN_LIST */
+        qmiReq[5] = (UINT8)(3U + slen); qmiReq[6] = 0U;
+        qmiReq[7] = 0x01U; qmiReq[8] = (UINT8)slen; qmiReq[9] = 0U;
+        memcpy(qmiReq + 10U, svc, slen);
+
+        memset(qrtrPkt, 0, sizeof(qrtrPkt));
+        Wr32(qrtrPkt, 0, 1U); Wr32(qrtrPkt, 4, UKE_ADSP_QRTR_TYPE_DATA);
+        Wr32(qrtrPkt, 8, 5U); Wr32(qrtrPkt, 12, 99U);
+        Wr32(qrtrPkt, 20, qmiLen);
+        Wr32(qrtrPkt, 24, 1U); Wr32(qrtrPkt, 28, UKE_ADSP_QRTR_SERVLOC_PORT);
+        memcpy(qrtrPkt + 32U, qmiReq, qmiLen);
+
+        CHECK(UkeAdspQrtrReceive(&qrtr, qrtrPkt, wireLen) == UKE_ADSP_OK, "QRTR SERVLOC request rx");
+        CHECK(qrtr.ServlocReqs == 1U && qrtr.ServlocAnswers == 1U, "SERVLOC answered avs/audio");
+        CHECK(gQrtrLastTxLen > 50U && gQrtrLastTx[32] == 2U && gQrtrLastTx[33] == 7U, "SERVLOC QMI response hdr valid");
+    }
+}
+
+static void TestFastRpcSmq(void)
+{
+    static UINT8 dma[16384];
+    UINT8 msgWire[UKE_FASTRPC_SMQ_MSG_BYTES];
+    UKE_FASTRPC_PACK_PLAN plan;
+    UINT32 bufLen[UKE_FASTRPC_MAX_BUFS] = { 0 };
+    UINT32 bufOff[UKE_FASTRPC_MAX_BUFS] = { 0 };
+    UINT8  ioData[256];
+    UINT64 baseIova = (4ULL << 32) | 0x10000000ULL;
+    UINT64 ctx = UkeFastRpcMakeCtx(7U, 1U, UKE_FASTRPC_PD_SENSORS);
+    UINT32 sc  = UKE_FASTRPC_SCALARS(4U, 2U, 2U); /* adsp_listener_next2 */
+
+    memset(ioData, 0, sizeof(ioData));
+    Wr32(ioData, 0U, 0x11223344U);
+    memcpy(ioData + 16U, "HELLO", 5U);
+    bufLen[0] = 16U; bufOff[0] = 0U;
+    bufLen[1] = 5U;  bufOff[1] = 16U;
+    bufLen[2] = 16U; bufOff[2] = 32U;
+    bufLen[3] = 32U; bufOff[3] = 48U;
+
+    CHECK(ctx == ((7ULL << 16U) | (1ULL << 8U) | 2ULL), "FastRPC ctx encodes seq|idx|SENSORS_PD(2)");
+    CHECK(UkeFastRpcPackInvoke(dma, baseIova, sizeof(dma), 1, 1, ctx, UKE_FASTRPC_STATIC_HANDLE_LISTENER, sc,
+                               bufLen, bufOff, ioData, sizeof(ioData), msgWire, &plan) == 1, "FastRPC pack succeeds");
+    CHECK(plan.InBufs == 2U && plan.OutBufs == 2U && plan.PktSize == 4096U, "FastRPC plan 2in/2out 4KiB page");
+    CHECK(Rd32(msgWire, 0U) == 1U && Rd32(msgWire, 16U) == 3U && Rd32(msgWire, 20U) == sc, "FastRPC msg header fields");
+    CHECK(Rd32(msgWire, 24U) == 0x10000000U && Rd32(msgWire, 28U) == 4U && Rd32(msgWire, 32U) == 4096U, "FastRPC msg IOVA+size");
+    CHECK(Rd32(dma, plan.DmaOff[0]) == 0x11223344U, "FastRPC inbuf[0] copied at 128B aligned offset");
+    CHECK(memcmp(dma + plan.DmaOff[1], "HELLO", 5U) == 0, "FastRPC inbuf[1] copied");
+
+    /* Simulate DSP writing output buffers & returning response */
+    Wr32(dma, plan.DmaOff[2], 0xAABBCCDDU);
+    memcpy(dma + plan.DmaOff[3], "WORLD!", 6U);
+    CHECK(UkeFastRpcUnpackOutbufs(dma, sizeof(dma), &plan, bufOff, ioData, sizeof(ioData)) == 1, "FastRPC unpack succeeds");
+    CHECK(Rd32(ioData, 32U) == 0xAABBCCDDU && memcmp(ioData + 48U, "WORLD!", 6U) == 0, "FastRPC outbufs copied back");
+
+    /* Response parser + PD exit notification sentinel filter */
+    {
+        UINT8 rspWire[12];
+        UKE_FASTRPC_SMQ_RSP rsp;
+        Wr32(rspWire, 0U, (UINT32)(UKE_FASTRPC_PD_NOTIFY_CTX & 0xFFFFFFFFULL));
+        Wr32(rspWire, 4U, 0U);
+        Wr32(rspWire, 8U, 0U);
+        CHECK(UkeFastRpcParseRsp(rspWire, sizeof(rspWire), &rsp) == 1 && rsp.IsPdNotify == 1U, "FastRPC detects 0xABCDABCD sentinel");
+
+        Wr32(rspWire, 0U, (UINT32)(ctx & 0xFFFFFFFFULL));
+        Wr32(rspWire, 4U, (UINT32)(ctx >> 32U));
+        Wr32(rspWire, 8U, 0U);
+        CHECK(UkeFastRpcParseRsp(rspWire, sizeof(rspWire), &rsp) == 1 && rsp.IsPdNotify == 0U && rsp.Ctx == ctx && rsp.Retval == 0, "FastRPC parses normal rsp");
+    }
+}
+
+int main(void)
+{
+    TestRealMdtFiles();
+    TestSmp2pAndGlink();
+    TestGprAndQrtrServloc();
+    TestFastRpcSmq();
+    if (gFail == 0) {
+        printf("UKE_ADSP_HOST_TEST=PASS (%d assertions passed)\n", gPass);
+        return 0;
+    }
+    fprintf(stderr, "UKE_ADSP_HOST_TEST=FAIL (%d passed, %d failed)\n", gPass, gFail);
+    return 1;
+}

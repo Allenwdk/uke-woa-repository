@@ -1,0 +1,43 @@
+# Build outputs
+out/
+build/
+*.obj
+*.sys
+*.cat
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.log
+
+# Runtime / binary artifacts
+firmware/
+*.img
+*.iso
+*.vhdx
+*.vhd
+*.wim
+*.bin
+*.mdt
+*.mbn
+*.tlv
+*.elf
+*.efi
+*.dll
+*.exe
+
+# Python
+__pycache__/
+*.pyc
+
+# Local / secrets
+.env
+*.pem
+*.pfx
+*.key
+*.cer
+*.der
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: MIT
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "uke_battery_hw.h"
+#include "uke_batt_glink.h"
+
+static int g_AssertCount = 0;
+
+#define CHECK(cond, msg) do { \
+    g_AssertCount++; \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL (%d): %s\n", __LINE__, (msg)); \
+        exit(1); \
+    } \
+} while (0)
+
+int main(void)
+{
+    uke_u8 raw2[2] = { 0, 0 };
+    uke_u32 mv = 0;
+    uke_i32 ma = 0;
+    uke_u32 ocv = 0;
+    uke_u32 soc = 0;
+    uke_u32 st = 0;
+    uke_u32 cap = 0;
+    uke_i32 rate = 0;
+
+    /* 1. VBAT v4 (live match: raw 78 -> 3886 mV, 0x7F -> invalid) */
+    raw2[0] = 78U; raw2[1] = 0U;
+    CHECK(UkeBclDecodeVbatMv(4U, raw2, &mv) == 1, "v4 vbat decode");
+    CHECK(mv == 3886U, "v4 vbat 78 == 3886 mV");
+    raw2[0] = 0x7FU;
+    CHECK(UkeBclDecodeVbatMv(4U, raw2, &mv) == 0, "v4 vbat 0x7F invalid");
+
+    /* 2. VBAT v5 (20000 -> 3892 mV, 0x7FFF -> invalid) */
+    raw2[0] = (uke_u8)(20000U & 0xFFU);
+    raw2[1] = (uke_u8)(20000U >> 8U);
+    CHECK(UkeBclDecodeVbatMv(5U, raw2, &mv) == 1, "v5 vbat decode");
+    CHECK(mv == 3892U, "v5 vbat 20000 == 3892 mV");
+    raw2[0] = 0xFFU; raw2[1] = 0x7FU;
+    CHECK(UkeBclDecodeVbatMv(5U, raw2, &mv) == 0, "v5 vbat 0x7FFF invalid");
+
+    /* 3. IBAT v4 (live matches: -5 -> -468 mA, -10 -> -937 mA, +10 -> +937 mA) */
+    raw2[0] = (uke_u8)(signed char)(-5); raw2[1] = 0U;
+    CHECK(UkeBclDecodeIbatMa(4U, 0U, 10U, raw2, &ma) == 1, "v4 ibat -5");
+    CHECK(ma == -468, "v4 ibat -5 == -468 mA");
+    raw2[0] = (uke_u8)(signed char)(-10);
+    CHECK(UkeBclDecodeIbatMa(4U, 0U, 10U, raw2, &ma) == 1, "v4 ibat -10");
+    CHECK(ma == -937, "v4 ibat -10 == -937 mA");
+    raw2[0] = 10U;
+    CHECK(UkeBclDecodeIbatMa(4U, 0U, 10U, raw2, &ma) == 1, "v4 ibat +10");
+    CHECK(ma == 937, "v4 ibat +10 == +937 mA");
+
+    /* 4. IBAT v3 & v5 (subtype < 3 vs >= 3) */
+    raw2[0] = 10U;
+    CHECK(UkeBclDecodeIbatMa(3U, 0U, 10U, raw2, &ma) == 1, "v3 ibat +10");
+    CHECK(ma == 781, "v3 ibat +10 == 781 mA");
+    raw2[0] = (uke_u8)(10000U & 0xFFU);
+    raw2[1] = (uke_u8)(10000U >> 8U);
+    CHECK(UkeBclDecodeIbatMa(5U, 2U, 10U, raw2, &ma) == 1, "v5 sub2");
+    CHECK(ma == 3662, "v5 sub<3 scaling 366220");
+    CHECK(UkeBclDecodeIbatMa(5U, 3U, 10U, raw2, &ma) == 1, "v5 sub3");
+    CHECK(ma == 610, "v5 sub>=3 scaling 61037");
+
+    /* 5. OCV IR compensation (live match: 3927 mV / -929 mA charging -> 3862 mV) */
+    ocv = UkeBattEstimateOcvMv(3927U, -929);
+    CHECK(ocv == 3862U, "charging OCV IR compensation == 3862 mV");
+    ocv = UkeBattEstimateOcvMv(3750U, 1000);
+    CHECK(ocv == 3820U, "discharging OCV IR compensation == 3820 mV");
+
+    /* 6. OCV->SOC monotonicity and anchor points */
+    CHECK(UkeBattOcvToSocPercent(3300U) == 0U, "low clamp 0%");
+    CHECK(UkeBattOcvToSocPercent(3400U) == 0U, "3400 mV == 0%");
+    CHECK(UkeBattOcvToSocPercent(3863U) == 41U, "3863 mV == 41%");
+    CHECK(UkeBattOcvToSocPercent(3882U) == 49U, "3882 mV == 49%");
+    CHECK(UkeBattOcvToSocPercent(4430U) == 100U, "4430 mV == 100%");
+    CHECK(UkeBattOcvToSocPercent(4500U) == 100U, "high clamp 100%");
+    {
+        uke_u32 prev = 0U;
+        uke_u32 v;
+        for (v = 3400U; v <= 4450U; v += 5U) {
+            soc = UkeBattOcvToSocPercent(v);
+            CHECK(soc >= prev && soc <= 100U, "OCV->SOC monotonic");
+            prev = soc;
+        }
+    }
+
+    /* 7. Windows BATTERY_STATUS sign inversion and mutually exclusive flags */
+    UkeBattComputeWinStatus(3916U, -468, 49U, &st, &cap, &rate);
+    CHECK((st & UKE_BATT_POWER_ON_LINE) != 0U && (st & UKE_BATT_CHARGING) != 0U, "charging flags");
+    CHECK((st & UKE_BATT_DISCHARGING) == 0U, "not discharging while charging");
+    CHECK(rate > 0, "positive Rate when charging");
+    CHECK(cap == (49U * UKE_BATT_FULL_CAP_MWH + 99U) / 100U, "capacity mWh match");
+    CHECK(UkeBattCapacityMwh(33590U, 8400U) * 100U / 33590U == 84U,
+          "Windows truncation preserves the gauge's whole-percent capacity");
+    CHECK(UkeBattCapacityMwh(33000U, 8925U) == 29453U, "capacity includes fuel gauge sub-percent changes");
+    CHECK(UkeBattCapacityMwh(33000U, 10001U) == 33000U, "capacity cannot exceed the learned full charge");
+    CHECK(UkeBattEstimateRuntimeSeconds(28000U, UKE_BATT_DISCHARGING, -4000, 0, 36000) == 25200U,
+          "runtime uses current capacity and net discharge rate");
+    CHECK(UkeBattEstimateRuntimeSeconds(27000U, UKE_BATT_POWER_ON_LINE | UKE_BATT_DISCHARGING, -3000, 0, 36000) == 32400U,
+          "runtime follows the net battery draw after connecting weak USB");
+    CHECK(UkeBattEstimateRuntimeSeconds(27000U, UKE_BATT_POWER_ON_LINE | UKE_BATT_CHARGING, 8000, 0, 36000) == 0xFFFFFFFFU,
+          "positive charging has no default time-to-empty estimate");
+    CHECK(UkeBattEstimateRuntimeSeconds(27000U, UKE_BATT_POWER_ON_LINE | UKE_BATT_CHARGING, 8000, -6000, 36000) == 16200U,
+          "a caller may query a hypothetical discharge rate while charging");
+
+    UkeBattComputeWinStatus(3780U, 800, 35U, &st, &cap, &rate);
+    CHECK((st & UKE_BATT_DISCHARGING) != 0U && (st & UKE_BATT_CHARGING) == 0U, "discharging flags");
+    CHECK((st & UKE_BATT_POWER_ON_LINE) == 0U && rate < 0, "negative Rate when discharging");
+
+    UkeBattComputeWinStatus(3420U, 300, 3U, &st, &cap, &rate);
+    CHECK((st & UKE_BATT_CRITICAL) != 0U, "critical flag <= 5%");
+
+    /* 8. EMA filter + PowerState hysteresis + SOC deadband */
+    {
+        UKE_BATT_FILTER_STATE fs;
+        uke_u32 fOcv = 0, fSoc = 0, fSt = 0, fCap = 0;
+        uke_i32 fRate = 0;
+        int k;
+        for (k = 0; k < (int)sizeof(fs); ++k) ((unsigned char *)&fs)[k] = 0;
+
+        /* Initial discharging sample: 4285 mV, +468 mA -> OCV 4317 mV -> 95% on calibrated 4.41V HV curve */
+        UkeBattFilterUpdate(&fs, 4285U, 468, 0U, 0U, 0U, &fOcv, &fSoc, &fSt, &fCap, &fRate);
+        CHECK(fSoc == 95U, "initial filter SOC == 95%");
+        CHECK((fSt & UKE_BATT_DISCHARGING) != 0U, "initial discharging");
+
+        /* Transient 1-sample current dip to -20 mA at 4360 mV must NOT flip to POWER_ON_LINE or jump SOC */
+        UkeBattFilterUpdate(&fs, 4360U, -20, 0U, 0U, 0U, &fOcv, &fSoc, &fSt, &fCap, &fRate);
+        CHECK((fSt & UKE_BATT_DISCHARGING) != 0U, "deadband preserves discharging");
+        CHECK(fSoc == 95U, "1-sample spike does not bounce SOC");
+
+        /* Sustained charging (-900 mA for 2 samples) flips cleanly to CHARGING */
+        UkeBattFilterUpdate(&fs, 4360U, -900, 0U, 0U, 0U, &fOcv, &fSoc, &fSt, &fCap, &fRate);
+        UkeBattFilterUpdate(&fs, 4360U, -900, 0U, 0U, 0U, &fOcv, &fSoc, &fSt, &fCap, &fRate);
+        CHECK((fSt & UKE_BATT_POWER_ON_LINE) != 0U && (fSt & UKE_BATT_CHARGING) != 0U, "sustained charge flips state");
+
+        /* Authoritative PM7550BA USB-C charger present + active overrides noisy BCL IBAT */
+        UkeBattFilterUpdate(&fs, 4235U, 1200, 1U, 1U, 1U, &fOcv, &fSoc, &fSt, &fCap, &fRate);
+        CHECK((fSt & UKE_BATT_POWER_ON_LINE) != 0U && (fSt & UKE_BATT_CHARGING) != 0U, "hw charger online+charging");
+        CHECK(fRate >= 0, "charging rate non-negative");
+
+        /* A weak source can leave the charger online while the pack supplies the deficit. */
+        UkeBattFilterUpdate(&fs, 4235U, 1200, 1U, 1U, 1U, &fOcv, &fSoc, &fSt, &fCap, &fRate);
+        CHECK((fSt & UKE_BATT_POWER_ON_LINE) != 0U && (fSt & UKE_BATT_DISCHARGING) != 0U &&
+              (fSt & UKE_BATT_CHARGING) == 0U && fRate < 0, "weak USB reports net battery discharge");
+
+        /* Hardware unplug immediately returns to discharging */
+        UkeBattFilterUpdate(&fs, 4235U, 500, 1U, 0U, 0U, &fOcv, &fSoc, &fSt, &fCap, &fRate);
+        CHECK((fSt & UKE_BATT_DISCHARGING) != 0U && (fSt & UKE_BATT_POWER_ON_LINE) == 0U, "hw unplug discharging");
+    }
+
+    /* 9. PMIC GLINK PMIC_RTR_ADSP_APPS battery & USB PD codec */
+    {
+        uke_u8 req[UKE_PMIC_REQ_BYTES];
+        uke_u8 enReq[UKE_PMIC_NOTIFY_REQ_BYTES];
+        uke_u8 rsp[24];
+        uke_i32 val = 0;
+        UKE_PMIC_BATT_DATA pd;
+
+        memset(&pd, 0, sizeof(pd));
+        CHECK(UkePmicBuildGetPropReq(UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CAPACITY, req) == 24U, "pmic req len");
+        CHECK(UkePmicBuildEnableNotifyReq(enReq) == 28U, "pmic enable notify len");
+
+        /* Mock response: owner=32778, type=1, op=0x30, prop=4 (capacity), val=8350 (83.50% -> OEM truncated 83%), rc=0 */
+        memset(rsp, 0, sizeof(rsp));
+        rsp[0] = (uke_u8)(UKE_PMIC_GLINK_OWNER_BATTMGR & 0xFFU);
+        rsp[1] = (uke_u8)((UKE_PMIC_GLINK_OWNER_BATTMGR >> 8U) & 0xFFU);
+        rsp[4] = 1U;
+        rsp[8] = UKE_PMIC_OP_BATTERY_GET;
+        rsp[12] = UKE_PMIC_BATT_PROP_CAPACITY;
+        rsp[16] = (uke_u8)(8350U & 0xFFU);
+        rsp[17] = (uke_u8)((8350U >> 8U) & 0xFFU);
+        CHECK(UkePmicParsePropRsp(rsp, sizeof(rsp), UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CAPACITY, &val) == 1, "parse pmic cap rsp");
+        CHECK(val == 8350, "pmic cap raw 8350");
+
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_VOLTAGE_NOW, 4125000);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CAPACITY, val);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CURRENT_NOW, -2500000);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_TEMP, 3126);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CHARGE_COUNTER, 6911);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_FULL_DESIGN, 8850000);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_FULL_CHARGE, 8635000);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_USB_GET, UKE_PMIC_USB_PROP_ONLINE, 1);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_USB_GET, UKE_PMIC_USB_PROP_VOLTAGE_NOW, 9000000);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_USB_GET, UKE_PMIC_USB_PROP_CURRENT_NOW, 3000000);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_USB_GET, UKE_PMIC_USB_PROP_REAL_TYPE, UKE_USB_REAL_TYPE_PD_PPS);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_FASTCHG_MODE, 2);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_APDO_MAX, 45);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_FG1_RSOC, 7905);
+        CHECK(pd.SocPercent == 83U && pd.SocCentiPct == 8350U, "OEM truncated UI SoC == 83%");
+        CHECK(pd.VoltageMv == 4125U && pd.CurrentMa == 2500, "pmic volt/curr");
+        CHECK(pd.ChargeMah == 6911U && pd.DesignMah == 8850U && pd.FullMah == 8635U, "pmic mAh fields");
+        CHECK(pd.TempValid == 1U && UkePmicCentiCToTenthsKelvin(pd.TempCentiC) == 3045U, "OEM rounded temp K/10");
+        CHECK(pd.AdapterMv == 9000U && pd.AdapterMa == 3000U && pd.AdapterWatts == 27U, "pmic PD 27W");
+        CHECK(UkePmicIsFastChargeActive(&pd) == 1U && pd.ApdoMaxWatts == 45U && pd.Fg1RsocCentiPct == 7905U, "fastchg PPS 45W");
+        CHECK(pd.ChargePumpValidMask == 0U, "missing charge-pump replies are distinguishable from zero values");
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_CP_MODE, 1);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_CP_BUS_CURRENT, 1234);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_CP_SLAVE_CURRENT, 0);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_CP_BUS_VOLTAGE, 8900);
+        CHECK(pd.ChargePumpValidMask == 15U && pd.ChargePumpMode == 1U &&
+              pd.ChargePumpMainCurrentRaw == 1234U && pd.ChargePumpSlaveCurrentRaw == 0U &&
+              pd.ChargePumpBusVoltageRaw == 8900U, "raw charge-pump telemetry and validity");
+
+        memset(&pd, 0, sizeof(pd));
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_USB_GET, UKE_PMIC_USB_PROP_ONLINE, 1);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_USB_GET, UKE_PMIC_USB_PROP_VOLTAGE_NOW, 5035000);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_USB_GET, UKE_PMIC_USB_PROP_CURRENT_NOW, (-2147483647 - 1));
+        CHECK(pd.AdapterMa == 0U && (pd.ValidMask & (1U << 14)) == 0U, "reject invalid USB current sample");
+        CHECK(UkePmicGetAdapterInputMw(&pd) == 0U, "input power requires a valid current sample");
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_USB_GET, UKE_PMIC_USB_PROP_CURRENT_NOW, 356000);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_USB_GET, UKE_PMIC_USB_PROP_INPUT_CURR_LIMIT, 500000);
+        CHECK(UkePmicGetAdapterInputMw(&pd) == 1792U, "report 5.035 V x 356 mA precisely");
+        CHECK(pd.InputLimitMa == 500U && (pd.ValidMask & (1U << 31)) != 0U, "USB input limit is separate from measured current");
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_USB_GET, UKE_PMIC_USB_PROP_ONLINE, 0);
+        CHECK(UkePmicGetAdapterInputMw(&pd) == 0U, "disconnected input power is zero");
+
+        /* OEM 3200 mV shutdown-voltage guard: raw 0% while Vbat > 3200 mV holds non-zero SoC */
+        CHECK(UkePmicComputeOemSocPercent(50U, 3450U, 2U) == 2U, "shutdown guard holds last SOC above 3200 mV");
+        CHECK(UkePmicComputeOemSocPercent(50U, 3120U, 2U) == 0U, "allows 0% below 3200 mV");
+
+        /* OEM mi,thermal fast-charge current tier selection */
+        CHECK(UkePmicSelectThermalLevel(3400, 1U) == 0U, "cool -> level 0 (8200 mA)");
+        CHECK(UkePmicSelectThermalLevel(4100, 1U) == 2U, "warm -> level 2 (6800 mA)");
+        CHECK(UkePmicSelectThermalLevel(4300, 1U) == 6U, "hot -> level 6 (5200 mA)");
+        CHECK(UkePmicSelectThermalLevel(4550, 1U) == 10U, "very hot -> level 10 (2600 mA)");
+
+        /* SET_PROPERTY builder & parser */
+        CHECK(UkePmicBuildSetPropReq(UKE_PMIC_OP_BATTERY_SET, UKE_PMIC_BATT_PROP_THERMAL_LEVEL, 0U, req) == 24U, "set req len");
+        memset(rsp, 0, sizeof(rsp));
+        rsp[0] = (uke_u8)(UKE_PMIC_GLINK_OWNER_BATTMGR & 0xFFU);
+        rsp[1] = (uke_u8)((UKE_PMIC_GLINK_OWNER_BATTMGR >> 8U) & 0xFFU);
+        rsp[4] = 1U;
+        rsp[8] = UKE_PMIC_OP_BATTERY_SET;
+        rsp[12] = UKE_PMIC_BATT_PROP_THERMAL_LEVEL;
+        CHECK(UkePmicParseSetRsp(rsp, sizeof(rsp), UKE_PMIC_OP_BATTERY_SET, UKE_PMIC_BATT_PROP_THERMAL_LEVEL) == 1, "parse set rsp");
+    }
+
+    printf("UKE_BATTERY_HOST_TEST=PASS (%d assertions passed)\n", g_AssertCount);
+    return 0;
+}

@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "uke_ufs_hw.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct _UKE_UFS_SG_FRAGMENT {
+    uint64_t PhysAddr;
+    uint32_t Length;
+} UKE_UFS_SG_FRAGMENT;
+
+typedef struct _UKE_UFS_DECODED_RESULT {
+    uint8_t  Ocs;
+    uint8_t  UpiuTransType;
+    uint8_t  UpiuResponse;
+    uint8_t  ScsiStatus;
+    uint32_t ResidualCount;
+    uint16_t SenseLength;
+    uint8_t  SenseData[18];
+} UKE_UFS_DECODED_RESULT;
+
+void UkeUfsEncodeUtrd(
+    UKE_UFSHCI_UTRD* utrd,
+    uint64_t ucdPhysAddr,
+    uint32_t dataDirection,
+    uint16_t respOffsetBytes,
+    uint16_t respLenBytes,
+    uint16_t prdtOffsetBytes,
+    uint16_t prdtEntries
+);
+
+void UkeUfsEncodeNopOut(
+    UKE_UFS_UCD_SLOT* slot,
+    uint8_t taskTag
+);
+
+void UkeUfsEncodeQueryFlag(
+    UKE_UFS_UCD_SLOT* slot,
+    uint8_t taskTag,
+    uint8_t isWrite,
+    uint8_t opcode,
+    uint8_t idn
+);
+
+void UkeUfsEncodeCommand(
+    UKE_UFS_UCD_SLOT* slot,
+    uint8_t taskTag,
+    uint8_t lun,
+    uint32_t dataDirection,
+    uint32_t dataTransferLength,
+    const uint8_t* cdb,
+    uint8_t cdbLength
+);
+
+uint16_t UkeUfsEncodePrdtFromFragments(
+    UKE_UFSHCI_PRDT_ENTRY* prdt,
+    uint16_t maxEntries,
+    const UKE_UFS_SG_FRAGMENT* fragments,
+    uint32_t fragmentCount,
+    uint32_t* outTotalBytes
+);
+
+void UkeUfsDecodeResponse(
+    const UKE_UFSHCI_UTRD* utrd,
+    const UKE_UFS_UCD_SLOT* slot,
+    UKE_UFS_DECODED_RESULT* outResult
+);
+
+int UkeUfsIsWriteCommand(uint8_t cdbOpcode);
+
+int UkeUfsIsWriteAllowed(
+    uint8_t readOnlyMode,
+    uint8_t lun,
+    const uint8_t* cdb,
+    uint8_t cdbLength,
+    uint8_t allowLun,
+    uint64_t allowStartLba,
+    uint64_t allowEndLba
+);
+
+#ifdef __cplusplus
+}
+#endif

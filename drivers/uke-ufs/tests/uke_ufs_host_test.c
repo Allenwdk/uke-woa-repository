@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "../src/uke_ufs_hw.h"
+#include "../src/uke_ufs_codec.h"
+
+int main(void) {
+    UKE_UFS_UCD_SLOT slot;
+    UKE_UFSHCI_UTRD utrd;
+    UKE_UFS_DECODED_RESULT decoded;
+
+    /* 1. Verify JESD223 structure sizes and slot geometry */
+    assert(sizeof(UKE_UFSHCI_UTRD) == 32u);
+    assert(sizeof(UKE_UFSHCI_PRDT_ENTRY) == 16u);
+    assert(sizeof(UKE_UFSHCI_UTMRD) == 80u);
+    assert(sizeof(UKE_UFSHCI_COMMAND_UPIU) == 32u);
+    assert(sizeof(UKE_UFSHCI_RESPONSE_UPIU) == 52u);
+    assert(sizeof(UKE_UFSHCI_QUERY_UPIU) == 32u);
+    assert(sizeof(UKE_UFSHCI_NOP_UPIU) == 32u);
+    assert(sizeof(UKE_UFS_UCD_SLOT) == 4096u);
+    assert(offsetof(UKE_UFS_UCD_SLOT, RespBytes) == 0x80u);
+    assert(offsetof(UKE_UFS_UCD_SLOT, Prdt) == 0x100u);
+
+    /* 2. NOP OUT encoding */
+    UkeUfsEncodeNopOut(&slot, 0x17u);
+    assert(slot.ReqBytes[0] == UFS_UPIU_TX_NOP_OUT);
+    assert(slot.ReqBytes[3] == 0x17u);
+
+    /* 3. Query Write Flag (fDeviceInit = 0x01) */
+    UkeUfsEncodeQueryFlag(&slot, 0x05u, 1u, UFS_QUERY_OP_SET_FLAG, UFS_QUERY_FLAG_DEVICE_INIT);
+    assert(slot.ReqBytes[0] == UFS_UPIU_TX_QUERY_REQ);
+    assert(slot.ReqBytes[3] == 0x05u);
+    assert(slot.ReqBytes[5] == UFS_QUERY_FUNC_STD_WRITE);
+    assert(slot.ReqBytes[12] == UFS_QUERY_OP_SET_FLAG);
+    assert(slot.ReqBytes[13] == UFS_QUERY_FLAG_DEVICE_INIT);
+
+    /* 4. SCSI READ(10) 256 KiB command + multi-fragment PRDT + UTRD encoding */
+    {
+        uint8_t cdb[10] = { 0x28u, 0x00u, 0x00u, 0x01u, 0x02u, 0x03u, 0x00u, 0x00u, 0x40u, 0x00u };
+        UKE_UFS_SG_FRAGMENT frags[2] = {
+            { 0x0000000180001000ull, 0x40000u },
+            { 0x0000000280005000ull, 0x40000u }
+        };
+        uint32_t totalBytes = 0u;
+        uint16_t prdtN;
+        const UKE_UFSHCI_COMMAND_UPIU* cmd = (const UKE_UFSHCI_COMMAND_UPIU*)slot.ReqBytes;
+
+        UkeUfsEncodeCommand(&slot, 0x03u, 0x00u, UFS_TRD_DD_READ, 0x80000u, cdb, sizeof(cdb));
+        assert(cmd->Hdr.TransType == UFS_UPIU_TX_COMMAND);
+        assert(cmd->Hdr.Flags == UFS_UPIU_CMD_FLAG_READ);
+        assert(cmd->Hdr.Lun == 0x00u);
+        assert(cmd->Hdr.TaskTag == 0x03u);
+        assert(cmd->ExpDataTranLenBe == UkeSwap32(0x80000u));
+        assert(memcmp(cmd->Cdb, cdb, 10u) == 0);
+        assert(cmd->Cdb[10] == 0u);
+
+        prdtN = UkeUfsEncodePrdtFromFragments(slot.Prdt, UFS_MAX_PRDT_ENTRIES, frags, 2u, &totalBytes);
+        assert(prdtN == 2u);
+        assert(totalBytes == 0x80000u);
+        assert(slot.Prdt[0].DbAddr == 0x80001000u);
+        assert(slot.Prdt[0].DbAddrU == 0x00000001u);
+        assert(slot.Prdt[0].DbCount == 0x3FFFFu);
+        assert(slot.Prdt[1].DbAddr == 0x80005000u);
+        assert(slot.Prdt[1].DbAddrU == 0x00000002u);
+
+        /* Splitting >256 KiB single fragment automatically across multiple PRDTs */
+        {
+            UKE_UFS_SG_FRAGMENT bigFrag = { 0x0000000090000000ull, 0x80000u };
+            uint32_t splitTotal = 0u;
+            uint16_t splitN = UkeUfsEncodePrdtFromFragments(slot.Prdt, UFS_MAX_PRDT_ENTRIES, &bigFrag, 1u, &splitTotal);
+            assert(splitN == 2u);
+            assert(splitTotal == 0x80000u);
+            assert(slot.Prdt[0].DbAddr == 0x90000000u && slot.Prdt[0].DbCount == 0x3FFFFu);
+            assert(slot.Prdt[1].DbAddr == 0x90040000u && slot.Prdt[1].DbCount == 0x3FFFFu);
+        }
+
+        /* Unaligned fragment rejection */
+        {
+            UKE_UFS_SG_FRAGMENT badFrag = { 0x90000002ull, 64u };
+            assert(UkeUfsEncodePrdtFromFragments(slot.Prdt, UFS_MAX_PRDT_ENTRIES, &badFrag, 1u, NULL) == 0u);
+        }
+
+        UkeUfsEncodeUtrd(&utrd, 0x00000001A0002000ull, UFS_TRD_DD_READ,
+                         UFS_UCD_RESP_OFFSET_BYTES, UFS_UCD_RESP_MAX_BYTES,
+                         UFS_UCD_PRDT_OFFSET_BYTES, prdtN);
+        assert(utrd.Dw0 == ((1u << 28) | (2u << 25) | (1u << 24)));
+        assert((utrd.Dw2 & 0xFFu) == UFS_TRD_OCS_INIT);
+        assert(utrd.UcdBa == 0xA0002000u);
+        assert(utrd.UcdBaU == 0x00000001u);
+        assert(utrd.RuO == 32u);
+        assert(utrd.RuL == 32u);
+        assert(utrd.PrdtO == 64u);
+        assert(utrd.PrdtL == 2u);
+    }
+
+    /* 5. Response UPIU + Sense decoding + Write-Protect guard */
+    {
+        UKE_UFSHCI_RESPONSE_UPIU* resp = (UKE_UFSHCI_RESPONSE_UPIU*)slot.RespBytes;
+        memset(resp, 0, sizeof(*resp));
+        utrd.Dw2 = UFS_TRD_OCS_SUCCESS;
+        resp->Hdr.TransType = UFS_UPIU_TX_RESPONSE;
+        resp->Hdr.Response = 0x01u; /* TARGET FAILURE */
+        resp->Hdr.Status = 0x02u;   /* CHECK CONDITION */
+        resp->ResidualTranCountBe = UkeSwap32(512u);
+        resp->SenseDataLenBe = UkeSwap16(18u);
+        resp->SenseData[0] = 0x70u;
+        resp->SenseData[2] = 0x05u; /* ILLEGAL REQUEST */
+        resp->SenseData[12] = 0x20u;
+
+        UkeUfsDecodeResponse(&utrd, &slot, &decoded);
+        assert(decoded.Ocs == 0u);
+        assert(decoded.UpiuTransType == UFS_UPIU_TX_RESPONSE);
+        assert(decoded.UpiuResponse == 0x01u);
+        assert(decoded.ScsiStatus == 0x02u);
+        assert(decoded.ResidualCount == 512u);
+        assert(decoded.SenseLength == 18u);
+        assert(decoded.SenseData[0] == 0x70u && decoded.SenseData[2] == 0x05u && decoded.SenseData[12] == 0x20u);
+
+        assert(UkeUfsIsWriteCommand(0x2Au) == 1);
+        assert(UkeUfsIsWriteCommand(0x8Au) == 1);
+        assert(UkeUfsIsWriteCommand(0x35u) == 1);
+        assert(UkeUfsIsWriteCommand(0x41u) == 1);
+        assert(UkeUfsIsWriteCommand(0x93u) == 1);
+        assert(UkeUfsIsWriteCommand(0x28u) == 0);
+        assert(UkeUfsIsWriteCommand(0x12u) == 0);
+        assert(UkeUfsIsWriteCommand(0xA0u) == 0);
+
+        /* 6. LBA allowlist write guard (device sda35 window 17213184..30709503) */
+        {
+            const uint64_t s = 17213184ull;
+            const uint64_t e = 30709503ull;
+            uint8_t w10_ok[10]    = { 0x2Au, 0, 0x01u, 0x06u, 0xA8u, 0x00u, 0, 0x00u, 0x08u, 0 }; /* LBA 17213440, 8 blks */
+            uint8_t w10_end[10]   = { 0x2Au, 0, 0x01u, 0xD4u, 0x97u, 0xFFu, 0, 0x00u, 0x01u, 0 }; /* LBA 30709759 -> out */
+            uint8_t w10_edge[10]  = { 0x2Au, 0, 0x01u, 0xD4u, 0x96u, 0xFFu, 0, 0x00u, 0x01u, 0 }; /* LBA 30709503, 1 blk -> ok */
+            uint8_t w10_cross[10] = { 0x2Au, 0, 0x01u, 0xD4u, 0x96u, 0xFFu, 0, 0x00u, 0x02u, 0 }; /* LBA 30709503, 2 blks -> cross */
+            uint8_t w10_pre[10]   = { 0x2Au, 0, 0x01u, 0x06u, 0xA6u, 0xFFu, 0, 0x00u, 0x02u, 0 }; /* LBA 17213183, 2 blks -> cross */
+            uint8_t w10_gpt[10]   = { 0x2Au, 0, 0x00u, 0x00u, 0x00u, 0x01u, 0, 0x00u, 0x01u, 0 }; /* GPT LBA 1 */
+            uint8_t w16_ovf[16]   = { 0x8Au, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 2, 0, 0 };
+            uint8_t unmap6[6]     = { 0x42u, 0, 0, 0, 0, 0 };
+            uint8_t r10_gpt[10]   = { 0x28u, 0, 0, 0, 0, 1, 0, 0, 1, 0 };
+
+            assert(UkeUfsIsWriteAllowed(1u, 0u, w10_ok, sizeof(w10_ok), 0u, s, e) == 0);
+            assert(UkeUfsIsWriteAllowed(0u, 0u, w10_ok, sizeof(w10_ok), 0u, s, e) == 1);
+            assert(UkeUfsIsWriteAllowed(0u, 1u, w10_ok, sizeof(w10_ok), 0u, s, e) == 0);
+            assert(UkeUfsIsWriteAllowed(0u, 0u, w10_edge, sizeof(w10_edge), 0u, s, e) == 1);
+            assert(UkeUfsIsWriteAllowed(0u, 0u, w10_end, sizeof(w10_end), 0u, s, e) == 0);
+            assert(UkeUfsIsWriteAllowed(0u, 0u, w10_cross, sizeof(w10_cross), 0u, s, e) == 0);
+            assert(UkeUfsIsWriteAllowed(0u, 0u, w10_pre, sizeof(w10_pre), 0u, s, e) == 0);
+            assert(UkeUfsIsWriteAllowed(0u, 0u, w10_gpt, sizeof(w10_gpt), 0u, s, e) == 0);
+            assert(UkeUfsIsWriteAllowed(0u, 0u, w16_ovf, sizeof(w16_ovf), 0u, s, e) == 0);
+            assert(UkeUfsIsWriteAllowed(0u, 0u, unmap6, sizeof(unmap6), 0u, s, e) == 0);
+            assert(UkeUfsIsWriteAllowed(0u, 0u, r10_gpt, sizeof(r10_gpt), 0u, s, e) == 1);
+            assert(UkeUfsIsWriteAllowed(0u, 0u, w10_gpt, sizeof(w10_gpt), 0u, 0u, 0u) == 1);
+        }
+    }
+
+    puts("UKE UFS codec and UFSHCI structure unit tests PASSED.");
+    return 0;
+}

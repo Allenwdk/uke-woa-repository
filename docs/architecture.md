@@ -1,0 +1,78 @@
+[中文](zh-CN/architecture.md) | English
+
+# Architecture
+
+## Stack
+
+| Layer | Component |
+|---|---|
+| Firmware | UEFI image for `uke` (not in this repository) |
+| Boot | Windows Boot Manager / `bootmgfw.efi` (ARM64) |
+| OS | Windows 11 ARM64 25H2 / build 26200 |
+| Drivers | `drivers/` (MIT) and `gpl/uke-touch-thp/` (GPL-3.0-or-later) |
+
+The UEFI image used for the current development image is `Mu-uke-rev57-sensor-acpi-detachable.img` (SHA-256 `9829034a17616d89de392bdfcbf324248009d167410e2d10f73e2ef6f3fc8f87`). The image is distributed separately; no UEFI or ACPI source is published here.
+
+## Device tree and ACPI
+
+Windows binds the drivers through ACPI or root-enumerated device IDs. The ACPI tables and ASL are platform firmware, not part of this repository.
+
+| Driver | Device ID | Class |
+|---|---|---|
+| `uke-ufs` | `ACPI\UKE0001`, `ACPI\QCOM24A5` | Storage |
+| `uke-gpio` | `ACPI\UKEG0001` | GPIO |
+| `uke-qup-i2c` | `ACPI\UKEI0000/0003/0009/000A` | I2C |
+| `uke-qup-spi` | `ACPI\UKES0004` | SPI |
+| `uke-qup-uart` | `ACPI\UKEU0006` | UART |
+| `uke-usb-phy` | `ACPI\UKEU0001` | USB PHY |
+| `uke-spmi` | `ACPI\UKEM0001` | SPMI |
+| `uke-spmi-buttons` | `ACPI\UKEB0001` | HID |
+| `uke-pmic-rtc` | `UKE\SPMI_RTC` | RTC |
+| `uke-battery` | `UKE\SPMI_BATTERY` | Battery |
+| `uke-backlight` | `ACPI\UKEL0001` | Display auxiliary |
+| `uke-tsens` | `ACPI\UKET0002` | Thermal |
+| `uke-wpss` | `ACPI\UKEW6750` | Network |
+| `uke-bt` | `ACPI\UKEB0002` | Bluetooth |
+| `uke-kbd` | `ACPI\UKEK0001` | HID |
+| `uke-ir` | `ACPI\UKEI0001` | IR |
+| `uke-sensors` | `ACPI\UKES0005` | Sensors |
+| `uke-touch-hid` | `ACPI\UKET0001` | HID |
+| `uke-hall` | `ACPI\UKEH0001` | HID |
+| `uke-audio` | `ROOT\UKEAUDIO0`, `ACPI\UKEA0001` | Audio |
+| `uke-adsp` | `ROOT\UKEADSP0`, `ACPI\UKEA0000` | ADSP |
+
+## Boot storage
+
+`uke-ufs` is the boot storage miniport. It replaces the inbox `storufs` service and binds through the Critical Device Database. The driver restricts writes to the Windows partition; GPT, ESP, boot, and vendor partitions are outside its write window.
+
+## Buses
+
+- QUPv3 GENI I2C, SPI, and UART controllers.
+- SPMI arbiter with PMIC child devices.
+- TLMM GPIO controller.
+- USB Type-C PHY companion.
+
+## Wireless
+
+- Wi-Fi: QCA6750 via WPSS (PIL, QMI, SMMU, WifiCx).
+- Bluetooth: WCN6750 over QUP UART (BTHX).
+
+Both require firmware extracted from the user's own device; firmware is not distributed here.
+
+## Audio and sensors
+
+- ADSP: PIL, GLINK, GPR, QRTR.
+- Audio: AudioReach PCM path, four FS19xx amplifiers, WCD939x codec configuration.
+- Sensors: ADSP SSC hub over QMI/TFTP/FastRPC.
+
+## Input
+
+- Touch: Novatek NT36532 over SPI, exposed as a VHF HID multi-touch device.
+- Pen: not part of the first release.
+- Hall: two GPIO interrupts, exposed as HID lid/tablet-mode state.
+- Pogo keyboard: Nanosic over I2C, exposed as HID.
+- IR: QUP0 SE1 SPI blaster.
+
+## Firmware boundary
+
+This repository contains no firmware, calibration, or device-specific binary blobs. See `docs/firmware.md` for the required file names and sourcing rules.
