@@ -1,0 +1,70 @@
+; SPDX-License-Identifier: MIT
+;
+; uke_pen.inf
+; UKE integrated pen (VHF) for Xiaomi Pad 7 (uke).
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ProviderName%
+DriverVer   = 12/03/2026,1.0.0.7
+CatalogFile = uke_pen.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+uke_pen.sys = 1
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%ManufacturerName% = UkePenModels,NTarm64.10.0...16299
+
+[UkePenModels.NTarm64.10.0...16299]
+%UkePen.DeviceDesc% = UkePen_Inst, ACPI\UKEP0001, ROOT\UKE_PEN
+
+[UkePen_Inst.NT]
+CopyFiles = UkePen_CopyFiles
+
+[UkePen_CopyFiles]
+uke_pen.sys,,,0x00000100
+
+[UkePen_Inst.NT.HW]
+AddReg = UkePen_HW_AddReg
+
+[UkePen_HW_AddReg]
+HKR,,"LowerFilters",0x00010000,"vhf"
+; Read full hand matrices on this panel. Separate pressure reports qualify a tip.
+HKR,,"PenPanelSource",0x00010001,1
+HKR,,"PenHandParse",0x00010001,1
+
+[UkePen_Inst.NT.Services]
+AddService = uke_pen, 0x00000002, UkePen_Service_Inst
+
+[UkePen_Service_Inst]
+DisplayName    = %UkePen.ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\uke_pen.sys
+
+[UkePen_Inst.NT.Wdf]
+KmdfService = uke_pen, UkePen_WdfSect
+
+[UkePen_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName          = "UKE WoA Project"
+ManufacturerName      = "Xiaomi-UKE Community"
+DiskName              = "UKE Integrated Pen VHF Driver Disk"
+UkePen.DeviceDesc     = "UKE Integrated Pen (Panel + BLE Pressure)"
+UkePen.ServiceDesc    = "UKE Integrated Pen VHF Driver"

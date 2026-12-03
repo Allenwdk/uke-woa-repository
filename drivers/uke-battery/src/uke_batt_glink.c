@@ -368,6 +368,34 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
             d->ChargePumpBusVoltageRaw = (uke_u32)val;
             d->ChargePumpValidMask |= 1U << 3;
             break;
+        case UKE_PMIC_XM_PROP_PEN_MAC_LO:
+            d->PenMacLo = (uke_u32)val;
+            d->PenValidMask |= UKE_PEN_VALID_MAC_LO;
+            break;
+        case UKE_PMIC_XM_PROP_PEN_MAC_HI:
+            if (val >= 0 && val <= (uke_i32)0xFFFF) {
+                d->PenMacHi = (uke_u32)val;
+                d->PenValidMask |= UKE_PEN_VALID_MAC_HI;
+            }
+            break;
+        case UKE_PMIC_XM_PROP_PEN_SOC:
+            if (val >= 0 && val <= 100) {
+                d->PenSoc = (uke_u32)val;
+                d->PenValidMask |= UKE_PEN_VALID_SOC;
+            }
+            break;
+        case UKE_PMIC_XM_PROP_PEN_HALL3:
+            if (val == 0 || val == 1) {
+                d->PenHall3 = (uke_u32)val;
+                d->PenValidMask |= UKE_PEN_VALID_HALL3;
+            }
+            break;
+        case UKE_PMIC_XM_PROP_PEN_HALL4:
+            if (val == 0 || val == 1) {
+                d->PenHall4 = (uke_u32)val;
+                d->PenValidMask |= UKE_PEN_VALID_HALL4;
+            }
+            break;
         default:
             break;
         }
@@ -381,4 +409,128 @@ uke_u32 UkePmicCentiCToTenthsKelvin(uke_i32 centiC)
     uke_i32 tenthsC = (centiC + roundBias) / 10;
     uke_i32 tenthsK = tenthsC + 2732;
     return (tenthsK > 0) ? (uke_u32)tenthsK : 2732U;
+}
+
+int UkePmicCombinePenMac(uke_u32 macLo, uke_u32 macHi16, uke_u64 *outMac)
+{
+    if (outMac == 0 || macHi16 > 0xFFFFU) {
+        return 0;
+    }
+    *outMac = ((uke_u64)macHi16 << 32) | (uke_u64)macLo;
+    return 1;
+}
+
+int UkePmicIsValidPenMac(uke_u64 mac)
+{
+    if (mac == 0ULL || mac == 0xFFFFFFFFFFFFULL) {
+        return 0;
+    }
+    if (((mac >> 24) & 0xFFFFFFULL) == 0xFFFFFFULL) {
+        return 0;
+    }
+    return 1;
+}
+
+int UkePmicFormatPenMac(uke_u64 mac, uke_wchar out[18])
+{
+    static const uke_wchar hex[] = L"0123456789ABCDEF";
+    int pos = 0;
+    int shift;
+
+    if (out == 0 || UkePmicIsValidPenMac(mac) == 0) {
+        return 0;
+    }
+    for (shift = 40; shift >= 0; shift -= 8) {
+        uke_u32 byte = (uke_u32)((mac >> (uke_u32)shift) & 0xFFULL);
+        out[pos++] = hex[(byte >> 4) & 0xFU];
+        out[pos++] = hex[byte & 0xFU];
+        if (shift != 0) {
+            out[pos++] = L':';
+        }
+    }
+    out[pos] = L'\0';
+    return pos;
+}
+
+int UkePmicGetPenMac(const UKE_PMIC_BATT_DATA *data, uke_u64 *outMac)
+{
+    uke_u64 mac = 0ULL;
+
+    if (data == 0 || outMac == 0 ||
+        (data->PenValidMask & UKE_PEN_VALID_MAC) != UKE_PEN_VALID_MAC) {
+        return 0;
+    }
+    if (UkePmicCombinePenMac(data->PenMacLo, data->PenMacHi, &mac) == 0 ||
+        UkePmicIsValidPenMac(mac) == 0) {
+        return 0;
+    }
+    *outMac = mac;
+    return 1;
+}
+
+void UkePmicClearPenDockSnapshot(UKE_PEN_DOCK_SNAPSHOT *out)
+{
+    if (out == 0) {
+        return;
+    }
+    out->Version = UKE_PEN_DOCK_PUBLISHER_VERSION;
+    out->Size = UKE_PEN_DOCK_SNAPSHOT_BYTES;
+    out->ValidMask = 0U;
+    out->MacLo = 0U;
+    out->MacHi = 0U;
+    out->Soc = 0U;
+    out->Hall3 = 0U;
+    out->Hall4 = 0U;
+    out->Sequence = 0ULL;
+    out->InterruptTime100ns = 0ULL;
+}
+
+void UkePmicBuildPenDockSnapshot(
+    const UKE_PMIC_BATT_DATA *data,
+    uke_u64 *inoutSequence,
+    uke_u64 interruptTime100ns,
+    UKE_PEN_DOCK_SNAPSHOT *out
+)
+{
+    uke_u64 seq = 1ULL;
+
+    if (out == 0) {
+        return;
+    }
+    UkePmicClearPenDockSnapshot(out);
+    if (data == 0 || interruptTime100ns == 0ULL) {
+        return;
+    }
+    if (inoutSequence != 0) {
+        seq = *inoutSequence + 1ULL;
+        if (seq == 0ULL) {
+            seq = 1ULL;
+        }
+        *inoutSequence = seq;
+    }
+
+    out->ValidMask = data->PenValidMask & UKE_PEN_VALID_ALL;
+    out->MacLo = (out->ValidMask & UKE_PEN_VALID_MAC_LO) ? data->PenMacLo : 0U;
+    out->MacHi = (out->ValidMask & UKE_PEN_VALID_MAC_HI) ? data->PenMacHi : 0U;
+    out->Soc = (out->ValidMask & UKE_PEN_VALID_SOC) ? data->PenSoc : 0U;
+    out->Hall3 = (out->ValidMask & UKE_PEN_VALID_HALL3) ? data->PenHall3 : 0U;
+    out->Hall4 = (out->ValidMask & UKE_PEN_VALID_HALL4) ? data->PenHall4 : 0U;
+    out->Sequence = seq;
+    out->InterruptTime100ns = interruptTime100ns;
+}
+
+int UkePmicValidatePenDockSnapshot(const UKE_PEN_DOCK_SNAPSHOT *snap, uke_u64 now100ns)
+{
+    if (snap == 0 ||
+        snap->Version != UKE_PEN_DOCK_PUBLISHER_VERSION ||
+        snap->Size != UKE_PEN_DOCK_SNAPSHOT_BYTES ||
+        snap->Sequence == 0ULL ||
+        snap->InterruptTime100ns == 0ULL) {
+        return 0;
+    }
+    if (snap->InterruptTime100ns > now100ns ||
+        (now100ns - snap->InterruptTime100ns) > UKE_PEN_DOCK_MAX_AGE_100NS) {
+        return 0;
+    }
+    return 1;
 }

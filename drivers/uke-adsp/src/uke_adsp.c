@@ -23,7 +23,6 @@
 #define UKE_FASTRPC_SMMU_SMR_VAL1   0x80201044U /* VALID=1 | MASK=0x0020 | SID=0x1044 (cb11 sensorspd) */
 #define UKE_FASTRPC_SMMU_SID_PREFIX (4ULL << 32)
 #define UKE_FASTRPC_IOVA_BASE       0x10000000ULL
-#define UKE_FASTRPC_DMA_BYTES       0x40000U    /* 256 KiB contiguous DMA pool */
 #define UKE_FASTRPC_SMMU_PT_BYTES   (16U * UKE_SMMU_PAGE_SIZE)
 
 extern VOID UkeArmSmcccSmc(
@@ -59,6 +58,18 @@ typedef struct _UKE_ADSP_CTX {
     WDFDEVICE        Device;
     WDFWAITLOCK      GlinkLock;
     WDFWAITLOCK      FastRpcLock;
+    EX_RUNDOWN_REF   FastRpcRundown;
+    BOOLEAN          FastRpcDrained;
+    UKE_FASTRPC_SLOT FastRpcSlots[UKE_FASTRPC_SLOT_COUNT];
+    KEVENT           FastRpcDone[UKE_FASTRPC_SLOT_COUNT];
+    UINT32           FastRpcListenerMask; /* sent next2 requests with a live caller, under RingLock */
+    UINT32           FastRpcListenerTid;
+    UINT32           FastRpcPeerTraceCount;
+    UINT32           FastRpcRxCount, FastRpcRxUnmatched;
+    UINT64           FastRpcLastRxCtx;
+    UINT32           FastRpcLastRxLen, FastRpcLastRxFlags;
+    volatile LONG    FastRpcSawListener;
+    volatile LONG    FastRpcSawPeer;
     KSPIN_LOCK       RingLock;
     KEVENT           GlinkRxEvent[UKE_ADSP_MAX_CHANNELS];
     KEVENT           QrtrRxEvent;
@@ -122,7 +133,7 @@ typedef struct _UKE_ADSP_CTX {
     UINT32           FastRpcNumSmrg;
     UINT32           FastRpcNumCb;
     UINT32           FastRpcSeq;
-    UINT32           FastRpcInvokes;
+    volatile LONG    FastRpcInvokes;
     volatile UINT8  *FastRpcSmmuGrBase;
     volatile UINT8  *FastRpcSmmuCbBase;
     UINT8           *FastRpcSmmuPtVa;
@@ -150,6 +161,8 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_ADSP_CTX, UkeAdspGetCtx);
 
 static WCHAR g_UkeAdspSvcPathBuf[260];
 static UNICODE_STRING g_UkeAdspSvcPath = { 0, 0, NULL };
+static const PCWSTR g_FastRpcPeerTraces[] = { L"AdspFastRpcPeerTrace1", L"AdspFastRpcPeerTrace2",
+    L"AdspFastRpcPeerTrace3", L"AdspFastRpcPeerTrace4" };
 
 static VOID UkeAdspSleepMs(_In_ ULONG Ms)
 {
@@ -212,7 +225,7 @@ static VOID UkeAdspInitRegPath(_In_opt_ PUNICODE_STRING RegPath)
     g_UkeAdspSvcPath.MaximumLength = (USHORT)((chars + 1U) * sizeof(WCHAR));
 }
 
-static VOID UkeAdspWriteRegDword(_In_ PCWSTR Name, _In_ ULONG Val)
+static VOID UkeAdspWriteRegValue(_In_ PCWSTR Name, ULONG Type, _In_reads_bytes_(Bytes) PVOID Data, ULONG Bytes)
 {
     OBJECT_ATTRIBUTES oaSvc, oaPrm;
     HANDLE hSvc = NULL, hPrm = NULL;
@@ -229,10 +242,15 @@ static VOID UkeAdspWriteRegDword(_In_ PCWSTR Name, _In_ ULONG Val)
     InitializeObjectAttributes(&oaPrm, &uPrm, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, hSvc, NULL);
     if (NT_SUCCESS(ZwCreateKey(&hPrm, KEY_SET_VALUE, &oaPrm, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
         RtlInitUnicodeString(&uName, Name);
-        (void)ZwSetValueKey(hPrm, &uName, 0, REG_DWORD, &Val, sizeof(Val));
+        (void)ZwSetValueKey(hPrm, &uName, 0, Type, Data, Bytes);
         ZwClose(hPrm);
     }
     ZwClose(hSvc);
+}
+
+static VOID UkeAdspWriteRegDword(_In_ PCWSTR Name, _In_ ULONG Val)
+{
+    UkeAdspWriteRegValue(Name, REG_DWORD, &Val, sizeof(Val));
 }
 
 static VOID UkeAdspWriteRegAnsi(_In_ PCWSTR Name, _In_ const char *Ascii)
@@ -669,6 +687,24 @@ static VOID UkeAdspOnGlinkRx(_In_opt_ void *ClientCtx, _In_ UINT32 ChIdx, _In_ c
     if (ChIdx == UKE_ADSP_CH_IPCRTR) {
         (void)UkeAdspQrtrReceive(&ctx->Qrtr, Data, Len);
         return;
+    }
+
+    if (ChIdx == UKE_ADSP_CH_FASTRPC) {
+        UKE_FASTRPC_SMQ_RSP rsp;
+        int parsed = UkeFastRpcParseRsp(Data, Len, &rsp);
+        int slot = -1;
+        KeAcquireSpinLock(&ctx->RingLock, &oldIrql);
+        ctx->FastRpcRxCount++;
+        ctx->FastRpcLastRxLen = Len;
+        ctx->FastRpcLastRxCtx = parsed ? rsp.Ctx : 0ULL;
+        ctx->FastRpcLastRxFlags = parsed ? rsp.Flags : MAXULONG;
+        if (parsed) {
+            slot = UkeFastRpcDeliver(ctx->FastRpcSlots, &rsp);
+            if (slot >= 0) KeSetEvent(&ctx->FastRpcDone[slot], IO_NO_INCREMENT, FALSE);
+        }
+        if (slot < 0) ctx->FastRpcRxUnmatched++;
+        KeReleaseSpinLock(&ctx->RingLock, oldIrql);
+        if (slot >= 0) return;
     }
 
     /* Check internal APM SPF probe response on adsp_apps */
@@ -1432,9 +1468,23 @@ static NTSTATUS UkeAdspFastRpcDoInvoke(
 {
     UINT8 msgWire[UKE_FASTRPC_SMQ_MSG_BYTES];
     UKE_FASTRPC_PACK_PLAN plan;
-    UINT64 expectedCtx;
+    UINT32 packetBytes = UkeFastRpcPacketBytes(Sc, BufLen);
+    KIRQL irql;
+    int slotIndex;
+    UKE_FASTRPC_SLOT *slot;
+    UINT8 *dmaVa;
+    BOOLEAN submitted = FALSE;
+    BOOLEAN peerCompletedWithListener = FALSE;
+    UINT32 peerTrace = 0U;
+    UINT32 rxBefore = 0U, unmatchedBefore = 0U, listenerTid = 0U;
+    UINT32 rxDelta, unmatchedDelta, rxLen, rxFlags;
+    UINT64 rxCtx, requestCtx;
+    PIRP irp = Request ? WdfRequestWdmGetIrp(Request) : NULL;
+    INT32 wireTid = HandleToLong(irp && irp->Tail.Overlay.Thread ?
+        PsGetThreadId(irp->Tail.Overlay.Thread) : PsGetCurrentThreadId());
+    BOOLEAN isListener = PdType == UKE_FASTRPC_PD_SENSORS &&
+        Handle == UKE_FASTRPC_STATIC_HANDLE_LISTENER && Sc == UKE_FASTRPC_SCALARS(4U, 2U, 2U);
     UINT64 dmaBaseIova = UKE_FASTRPC_SMMU_SID_PREFIX | UKE_FASTRPC_IOVA_BASE;
-    UKE_ADSP_GLINK_MSG *rxMsg = NULL;
     BOOLEAN infiniteWait = (TimeoutMs == 0xFFFFFFFFU) ? TRUE : FALSE;
     ULONGLONG sendDeadline;
     ULONGLONG deadline;
@@ -1442,31 +1492,67 @@ static NTSTATUS UkeAdspFastRpcDoInvoke(
     NTSTATUS status = STATUS_IO_TIMEOUT;
 
     *OutDspRetval = -1;
-    if (Ctx->GlinkStarted == 0U || Ctx->FastRpcDmaVa == NULL) {
+    if (packetBytes == 0U) return STATUS_INVALID_PARAMETER;
+    if (Ctx->GlinkStarted == 0U) {
         return STATUS_DEVICE_NOT_READY;
     }
-    if ((UkeAdspGlinkGetUpMask(&Ctx->Glink) & (1U << UKE_ADSP_CH_FASTRPC)) == 0U) {
+    WdfWaitLockAcquire(Ctx->FastRpcLock, NULL);
+    status = UkeAdspFastRpcEnsureSmmu(Ctx);
+    WdfWaitLockRelease(Ctx->FastRpcLock);
+    if (!NT_SUCCESS(status)) return status;
+    WdfWaitLockAcquire(Ctx->GlinkLock, NULL);
+    err = UkeAdspGlinkGetUpMask(&Ctx->Glink) & (1U << UKE_ADSP_CH_FASTRPC);
+    WdfWaitLockRelease(Ctx->GlinkLock);
+    if (!err) {
         return STATUS_DEVICE_NOT_READY;
     }
-
-    Ctx->FastRpcSeq++;
-    expectedCtx = UkeFastRpcMakeCtx(Ctx->FastRpcSeq, 1U, PdType);
-
-    if (!UkeFastRpcPackInvoke(
-            Ctx->FastRpcDmaVa, dmaBaseIova, UKE_FASTRPC_DMA_BYTES,
-            WireClientId, 1, expectedCtx, Handle, Sc,
-            BufLen, BufOff, InData, InDataLen, msgWire, &plan)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    UkeArmDcCivacRange(Ctx->FastRpcDmaVa, plan.PktSize);
-    KeMemoryBarrier();
+    err = UKE_ADSP_ERR_AGAIN;
 
     sendDeadline = UkeAdspNowMs() + (infiniteWait ? 5000ULL : (ULONGLONG)(TimeoutMs ? TimeoutMs : 5000U));
-    deadline     = infiniteWait ? 0xFFFFFFFFFFFFFFFFULL : (UkeAdspNowMs() + (ULONGLONG)(TimeoutMs ? TimeoutMs : 5000U));
+    deadline = infiniteWait ? 0xFFFFFFFFFFFFFFFFULL : sendDeadline;
+    for (;;) {
+        if (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) || (Request && WdfRequestIsCanceled(Request))) {
+            return STATUS_CANCELLED;
+        }
+        KeAcquireSpinLock(&Ctx->RingLock, &irql);
+        slotIndex = UkeFastRpcReserve(Ctx->FastRpcSlots, packetBytes, Ctx->FastRpcSeq + 1U, PdType);
+        if (slotIndex >= 0) {
+            Ctx->FastRpcSeq++;
+            KeClearEvent(&Ctx->FastRpcDone[slotIndex]);
+            if (Ctx->FastRpcListenerMask && Handle == 0U &&
+                (Sc == UKE_FASTRPC_SCALARS(0U, 2U, 2U) || Sc == UKE_FASTRPC_SCALARS(1U, 1U, 2U)) &&
+                Ctx->FastRpcPeerTraceCount < RTL_NUMBER_OF(g_FastRpcPeerTraces)) {
+                peerTrace = ++Ctx->FastRpcPeerTraceCount;
+            }
+            rxBefore = Ctx->FastRpcRxCount;
+            unmatchedBefore = Ctx->FastRpcRxUnmatched;
+            listenerTid = Ctx->FastRpcListenerTid;
+        }
+        KeReleaseSpinLock(&Ctx->RingLock, irql);
+        if (slotIndex >= 0) break;
+        if (UkeAdspNowMs() >= sendDeadline) return STATUS_DEVICE_BUSY;
+        UkeAdspSleepMs(2U);
+    }
+    slot = &Ctx->FastRpcSlots[slotIndex];
+    requestCtx = slot->Ctx;
+    dmaVa = Ctx->FastRpcDmaVa + slot->Offset;
+
+    if (!UkeFastRpcPackInvoke(
+            dmaVa, dmaBaseIova + slot->Offset, packetBytes,
+            WireClientId, wireTid, requestCtx, Handle, Sc,
+            BufLen, BufOff, InData, InDataLen, msgWire, &plan)) {
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+
+    UkeArmDcCivacRange(dmaVa, plan.PktSize);
+    KeMemoryBarrier();
+
+    status = STATUS_IO_TIMEOUT;
     while (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) == 0) {
         if (Request != NULL && WdfRequestIsCanceled(Request)) {
-            return STATUS_CANCELLED;
+            status = STATUS_CANCELLED;
+            goto done;
         }
         WdfWaitLockAcquire(Ctx->GlinkLock, NULL);
         err = UkeAdspGlinkTrySend(&Ctx->Glink, UKE_ADSP_CH_FASTRPC, msgWire, UKE_FASTRPC_SMQ_MSG_BYTES);
@@ -1480,15 +1566,20 @@ static NTSTATUS UkeAdspFastRpcDoInvoke(
         UkeAdspSleepMs(2U);
     }
     if (err != UKE_ADSP_OK) {
-        return STATUS_IO_TIMEOUT;
+        goto done;
     }
 
-    Ctx->FastRpcInvokes++;
+    submitted = TRUE;
+    InterlockedIncrement(&Ctx->FastRpcInvokes);
     KeSetEvent(&Ctx->WakeEvent, IO_NO_INCREMENT, FALSE);
-
-    rxMsg = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxMsg), UKE_ADSP_POOL_TAG);
-    if (rxMsg == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+    if (isListener) {
+        KeAcquireSpinLock(&Ctx->RingLock, &irql);
+        Ctx->FastRpcListenerMask |= 1U << slotIndex;
+        Ctx->FastRpcListenerTid = (UINT32)wireTid;
+        KeReleaseSpinLock(&Ctx->RingLock, irql);
+        if (!InterlockedExchange(&Ctx->FastRpcSawListener, 1)) {
+            UkeAdspWriteRegDword(L"AdspFastRpcNext2Submitted", 1U);
+        }
     }
 
     while (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) == 0) {
@@ -1496,32 +1587,37 @@ static NTSTATUS UkeAdspFastRpcDoInvoke(
             status = STATUS_CANCELLED;
             break;
         }
-        while (UkeAdspPopGlinkMsg(Ctx, UKE_ADSP_CH_FASTRPC, rxMsg)) {
-            UKE_FASTRPC_SMQ_RSP rsp;
-            if (UkeFastRpcParseRsp(rxMsg->Data, rxMsg->Length, &rsp)) {
-                if (rsp.IsPdNotify != 0U) {
-                    continue;
-                }
-                if (rsp.Ctx == expectedCtx) {
-                    UkeArmDcCivacRange(Ctx->FastRpcDmaVa, plan.PktSize);
-                    KeMemoryBarrier();
-                    *OutDspRetval = rsp.Retval;
-                    if (plan.OutBufs > 0U && OutData != NULL) {
-                        (void)UkeFastRpcUnpackOutbufs(Ctx->FastRpcDmaVa, UKE_FASTRPC_DMA_BYTES, &plan, BufOff, OutData, OutDataCap);
+        KeAcquireSpinLock(&Ctx->RingLock, &irql);
+        if (slot->Done != 0U) {
+            *OutDspRetval = slot->Retval;
+            status = STATUS_SUCCESS;
+            if (!isListener) {
+                UINT32 i;
+                for (i = 0U; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
+                    if ((Ctx->FastRpcListenerMask & (1U << i)) && !Ctx->FastRpcSlots[i].Done) {
+                        peerCompletedWithListener = TRUE;
+                        break;
                     }
-                    status = STATUS_SUCCESS;
-                    break;
                 }
             }
         }
-        if (status == STATUS_SUCCESS || (!infiniteWait && UkeAdspNowMs() >= deadline)) {
+        KeReleaseSpinLock(&Ctx->RingLock, irql);
+        if (status == STATUS_SUCCESS) {
+            UkeArmDcCivacRange(dmaVa, plan.PktSize);
+            KeMemoryBarrier();
+            if (plan.OutBufs && OutData && !UkeFastRpcUnpackOutbufs(dmaVa, packetBytes, &plan, BufOff, OutData, OutDataCap)) {
+                status = STATUS_INVALID_PARAMETER;
+            }
+            break;
+        }
+        if (!infiniteWait && UkeAdspNowMs() >= deadline) {
             break;
         }
         {
             PVOID waitObjs[2];
             LARGE_INTEGER li;
             waitObjs[0] = &Ctx->StopEvent;
-            waitObjs[1] = &Ctx->GlinkRxEvent[UKE_ADSP_CH_FASTRPC];
+            waitObjs[1] = &Ctx->FastRpcDone[slotIndex];
             li.QuadPart = -100000LL; /* 10 ms wait chunk */
             (void)KeWaitForMultipleObjects(2U, waitObjs, WaitAny, Executive, KernelMode, FALSE, &li, NULL);
         }
@@ -1530,7 +1626,30 @@ static NTSTATUS UkeAdspFastRpcDoInvoke(
         status = STATUS_CANCELLED;
     }
 
-    ExFreePoolWithTag(rxMsg, UKE_ADSP_POOL_TAG);
+done:
+    KeAcquireSpinLock(&Ctx->RingLock, &irql);
+    rxDelta = Ctx->FastRpcRxCount - rxBefore;
+    unmatchedDelta = Ctx->FastRpcRxUnmatched - unmatchedBefore;
+    rxLen = Ctx->FastRpcLastRxLen;
+    rxFlags = Ctx->FastRpcLastRxFlags;
+    rxCtx = Ctx->FastRpcLastRxCtx;
+    Ctx->FastRpcListenerMask &= ~(1U << slotIndex);
+    UkeFastRpcRelease(slot, submitted);
+    KeReleaseSpinLock(&Ctx->RingLock, irql);
+    if (peerTrace) {
+        /* A single registry write publishes a complete record, also for out-of-order calls. */
+        UINT32 trace[] = {
+            (UINT32)wireTid, listenerTid, Sc, (UINT32)requestCtx, (UINT32)(requestCtx >> 32U),
+            submitted ? 1U : 0U, err, (UINT32)status, rxDelta, unmatchedDelta,
+            rxDelta ? rxLen : 0U, rxDelta ? rxFlags : 0U, rxDelta ? (UINT32)rxCtx : 0U,
+            rxDelta ? (UINT32)(rxCtx >> 32U) : 0U
+        };
+        UkeAdspWriteRegDword(L"AdspFastRpcInvokes", (UINT32)InterlockedCompareExchange(&Ctx->FastRpcInvokes, 0, 0));
+        UkeAdspWriteRegValue(g_FastRpcPeerTraces[peerTrace - 1U], REG_BINARY, trace, sizeof(trace));
+    }
+    if (peerCompletedWithListener && NT_SUCCESS(status) && !InterlockedExchange(&Ctx->FastRpcSawPeer, 1)) {
+        UkeAdspWriteRegDword(L"AdspFastRpcPeerCompletedWithListener", 1U);
+    }
     return status;
 }
 
@@ -1545,10 +1664,23 @@ static VOID EvtIoDeviceControl(
     PUKE_ADSP_CTX ctx = UkeAdspGetCtx(WdfIoQueueGetDevice(Queue));
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     size_t info = 0U;
+    BOOLEAN isFastRpc = IoControlCode == IOCTL_UKE_ADSP_FASTRPC_INVOKE ||
+                        IoControlCode == IOCTL_UKE_ADSP_FASTRPC_ATTACH;
 
     UNREFERENCED_PARAMETER(InputBufferLength);
     UNREFERENCED_PARAMETER(OutputBufferLength);
 
+    if (isFastRpc) {
+        if (!ExAcquireRundownProtection(&ctx->FastRpcRundown)) {
+            WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+            return;
+        }
+        if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0) {
+            ExReleaseRundownProtection(&ctx->FastRpcRundown);
+            WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+            return;
+        }
+    }
     switch (IoControlCode) {
     case IOCTL_UKE_ADSP_GET_STATUS: {
         UKE_ADSP_STATUS *outSt = NULL;
@@ -1850,27 +1982,11 @@ static VOID EvtIoDeviceControl(
             cidWire[2] = (UINT8)((clientId >> 16U) & 0xFFU);
             cidWire[3] = (UINT8)((clientId >> 24U) & 0xFFU);
 
-            WdfWaitLockAcquire(ctx->FastRpcLock, NULL);
-            status = UkeAdspFastRpcEnsureSmmu(ctx);
-            if (NT_SUCCESS(status)) {
-                status = UkeAdspFastRpcDoInvoke(
-                    ctx,
-                    Request,
-                    0, /* kernel=true -> wire client_id = 0 */
-                    pdType,
-                    UKE_FASTRPC_INIT_HANDLE,
-                    UKE_FASTRPC_SCALARS(UKE_FASTRPC_RMID_INIT_ATTACH, 1U, 0U),
-                    tmoMs,
-                    bufLen,
-                    bufOff,
-                    cidWire,
-                    sizeof(cidWire),
-                    NULL,
-                    0U,
-                    &dspRet
-                );
-            }
-            WdfWaitLockRelease(ctx->FastRpcLock);
+            status = UkeAdspFastRpcDoInvoke(
+                ctx, Request, 0, pdType, UKE_FASTRPC_INIT_HANDLE,
+                UKE_FASTRPC_SCALARS(UKE_FASTRPC_RMID_INIT_ATTACH, 1U, 0U),
+                tmoMs, bufLen, bufOff, cidWire, sizeof(cidWire), NULL, 0U, &dspRet
+            );
 
             rsp->DspRetval = dspRet;
             rsp->ClientId  = clientId;
@@ -1891,27 +2007,11 @@ static VOID EvtIoDeviceControl(
         if (NT_SUCCESS(status)) {
             INT32 dspRet = -1;
             UINT32 tmoMs = io->TimeoutMs ? io->TimeoutMs : 5000U;
-            WdfWaitLockAcquire(ctx->FastRpcLock, NULL);
-            status = UkeAdspFastRpcEnsureSmmu(ctx);
-            if (NT_SUCCESS(status)) {
-                status = UkeAdspFastRpcDoInvoke(
-                    ctx,
-                    Request,
-                    (INT32)io->ClientId,
-                    io->PdType,
-                    io->Handle,
-                    io->Sc,
-                    tmoMs,
-                    io->BufLen,
-                    io->BufOff,
-                    io->Data,
-                    UKE_FASTRPC_MAX_DATA_BYTES,
-                    io->Data,
-                    UKE_FASTRPC_MAX_DATA_BYTES,
-                    &dspRet
-                );
-            }
-            WdfWaitLockRelease(ctx->FastRpcLock);
+            status = UkeAdspFastRpcDoInvoke(
+                ctx, Request, (INT32)io->ClientId, io->PdType, io->Handle, io->Sc,
+                tmoMs, io->BufLen, io->BufOff, io->Data, UKE_FASTRPC_MAX_DATA_BYTES,
+                io->Data, UKE_FASTRPC_MAX_DATA_BYTES, &dspRet
+            );
             io->DspRetval = dspRet;
             if (NT_SUCCESS(status)) {
                 info = sizeof(*io);
@@ -1924,6 +2024,7 @@ static VOID EvtIoDeviceControl(
         break;
     }
 
+    if (isFastRpc) ExReleaseRundownProtection(&ctx->FastRpcRundown);
     WdfRequestCompleteWithInformation(Request, status, info);
 }
 
@@ -1985,6 +2086,20 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         return STATUS_SUCCESS;
     }
 
+    if (ctx->FastRpcDrained) {
+        ExReInitializeRundownProtection(&ctx->FastRpcRundown);
+        ctx->FastRpcDrained = FALSE;
+    }
+    InterlockedExchange(&ctx->FastRpcSawListener, 0);
+    InterlockedExchange(&ctx->FastRpcSawPeer, 0);
+    ctx->FastRpcPeerTraceCount = 0U;
+    {
+        UINT32 i, empty = 0U;
+        for (i = 0; i < RTL_NUMBER_OF(g_FastRpcPeerTraces); ++i)
+            UkeAdspWriteRegValue(g_FastRpcPeerTraces[i], REG_BINARY, &empty, 0);
+    }
+    UkeAdspWriteRegDword(L"AdspFastRpcNext2Submitted", 0U);
+    UkeAdspWriteRegDword(L"AdspFastRpcPeerCompletedWithListener", 0U);
     InterlockedExchange(&ctx->Stopping, 0);
     KeClearEvent(&ctx->StopEvent);
     KeClearEvent(&ctx->WakeEvent);
@@ -2005,6 +2120,8 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
 
     InterlockedExchange(&ctx->Stopping, 1);
     KeSetEvent(&ctx->StopEvent, IO_NO_INCREMENT, FALSE);
+    ExWaitForRundownProtectionRelease(&ctx->FastRpcRundown);
+    ctx->FastRpcDrained = TRUE;
     {
         UINT32 ch;
         for (ch = 0U; ch < UKE_ADSP_MAX_CHANNELS; ++ch) {
@@ -2027,6 +2144,7 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     UkeAdspFastRpcTeardownSmmu(ctx);
+    RtlZeroMemory(ctx->FastRpcSlots, sizeof(ctx->FastRpcSlots));
 
     if (ctx->QrtrRing != NULL)     { ExFreePoolWithTag(ctx->QrtrRing, UKE_ADSP_POOL_TAG);     ctx->QrtrRing = NULL; }
     if (ctx->GlinkRing != NULL)    { ExFreePoolWithTag(ctx->GlinkRing, UKE_ADSP_POOL_TAG);    ctx->GlinkRing = NULL; }
@@ -2082,11 +2200,16 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     ctx = UkeAdspGetCtx(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
+    ctx->Stopping = 1;
+    ExInitializeRundownProtection(&ctx->FastRpcRundown);
     KeInitializeSpinLock(&ctx->RingLock);
     {
         UINT32 ch;
         for (ch = 0U; ch < UKE_ADSP_MAX_CHANNELS; ++ch) {
             KeInitializeEvent(&ctx->GlinkRxEvent[ch], SynchronizationEvent, FALSE);
+        }
+        for (ch = 0U; ch < UKE_FASTRPC_SLOT_COUNT; ++ch) {
+            KeInitializeEvent(&ctx->FastRpcDone[ch], SynchronizationEvent, FALSE);
         }
     }
     KeInitializeEvent(&ctx->QrtrRxEvent, SynchronizationEvent, FALSE);

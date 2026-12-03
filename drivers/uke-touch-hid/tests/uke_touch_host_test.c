@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include <assert.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include "uke_touch_proto.h"
+
+static unsigned g_UkeTouchChecks = 0U;
+
+#define CHECK(cond) \
+    do { \
+        assert(cond); \
+        ++g_UkeTouchChecks; \
+    } while (0)
 
 static void WriteLe16(uke_u8 *p, uke_u16 v)
 {
@@ -86,43 +95,43 @@ int main(void)
     uke_u8 rep[UKE_TOUCH_INPUT_REPORT_LEN];
 
     /* 0. 10-contact HID Report Descriptor invariants */
-    assert(sizeof(g_UkeTouchHidDescriptor) == UKE_TOUCH_HID_DESC_LEN);
-    assert(UKE_TOUCH_HID_DESC_LEN == 785U);
-    assert(g_UkeTouchHidDescriptor[6] == 0x85U && g_UkeTouchHidDescriptor[7] == 0x01U);
-    assert(g_UkeTouchHidDescriptor[UKE_TOUCH_HID_DESC_LEN - 1U] == 0xC0U);
+    CHECK(sizeof(g_UkeTouchHidDescriptor) == UKE_TOUCH_HID_DESC_LEN);
+    CHECK(UKE_TOUCH_HID_DESC_LEN == 785U);
+    CHECK(g_UkeTouchHidDescriptor[6] == 0x85U && g_UkeTouchHidDescriptor[7] == 0x01U);
+    CHECK(g_UkeTouchHidDescriptor[UKE_TOUCH_HID_DESC_LEN - 1U] == 0xC0U);
 
     /* 1. Novatek NT36532 profile table & XDATA page switch */
-    assert(g_UkeNvtRegProfiles[0].TrimAddr == 0x001FB104U && g_UkeNvtRegProfiles[0].SwrstN8Addr == 0x001FB43EU);
-    assert(g_UkeNvtRegProfiles[1].TrimAddr == 0x0003F004U && g_UkeNvtRegProfiles[1].SwrstN8Addr == 0x0003F0FEU);
-    assert(g_UkeNvtRegProfiles[2].TrimAddr == 0x0001F64EU && g_UkeNvtRegProfiles[2].SwrstN8Addr == 0x0001F01AU);
+    CHECK(g_UkeNvtRegProfiles[0].TrimAddr == 0x001FB104U && g_UkeNvtRegProfiles[0].SwrstN8Addr == 0x001FB43EU);
+    CHECK(g_UkeNvtRegProfiles[1].TrimAddr == 0x0003F004U && g_UkeNvtRegProfiles[1].SwrstN8Addr == 0x0003F0FEU);
+    CHECK(g_UkeNvtRegProfiles[2].TrimAddr == 0x0001F64EU && g_UkeNvtRegProfiles[2].SwrstN8Addr == 0x0001F01AU);
     UkeTouchBuildSetPageCmd(UKE_NVT_TRIM_ADDR_PRIMARY, cmd);
-    assert(cmd[0] == 0xFFU && cmd[1] == 0x3FU && cmd[2] == 0x62U);
+    CHECK(cmd[0] == 0xFFU && cmd[1] == 0x3FU && cmd[2] == 0x62U);
     UkeTouchBuildSetPageCmd(UKE_NVT_ENG_RST_ADDR, cmd);
-    assert(cmd[0] == 0xFFU && cmd[1] == 0xFFU && cmd[2] == 0xFFU);
+    CHECK(cmd[0] == 0xFFU && cmd[1] == 0xFFU && cmd[2] == 0xFFU);
     UkeTouchBuildSetPageCmd(UKE_NVT_CASCADE_EVENT_BUF_ADDR, cmd);
-    assert(cmd[0] == 0xFFU && cmd[1] == 0x23U && cmd[2] == 0x88U);
+    CHECK(cmd[0] == 0xFFU && cmd[1] == 0x23U && cmd[2] == 0x88U);
 
     /* 2. SPI write framing (0x80 write bit), SPI read turnaround discard, and trim ID match */
     UkeTouchPrepareSpiWrite((uke_u8)(UKE_NVT_ENG_RST_ADDR & 0x7FU), &cmdByte, 1U, tx, &wireLen);
-    assert(wireLen == 2U && tx[0] == 0x80U && tx[1] == 0x5AU);
+    CHECK(wireLen == 2U && tx[0] == 0x80U && tx[1] == 0x5AU);
     UkeTouchPrepareSpiWrite((uke_u8)(UKE_NVT_TRIM_ADDR_PRIMARY & 0x7FU), zero6, 6U, tx, &wireLen);
-    assert(wireLen == 7U && tx[0] == 0x84U && tx[1] == 0U && tx[6] == 0U);
+    CHECK(wireLen == 7U && tx[0] == 0x84U && tx[1] == 0U && tx[6] == 0U);
     UkeTouchPrepareSpiRead((uke_u8)(UKE_NVT_TRIM_ADDR_PRIMARY & 0x7FU), 6U, tx, &wireLen);
-    assert(wireLen == 8U && tx[0] == 0x04U && tx[1] == 0U);
+    CHECK(wireLen == 8U && tx[0] == 0x04U && tx[1] == 0U);
     memcpy(rx, trimWire, 8U);
-    assert(UkeTouchExtractSpiReadPayload(rx, wireLen, payload, 6U) == 1);
-    assert(UkeTouchMatchTrimId(payload, &chipId) == 1 && chipId == 0x36532U);
-    assert(UkeTouchMatchTrimId(badTrim, &chipId) == 0);
+    CHECK(UkeTouchExtractSpiReadPayload(rx, wireLen, payload, 6U) == 1);
+    CHECK(UkeTouchMatchTrimId(payload, &chipId) == 1 && chipId == 0x36532U);
+    CHECK(UkeTouchMatchTrimId(badTrim, &chipId) == 0);
 
     /* 3. Cascade (bit0 == 0) vs Single (bit0 == 1) chip mmap selection */
-    assert(UkeTouchSelectMmap(0x00U, &evAddr, &rawAddr) == 1);
-    assert(evAddr == UKE_NVT_CASCADE_EVENT_BUF_ADDR && rawAddr == UKE_NVT_CASCADE_RAW_PIPE0_ADDR);
-    assert(UkeTouchSelectMmap(0x02U, &evAddr, &rawAddr) == 1);
-    assert(evAddr == UKE_NVT_CASCADE_EVENT_BUF_ADDR && rawAddr == UKE_NVT_CASCADE_RAW_PIPE0_ADDR);
-    assert(UkeTouchSelectMmap(0x01U, &evAddr, &rawAddr) == 0);
-    assert(evAddr == UKE_NVT_EVENT_BUF_ADDR && rawAddr == UKE_NVT_RAW_PIPE0_ADDR);
-    assert(UkeTouchSelectMmap(0x03U, &evAddr, &rawAddr) == 0);
-    assert(evAddr == UKE_NVT_EVENT_BUF_ADDR && rawAddr == UKE_NVT_RAW_PIPE0_ADDR);
+    CHECK(UkeTouchSelectMmap(0x00U, &evAddr, &rawAddr) == 1);
+    CHECK(evAddr == UKE_NVT_CASCADE_EVENT_BUF_ADDR && rawAddr == UKE_NVT_CASCADE_RAW_PIPE0_ADDR);
+    CHECK(UkeTouchSelectMmap(0x02U, &evAddr, &rawAddr) == 1);
+    CHECK(evAddr == UKE_NVT_CASCADE_EVENT_BUF_ADDR && rawAddr == UKE_NVT_CASCADE_RAW_PIPE0_ADDR);
+    CHECK(UkeTouchSelectMmap(0x01U, &evAddr, &rawAddr) == 0);
+    CHECK(evAddr == UKE_NVT_EVENT_BUF_ADDR && rawAddr == UKE_NVT_RAW_PIPE0_ADDR);
+    CHECK(UkeTouchSelectMmap(0x03U, &evAddr, &rawAddr) == 0);
+    CHECK(evAddr == UKE_NVT_EVENT_BUF_ADDR && rawAddr == UKE_NVT_RAW_PIPE0_ADDR);
 
     /* 4. FW info checksum + BE16 coordinate bounds */
     memset(fwInfo, 0, sizeof(fwInfo));
@@ -130,28 +139,28 @@ int main(void)
     fwInfo[1] = 0xDEU; /* 0x21 + 0xDE == 0xFF */
     fwInfo[4] = 0x0CU; fwInfo[5] = 0x80U; /* BE16 3200 */
     fwInfo[6] = 0x08U; fwInfo[7] = 0x58U; /* BE16 2136 */
-    assert(UkeTouchValidateFwInfo(fwInfo, sizeof(fwInfo), &fwVer, &maxX, &maxY) == 1);
-    assert(fwVer == 0x21U && maxX == 3200U && maxY == 2136U);
+    CHECK(UkeTouchValidateFwInfo(fwInfo, sizeof(fwInfo), &fwVer, &maxX, &maxY) == 1);
+    CHECK(fwVer == 0x21U && maxX == 3200U && maxY == 2136U);
     fwInfo[1] = 0xDFU;
-    assert(UkeTouchValidateFwInfo(fwInfo, sizeof(fwInfo), &fwVer, &maxX, &maxY) == 0);
+    CHECK(UkeTouchValidateFwInfo(fwInfo, sizeof(fwInfo), &fwVer, &maxX, &maxY) == 0);
 
     /* 5. Watchdog detection (10 allowed, 11th triggers SW reset code & resets counter) */
     memset(&state, 0, sizeof(state));
     memset(wdBuf, 0xFEU, sizeof(wdBuf));
     for (i = 0U; i < UKE_TOUCH_WATCHDOG_LIMIT; ++i) {
-        assert(UkeTouchCheckWatchdog(&state, wdBuf, sizeof(wdBuf), &resetCode) == 1);
-        assert(resetCode == 0U && state.WatchdogCount == (i + 1U));
+        CHECK(UkeTouchCheckWatchdog(&state, wdBuf, sizeof(wdBuf), &resetCode) == 1);
+        CHECK(resetCode == 0U && state.WatchdogCount == (i + 1U));
     }
     wdBuf[0] = 0x00U;
-    assert(UkeTouchCheckWatchdog(&state, wdBuf, sizeof(wdBuf), &resetCode) == 0);
-    assert(state.WatchdogCount == 0U && resetCode == 0U);
+    CHECK(UkeTouchCheckWatchdog(&state, wdBuf, sizeof(wdBuf), &resetCode) == 0);
+    CHECK(state.WatchdogCount == 0U && resetCode == 0U);
     memset(wdBuf, 0xFEU, sizeof(wdBuf));
     for (i = 0U; i < UKE_TOUCH_WATCHDOG_LIMIT; ++i) {
-        assert(UkeTouchCheckWatchdog(&state, wdBuf, sizeof(wdBuf), &resetCode) == 1);
-        assert(resetCode == 0U);
+        CHECK(UkeTouchCheckWatchdog(&state, wdBuf, sizeof(wdBuf), &resetCode) == 1);
+        CHECK(resetCode == 0U);
     }
-    assert(UkeTouchCheckWatchdog(&state, wdBuf, sizeof(wdBuf), &resetCode) == 1);
-    assert(resetCode == 0xFEU && state.WatchdogCount == 0U);
+    CHECK(UkeTouchCheckWatchdog(&state, wdBuf, sizeof(wdBuf), &resetCode) == 1);
+    CHECK(resetCode == 0xFEU && state.WatchdogCount == 0U);
 
     /* 6. Point packet 65-byte two's complement checksum */
     for (i = 0U; i < 64U; ++i) {
@@ -159,27 +168,27 @@ int main(void)
         ptSum += ptPkt[i];
     }
     ptPkt[64] = (uke_u8)((0U - ptSum) & 0xFFU);
-    assert(UkeTouchValidatePointChecksum(ptPkt, sizeof(ptPkt)) == 1);
+    CHECK(UkeTouchValidatePointChecksum(ptPkt, sizeof(ptPkt)) == 1);
     ptPkt[64] ^= 0x01U;
-    assert(UkeTouchValidatePointChecksum(ptPkt, sizeof(ptPkt)) == 0);
+    CHECK(UkeTouchValidatePointChecksum(ptPkt, sizeof(ptPkt)) == 0);
 
     /* 7. THP 5432-byte checksum + baseline + weighted sub-cell centroid + 10-contact report */
     memset(&state, 0, sizeof(state));
     BuildValidThpFrame(frame, 1U, 0);
-    assert(UkeTouchValidateThpPacket(frame, sizeof(frame), &cnt, &sm) == 1);
-    assert(cnt == 1U && sm == 2U);
-    assert(UkeTouchExtractContactsFromThp(&state, frame, 100, contacts, UKE_TOUCH_MAX_CONTACTS, &cCount) == 1);
-    assert(state.HasBaseline == 1U && cCount == 0U);
+    CHECK(UkeTouchValidateThpPacket(frame, sizeof(frame), &cnt, &sm) == 1);
+    CHECK(cnt == 1U && sm == 2U);
+    CHECK(UkeTouchExtractContactsFromThp(&state, frame, 100, contacts, UKE_TOUCH_MAX_CONTACTS, &cCount) == 1);
+    CHECK(state.HasBaseline == 1U && cCount == 0U);
 
     BuildValidThpFrame(frame, 2U, 500);
-    assert(UkeTouchExtractContactsFromThp(&state, frame, 100, contacts, UKE_TOUCH_MAX_CONTACTS, &cCount) == 1);
-    assert(cCount == 1U && contacts[0].TipSwitch == 1U);
+    CHECK(UkeTouchExtractContactsFromThp(&state, frame, 100, contacts, UKE_TOUCH_MAX_CONTACTS, &cCount) == 1);
+    CHECK(cCount == 1U && contacts[0].TipSwitch == 1U);
     /* Peak at col=30 (center ~16266) shifted slightly right by col=31 (+125) -> ~(30.2 + 0.5)/60 * 31999 */
-    assert(contacts[0].X > 16266U && contacts[0].X < 16600U);
-    assert(contacts[0].Y > 5400U && contacts[0].Y < 5800U);
+    CHECK(contacts[0].X > 16266U && contacts[0].X < 16600U);
+    CHECK(contacts[0].Y > 5400U && contacts[0].Y < 5800U);
 
     UkeTouchBuildInputReport(contacts, cCount, 1234U, rep);
-    assert(rep[0] == 0x01U && rep[1] == 0x03U && rep[61] == 1U);
+    CHECK(rep[0] == 0x01U && rep[1] == 0x03U && rep[61] == 1U);
 
     for (i = 0U; i < UKE_TOUCH_MAX_CONTACTS; ++i) {
         tenContacts[i].TipSwitch = 1U;
@@ -188,21 +197,21 @@ int main(void)
         tenContacts[i].Y = (uke_u16)(2000U + (i * 300U));
     }
     UkeTouchBuildInputReport(tenContacts, UKE_TOUCH_MAX_CONTACTS, 0xABCDU, rep);
-    assert(rep[0] == 0x01U && rep[61] == 10U && rep[62] == 0xCDU && rep[63] == 0xABU);
-    assert(rep[1 + (9U * 6U) + 0U] == 0x03U);
-    assert(rep[1 + (9U * 6U) + 1U] == 9U);
-    assert((uke_u16)(rep[1 + (9U * 6U) + 2U] | ((uke_u16)rep[1 + (9U * 6U) + 3U] << 8)) == 5500U);
-    assert((uke_u16)(rep[1 + (9U * 6U) + 4U] | ((uke_u16)rep[1 + (9U * 6U) + 5U] << 8)) == 4700U);
+    CHECK(rep[0] == 0x01U && rep[61] == 10U && rep[62] == 0xCDU && rep[63] == 0xABU);
+    CHECK(rep[1 + (9U * 6U) + 0U] == 0x03U);
+    CHECK(rep[1 + (9U * 6U) + 1U] == 9U);
+    CHECK((uke_u16)(rep[1 + (9U * 6U) + 2U] | ((uke_u16)rep[1 + (9U * 6U) + 3U] << 8)) == 5500U);
+    CHECK((uke_u16)(rep[1 + (9U * 6U) + 4U] | ((uke_u16)rep[1 + (9U * 6U) + 5U] << 8)) == 4700U);
 
     /* NULL contacts must emit 0 contacts rather than empty slots with ContactCount > 0 */
     UkeTouchBuildInputReport(NULL, 4U, 0x1122U, rep);
-    assert(rep[0] == 0x01U && rep[1] == 0U && rep[61] == 0U && rep[62] == 0x22U && rep[63] == 0x11U);
+    CHECK(rep[0] == 0x01U && rep[1] == 0U && rep[61] == 0U && rep[62] == 0x22U && rep[63] == 0x11U);
 
     /* 8. Real O82 CSOT & TM firmware partition parser + ILM/DLM CRC-32 */
     {
         static const char *kFwPaths[2] = {
-            "..\\..\\firmware\\novatek_nt36532_o82_fw_csot.bin",
-            "..\\..\\firmware\\novatek_nt36532_o82_fw_tm.bin"
+            "firmware\\novatek_nt36532_o82_fw_csot.bin",
+            "firmware\\novatek_nt36532_o82_fw_tm.bin"
         };
         static uke_u8 fwBuf[262144];
         UKE_NVT_FW_IMAGE fw;
@@ -211,15 +220,15 @@ int main(void)
         for (k = 0U; k < 2U; ++k) {
             FILE *fp = fopen(kFwPaths[k], "rb");
             size_t nRead;
-            assert(fp != NULL);
+            CHECK(fp != NULL);
             nRead = fread(fwBuf, 1U, sizeof(fwBuf), fp);
             fclose(fp);
-            assert(nRead == 245760U);
-            assert(UkeTouchParseFwImage(fwBuf, (uke_u32)nRead, &fw) == 1);
-            assert(fw.Count == 16U);
-            assert(fw.Cascade2ndHeader == 1U);
-            assert(fw.Parts[0].SramAddr == 0x00000000U && fw.Parts[0].Size > 65536U && fw.Parts[0].Crc != 0U);
-            assert(fw.Parts[1].SramAddr == 0x00100000U && fw.Parts[1].Size > 65536U && fw.Parts[1].Crc != 0U);
+            CHECK(nRead == 245760U);
+            CHECK(UkeTouchParseFwImage(fwBuf, (uke_u32)nRead, &fw) == 1);
+            CHECK(fw.Count == 16U);
+            CHECK(fw.Cascade2ndHeader == 1U);
+            CHECK(fw.Parts[0].SramAddr == 0x00000000U && fw.Parts[0].Size > 65536U && fw.Parts[0].Crc != 0U);
+            CHECK(fw.Parts[1].SramAddr == 0x00100000U && fw.Parts[1].Size > 65536U && fw.Parts[1].Crc != 0U);
         }
     }
 
@@ -233,37 +242,37 @@ int main(void)
         UkeTouchTrackCoreReset(&core, 0U, 1U);
         /* Frame 1 (type 2): establishes baseline immediately */
         BuildValidThpFrame(frame, 10U, 0);
-        assert(UkeTouchTrackProcessThp(&core, frame, tContacts, UKE_TOUCH_MAX_CONTACTS, &tCount) == 1);
-        assert(core.HaveReference == 1U && tCount == 0U);
+        CHECK(UkeTouchTrackProcessThp(&core, frame, tContacts, UKE_TOUCH_MAX_CONTACTS, &tCount) == 1);
+        CHECK(core.HaveReference == 1U && tCount == 0U);
 
         /* Frame 2 (type 4): first finger sample at row 10, col 30 (debounced age=1 -> 0 reported) */
         BuildValidThpFrame(frame, 11U, 600);
         frame[UKE_TOUCH_THP_HDR_OFFSET + 24] = 4U;
-        assert(UkeTouchTrackProcessThp(&core, frame, tContacts, UKE_TOUCH_MAX_CONTACTS, &tCount) == 1);
-        assert(tCount == 0U);
+        CHECK(UkeTouchTrackProcessThp(&core, frame, tContacts, UKE_TOUCH_MAX_CONTACTS, &tCount) == 1);
+        CHECK(tCount == 0U);
 
         /* Frame 3 (type 4): second sample (age=2 -> confirmed!), plus secondary ridge peak at col 32 merged into 1 finger */
         BuildValidThpFrame(frame, 12U, 600);
         frame[UKE_TOUCH_THP_HDR_OFFSET + 24] = 4U;
         WriteLe16(frame + UKE_TOUCH_THP_HDR_OFFSET + 64U + (((10U * UKE_TOUCH_COLS) + 32U) * 2U), 450U);
-        assert(UkeTouchTrackProcessThp(&core, frame, tContacts, UKE_TOUCH_MAX_CONTACTS, &tCount) == 1);
-        assert(tCount == 1U && tContacts[0].TipSwitch == 1U);
+        CHECK(UkeTouchTrackProcessThp(&core, frame, tContacts, UKE_TOUCH_MAX_CONTACTS, &tCount) == 1);
+        CHECK(tCount == 1U && tContacts[0].TipSwitch == 1U);
         firstId = tContacts[0].ContactId;
         /* Row 10 of 40 is ~25% from row 0; with InvertY=1 it MUST map to ~75% of Y_MAX (> 14000) */
-        assert(tContacts[0].Y > 14000U && tContacts[0].Y < 17000U);
-        assert(tContacts[0].X > 15500U && tContacts[0].X < 18000U);
+        CHECK(tContacts[0].Y > 14000U && tContacts[0].Y < 17000U);
+        CHECK(tContacts[0].X > 15500U && tContacts[0].X < 18000U);
 
         /* Frame 4 (type 4): finger stays/moves slightly -> keeps exact same persistent ContactId */
         BuildValidThpFrame(frame, 13U, 600);
         frame[UKE_TOUCH_THP_HDR_OFFSET + 24] = 4U;
-        assert(UkeTouchTrackProcessThp(&core, frame, tContacts, UKE_TOUCH_MAX_CONTACTS, &tCount) == 1);
-        assert(tCount == 1U && tContacts[0].ContactId == firstId);
+        CHECK(UkeTouchTrackProcessThp(&core, frame, tContacts, UKE_TOUCH_MAX_CONTACTS, &tCount) == 1);
+        CHECK(tCount == 1U && tContacts[0].ContactId == firstId);
 
         /* Frame 5 (type 4): quiet frame -> releases immediately */
         BuildValidThpFrame(frame, 14U, 0);
         frame[UKE_TOUCH_THP_HDR_OFFSET + 24] = 4U;
-        assert(UkeTouchTrackProcessThp(&core, frame, tContacts, UKE_TOUCH_MAX_CONTACTS, &tCount) == 1);
-        assert(tCount == 0U);
+        CHECK(UkeTouchTrackProcessThp(&core, frame, tContacts, UKE_TOUCH_MAX_CONTACTS, &tCount) == 1);
+        CHECK(tCount == 0U);
 
         /* 10. Explicit TipSwitch=0 lift packet merge for Windows Multi-Touch HID */
         {
@@ -280,23 +289,507 @@ int main(void)
 
             /* Contact 0 lifts while contact 1 stays down */
             UkeTouchMergeLiftContacts(prev, 2U, curr, 1U, emit, UKE_TOUCH_MAX_CONTACTS, &emitCount);
-            assert(emitCount == 2U);
-            assert(emit[0].ContactId == 1U && emit[0].TipSwitch == 1U);
-            assert(emit[1].ContactId == 0U && emit[1].TipSwitch == 0U && emit[1].X == 12000U && emit[1].Y == 8000U);
+            CHECK(emitCount == 2U);
+            CHECK(emit[0].ContactId == 1U && emit[0].TipSwitch == 1U);
+            CHECK(emit[1].ContactId == 0U && emit[1].TipSwitch == 0U && emit[1].X == 12000U && emit[1].Y == 8000U);
 
             /* Contact 1 lifts (currCount == 0) -> MUST emit 1 contact with TipSwitch=0 */
             UkeTouchMergeLiftContacts(curr, 1U, 0, 0U, emit, UKE_TOUCH_MAX_CONTACTS, &emitCount);
-            assert(emitCount == 1U);
-            assert(emit[0].ContactId == 1U && emit[0].TipSwitch == 0U && emit[0].X == 20100U && emit[0].Y == 9050U);
+            CHECK(emitCount == 1U);
+            CHECK(emit[0].ContactId == 1U && emit[0].TipSwitch == 0U && emit[0].X == 20100U && emit[0].Y == 9050U);
 
             UkeTouchBuildInputReport(emit, emitCount, 1234U, liftReport);
-            assert(liftReport[0] == UKE_TOUCH_REPORT_ID_INPUT);
-            assert(liftReport[1] == 0x00U); /* TipSwitch=0, InRange=0 */
-            assert(liftReport[2] == 1U);    /* ContactId=1 */
-            assert(liftReport[61] == 1U);   /* ContactCount=1 */
+            CHECK(liftReport[0] == UKE_TOUCH_REPORT_ID_INPUT);
+            CHECK(liftReport[1] == 0x00U); /* TipSwitch=0, InRange=0 */
+            CHECK(liftReport[2] == 1U);    /* ContactId=1 */
+            CHECK(liftReport[61] == 1U);   /* ContactCount=1 */
         }
     }
 
-    printf("UKE_TOUCH_HID_HOST_TEST=PASS (all assertions passed)\n");
+    /* 11. Pen capture ABI: fixed 40-byte record, 132-byte info, IOCTL codes */
+    CHECK(sizeof(UKE_PEN_FRAME) == UKE_TOUCH_PEN_FRAME_SIZE);
+    CHECK(UKE_TOUCH_PEN_FRAME_SIZE == 40U);
+    CHECK(offsetof(UKE_PEN_FRAME, Size) == 0x00U);
+    CHECK(offsetof(UKE_PEN_FRAME, Version) == 0x04U);
+    CHECK(offsetof(UKE_PEN_FRAME, Sequence) == 0x08U);
+    CHECK(offsetof(UKE_PEN_FRAME, Flags) == 0x0CU);
+    CHECK(offsetof(UKE_PEN_FRAME, Timestamp100ns) == 0x10U);
+    CHECK(offsetof(UKE_PEN_FRAME, X) == 0x18U);
+    CHECK(offsetof(UKE_PEN_FRAME, Y) == 0x1AU);
+    CHECK(offsetof(UKE_PEN_FRAME, Pressure) == 0x1CU);
+    CHECK(offsetof(UKE_PEN_FRAME, TiltX) == 0x1EU);
+    CHECK(offsetof(UKE_PEN_FRAME, TiltY) == 0x1FU);
+    CHECK(offsetof(UKE_PEN_FRAME, Reserved) == 0x20U);
+    CHECK(sizeof(UKE_PEN_INFO) == 132U);
+    CHECK(offsetof(UKE_PEN_INFO, FrameRecordSize) == 0x08U);
+    CHECK(offsetof(UKE_PEN_INFO, TailSize) == 0x18U);
+    CHECK(offsetof(UKE_PEN_INFO, Flags) == 0x1CU);
+    CHECK(offsetof(UKE_PEN_INFO, Sequence) == 0x20U);
+    CHECK(offsetof(UKE_PEN_INFO, FramesCaptured) == 0x28U);
+    CHECK(offsetof(UKE_PEN_INFO, PenEnable) == 0x38U);
+    CHECK(offsetof(UKE_PEN_INFO, LastFrameBytes) == 0x54U);
+    CHECK(offsetof(UKE_PEN_INFO, Subtype) == 0x58U);
+    CHECK(offsetof(UKE_PEN_INFO, HandPresent) == 0x5CU);
+    CHECK(offsetof(UKE_PEN_INFO, HandOffset) == 0x60U);
+    CHECK(offsetof(UKE_PEN_INFO, HandSize) == 0x64U);
+    CHECK(offsetof(UKE_PEN_INFO, MatrixC1) == 0x68U);
+    CHECK(offsetof(UKE_PEN_INFO, MatrixR1) == 0x6CU);
+    CHECK(offsetof(UKE_PEN_INFO, MatrixC2) == 0x70U);
+    CHECK(offsetof(UKE_PEN_INFO, MatrixR2) == 0x74U);
+    CHECK(offsetof(UKE_PEN_INFO, HandFrames) == 0x78U);
+    CHECK(offsetof(UKE_PEN_INFO, PostureFrames) == 0x7CU);
+    CHECK(offsetof(UKE_PEN_INFO, TouchFrames) == 0x80U);
+    CHECK(UKE_TOUCH_PEN_ABI_VERSION == 2U);
+    CHECK((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_INFO == 0x00226404U);
+    CHECK((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_FRAME == 0x00226408U);
+    CHECK(UKE_TOUCH_PEN_RAW_FRAME_SIZE == UKE_TOUCH_THP_FRAME_SIZE);
+    CHECK(UKE_TOUCH_PEN_RAW_FRAME_SIZE == 5432U);
+    CHECK(UKE_TOUCH_PEN_TAIL_OFFSET == 5136U);
+    CHECK(UKE_TOUCH_PEN_TAIL_LEN == 296U);
+    CHECK(UKE_TOUCH_PEN_TAIL_OFFSET + UKE_TOUCH_PEN_TAIL_LEN == UKE_TOUCH_PEN_RAW_FRAME_SIZE);
+    CHECK(UKE_TOUCH_PEN_CAPTURE_SIZE == 5472U);
+    CHECK(UKE_TOUCH_PEN_CAPTURE_SIZE == (UKE_TOUCH_PEN_FRAME_SIZE + UKE_TOUCH_PEN_RAW_FRAME_SIZE));
+
+    /* ABI v2 Flags: HAND/POSTURE classify the subtype; VALID/TAIL are distinct bits. */
+    CHECK(UKE_PEN_FRAME_FLAG_HAND == 0x00000001U);
+    CHECK(UKE_PEN_FRAME_FLAG_POSTURE == 0x00000002U);
+    CHECK(UKE_PEN_FRAME_FLAG_VALID == 0x00000004U);
+    CHECK(UKE_PEN_FRAME_FLAG_TAIL_NONZERO == 0x00000008U);
+    CHECK((UKE_PEN_FRAME_FLAG_HAND & (UKE_PEN_FRAME_FLAG_POSTURE | UKE_PEN_FRAME_FLAG_VALID |
+                                      UKE_PEN_FRAME_FLAG_TAIL_NONZERO)) == 0U);
+    CHECK((UKE_PEN_FRAME_FLAG_POSTURE & (UKE_PEN_FRAME_FLAG_VALID |
+                                         UKE_PEN_FRAME_FLAG_TAIL_NONZERO)) == 0U);
+    CHECK((UKE_PEN_FRAME_FLAG_VALID & UKE_PEN_FRAME_FLAG_TAIL_NONZERO) == 0U);
+
+    /* Hand packet / subtype geometry (HAL RE 2026-11-30). */
+    CHECK(UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET == 0x138U);
+    CHECK(UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET == (UKE_TOUCH_THP_HDR_OFFSET + UKE_TOUCH_THP_SUBTYPE_OFFSET));
+    CHECK(UKE_TOUCH_PEN_SUBTYPE_TOUCH == 0x03U);
+    CHECK(UKE_TOUCH_PEN_SUBTYPE_HAND == 0x1DU);
+    CHECK(UKE_TOUCH_PEN_SUBTYPE_POSTURE == 0x11U);
+    CHECK(UKE_TOUCH_PEN_HAND_OFFSET == 0x140U);
+    CHECK(UKE_TOUCH_PEN_HAND_OFFSET == (UKE_TOUCH_THP_HDR_OFFSET + 0x40U));
+    CHECK(UKE_TOUCH_PEN_HAND_SIZE == 0xF38U);
+    CHECK(UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_SIZE == 0x1078U);
+    CHECK(UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_SIZE <= UKE_TOUCH_PEN_RAW_FRAME_SIZE);
+    CHECK(UKE_TOUCH_PEN_HAND_HEADER_SIZE == 0x24U);
+    CHECK(UKE_TOUCH_PEN_HAND_HOVER_OFFSET == 0x10U);
+    CHECK(UKE_TOUCH_PEN_HAND_MATRIX_BYTES == 3840U);
+    CHECK(UKE_TOUCH_PEN_MATRIX_C1 == 8U && UKE_TOUCH_PEN_MATRIX_R1 == 60U);
+    CHECK(UKE_TOUCH_PEN_MATRIX_C2 == 40U && UKE_TOUCH_PEN_MATRIX_R2 == 12U);
+    CHECK((2U * ((UKE_TOUCH_PEN_MATRIX_C1 * UKE_TOUCH_PEN_MATRIX_R1) +
+                 (UKE_TOUCH_PEN_MATRIX_C2 * UKE_TOUCH_PEN_MATRIX_R2)) * 2U) ==
+          UKE_TOUCH_PEN_HAND_MATRIX_BYTES);
+    CHECK(UKE_TOUCH_PEN_HAND_HEADER_SIZE + UKE_TOUCH_PEN_HAND_MATRIX_BYTES <= UKE_TOUCH_PEN_HAND_SIZE);
+
+    /* 12. Frame publish: Sequence advances on every publish and is the dedup key */
+    {
+        static UKE_PEN_FRAME penRec;
+        static uke_u8 penFrame[UKE_TOUCH_PEN_RAW_FRAME_SIZE];
+        uke_u32 penSeq = 0U;
+        uke_u32 penFlags;
+
+        memset(penFrame, 0, sizeof(penFrame));
+        penFrame[0] = 0x5AU;
+        penFlags = UkeTouchPenPublishFrame(&penRec, &penSeq, penFrame, (uke_u32)sizeof(penFrame), 0x1122334455667788ULL);
+        CHECK(penFlags == UKE_PEN_FRAME_FLAG_VALID);
+        CHECK(penRec.Size == 40U && penRec.Version == UKE_TOUCH_PEN_ABI_VERSION);
+        CHECK(penRec.Sequence == 1U && penSeq == 1U);
+        CHECK(penRec.Flags == UKE_PEN_FRAME_FLAG_VALID);
+        CHECK(penRec.Timestamp100ns == 0x1122334455667788ULL);
+        CHECK(penRec.X == 0U && penRec.Y == 0U && penRec.Pressure == 0U);
+        CHECK(penRec.TiltX == 0 && penRec.TiltY == 0);
+
+        /* Byte-identical republish still advances Sequence (consumers dedup on it). */
+        penFlags = UkeTouchPenPublishFrame(&penRec, &penSeq, penFrame, (uke_u32)sizeof(penFrame), 0x1122334455667789ULL);
+        CHECK(penFlags == UKE_PEN_FRAME_FLAG_VALID);
+        CHECK(penSeq == 2U && penRec.Sequence == 2U);
+
+        /* A non-zero byte at tail offset 5136 sets TAIL_NONZERO. */
+        penFrame[UKE_TOUCH_PEN_TAIL_OFFSET + 17U] = 0x01U;
+        penFlags = UkeTouchPenPublishFrame(&penRec, &penSeq, penFrame, (uke_u32)sizeof(penFrame), 0x112233445566778AULL);
+        CHECK(penSeq == 3U);
+        CHECK(penFlags == (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_TAIL_NONZERO));
+        CHECK(penRec.Flags == (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_TAIL_NONZERO));
+
+        /* D0Entry / ReleaseHardware invalid publish: Flags=0, Sequence still advances. */
+        penFlags = UkeTouchPenPublishFrame(&penRec, &penSeq, NULL, 0U, 0x112233445566778BULL);
+        CHECK(penFlags == 0U && penRec.Flags == 0U);
+        CHECK(penSeq == 4U && penRec.Sequence == 4U);
+        CHECK(penRec.Timestamp100ns == 0x112233445566778BULL);
+
+        /* A frame of the wrong length is not a capture. */
+        penFlags = UkeTouchPenPublishFrame(&penRec, &penSeq, penFrame, 100U, 0x112233445566778CULL);
+        CHECK(penFlags == 0U && penRec.Flags == 0U && penSeq == 5U);
+
+        /* 32-bit Sequence wraps naturally. */
+        penSeq = 0xFFFFFFFFU;
+        penFlags = UkeTouchPenPublishFrame(&penRec, &penSeq, penFrame, (uke_u32)sizeof(penFrame), 0ULL);
+        CHECK(penSeq == 0U && penRec.Sequence == 0U);
+        CHECK(penFlags == (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_TAIL_NONZERO));
+
+        /* A NULL sequence pointer still publishes a 1-based record. */
+        penFlags = UkeTouchPenPublishFrame(&penRec, NULL, penFrame, (uke_u32)sizeof(penFrame), 0ULL);
+        CHECK(penFlags == (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_TAIL_NONZERO));
+        CHECK(penRec.Sequence == 1U);
+    }
+
+    /* 13. Tail copy: last 296 bytes of the 5432-byte frame, offset 5136 */
+    {
+        static uke_u8 tailFrame[UKE_TOUCH_PEN_RAW_FRAME_SIZE];
+        uke_u8 penTail[UKE_TOUCH_PEN_TAIL_LEN];
+        uke_u32 ti;
+        int tailOk;
+
+        for (ti = 0U; ti < (uke_u32)sizeof(tailFrame); ++ti) {
+            tailFrame[ti] = (uke_u8)((ti * 7U) + 3U);
+        }
+        memset(penTail, 0xAA, sizeof(penTail));
+        tailOk = UkeTouchPenCopyTail(tailFrame, (uke_u32)sizeof(tailFrame), penTail, (uke_u32)sizeof(penTail));
+        CHECK(tailOk == 1);
+        CHECK((uke_u32)(sizeof(tailFrame) - sizeof(penTail)) == UKE_TOUCH_PEN_TAIL_OFFSET);
+        CHECK(penTail[0] == tailFrame[5136U]);
+        CHECK(penTail[0] == (uke_u8)((5136U * 7U + 3U) & 0xFFU));
+        CHECK(penTail[UKE_TOUCH_PEN_TAIL_LEN - 1U] == tailFrame[UKE_TOUCH_PEN_RAW_FRAME_SIZE - 1U]);
+        for (ti = 0U; ti < UKE_TOUCH_PEN_TAIL_LEN; ++ti) {
+            if (penTail[ti] != tailFrame[UKE_TOUCH_PEN_TAIL_OFFSET + ti]) {
+                break;
+            }
+        }
+        CHECK(ti == UKE_TOUCH_PEN_TAIL_LEN);
+
+        /* Too-short frame: no out-of-bounds read and the tail is zero-filled. */
+        memset(penTail, 0xAA, sizeof(penTail));
+        tailOk = UkeTouchPenCopyTail(tailFrame, 100U, penTail, (uke_u32)sizeof(penTail));
+        CHECK(tailOk == 0);
+        for (ti = 0U; ti < UKE_TOUCH_PEN_TAIL_LEN; ++ti) {
+            if (penTail[ti] != 0U) {
+                break;
+            }
+        }
+        CHECK(ti == UKE_TOUCH_PEN_TAIL_LEN);
+        CHECK(UkeTouchPenCopyTail(NULL, 0U, penTail, (uke_u32)sizeof(penTail)) == 0);
+    }
+
+    /* 14. IOCTL length validation and read-not-ready behaviour */
+    CHECK(sizeof(UKE_PEN_INFO) == 132U);
+    CHECK(UKE_TOUCH_PEN_CAPTURE_SIZE - UKE_TOUCH_PEN_FRAME_SIZE == UKE_TOUCH_PEN_RAW_FRAME_SIZE);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_INFO, 0U, 0) == UKE_TOUCH_PEN_IOCTL_BUFFER_TOO_SMALL);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_INFO, 131U, 0) == UKE_TOUCH_PEN_IOCTL_BUFFER_TOO_SMALL);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_INFO, 132U, 0) == UKE_TOUCH_PEN_IOCTL_OK);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_INFO, (uke_u32)sizeof(UKE_PEN_INFO) - 1U, 0) == UKE_TOUCH_PEN_IOCTL_BUFFER_TOO_SMALL);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_INFO, (uke_u32)sizeof(UKE_PEN_INFO), 0) == UKE_TOUCH_PEN_IOCTL_OK);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_INFO, (uke_u32)sizeof(UKE_PEN_INFO), 1) == UKE_TOUCH_PEN_IOCTL_OK);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_INFO, 4096U, 1) == UKE_TOUCH_PEN_IOCTL_OK);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_FRAME, 0U, 1) == UKE_TOUCH_PEN_IOCTL_BUFFER_TOO_SMALL);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_FRAME, (uke_u32)sizeof(UKE_PEN_FRAME) - 1U, 1) == UKE_TOUCH_PEN_IOCTL_BUFFER_TOO_SMALL);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_FRAME, (uke_u32)sizeof(UKE_PEN_FRAME), 0) == UKE_TOUCH_PEN_IOCTL_NOT_READY);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_FRAME, (uke_u32)sizeof(UKE_PEN_FRAME), 1) == UKE_TOUCH_PEN_IOCTL_OK);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_FRAME, UKE_TOUCH_PEN_CAPTURE_SIZE - 1U, 1) == UKE_TOUCH_PEN_IOCTL_OK);
+    CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_PEN_FRAME, UKE_TOUCH_PEN_CAPTURE_SIZE, 1) == UKE_TOUCH_PEN_IOCTL_OK);
+    CHECK(UkeTouchPenValidateIoctl(0x1234U, 4096U, 1) == UKE_TOUCH_PEN_IOCTL_INVALID_DEVICE_REQUEST);
+    CHECK(UkeTouchPenFrameResponseLength(0U) == 0U);
+    CHECK(UkeTouchPenFrameResponseLength(UKE_TOUCH_PEN_FRAME_SIZE - 1U) == 0U);
+    CHECK(UkeTouchPenFrameResponseLength(UKE_TOUCH_PEN_FRAME_SIZE) == UKE_TOUCH_PEN_FRAME_SIZE);
+    CHECK(UkeTouchPenFrameResponseLength(UKE_TOUCH_PEN_FRAME_SIZE + 1U) == UKE_TOUCH_PEN_FRAME_SIZE);
+    CHECK(UkeTouchPenFrameResponseLength(UKE_TOUCH_PEN_CAPTURE_SIZE - 1U) == UKE_TOUCH_PEN_FRAME_SIZE);
+    CHECK(UkeTouchPenFrameResponseLength(UKE_TOUCH_PEN_CAPTURE_SIZE) == UKE_TOUCH_PEN_CAPTURE_SIZE);
+    CHECK(UkeTouchPenFrameResponseLength(8192U) == UKE_TOUCH_PEN_CAPTURE_SIZE);
+
+    /* 15. Vendor pen init plan: PenEnable=0 issues no SPI writes at all */
+    {
+        UKE_TOUCH_PEN_INIT_PLAN penPlan;
+
+        UkeTouchPenBuildInitPlan(UKE_NVT_CASCADE_EVENT_BUF_ADDR, 0U, 0U, &penPlan);
+        CHECK(penPlan.Count == 0U);
+        CHECK(penPlan.Steps[0].WireLen == 0U && penPlan.Steps[1].WireLen == 0U);
+        UkeTouchPenBuildInitPlan(UKE_NVT_CASCADE_EVENT_BUF_ADDR, 0U, 1U, &penPlan);
+        CHECK(penPlan.Count == 0U && penPlan.Steps[1].WireLen == 0U);
+
+        UkeTouchPenBuildInitPlan(UKE_NVT_CASCADE_EVENT_BUF_ADDR, 1U, 0U, &penPlan);
+        CHECK(penPlan.Count == 2U);
+        CHECK(penPlan.SwitchState == UKE_TOUCH_PEN_SWITCH_P81C);
+        CHECK(penPlan.Steps[0].Addr == (UKE_NVT_CASCADE_EVENT_BUF_ADDR | 0x50U));
+        CHECK(penPlan.Steps[0].PageCmd[0] == 0xFFU && penPlan.Steps[0].PageCmd[1] == 0x23U && penPlan.Steps[0].PageCmd[2] == 0x88U);
+        CHECK(penPlan.Steps[0].WireLen == 6U);
+        CHECK(penPlan.Steps[0].Wire[0] == 0xD0U);
+        CHECK(penPlan.Steps[0].Wire[1] == 0xBFU && penPlan.Steps[0].Wire[2] == 0x04U);
+        CHECK(penPlan.Steps[0].Wire[3] == 0x00U && penPlan.Steps[0].Wire[4] == 0x01U && penPlan.Steps[0].Wire[5] == 0x00U);
+        CHECK(penPlan.Steps[1].AckLen == 3U && penPlan.Steps[1].AckIndex == 2U && penPlan.Steps[1].AckTx[2] == 0U);
+        CHECK(penPlan.Steps[0].AckTx[0] == 0x50U && penPlan.Steps[0].AckTx[1] == 0xFFU);
+        CHECK(penPlan.Steps[0].AckTx[2] == 0U && penPlan.Steps[0].AckLen == 3U && penPlan.Steps[0].AckIndex == 2U);
+        CHECK(penPlan.Steps[0].MaxAttempts == UKE_TOUCH_PEN_STYLUS_RETRIES);
+        CHECK(penPlan.Steps[1].WireLen == 3U);
+        CHECK(penPlan.Steps[1].Wire[0] == 0xD0U && penPlan.Steps[1].Wire[1] == 0x7BU && penPlan.Steps[1].Wire[2] == 0x03U);
+        CHECK(penPlan.Steps[1].MaxAttempts == UKE_TOUCH_PEN_SWITCH_RETRIES);
+        CHECK(penPlan.Steps[0].DelayMs >= 10U && penPlan.Steps[0].DelayMs <= 20U);
+        CHECK(penPlan.Steps[0].RetryDelayMs >= 10U && penPlan.Steps[0].RetryDelayMs <= 20U);
+
+        UkeTouchPenBuildInitPlan(UKE_NVT_CASCADE_EVENT_BUF_ADDR, 1U, 1U, &penPlan);
+        CHECK(penPlan.SwitchState == UKE_TOUCH_PEN_SWITCH_M80P);
+        CHECK(penPlan.Steps[1].Wire[2] == 0x01U);
+
+        UkeTouchPenBuildInitPlan(UKE_NVT_CASCADE_EVENT_BUF_ADDR, 1U, 3U, &penPlan);
+        CHECK(penPlan.SwitchState == UKE_TOUCH_PEN_SWITCH_P81C && penPlan.Steps[1].Wire[2] == 0x03U);
+
+        UkeTouchPenBuildInitPlan(UKE_NVT_CASCADE_EVENT_BUF_ADDR, 1U, 0x7FU, &penPlan);
+        CHECK(penPlan.SwitchState == UKE_TOUCH_PEN_SWITCH_P81C && penPlan.Steps[1].Wire[2] == 0x03U);
+
+        UkeTouchPenBuildInitPlan(UKE_NVT_EVENT_BUF_ADDR, 1U, 0U, &penPlan);
+        CHECK(penPlan.Steps[0].PageCmd[0] == 0xFFU && penPlan.Steps[0].PageCmd[1] == 0x24U && penPlan.Steps[0].PageCmd[2] == 0xB0U);
+    }
+
+    /* 16. THP subtype gate: 0x03 is touch; 0x1D/0x11 publish HAND/POSTURE and skip touch */
+    {
+        static UKE_PEN_FRAME subRec;
+        static uke_u8 subFrame[UKE_TOUCH_PEN_RAW_FRAME_SIZE];
+        uke_u32 subSeq = 0U;
+        uke_u32 subFlags;
+
+        BuildValidThpFrame(subFrame, 77U, 0);
+        CHECK(subFrame[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] == UKE_TOUCH_PEN_SUBTYPE_TOUCH);
+        CHECK(UkeTouchFrameSubtype(subFrame, (uke_u32)sizeof(subFrame)) == UKE_TOUCH_PEN_SUBTYPE_TOUCH);
+        CHECK(UkeTouchFrameIsTouch(subFrame, (uke_u32)sizeof(subFrame)) == 1);
+        CHECK(UkeTouchValidateThpPacket(subFrame, (uke_u32)sizeof(subFrame), &cnt, &sm) == 1);
+        subFlags = UkeTouchPenPublishFrame(&subRec, &subSeq, subFrame, (uke_u32)sizeof(subFrame), 1ULL);
+        CHECK(subFlags == UKE_PEN_FRAME_FLAG_VALID);
+        CHECK((subFlags & (UKE_PEN_FRAME_FLAG_HAND | UKE_PEN_FRAME_FLAG_POSTURE)) == 0U);
+        CHECK(subSeq == 1U && subRec.Sequence == 1U);
+
+        /* 0x1D hand packet: strict rejects, relaxed header check accepts (must be gated). */
+        subFrame[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] = UKE_TOUCH_PEN_SUBTYPE_HAND;
+        CHECK(UkeTouchFrameSubtype(subFrame, (uke_u32)sizeof(subFrame)) == UKE_TOUCH_PEN_SUBTYPE_HAND);
+        CHECK(UkeTouchFrameIsTouch(subFrame, (uke_u32)sizeof(subFrame)) == 0);
+        CHECK(UkeTouchValidateThpPacket(subFrame, (uke_u32)sizeof(subFrame), &cnt, &sm) == 0);
+        CHECK(UkeTouchCheckThpHeader(subFrame, (uke_u32)sizeof(subFrame), &cnt, &sm) == 1);
+        subFlags = UkeTouchPenPublishFrame(&subRec, &subSeq, subFrame, (uke_u32)sizeof(subFrame), 2ULL);
+        CHECK(subFlags == (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_HAND));
+        CHECK((subFlags & UKE_PEN_FRAME_FLAG_POSTURE) == 0U);
+        CHECK(subRec.Flags == (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_HAND));
+        CHECK(subSeq == 2U && subRec.Sequence == 2U);
+
+        /* 0x11 posture: also skipped by the touch parser, published as POSTURE. */
+        subFrame[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] = UKE_TOUCH_PEN_SUBTYPE_POSTURE;
+        CHECK(UkeTouchFrameSubtype(subFrame, (uke_u32)sizeof(subFrame)) == UKE_TOUCH_PEN_SUBTYPE_POSTURE);
+        CHECK(UkeTouchFrameIsTouch(subFrame, (uke_u32)sizeof(subFrame)) == 0);
+        CHECK(UkeTouchValidateThpPacket(subFrame, (uke_u32)sizeof(subFrame), &cnt, &sm) == 0);
+        CHECK(UkeTouchCheckThpHeader(subFrame, (uke_u32)sizeof(subFrame), &cnt, &sm) == 1);
+        subFlags = UkeTouchPenPublishFrame(&subRec, &subSeq, subFrame, (uke_u32)sizeof(subFrame), 3ULL);
+        CHECK(subFlags == (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_POSTURE));
+        CHECK((subFlags & UKE_PEN_FRAME_FLAG_HAND) == 0U);
+        CHECK(subSeq == 3U && subRec.Sequence == 3U);
+
+        /* Unknown subtype: published but not touch, no HAND/POSTURE classification. */
+        subFrame[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] = 0x7FU;
+        CHECK(UkeTouchFrameIsTouch(subFrame, (uke_u32)sizeof(subFrame)) == 0);
+        subFlags = UkeTouchPenPublishFrame(&subRec, &subSeq, subFrame, (uke_u32)sizeof(subFrame), 4ULL);
+        CHECK(subFlags == UKE_PEN_FRAME_FLAG_VALID);
+        CHECK(subSeq == 4U);
+
+        /* Touch subtype still publishes as VALID after a pen frame, Sequence keeps advancing. */
+        subFrame[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] = UKE_TOUCH_PEN_SUBTYPE_TOUCH;
+        subFlags = UkeTouchPenPublishFrame(&subRec, &subSeq, subFrame, (uke_u32)sizeof(subFrame), 5ULL);
+        CHECK(subFlags == UKE_PEN_FRAME_FLAG_VALID);
+        CHECK((subFlags & (UKE_PEN_FRAME_FLAG_HAND | UKE_PEN_FRAME_FLAG_POSTURE)) == 0U);
+        CHECK(subSeq == 5U);
+
+        /* Short/NULL frames never classify as touch; invalid publish still advances Sequence. */
+        CHECK(UkeTouchFrameSubtype(subFrame, UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET) == 0U);
+        CHECK(UkeTouchFrameIsTouch(subFrame, UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET) == 0);
+        CHECK(UkeTouchFrameSubtype(NULL, (uke_u32)sizeof(subFrame)) == 0U);
+        CHECK(UkeTouchFrameIsTouch(NULL, (uke_u32)sizeof(subFrame)) == 0);
+        subFlags = UkeTouchPenPublishFrame(&subRec, &subSeq, NULL, 0U, 6ULL);
+        CHECK(subFlags == 0U && subRec.Flags == 0U);
+        CHECK(subSeq == 6U && subRec.Sequence == 6U);
+    }
+
+    /* 17. Subtype 0x03 touch contacts are unchanged by the subtype gate */
+    {
+        static UKE_TOUCH_TRACK_CORE subCore;
+        UKE_TOUCH_CONTACT subContacts[UKE_TOUCH_MAX_CONTACTS];
+        uke_u32 subCount = 0U;
+
+        UkeTouchTrackCoreReset(&subCore, 0U, 1U);
+
+        BuildValidThpFrame(frame, 201U, 0);
+        CHECK(UkeTouchFrameIsTouch(frame, (uke_u32)sizeof(frame)) == 1);
+        CHECK(UkeTouchTrackProcessThp(&subCore, frame, subContacts, UKE_TOUCH_MAX_CONTACTS, &subCount) == 1);
+        CHECK(subCore.HaveReference == 1U && subCount == 0U);
+
+        BuildValidThpFrame(frame, 202U, 500);
+        frame[UKE_TOUCH_THP_HDR_OFFSET + 24U] = 4U;
+        CHECK(UkeTouchTrackProcessThp(&subCore, frame, subContacts, UKE_TOUCH_MAX_CONTACTS, &subCount) == 1);
+        CHECK(subCount == 0U);
+
+        BuildValidThpFrame(frame, 203U, 500);
+        frame[UKE_TOUCH_THP_HDR_OFFSET + 24U] = 4U;
+        CHECK(UkeTouchTrackProcessThp(&subCore, frame, subContacts, UKE_TOUCH_MAX_CONTACTS, &subCount) == 1);
+        CHECK(subCount == 1U && subContacts[0].TipSwitch == 1U);
+        /* Same weighted-centroid result as before the subtype gate (X 16262, Y 15620). */
+        CHECK(subContacts[0].X > 16100U && subContacts[0].X < 16600U);
+        CHECK(subContacts[0].Y > 14000U && subContacts[0].Y < 17000U);
+    }
+
+    /* 18. Full capture layout: 40-byte record + 5432 raw bytes; hand packet at raw 0x140 */
+    {
+        static uke_u8 capFrame[UKE_TOUCH_PEN_RAW_FRAME_SIZE];
+        static uke_u8 capture[UKE_TOUCH_PEN_CAPTURE_SIZE];
+        static UKE_PEN_FRAME capRec;
+        uke_u32 capSeq = 0U;
+        uke_u32 capFlags;
+        uke_u32 ci;
+
+        for (ci = 0U; ci < (uke_u32)sizeof(capFrame); ++ci) {
+            capFrame[ci] = (uke_u8)((ci * 13U) + 7U);
+        }
+        /* Keep the out-of-checksum tail zero so Flags is exactly VALID|HAND. */
+        memset(capFrame + UKE_TOUCH_PEN_TAIL_OFFSET, 0, UKE_TOUCH_PEN_TAIL_LEN);
+        capFrame[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] = UKE_TOUCH_PEN_SUBTYPE_HAND;
+        capFrame[UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_HOVER_OFFSET] = 0x01U;
+        capFrame[UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_HEADER_SIZE] = 0x34U;
+        capFrame[UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_HEADER_SIZE + 1U] = 0x12U;
+
+        capFlags = UkeTouchPenPublishFrame(&capRec, &capSeq, capFrame, (uke_u32)sizeof(capFrame), 0ULL);
+        CHECK(capFlags == (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_HAND));
+        CHECK(capRec.Flags == (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_HAND));
+
+        memset(capture, 0xEE, sizeof(capture));
+        memcpy(capture, &capRec, sizeof(capRec));
+        memcpy(capture + UKE_TOUCH_PEN_FRAME_SIZE, capFrame, sizeof(capFrame));
+        CHECK((uke_u32)sizeof(capRec) == UKE_TOUCH_PEN_FRAME_SIZE);
+        CHECK((uke_u32)sizeof(capture) == UKE_TOUCH_PEN_CAPTURE_SIZE);
+        CHECK(capture[UKE_TOUCH_PEN_FRAME_SIZE + UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] ==
+              UKE_TOUCH_PEN_SUBTYPE_HAND);
+        CHECK(capture[UKE_TOUCH_PEN_FRAME_SIZE + UKE_TOUCH_PEN_HAND_OFFSET] ==
+              capFrame[UKE_TOUCH_PEN_HAND_OFFSET]);
+        CHECK(capture[UKE_TOUCH_PEN_FRAME_SIZE + UKE_TOUCH_PEN_HAND_OFFSET +
+                      UKE_TOUCH_PEN_HAND_HOVER_OFFSET] == 0x01U);
+        CHECK(capture[UKE_TOUCH_PEN_FRAME_SIZE + UKE_TOUCH_PEN_HAND_OFFSET +
+                      UKE_TOUCH_PEN_HAND_HEADER_SIZE] == 0x34U);
+        CHECK(capture[UKE_TOUCH_PEN_FRAME_SIZE + UKE_TOUCH_PEN_HAND_OFFSET +
+                      UKE_TOUCH_PEN_HAND_HEADER_SIZE + 1U] == 0x12U);
+        CHECK(UKE_TOUCH_PEN_FRAME_SIZE + UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_SIZE ==
+              UKE_TOUCH_PEN_FRAME_SIZE + 0x1078U);
+        CHECK(UKE_TOUCH_PEN_FRAME_SIZE + UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_SIZE <=
+              (uke_u32)sizeof(capture));
+        CHECK(UKE_TOUCH_PEN_FRAME_SIZE + UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_HEADER_SIZE +
+              UKE_TOUCH_PEN_HAND_MATRIX_BYTES <=
+              UKE_TOUCH_PEN_FRAME_SIZE + UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_SIZE);
+    }
+
+    /* 19. Dedicated latest-0x1D hand-capture cache (1.0.0.11 ABI v2 extension) */
+    {
+        static UKE_TOUCH_HAND_CAPTURE slot;
+        static UKE_PEN_FRAME rec;
+        static uke_u8 raw[UKE_TOUCH_PEN_RAW_FRAME_SIZE];
+        uke_u32 seq = 10U;
+        const uke_u64 t0 = 10000000ULL;
+
+        CHECK(sizeof(UKE_TOUCH_HAND_CAPTURE) == (UKE_TOUCH_PEN_CAPTURE_SIZE + sizeof(UINT64)));
+        CHECK(sizeof(UKE_TOUCH_HAND_CAPTURE) == 5480U);
+        CHECK(offsetof(UKE_TOUCH_HAND_CAPTURE, Frame) == 0U);
+        CHECK(offsetof(UKE_TOUCH_HAND_CAPTURE, Raw) == UKE_TOUCH_PEN_FRAME_SIZE);
+        CHECK(offsetof(UKE_TOUCH_HAND_CAPTURE, InterruptTime100ns) == UKE_TOUCH_PEN_CAPTURE_SIZE);
+        CHECK((uke_u32)IOCTL_UKE_TOUCH_GET_HAND_CAPTURE == 0x00226410U);
+        CHECK(UKE_PEN_INFO_FLAG_HAND_CAPTURE == 0x00000008U);
+        CHECK(UKE_TOUCH_HAND_MAX_AGE_100NS == 500000ULL);
+
+        /* IOCTL validation for GET_HAND_CAPTURE */
+        CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_HAND_CAPTURE, 0U, 1) ==
+              UKE_TOUCH_PEN_IOCTL_BUFFER_TOO_SMALL);
+        CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_HAND_CAPTURE,
+                                       (uke_u32)sizeof(UKE_TOUCH_HAND_CAPTURE) - 1U, 1) ==
+              UKE_TOUCH_PEN_IOCTL_BUFFER_TOO_SMALL);
+        CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_HAND_CAPTURE,
+                                       (uke_u32)sizeof(UKE_TOUCH_HAND_CAPTURE), 0) ==
+              UKE_TOUCH_PEN_IOCTL_NOT_READY);
+        CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_HAND_CAPTURE,
+                                       (uke_u32)sizeof(UKE_TOUCH_HAND_CAPTURE), 1) ==
+              UKE_TOUCH_PEN_IOCTL_OK);
+        CHECK(UkeTouchPenValidateIoctl((uke_u32)IOCTL_UKE_TOUCH_GET_HAND_CAPTURE, 8192U, 1) ==
+              UKE_TOUCH_PEN_IOCTL_OK);
+
+        /* Empty/NULL safety */
+        memset(&slot, 0, sizeof(slot));
+        CHECK(UkeTouchHandCaptureReady(NULL, t0) == 0);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0) == 0);
+        UkeTouchUpdateHandCapture(NULL, &rec, raw, t0);
+
+        /* Touch frame (0x03) alone never populates LastHand */
+        BuildValidThpFrame(raw, 300U, 0);
+        CHECK(UkeTouchPenPublishFrame(&rec, &seq, raw, sizeof(raw), 100ULL) == UKE_PEN_FRAME_FLAG_VALID);
+        UkeTouchUpdateHandCapture(&slot, &rec, raw, t0);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0) == 0);
+
+        /* First 0x1D hand frame populates LastHand with sequence=12 */
+        raw[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] = UKE_TOUCH_PEN_SUBTYPE_HAND;
+        raw[UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_HOVER_OFFSET] = 1U;
+        raw[UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_HEADER_SIZE] = 0x5AU;
+        CHECK(UkeTouchPenPublishFrame(&rec, &seq, raw, sizeof(raw), 200ULL) ==
+              (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_HAND));
+        CHECK(rec.Sequence == 12U);
+        UkeTouchUpdateHandCapture(&slot, &rec, raw, t0);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0) == 1);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0 + UKE_TOUCH_HAND_MAX_AGE_100NS) == 1);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0 + UKE_TOUCH_HAND_MAX_AGE_100NS + 1ULL) == 0);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0 - 1ULL) == 0);
+        CHECK(slot.Frame.Sequence == 12U);
+        CHECK(slot.Frame.Timestamp100ns == 200ULL);
+        CHECK(slot.InterruptTime100ns == t0);
+        CHECK(slot.Raw[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] == UKE_TOUCH_PEN_SUBTYPE_HAND);
+        CHECK(slot.Raw[UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_HEADER_SIZE] == 0x5AU);
+
+        /* Interleaved 0x03 touch & 0x11 posture frames advance main seq without clobbering LastHand */
+        BuildValidThpFrame(raw, 301U, 400);
+        CHECK(UkeTouchPenPublishFrame(&rec, &seq, raw, sizeof(raw), 300ULL) == UKE_PEN_FRAME_FLAG_VALID);
+        CHECK(rec.Sequence == 13U);
+        UkeTouchUpdateHandCapture(&slot, &rec, raw, t0 + 80000ULL);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0 + 80000ULL) == 1);
+        CHECK(slot.Frame.Sequence == 12U);
+        CHECK(slot.InterruptTime100ns == t0);
+        CHECK(slot.Raw[UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_HEADER_SIZE] == 0x5AU);
+
+        raw[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] = UKE_TOUCH_PEN_SUBTYPE_POSTURE;
+        CHECK(UkeTouchPenPublishFrame(&rec, &seq, raw, sizeof(raw), 400ULL) ==
+              (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_POSTURE));
+        CHECK(rec.Sequence == 14U);
+        UkeTouchUpdateHandCapture(&slot, &rec, raw, t0 + 160000ULL);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0 + 160000ULL) == 1);
+        CHECK(slot.Frame.Sequence == 12U);
+        CHECK(slot.InterruptTime100ns == t0);
+
+        /* Newer 0x1D hand frame overwrites LastHand with new sequence and timestamp */
+        raw[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] = UKE_TOUCH_PEN_SUBTYPE_HAND;
+        raw[UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_HEADER_SIZE] = 0xA5U;
+        CHECK(UkeTouchPenPublishFrame(&rec, &seq, raw, sizeof(raw), 500ULL) ==
+              (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_HAND));
+        CHECK(rec.Sequence == 15U);
+        UkeTouchUpdateHandCapture(&slot, &rec, raw, t0 + 200000ULL);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0 + 200000ULL) == 1);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0 + 200000ULL + UKE_TOUCH_HAND_MAX_AGE_100NS) == 1);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0 + 200000ULL + UKE_TOUCH_HAND_MAX_AGE_100NS + 1ULL) == 0);
+        CHECK(slot.Frame.Sequence == 15U);
+        CHECK(slot.Frame.Timestamp100ns == 500ULL);
+        CHECK(slot.InterruptTime100ns == t0 + 200000ULL);
+        CHECK(slot.Raw[UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_HEADER_SIZE] == 0xA5U);
+
+        /* Invalid publish (D0Entry/D0Exit/ReleaseHardware) clears LastHand */
+        CHECK(UkeTouchPenPublishFrame(&rec, &seq, NULL, 0U, 600ULL) == 0U);
+        UkeTouchUpdateHandCapture(&slot, NULL, NULL, 0ULL);
+        CHECK(slot.Frame.Flags == 0U && slot.Frame.Sequence == 0U && slot.InterruptTime100ns == 0ULL);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0 + 200000ULL) == 0);
+
+        /* Invalid record with Flags==0 also clears LastHand */
+        raw[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] = UKE_TOUCH_PEN_SUBTYPE_HAND;
+        CHECK(UkeTouchPenPublishFrame(&rec, &seq, raw, sizeof(raw), 700ULL) ==
+              (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_HAND));
+        UkeTouchUpdateHandCapture(&slot, &rec, raw, t0 + 300000ULL);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0 + 300000ULL) == 1);
+        rec.Flags = 0U;
+        UkeTouchUpdateHandCapture(&slot, &rec, raw, t0 + 300000ULL);
+        CHECK(UkeTouchHandCaptureReady(&slot, t0 + 300000ULL) == 0);
+    }
+
+    printf("UKE_TOUCH_HID_HOST_TEST=PASS (%u assertions)\n", g_UkeTouchChecks);
     return 0;
 }

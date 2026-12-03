@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -23,7 +24,8 @@ VERSION = "10.0.26100.0"
 OUT = ROOT / "out"
 OUT_X64 = OUT / "x64"
 OUT_ARM64 = OUT / "arm64"
-OUT_PKG = OUT / "pkg"
+PKG_VERSION = re.search(r"(?im)^DriverVer\s*=\s*[^,]+,([\d.]+)", (ROOT / "uke_sensors.inf").read_text())[1]
+OUT_PKG = OUT / f"unsigned-{PKG_VERSION}"
 for d in (OUT_X64, OUT_ARM64, OUT_PKG):
     d.mkdir(parents=True, exist_ok=True)
 
@@ -136,7 +138,7 @@ def main() -> None:
 
     manifest = {
         "driver": "uke_sensors",
-        "version": "1.0.0.1",
+        "version": PKG_VERSION,
         "host_test": test_out,
         "dll_sha256": sha(dll_out),
         "dll_bytes": dll_out.stat().st_size,

@@ -1,13 +1,13 @@
 # uke-sensors
 
-**Status:** `PARTIAL`  
+**Status:** `ACCEPTED`  
 **License:** MIT  
 **Role:** ADSP SSC sensor hub  
 **Device IDs:** `ACPI\UKES0005`
 
 ## Verification
 
-Host tests pass; PnP status 0; accelerometer/gyro and front ALS report data. Rear SIP1328 has no independent SUID; dynamic response is open.
+Host tests pass (56 assertions + worker shutdown); PnP status 0 (1.0.0.18); accelerometer, gyroscope, magnetometer, front ALS, rear SIP1328 ALS (ambient_light_back), and Windows auto-rotation verified on device.
 
 ## Limits
 

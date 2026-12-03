@@ -24,12 +24,11 @@ extern "C" {
 /* Contiguous AudioReach DMA chunk geometry: 3840 B = 480 quad S16 frames = exact 10.000 ms (1920 B stereo) */
 #define UKE_AUDIO_DMA_CHUNK_BYTES       3840U
 #define UKE_AUDIO_CAP_CHUNK_BYTES       960U    /* 480 mono S16 frames = exact 10.000 ms (1920 B stereo) */
-#define UKE_AUDIO_DMA_RING_CHUNKS       8U
 #define UKE_AUDIO_DMA_RING_BYTES        (UKE_AUDIO_DMA_CHUNK_BYTES * UKE_AUDIO_DMA_RING_CHUNKS)
 #define UKE_AUDIO_DMA_MAP_BYTES         32768U  /* 8 x 4 KiB pages covering 30720 B ring */
 #define UKE_AUDIO_PLAY_INFLIGHT_TARGET  4U      /* exact 40.0 ms hardware cushion in ADSP */
 #define UKE_AUDIO_PLAY_IDLE_GRACE_MS    1000U   /* Keep the amp and TDM clock stable across short player gaps. */
-#define UKE_AUDIO_CAP_INFLIGHT_TARGET   2U      /* 20.0 ms read cushion in ADSP */
+#define UKE_AUDIO_CAP_INFLIGHT_TARGET   6U      /* 60.0 ms read cushion in ADSP (eliminates capture drops / slow timeline) */
 
 typedef struct _UKE_AUDIO_STREAM_RING {
     volatile LONG   Running;
@@ -122,11 +121,14 @@ typedef struct _UKE_AUDIO_HW_CTX {
     UINT32                  SmmuAudioSmr0;
 
     /* Volume & mute controls (shared with PortCls Topology miniport) */
-    volatile LONG           SpeakerVolumePct;   /* 0..100 */
+    volatile LONG           SpeakerVolumePct;   /* 0..100 (100 = OS4 FSM_Volume 243 / 0xF3) */
     volatile LONG           SpeakerMuted;       /* 0 or 1 */
-    volatile LONG           MicVolumePct;       /* 0..100 */
+    volatile LONG           MicVolumePct;       /* legacy 0..100 shadow */
+    volatile LONG           MicGainDb;          /* -36..+6 dB relative to OS4 TX_DEC5 +18 dB */
     volatile LONG           MicMuted;           /* 0 or 1 */
     volatile LONG           VolumeDirty;
+    volatile LONG           MicVolumeDirty;
+    UINT32                  Tx5VolLive;
 
     /* Active WaveRT streams (1 render + 1 capture) */
     UKE_AUDIO_STREAM_RING   Render;
@@ -143,6 +145,9 @@ typedef struct _UKE_AUDIO_HW_CTX {
     UINT32                  CapSubmitFailures;
     UINT32                  StreamReceiveTimeouts;
     UINT32                  PlayInFlight;
+    UKE_AUDIO_DMA_PENDING   PlayPending;
+    UKE_AUDIO_DMA_PENDING   CapPending;
+    UINT32                  PlayLateResponseCount;
     UINT32                  CapInFlight;
     UINT32                  CapBuffersRecvd;
     UINT32                  CapDoneStatus;
@@ -185,6 +190,40 @@ typedef struct _UKE_AUDIO_HW_CTX {
     UINT32                  MicHCtrlSelRequested;
     UINT32                  MicHCtrlSel;
     UINT32                  MicHCtrlRejected;
+    /* .53 read-only codec/SoundWire snapshot + vendor TXFE static init */
+    UINT32                  MicSnapEnRequested;
+    UINT32                  MicSnapEn;
+    UINT32                  MicSnapRejected;
+    UINT32                  MicTxfeInitRequested;
+    UINT32                  MicTxfeInit;
+    UINT32                  MicTxfeInitRejected;
+    /* .54 AMIC3 (0) vs AMIC1 + MICBIAS1 (1) input selector */
+    UINT32                  MicInputSelRequested;
+    UINT32                  MicInputSel;
+    UINT32                  MicInputSelRejected;
+    UINT32                  MicAdc3GainRequested;
+    UINT32                  MicBias1OrderRequested;
+    UINT32                  MicBias1Order;
+    UINT32                  MicBias1OrderRejected;
+    UINT32                  MicBias1OrderApplied;
+    UKE_MIC_BIAS_RESULT     MicBias1OrderResult;
+    UINT32                  MicHpfBypassRequested;
+    UINT32                  MicHpfBypass;
+    UINT32                  MicHpfBypassRejected;
+    UINT32                  MicSelectorReloadCount;
+    UINT32                  MicCodecReinitCount;
+    KMUTEX                  MicSnapMutex;      /* dedicated snapshot lock, never HwMutex */
+    KEVENT                  MicSnapWakeEvent;
+    KEVENT                  MicSnapStopEvent;
+    PKTHREAD                MicSnapThread;
+    volatile LONG           MicSnapStopping;
+    volatile LONG           MicSnapArmed;
+    volatile LONG           MicSnapP2Done;
+    ULONGLONG               MicSnapFirstDoneMs;
+    UINT32                  SnapSeq;
+    UINT32                  SnapMs;
+    UINT32                  SnapCapBuffers;
+    UINT32                  SnapCapRunning;
     UKE_AUDIO_MIC_MAP       MicMap;
     /* .50 register audit: both banks for the four A/B-discriminating ports */
     UINT32                  SwrMapMasterP3[2];
@@ -197,8 +236,14 @@ typedef struct _UKE_AUDIO_HW_CTX {
     UINT32                  WcdBiasCtl3;
     UINT32                  VaMuxBefore;
     UINT32                  VaMuxAfter;
+    UINT32                  VaMuxReg;
     UINT32                  VaMacroRegs[4];
+    UINT32                  VaSwrMicCtlRegs[3];
     UINT32                  TxMacroRegs[4];
+    UINT32                  Tx5PathCfg0Live;
+    UINT32                  WcdReg3481;
+    UINT32                  WcdReg34AB;
+    UINT32                  WcdTxModeDbgReadback;
     UINT32                  SwrTxCompParams;
     UINT32                  SwrTxCompSts;
     UINT32                  SwrTxEe0Sts;
@@ -285,6 +330,8 @@ BOOLEAN UkeAudioHwGetSpeakerMute(_In_ PUKE_AUDIO_HW_CTX Ctx);
 
 VOID UkeAudioHwSetMicVolume(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ LONG Percent);
 LONG UkeAudioHwGetMicVolume(_In_ PUKE_AUDIO_HW_CTX Ctx);
+VOID UkeAudioHwSetMicGainDb(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ LONG RelGainDb);
+LONG UkeAudioHwGetMicGainDb(_In_ PUKE_AUDIO_HW_CTX Ctx);
 VOID UkeAudioHwSetMicMute(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOLEAN Muted);
 BOOLEAN UkeAudioHwGetMicMute(_In_ PUKE_AUDIO_HW_CTX Ctx);
 

@@ -7,7 +7,7 @@
 
 ## Verification
 
-Host tests pass; PnP status 0; 5 GHz bidirectional throughput measured. 2.4 GHz A/B and long-run tests remain open.
+Host tests pass; PnP status 0 (2.0.34.0); 5 GHz WPA3-Personal (H2E) 1201 Mbps link, DFS/CSA handling, and WDI scan/close lifecycle verified on device. 2.4 GHz A/B and multi-day soak tests remain open.
 
 ## Limits
 

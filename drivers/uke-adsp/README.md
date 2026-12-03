@@ -7,7 +7,7 @@
 
 ## Verification
 
-Host tests pass; PnP status 0; GLINK, QRTR, and FastRPC paths are up. Firmware version/hash reporting is still open.
+Host tests pass; PnP status 0 (1.0.0.14); GLINK, QRTR, and concurrent FastRPC listener/peer open/close under active audio playback verified on device. Firmware version/hash reporting is still open.
 
 ## Limits
 

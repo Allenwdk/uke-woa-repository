@@ -55,8 +55,8 @@ def main() -> int:
     mit = [d for d in drivers if d["license"] == "MIT"]
     gpl = [d for d in drivers if d["license"] != "MIT"]
 
-    if len(mit) != 21:
-        problems.append(f"expected 21 MIT drivers, found {len(mit)}")
+    if len(mit) != 23:
+        problems.append(f"expected 23 MIT drivers, found {len(mit)}")
     if len(gpl) != 1 or gpl[0]["name"] != "uke-touch-thp":
         problems.append(f"expected one GPL component uke-touch-thp, found {[d['name'] for d in gpl]}")
 
@@ -91,7 +91,7 @@ def main() -> int:
         problems.append("touch-thp-packet.hpp missing GPL-2.0-or-later")
 
     # Excluded drivers must not be present.
-    for name in ("uke-display", "uke-gpu", "uke-pen", "uke-camera"):
+    for name in ("uke-display", "uke-gpu"):
         if (repo / "drivers" / name).exists() or (repo / "gpl" / name).exists():
             problems.append(f"excluded driver present: {name}")
 

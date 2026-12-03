@@ -1,0 +1,84 @@
+; SPDX-License-Identifier: MIT
+;
+; uke_camera.inf
+; UKE camera control-plane driver for Xiaomi Pad 7 (uke) — v1.0.0.5 (Rear OV13B10 + Front OV08D10).
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Media
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/03/2026,1.0.0.6
+CatalogFile = uke_camera.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+uke_camera.sys = 1
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%ManufacturerName% = UkeCamModels,NTarm64.10.0...16299
+
+[UkeCamModels.NTarm64.10.0...16299]
+%UkeCamRear.DeviceDesc%  = UkeCamRear_Inst,  ACPI\UKEC0001
+%UkeCamFront.DeviceDesc% = UkeCamFront_Inst, ACPI\UKEC0002
+
+[UkeCamRear_Inst.NT]
+CopyFiles = UkeCam_CopyFiles
+
+[UkeCamFront_Inst.NT]
+CopyFiles = UkeCam_CopyFiles
+
+[UkeCam_CopyFiles]
+uke_camera.sys,,,0x00000100
+
+[UkeCamRear_Inst.NT.HW]
+AddReg = UkeCamRear_HW_AddReg
+
+[UkeCamFront_Inst.NT.HW]
+AddReg = UkeCamFront_HW_AddReg
+
+[UkeCamRear_HW_AddReg]
+HKR,,"CameraFront",0x00010001,0
+
+[UkeCamFront_HW_AddReg]
+HKR,,"CameraFront",0x00010001,1
+
+[UkeCamRear_Inst.NT.Services]
+AddService = uke_camera, 0x00000002, UkeCam_Service_Inst
+
+[UkeCamFront_Inst.NT.Services]
+AddService = uke_camera, 0x00000002, UkeCam_Service_Inst
+
+[UkeCam_Service_Inst]
+DisplayName    = %UkeCam.ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\uke_camera.sys
+
+[UkeCamRear_Inst.NT.Wdf]
+KmdfService = uke_camera, UkeCam_WdfSect
+
+[UkeCamFront_Inst.NT.Wdf]
+KmdfService = uke_camera, UkeCam_WdfSect
+
+[UkeCam_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName          = "UKE WoA Project"
+ManufacturerName      = "Xiaomi-UKE Community"
+DiskName              = "UKE Camera Control Driver Disk"
+UkeCamRear.DeviceDesc = "UKE Camera Rear OV13B10 Control Plane"
+UkeCamFront.DeviceDesc= "UKE Camera Front OV08D10 Control Plane"
+UkeCam.ServiceDesc    = "UKE Camera Control Driver"

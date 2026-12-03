@@ -734,6 +734,8 @@ typedef struct _MOCK_PIL_ENV {
     int    HandoverCallbackRan;
     int    Seg11Opened;
     int    AuthEbusyLeft;
+    int    SuppressStopAck;
+    int    PasShutdownCount;
     UINT32 In269Offset;
 } MOCK_PIL_ENV;
 
@@ -811,6 +813,10 @@ static void MockPilSmcInvoker(
     MOCK_PIL_ENV *e = g_MockPilEnv;
     (void)x1; (void)x2; (void)x3; (void)x4; (void)x5;
     memset(out, 0, sizeof(*out));
+    if (x0 == UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, UKE_SCM_PIL_PAS_SHUTDOWN)) {
+        e->PasShutdownCount++;
+        return;
+    }
     if (x0 == UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, UKE_SCM_PIL_PAS_AUTH_AND_RESET)) {
         if (e->AuthEbusyLeft > 0) {
             e->AuthEbusyLeft--;
@@ -838,7 +844,7 @@ static void MockPilIpccKick(void *ctx, UINT16 client, UINT16 sig)
     if (client == UKE_IPCC_CLIENT_WPSS && sig == UKE_IPCC_SIG_WPSS_SMP2P && e->In269Offset != 0U) {
         /* If stop bit was set on outbound 0x268, raise stop-ack (bit 3) on inbound 0x269 */
         UINT32 cur = ReadLe32(e->Smem, e->In269Offset + 0x24U);
-        if ((cur & UKE_SMP2P_IN_BIT_READY) != 0U) {
+        if ((cur & UKE_SMP2P_IN_BIT_READY) != 0U && e->SuppressStopAck == 0) {
             WriteLe32(e->Smem, e->In269Offset + 0x24U, cur | UKE_SMP2P_IN_BIT_STOP_ACK);
         }
     }
@@ -972,6 +978,100 @@ static void TestF2bPil(void)
 
     err = UkePilShutdown(&pil);
     CHECK(err == UKE_PIL_OK && pil.Diag.StopAckReceived == 1U, "UkePilShutdown stop -> stop-ack -> PAS_SHUTDOWN");
+
+    /* Stop-ack timeout: the PAS_SHUTDOWN SMC can block inside EL3, so it must
+     * be skipped entirely and the error reported to the caller. */
+    env.SuppressStopAck = 1;
+    env.PasShutdownCount = 0;
+    {
+        UINT64 beforeUs = env.TimeUs;
+
+        /* Clear the stop-ack latched by the previous successful shutdown. */
+        WriteLe32(env.Smem, env.In269Offset + 0x24U,
+                  ReadLe32(env.Smem, env.In269Offset + 0x24U) & ~UKE_SMP2P_IN_BIT_STOP_ACK);
+
+        err = UkePilShutdown(&pil);
+        CHECK(err == UKE_PIL_ERR_STOP_TIMEOUT, "UkePilShutdown reports stop-ack timeout");
+        CHECK(pil.Diag.StopAckReceived == 0U, "stop-ack not latched on timeout");
+        CHECK(pil.Diag.LastStep == 32U && pil.Diag.LastError == UKE_PIL_ERR_STOP_TIMEOUT,
+              "stop-ack timeout records LastStep=32 / LastError=STOP_TIMEOUT");
+        CHECK(env.PasShutdownCount == 0, "PAS_SHUTDOWN skipped when stop-ack timed out");
+        CHECK(env.TimeUs >= beforeUs + ((UINT64)UKE_PIL_STOP_TIMEOUT_MS * 1000ULL),
+              "stop-ack wait bounded by 5000 ms before giving up");
+    }
+    err = UkePilPasShutdown(&pil);
+    CHECK(err == UKE_PIL_ERR_STOP_TIMEOUT && env.PasShutdownCount == 0,
+          "UkePilPasShutdown refuses to issue PAS_SHUTDOWN without stop-ack");
+    env.SuppressStopAck = 0;
+
+    /* VISIBILITY: if inbound 0x269 is not visible before the request, the
+     * pre-state is UNKNOWN, not 0. The first 1 the mock would publish later
+     * must never be accepted as a 0->1 edge, and no PAS_SHUTDOWN may run. */
+    {
+        UINT64 beforeUs = env.TimeUs;
+        UINT32 savedMagic = ReadLe32(env.Smem, env.In269Offset + 0x00U);
+
+        WriteLe32(env.Smem, env.In269Offset + 0x24U,
+                  ReadLe32(env.Smem, env.In269Offset + 0x24U) & ~UKE_SMP2P_IN_BIT_STOP_ACK);
+        WriteLe32(env.Smem, env.In269Offset + 0x00U, 0U); /* "not yet created by WPSS" */
+        env.SuppressStopAck = 0; /* a later publication would raise the bit */
+        env.PasShutdownCount = 0;
+
+        err = UkePilShutdown(&pil);
+        CHECK(err == UKE_PIL_ERR_STOP_ACK_UNKNOWN, "invisible 0x269 pre-sample fails as STOP_ACK_UNKNOWN");
+        CHECK(pil.Diag.StopAckReceived == 0U && pil.Diag.StopAckStale == 0U,
+              "unknown pre-state never sets StopAckReceived or StopAckStale");
+        CHECK(pil.Diag.LastStep == 35U && pil.Diag.LastError == UKE_PIL_ERR_STOP_ACK_UNKNOWN,
+              "unknown pre-state records LastStep=35 / LastError=STOP_ACK_UNKNOWN");
+        CHECK(env.PasShutdownCount == 0, "PAS_SHUTDOWN skipped when 0x269 was never visible");
+        CHECK(env.TimeUs == beforeUs, "unknown pre-state fails without waiting for an edge");
+
+        WriteLe32(env.Smem, env.In269Offset + 0x00U, savedMagic);
+    }
+
+    /* Stale: a visible stop-ack bit that is already 1 BEFORE the stop request
+     * cannot acknowledge this request. Only a visible 0 before the request
+     * followed by a visible 1 after it is an edge, so this fails immediately
+     * (no fall->rise wait) and never reaches PAS_SHUTDOWN. */
+    env.SuppressStopAck = 1; /* mock must not manufacture a rising edge */
+    WriteLe32(env.Smem, env.In269Offset + 0x24U,
+              ReadLe32(env.Smem, env.In269Offset + 0x24U) | UKE_SMP2P_IN_BIT_STOP_ACK);
+    env.PasShutdownCount = 0;
+    {
+        UINT64 beforeUs = env.TimeUs;
+
+        err = UkePilShutdown(&pil);
+        CHECK(err == UKE_PIL_ERR_STOP_ACK_STALE, "latched stop-ack is rejected as stale");
+        CHECK(pil.Diag.StopAckReceived == 0U && pil.Diag.StopAckStale == 1U,
+              "stale stop-ack never sets StopAckReceived");
+        CHECK(pil.Diag.LastStep == 34U && pil.Diag.LastError == UKE_PIL_ERR_STOP_ACK_STALE,
+              "stale stop-ack records LastStep=34 / LastError=STOP_ACK_STALE");
+        CHECK(env.PasShutdownCount == 0, "PAS_SHUTDOWN skipped for stale stop-ack");
+        CHECK(env.TimeUs == beforeUs,
+              "stale pre-state fails without a 5 s fall->rise wait");
+    }
+
+    /* A genuine visible 0 -> visible 1 edge after the request is accepted. */
+    WriteLe32(env.Smem, env.In269Offset + 0x24U,
+              ReadLe32(env.Smem, env.In269Offset + 0x24U) & ~UKE_SMP2P_IN_BIT_STOP_ACK);
+    env.SuppressStopAck = 0;
+    env.PasShutdownCount = 0;
+    err = UkePilShutdown(&pil);
+    CHECK(err == UKE_PIL_OK && pil.Diag.StopAckReceived == 1U && pil.Diag.StopAckStale == 0U,
+          "visible 0->1 stop-ack edge accepted after the stale bit cleared");
+    CHECK(env.PasShutdownCount == 1, "PAS_SHUTDOWN issued exactly once for a valid edge");
+
+    /* PIL auth/reset failure: NO PAS_SHUTDOWN on the failure path (it would be
+     * an SMC issued under the caller's ctx->Lock). The caller marks the PIL
+     * state not-booted and uses the QMP/VRM power-off path instead. */
+    env.AuthEbusyLeft = 100; /* exhaust all -12 retries -> PAS_AUTH_AND_RESET fails */
+    env.PasShutdownCount = 0;
+    err = UkePilBoot(&pil, mdt, mdtSz);
+    CHECK(err == UKE_PIL_ERR_SMC_AUTH_RESET, "auth/reset EBUSY exhaustion fails the PIL boot");
+    CHECK(pil.Diag.LastStep == 18U && pil.Diag.LastError == UKE_PIL_ERR_SMC_AUTH_RESET,
+          "auth/reset failure records LastStep=18 / LastError=SMC_AUTH_RESET");
+    CHECK(env.PasShutdownCount == 0, "auth/reset failure issues NO PAS_SHUTDOWN cleanup SMC");
+    env.AuthEbusyLeft = 0;
 
     g_MockPilEnv = NULL;
     free(smem); free(tcsr); free(ipcc); free(pilRam); free(meta);
@@ -1580,6 +1680,8 @@ typedef struct _MOCK_FW_LOOPBACK {
     UINT32          WmiInitSeen;
     UINT32          WmiVdevCreateSeen;
     UINT32          WmiStartScanSeen;
+    UINT32          HoldScanCompletion;
+    UINT64          ScanQuiesceAtUs;
     UINT32          WmiRegdomainSeen;
     UINT32          WmiStopScanSeen;
     UINT32          WmiPdevParamSeen;
@@ -2052,7 +2154,7 @@ static void MockFwProcessTxRings(MOCK_FW_LOOPBACK *fw)
                 bcnLen = BuildMockBeaconFrame(bcn, 0x80U, kBssidOffice, 0x0011U, "CorruptAP", 0, 0, 0U);
                 MockFwInjectMgmtRx(fw, 149U, 40U, 0x08U, -50, 5745U, bcn, bcnLen);
                 /* 7. SCAN_COMPLETED */
-                {
+                if (fw->HoldScanCompletion == 0U) {
                     UINT8 se[40];
                     memset(se, 0, sizeof(se));
                     WriteLe32(se, 0U, UKE_WMI_SCAN_EVENTID);
@@ -2144,6 +2246,12 @@ static UINT64 MockFwGetTimeUs(void *userCtx)
     MOCK_FW_LOOPBACK *fw = (MOCK_FW_LOOPBACK *)userCtx;
     MockFwProcessTxRings(fw);
     return fw->TimeUs;
+}
+
+static UINT32 MockFwScanQuiescing(void *userCtx)
+{
+    MOCK_FW_LOOPBACK *fw = (MOCK_FW_LOOPBACK *)userCtx;
+    return fw->ScanQuiesceAtUs != 0ULL && fw->TimeUs >= fw->ScanQuiesceAtUs;
 }
 
 static void MockFwDelayUs(void *userCtx, UINT32 us)
@@ -2301,6 +2409,23 @@ static void TestF3HtcWmiScanLoopback(void)
     CHECK(UkeWmiStopScan(wmi, 0U) == UKE_WMI_OK, "UkeWmiStopScan succeeds");
     MockFwProcessTxRings(&fw);
     CHECK(fw.WmiStopScanSeen == 1U && wmi->ScanStopped == 1U, "0x3002 wire layout verified");
+
+    /* Close arrives during a scan whose firmware completion has not arrived.
+     * PnP has a 10 s worker budget versus the 15 s scan timeout. */
+    fw.HoldScanCompletion = 1U;
+    fw.ScanQuiesceAtUs = fw.TimeUs + 25000ULL;
+    wmi->Ops.ScanQuiescing = MockFwScanQuiescing;
+    rc = UkeWmiRunScan(wmi, NULL, 0U, 0U, UKE_WMI_DEFAULT_SCAN_TIMEOUT_MS);
+    CHECK(rc == UKE_WMI_ERR_SCAN_QUIESCED && fw.TimeUs < fw.ScanQuiesceAtUs + 100000ULL,
+          "PnP release interrupts an in-flight scan before the worker quiesce deadline");
+    CHECK(wmi->ScanActive != 0U && wmi->ScanTimedOut == 0U,
+          "F2B teardown retains the active scan ID for its existing STOP_SCAN");
+    {
+        UINT32 issued = fw.WmiStartScanSeen;
+        CHECK(UkeWmiRunScan(wmi, NULL, 0U, 0U, UKE_WMI_DEFAULT_SCAN_TIMEOUT_MS) ==
+              UKE_WMI_ERR_SCAN_QUIESCED && fw.WmiStartScanSeen == issued,
+              "already quiescing refuses another scan without sending START_SCAN");
+    }
 
     CHECK(UKE_WMI_SCAN_CTRL_PASSIVE == 0x0001002DU && UKE_WMI_DEFAULT_SCAN_TIMEOUT_MS == 15000U,
           "strict passive scan flags 0x0001002D & 15000 ms timeout");
@@ -4633,7 +4758,7 @@ static void TestStage2WifiCxHelpers(void)
             CHECK(bigBcn != NULL, "alloc oversized Beacon test buffer");
             if (bigBcn != NULL) {
                 bigBcn[0] = 0x80U;
-                bigBcn[16] = 0x11U; bigBcn[17] = 0x22U; bigBcn[18] = 0x33U;
+                bigBcn[16] = 0x12U; bigBcn[17] = 0x22U; bigBcn[18] = 0x33U;
                 bigBcn[19] = 0x44U; bigBcn[20] = 0x55U; bigBcn[21] = 0x66U;
                 /* Add 11 vendor IEs of 100 bytes each (total body = 12 + 1100 = 1112 > 1024) */
                 for (k = 0U; k < 11U; ++k) {
@@ -4650,6 +4775,105 @@ static void TestStage2WifiCxHelpers(void)
                 free(bigBcn);
             }
         }
+    }
+
+    /* 4b. BSS indication validation / sanitization (2.0.23) */
+    {
+        static const UINT8 kTestSsid[11] = { 'X','i','a','o','m','i','_','F','2','9','F' };
+        UINT8 body[1300];
+        UINT32 bodyLen;
+        UINT32 validLen;
+        UINT8 bssidUnicast[6] = { 0x44U, 0xF7U, 0x70U, 0xFCU, 0x05U, 0xFEU };
+        UINT8 bssidGroup[6]   = { 0x45U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U };
+        UINT8 bssidZero[6]    = { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U };
+        UINT8 bssidBcast[6]   = { 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU };
+
+        memset(body, 0, sizeof(body));
+        body[8] = 100U;   /* beacon interval */
+        body[10] = 0x31U; /* ESS + Privacy */
+        bodyLen = 12U;
+        body[bodyLen++] = UKE_WIFI_IE_SSID;
+        body[bodyLen++] = 11U;
+        memcpy(body + bodyLen, kTestSsid, 11U);
+        bodyLen += 11U;
+        body[bodyLen++] = UKE_WIFI_IE_RSN;
+        body[bodyLen++] = 22U;
+        memset(body + bodyLen, 0x11, 22U);
+        bodyLen += 22U;
+
+        CHECK(UkeWifiBssTrimToValidIeBoundary(body, bodyLen) == bodyLen,
+              "BSS sanitize keeps a fully valid IE chain");
+        CHECK(UkeWifiBssTrimToValidIeBoundary(body, bodyLen - 1U) == bodyLen - 24U,
+              "BSS sanitize drops a truncated trailing RSN IE");
+        CHECK(UkeWifiBssTrimToValidIeBoundary(body, bodyLen - 23U) == bodyLen - 24U,
+              "BSS sanitize drops an IE id with no length byte");
+        CHECK(UkeWifiBssTrimToValidIeBoundary(body, 11U) == 0U,
+              "BSS sanitize rejects a body shorter than the 12-byte fixed header");
+        CHECK(UkeWifiBssTrimToValidIeBoundary(NULL, bodyLen) == 0U,
+              "BSS sanitize rejects NULL body");
+
+        /* Overlong body: 12 + 11 x 100 = 1112 B, must cap at the last IE
+         * boundary <= UKE_WIFI_BSS_MAX_BODY_BYTES (1012 B). */
+        memset(body, 0, sizeof(body));
+        validLen = 12U;
+        for (i = 0U; i < 11U; ++i) {
+            body[validLen++] = 221U;
+            body[validLen++] = 98U;
+            validLen += 98U;
+        }
+        CHECK(UkeWifiBssTrimToValidIeBoundary(body, validLen) == 1012U,
+              "BSS sanitize caps an oversized body on an IE boundary (1012 B)");
+
+        CHECK(UkeWifiBssChannelBandValid(1U, UKE_WIFI_BAND_ID_2400) == 1 &&
+              UkeWifiBssChannelBandValid(14U, UKE_WIFI_BAND_ID_2400) == 1 &&
+              UkeWifiBssChannelBandValid(36U, UKE_WIFI_BAND_ID_5000) == 1 &&
+              UkeWifiBssChannelBandValid(177U, UKE_WIFI_BAND_ID_5000) == 1,
+              "BSS channel/band validator accepts valid 2.4G and 5G pairs");
+        CHECK(UkeWifiBssChannelBandValid(0U, UKE_WIFI_BAND_ID_2400) == 0 &&
+              UkeWifiBssChannelBandValid(15U, UKE_WIFI_BAND_ID_2400) == 0 &&
+              UkeWifiBssChannelBandValid(35U, UKE_WIFI_BAND_ID_5000) == 0 &&
+              UkeWifiBssChannelBandValid(178U, UKE_WIFI_BAND_ID_5000) == 0 &&
+              UkeWifiBssChannelBandValid(1U, UKE_WIFI_BAND_ID_UNKNOWN) == 0 &&
+              UkeWifiBssChannelBandValid(1U, 3U) == 0,
+              "BSS channel/band validator rejects invalid pairs");
+
+        CHECK(UkeWifiBssBssidIsUnicast(bssidUnicast) == 1, "BSSID unicast accepted");
+        CHECK(UkeWifiBssBssidIsUnicast(bssidGroup) == 0, "BSSID group bit rejected");
+        CHECK(UkeWifiBssBssidIsUnicast(bssidZero) == 0, "BSSID all-zero rejected");
+        CHECK(UkeWifiBssBssidIsUnicast(bssidBcast) == 0, "BSSID broadcast rejected");
+
+        CHECK(UkeWifiBssClampRssi(-200) == -127 && UkeWifiBssClampRssi(-127) == -127 &&
+              UkeWifiBssClampRssi(-55) == -55 && UkeWifiBssClampRssi(0) == 0 &&
+              UkeWifiBssClampRssi(37) == 0,
+              "BSS RSSI clamped into -127..0 dBm");
+
+        /* Malformed tail is trimmed before it can reach WDI_TLV_BEACON_FRAME */
+        memset(mgmt, 0, sizeof(mgmt));
+        mgmt[0] = 0x80U;
+        memcpy(mgmt + 16U, bssidUnicast, 6U);
+        mgmt[24U + 8U] = 100U;
+        mgmt[24U + 10U] = 0x31U;
+        validLen = 36U;
+        mgmt[validLen++] = UKE_WIFI_IE_SSID;
+        mgmt[validLen++] = 11U;
+        memcpy(mgmt + validLen, kTestSsid, 11U);
+        validLen += 11U;
+        mgmt[validLen++] = 0xDDU; /* IE id with no length byte */
+        UkeWifiBssCacheReset(cache);
+        CHECK(UkeWifiBssCacheUpsertFromMgmtRx(cache, mgmt, validLen, 2412U, -58, 11000ULL) == 1,
+              "malformed-tail Beacon still cached");
+        CHECK(cache->Count == 1U && cache->Entries[0].BeaconBodyLen == 25U &&
+              cache->Entries[0].SsidLen == 11U &&
+              memcmp(cache->Entries[0].Ssid, kTestSsid, 11U) == 0,
+              "malformed IE tail trimmed to the last valid boundary before indication");
+
+        /* Multicast BSSID is never cached/indicated. */
+        memset(mgmt, 0, sizeof(mgmt));
+        mgmt[0] = 0x80U;
+        memcpy(mgmt + 16U, bssidGroup, 6U);
+        CHECK(UkeWifiBssCacheUpsertFromMgmtRx(cache, mgmt, 36U, 2412U, -58, 12000ULL) == 0,
+              "multicast BSSID rejected by BSS cache");
+        UkeWifiBssCacheReset(cache);
     }
 
     /* 5. RX Ethernet II Staging Ring: push/pop/wrap/overflow/oversize */
@@ -4874,6 +5098,1293 @@ static void TestStage6Wifi6He80(void)
             }
             free(bc);
         }
+    }
+}
+
+/* =========================================================================
+ * Stage 7 (v2.0.33) Unit Tests:
+ *   - WPA2-Enterprise (802.1X SHA-1/SHA-256, PMKID, PMF/IGTK, Privacy Exemptions)
+ *   - WPA3-Personal (SAE HnP & H2E, Anti-Clogging retry, RSNXE, Transition AP)
+ *   - Stale BSS Cache Aging, HostTimeStamp, Positive-RSSI Fix, BMISS/Kickout
+ * ========================================================================= */
+
+typedef struct _MOCK_S7_ENV {
+    UKE_CE_STATE *Ce;
+    UINT64        TimeUs;
+    UINT32        Ce3TailSlot;
+    UINT32        Ce2InjectSlot;
+    UINT8         StaMac[6];
+    UINT8         TargetBssid[6];
+    UINT32        VdevStartSeen;
+    UINT32        PeerCreateSeen;
+    UINT32        PeerAssocSeen;
+    UINT32        VdevUpSeen;
+    UINT32        VdevStopSeen;
+    UINT32        PeerDeleteSeen;
+    UINT32        InstallKeySeen;
+    UINT32        IgtkInstallSeen;
+    UINT32        PeerAuthSeen;
+    UINT32        LastVdevStartFlags;
+    UINT32        LastPeerAssocFlags;
+    UINT32        SaeCommitTxCount;
+    UINT32        SaeConfirmTxCount;
+    UINT32        LastAssocReqLen;
+    UINT8         LastAssocReq[512];
+    UINT32        InjectAntiCloggingOnce;
+    UINT32        DropConfirmOnce;
+    UINT32        ExpectH2eCommit;
+    UINT32        LinkLostCount;
+    UINT32        LastLinkLostReason;
+    UINT8         LastLinkLostMac[6];
+} MOCK_S7_ENV;
+
+static void MockS7InjectWmiEvt(MOCK_S7_ENV *env, UINT32 evtId, const UINT8 *body, UINT32 bodyLen)
+{
+    UINT8 pkt[768];
+    UINT32 total = UKE_HTC_HDR_BYTES + UKE_WMI_CMD_HDR_BYTES + bodyLen;
+    if (total > sizeof(pkt)) { return; }
+    memset(pkt, 0, total);
+    pkt[0] = 2U; /* WMI EP */
+    WriteLe16(pkt, 2U, (UINT16)(UKE_WMI_CMD_HDR_BYTES + bodyLen));
+    WriteLe32(pkt, UKE_HTC_HDR_BYTES, evtId);
+    if (bodyLen > 0U && body != NULL) {
+        memcpy(pkt + UKE_HTC_HDR_BYTES + UKE_WMI_CMD_HDR_BYTES, body, bodyLen);
+    }
+    MockFwInjectRx(env->Ce, 2U, &env->Ce2InjectSlot, pkt, total, 2U);
+}
+
+static void MockS7InjectCredit(MOCK_S7_ENV *env, UINT8 credits)
+{
+    UINT8 pkt[16];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0U;
+    pkt[1] = UKE_HTC_FLAG_RECV_TRAILER;
+    WriteLe16(pkt, 2U, 8U);
+    pkt[4] = 8U;
+    pkt[8] = UKE_HTC_RECORD_CREDITS;
+    pkt[9] = 4U;
+    pkt[12] = 2U;
+    pkt[13] = credits;
+    MockFwInjectRx(env->Ce, 2U, &env->Ce2InjectSlot, pkt, 16U, 2U);
+}
+
+static void MockS7InjectMgmtRx(MOCK_S7_ENV *env, const UINT8 *frame, UINT32 frameLen, UINT32 freq, INT32 rssi, UINT32 snr)
+{
+    UINT32 pad = UKE_WMITLV_ALIGN4(frameLen);
+    UINT8 body[640];
+    if (80U + pad > sizeof(body)) { return; }
+    memset(body, 0, 80U + pad);
+    WriteLe32(body, 0U, UKE_WMITLV_SET_HDR(UKE_WMITLV_TAG_MGMT_RX_HDR, 72U));
+    WriteLe32(body, 4U, 1U);
+    WriteLe32(body, 8U, snr);
+    WriteLe32(body, 20U, frameLen);
+    WriteLe32(body, 24U, 0U);
+    WriteLe32(body, 48U, (UINT32)rssi);
+    WriteLe32(body, 68U, freq);
+    WriteLe32(body, 76U, UKE_WMITLV_SET_HDR(UKE_WMITLV_TAG_ARRAY_BYTE, pad));
+    memcpy(body + 80U, frame, frameLen);
+    MockS7InjectWmiEvt(env, UKE_WMI_MGMT_RX_EVENTID, body, 80U + pad);
+}
+
+static void MockS7OnLinkLost(void *userCtx, UINT32 vdevId, UINT32 reason);
+
+static void MockS7ProcessCe3(MOCK_S7_ENV *env, UKE_WMI_CTX *wmi)
+{
+    UKE_CE_PIPE *p = &env->Ce->Pipes[3];
+    UKE_SRNG_RING *src = &p->PrimaryRing;
+    static const UINT8 kAntiClogToken[32] = {
+        0xA1,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7,0xA8,0xB1,0xB2,0xB3,0xB4,0xB5,0xB6,0xB7,0xB8,
+        0xC1,0xC2,0xC3,0xC4,0xC5,0xC6,0xC7,0xC8,0xD1,0xD2,0xD3,0xD4,0xD5,0xD6,0xD7,0xD8
+    };
+
+    while ((env->Ce3TailSlot * src->EntrySizeDwords) % src->RingSizeDwords != src->SwHpDwords) {
+        UINT32 slot = env->Ce3TailSlot % p->NumEntries;
+        UINT32 descOff = slot * src->EntrySizeDwords;
+        UINT32 len = (src->RingVa[descOff + 1U] >> 16U) & 0xFFFFU;
+        const UINT8 *pkt = p->BufPoolVa + ((UINT64)slot * (UINT64)p->BufStride);
+        UINT32 cmdId;
+        const UINT8 *body;
+        UINT32 bodyLen;
+
+        env->Ce3TailSlot++;
+        src->SwTpDwords = (env->Ce3TailSlot % p->NumEntries) * src->EntrySizeDwords;
+        *src->WbPtrVa = src->SwTpDwords;
+
+        if (len < (UKE_HTC_HDR_BYTES + UKE_WMI_CMD_HDR_BYTES)) { continue; }
+        if ((pkt[1] & UKE_HTC_FLAG_NEED_CREDIT_UPDATE) != 0U) {
+            MockS7InjectCredit(env, 1U);
+        }
+        cmdId   = ReadLe32(pkt, UKE_HTC_HDR_BYTES) & 0x00FFFFFFU;
+        body    = pkt + UKE_HTC_HDR_BYTES + UKE_WMI_CMD_HDR_BYTES;
+        bodyLen = len - (UKE_HTC_HDR_BYTES + UKE_WMI_CMD_HDR_BYTES);
+        (void)bodyLen;
+
+        if (cmdId == UKE_WMI_VDEV_START_REQUEST_CMDID) {
+            UINT8 resp[44];
+            env->VdevStartSeen++;
+            env->LastVdevStartFlags = ReadLe32(body, 20U);
+            memset(resp, 0, sizeof(resp));
+            WriteLe32(resp, 0U, UKE_WMITLV_SET_HDR(0x0025U, 40U));
+            WriteLe32(resp, 16U, 0U);
+            MockS7InjectWmiEvt(env, UKE_WMI_VDEV_START_RESP_EVENTID, resp, sizeof(resp));
+        } else if (cmdId == UKE_WMI_PEER_CREATE_CMDID) {
+            env->PeerCreateSeen++;
+        } else if (cmdId == UKE_WMI_PEER_ASSOC_CMDID) {
+            env->PeerAssocSeen++;
+            env->LastPeerAssocFlags = ReadLe32(body, 24U);
+        } else if (cmdId == UKE_WMI_VDEV_UP_CMDID) {
+            env->VdevUpSeen++;
+        } else if (cmdId == UKE_WMI_VDEV_STOP_CMDID) {
+            UINT8 stopped[8];
+            env->VdevStopSeen++;
+            WriteLe32(stopped, 0U, UKE_WMITLV_SET_HDR(0x0026U, 4U));
+            WriteLe32(stopped, 4U, 0U);
+            MockS7InjectWmiEvt(env, UKE_WMI_VDEV_STOPPED_EVENTID, stopped, sizeof(stopped));
+        } else if (cmdId == UKE_WMI_PEER_DELETE_CMDID) {
+            env->PeerDeleteSeen++;
+        } else if (cmdId == UKE_WMI_PEER_SET_PARAM_CMDID) {
+            if (ReadLe32(body, 16U) == UKE_WMI_PEER_PARAM_AUTHORIZE && ReadLe32(body, 20U) == 1U) {
+                env->PeerAuthSeen++;
+            }
+        } else if (cmdId == UKE_WMI_VDEV_INSTALL_KEY_CMDID) {
+            UINT32 keyIx    = ReadLe32(body, 16U);
+            UINT32 keyFlags = ReadLe32(body, 20U);
+            UINT32 cipher   = ReadLe32(body, 24U);
+            UINT32 keyLen   = ReadLe32(body, 84U);
+            env->InstallKeySeen++;
+            if (cipher == UKE_WMI_CIPHER_AES_CMAC) {
+                env->IgtkInstallSeen++;
+                CHECK((keyIx == 4U || keyIx == 5U) &&
+                      keyFlags == (UKE_WMI_KEY_FLAG_GROUP | UKE_WMI_KEY_FLAG_RX_USAGE) &&
+                      keyLen == 16U,
+                      "Stage7 IGTK WMI_VDEV_INSTALL_KEY encodes AES_CMAC + GROUP|RX_USAGE + keyIx 4/5 + 16B");
+            }
+        } else if (cmdId == UKE_WMI_MGMT_TX_SEND_CMDID) {
+            UINT32 descId   = ReadLe32(body, 8U);
+            UINT32 frameLen = ReadLe32(body, 24U);
+            const UINT8 *txFrame = (frameLen <= sizeof(wmi->MgmtFrameScratch))
+                ? wmi->MgmtFrameScratch : (body + 48U);
+            UINT8 fc0 = txFrame[0];
+            UINT8 comp[12];
+
+            WriteLe32(comp, 0U, UKE_WMITLV_SET_HDR(0x01A7U, 8U));
+            WriteLe32(comp, 4U, descId);
+            WriteLe32(comp, 8U, 0U);
+            MockS7InjectWmiEvt(env, UKE_WMI_MGMT_TX_COMPLETION_EVENTID, comp, sizeof(comp));
+
+            if (fc0 == 0xB0U && frameLen >= 30U) {
+                UINT16 algo   = (UINT16)((UINT16)txFrame[24] | ((UINT16)txFrame[25] << 8U));
+                UINT16 seq    = (UINT16)((UINT16)txFrame[26] | ((UINT16)txFrame[27] << 8U));
+                UINT16 status = (UINT16)((UINT16)txFrame[28] | ((UINT16)txFrame[29] << 8U));
+                UINT8 resp[160];
+                memset(resp, 0, sizeof(resp));
+                WriteLe16(resp, 0U, 0x00B0U);
+                memcpy(resp + 4U,  env->StaMac, 6U);
+                memcpy(resp + 10U, env->TargetBssid, 6U);
+                memcpy(resp + 16U, env->TargetBssid, 6U);
+
+                if (algo == UKE_WMI_AUTH_ALGO_OPEN) {
+                    WriteLe16(resp, 24U, 0U);
+                    WriteLe16(resp, 26U, 2U);
+                    WriteLe16(resp, 28U, 0U);
+                    MockS7InjectMgmtRx(env, resp, 30U, 5180U, -45, 51U);
+                } else if (algo == UKE_WMI_AUTH_ALGO_SAE && seq == 1U) {
+                    env->SaeCommitTxCount++;
+                    if (env->ExpectH2eCommit) {
+                        CHECK(status == UKE_WMI_AUTH_STATUS_SAE_H2E,
+                              "Stage7 SAE H2E Commit transmitted with status 126");
+                    }
+                    if (env->InjectAntiCloggingOnce) {
+                        env->InjectAntiCloggingOnce = 0U;
+                        WriteLe16(resp, 24U, UKE_WMI_AUTH_ALGO_SAE);
+                        WriteLe16(resp, 26U, 1U);
+                        WriteLe16(resp, 28U, UKE_WMI_AUTH_STATUS_ANTI_CLOG_REQ);
+                        WriteLe16(resp, 30U, 19U); /* Group 19 */
+                        memcpy(resp + 32U, kAntiClogToken, 32U);
+                        MockS7InjectMgmtRx(env, resp, 64U, 5180U, -42, 54U);
+                    } else {
+                        /* Verify token was echoed in Commit #2 when HnP retry happened */
+                        if (env->SaeCommitTxCount == 2U && !env->ExpectH2eCommit) {
+                            CHECK(frameLen >= 32U + 32U + 32U + 64U &&
+                                  memcmp(txFrame + 32U, kAntiClogToken, 32U) == 0,
+                                  "Stage7 SAE HnP Commit retry carries Anti-Clogging Token before Scalar/Element");
+                        }
+                        WriteLe16(resp, 24U, UKE_WMI_AUTH_ALGO_SAE);
+                        WriteLe16(resp, 26U, 1U);
+                        WriteLe16(resp, 28U, status); /* echo 0 (HnP) or 126 (H2E) */
+                        WriteLe16(resp, 30U, 19U);
+                        memset(resp + 32U, 0x5AU, 96U); /* AP scalar (32B) + element (64B) */
+                        MockS7InjectMgmtRx(env, resp, 128U, 5180U, -42, 54U);
+                    }
+                } else if (algo == UKE_WMI_AUTH_ALGO_SAE && seq == 2U) {
+                    env->SaeConfirmTxCount++;
+                    if (env->DropConfirmOnce) {
+                        env->DropConfirmOnce = 0U;
+                        /* Intentionally inject no Auth response -> forces timeout */
+                    } else {
+                        WriteLe16(resp, 24U, UKE_WMI_AUTH_ALGO_SAE);
+                        WriteLe16(resp, 26U, 2U);
+                        WriteLe16(resp, 28U, 0U);
+                        WriteLe16(resp, 30U, 1U); /* SendConfirm = 1 */
+                        memset(resp + 32U, 0x7BU, 32U); /* AP Confirm hash */
+                        MockS7InjectMgmtRx(env, resp, 64U, 5180U, -42, 54U);
+                    }
+                }
+            } else if (fc0 == 0x00U) {
+                UINT8 resp[48];
+                if (frameLen <= sizeof(env->LastAssocReq)) {
+                    memcpy(env->LastAssocReq, txFrame, frameLen);
+                    env->LastAssocReqLen = frameLen;
+                }
+                memset(resp, 0, sizeof(resp));
+                WriteLe16(resp, 0U, 0x0010U); /* Assoc Resp */
+                memcpy(resp + 4U,  env->StaMac, 6U);
+                memcpy(resp + 10U, env->TargetBssid, 6U);
+                memcpy(resp + 16U, env->TargetBssid, 6U);
+                WriteLe16(resp, 24U, 0x0431U);
+                WriteLe16(resp, 26U, 0U);      /* Status = SUCCESS */
+                WriteLe16(resp, 28U, 0xC009U); /* AID = 9 */
+                MockS7InjectMgmtRx(env, resp, 36U, 5180U, -42, 54U);
+            }
+        }
+    }
+}
+
+typedef struct _MOCK_S7_TIME_CTX {
+    MOCK_S7_ENV *Env;
+    UKE_WMI_CTX *Wmi;
+} MOCK_S7_TIME_CTX;
+
+static void MockS7OnLinkLost(void *userCtx, UINT32 vdevId, UINT32 reason)
+{
+    MOCK_S7_TIME_CTX *tc = (MOCK_S7_TIME_CTX *)userCtx;
+    MOCK_S7_ENV *env = tc->Env;
+    (void)vdevId;
+    env->LinkLostCount++;
+    env->LastLinkLostReason = reason;
+}
+
+static UINT64 MockS7GetTimeUs(void *userCtx)
+{
+    MOCK_S7_TIME_CTX *tc = (MOCK_S7_TIME_CTX *)userCtx;
+    MockS7ProcessCe3(tc->Env, tc->Wmi);
+    return tc->Env->TimeUs;
+}
+
+static void MockS7DelayUs(void *userCtx, UINT32 us)
+{
+    MOCK_S7_TIME_CTX *tc = (MOCK_S7_TIME_CTX *)userCtx;
+    MockS7ProcessCe3(tc->Env, tc->Wmi);
+    tc->Env->TimeUs += (UINT64)us;
+}
+
+static void TestStage7Wpa3EapAndBssAging(void)
+{
+    /* ---- 1. RSN IE & RSNXE Parsing across all security modes ---- */
+    {
+        /* WPA2-Enterprise SHA-1 (CCMP + AKM 1, no MFP) */
+        static const UINT8 kWpa2EntSha1[22] = {
+            0x30U, 0x14U, 0x01U, 0x00U,
+            0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x01U,
+            0x00U, 0x00U
+        };
+        /* WPA2/WPA3-Enterprise SHA-256 + mandatory PMF + BIP-CMAC-128 */
+        static const UINT8 kWpa2EntSha256Pmf[28] = {
+            0x30U, 0x1AU, 0x01U, 0x00U,
+            0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x05U,
+            0xC0U, 0x00U, /* MFPC | MFPR */
+            0x00U, 0x00U, /* PMKID count = 0 */
+            0x00U, 0x0FU, 0xACU, 0x06U /* BIP-CMAC-128 */
+        };
+        /* WPA3-SAE only (CCMP + AKM 8 + MFPC|MFPR + BIP) */
+        static const UINT8 kWpa3SaeOnly[28] = {
+            0x30U, 0x1AU, 0x01U, 0x00U,
+            0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x08U,
+            0xC0U, 0x00U,
+            0x00U, 0x00U,
+            0x00U, 0x0FU, 0xACU, 0x06U
+        };
+        /* WPA2/WPA3 Transition AP (CCMP + AKM 2 PSK + AKM 8 SAE + MFPC only + BIP) */
+        static const UINT8 kWpa2Wpa3Trans[32] = {
+            0x30U, 0x1EU, 0x01U, 0x00U,
+            0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x04U,
+            0x02U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x02U, 0x00U, 0x0FU, 0xACU, 0x08U,
+            0x80U, 0x00U, /* MFPC only */
+            0x00U, 0x00U,
+            0x00U, 0x0FU, 0xACU, 0x06U
+        };
+        static const UINT8 kRsnxeH2eStream[6] = { 0x01U, 0x01U, 0x82U, 0xF4U, 0x01U, 0x20U };
+        static const UINT8 kRsnxeNoH2eStream[3] = { 0xF4U, 0x01U, 0x01U };
+
+        UKE_WIFI_RSN_INFO info;
+        UKE_WIFI_SECURITY_PLAN plan;
+        UINT32 auth[2], uni[2], multi[2];
+        UINT8 rsnOut[64];
+        UINT32 rsnOutLen = 0U;
+
+        CHECK(UkeWifiParseRsnIe(kWpa2EntSha1, sizeof(kWpa2EntSha1), &info) == 1 &&
+              info.Valid == 1U &&
+              info.GroupDataCipher == UKE_WIFI_RSN_CIPHER_CCMP &&
+              (info.AkmMask & UKE_WIFI_RSN_AKM_MASK_1X_SHA1) != 0U &&
+              (info.RsnCaps & 0x00C0U) == 0U,
+              "Stage7 parse WPA2-Ent SHA-1 RSN IE");
+
+        CHECK(UkeWifiParseRsnIe(kWpa2EntSha256Pmf, sizeof(kWpa2EntSha256Pmf), &info) == 1 &&
+              (info.AkmMask & UKE_WIFI_RSN_AKM_MASK_1X_SHA256) != 0U &&
+              (info.RsnCaps & 0x00C0U) == 0x00C0U &&
+              info.GroupMgmtCipher == UKE_WIFI_RSN_CIPHER_BIP_CMAC_128,
+              "Stage7 parse WPA2-Ent SHA-256 + MFPR + BIP RSN IE");
+
+        CHECK(UkeWifiParseRsnIe(kWpa3SaeOnly, sizeof(kWpa3SaeOnly), &info) == 1 &&
+              (info.AkmMask & UKE_WIFI_RSN_AKM_MASK_SAE) != 0U &&
+              (info.RsnCaps & 0x00C0U) == 0x00C0U &&
+              info.GroupMgmtCipher == UKE_WIFI_RSN_CIPHER_BIP_CMAC_128,
+              "Stage7 parse WPA3-SAE + MFPR + BIP RSN IE");
+
+        CHECK(UkeWifiParseRsnxeH2e(kRsnxeH2eStream, sizeof(kRsnxeH2eStream)) == 1 &&
+              UkeWifiParseRsnxeH2e(kRsnxeNoH2eStream, sizeof(kRsnxeNoH2eStream)) == 0,
+              "Stage7 parse RSNXE H2E bit (bit 5 = 0x20)");
+
+        /* ---- 2. Security plan selection & RSN IE construction ---- */
+        /* 2a. WPA2-Enterprise SHA-256 + MFPR */
+        (void)UkeWifiParseRsnIe(kWpa2EntSha256Pmf, sizeof(kWpa2EntSha256Pmf), &info);
+        auth[0] = UKE_WIFI_WDI_AUTH_RSNA; uni[0] = UKE_WIFI_WDI_CIPHER_CCMP; multi[0] = UKE_WIFI_WDI_CIPHER_CCMP;
+        CHECK(UkeWifiSelectSecurityPlan(auth, 1U, uni, 1U, multi, 1U, 1U, &info, &plan) == 1 &&
+              plan.IsProtected == 1U && plan.UseSae == 0U &&
+              plan.WdiAuth == UKE_WIFI_WDI_AUTH_RSNA &&
+              plan.AkmType == UKE_WIFI_RSN_AKM_1X_SHA256 &&
+              plan.MfpCapable == 1U && plan.MfpRequired == 1U &&
+              plan.WdiMgmtCipher == UKE_WIFI_WDI_CIPHER_BIP,
+              "Stage7 plan selects 802.1X SHA-256 + PMF/BIP for WPA2-Ent AP");
+
+        /* 2b. WPA3-Enterprise 128-bit */
+        auth[0] = UKE_WIFI_WDI_AUTH_WPA3_ENT;
+        CHECK(UkeWifiSelectSecurityPlan(auth, 1U, uni, 1U, multi, 1U, 1U, &info, &plan) == 1 &&
+              plan.UseSae == 0U && plan.WdiAuth == UKE_WIFI_WDI_AUTH_WPA3_ENT &&
+              plan.AkmType == UKE_WIFI_RSN_AKM_1X_SHA256 &&
+              plan.MfpCapable == 1U && plan.MfpRequired == 1U &&
+              plan.WdiMgmtCipher == UKE_WIFI_WDI_CIPHER_BIP,
+              "Stage7 plan selects WPA3-Enterprise 128-bit + mandatory PMF");
+
+        /* 2c. WPA2/WPA3 Transition AP: OS prefers SAE -> selects SAE + MFPR */
+        (void)UkeWifiParseRsnIe(kWpa2Wpa3Trans, sizeof(kWpa2Wpa3Trans), &info);
+        auth[0] = UKE_WIFI_WDI_AUTH_WPA3_SAE; auth[1] = UKE_WIFI_WDI_AUTH_RSNA_PSK;
+        CHECK(UkeWifiSelectSecurityPlan(auth, 2U, uni, 1U, multi, 1U, 1U, &info, &plan) == 1 &&
+              plan.UseSae == 1U && plan.WdiAuth == UKE_WIFI_WDI_AUTH_WPA3_SAE &&
+              plan.AkmType == UKE_WIFI_RSN_AKM_SAE &&
+              plan.MfpCapable == 1U && plan.MfpRequired == 1U &&
+              plan.WdiMgmtCipher == UKE_WIFI_WDI_CIPHER_BIP,
+              "Stage7 Transition AP selects WPA3-SAE + mandatory PMF when OS requests SAE");
+
+        /* 2d. WPA2/WPA3 Transition AP: OS requests PSK only -> selects WPA2-PSK + MFPC (MFPR=0) */
+        auth[0] = UKE_WIFI_WDI_AUTH_RSNA_PSK;
+        CHECK(UkeWifiSelectSecurityPlan(auth, 1U, uni, 1U, multi, 1U, 1U, &info, &plan) == 1 &&
+              plan.UseSae == 0U && plan.WdiAuth == UKE_WIFI_WDI_AUTH_RSNA_PSK &&
+              plan.AkmType == UKE_WIFI_RSN_AKM_PSK &&
+              plan.MfpCapable == 1U && plan.MfpRequired == 0U &&
+              plan.WdiMgmtCipher == UKE_WIFI_WDI_CIPHER_BIP,
+              "Stage7 Transition AP selects WPA2-PSK + MFPC (not MFPR) when OS requests PSK");
+
+        /* 2e. Build RSN IE with PMKID + BIP and round-trip parse it */
+        {
+            UKE_WIFI_RSN_BUILD_PARAMS bp;
+            UKE_WIFI_RSN_INFO rt;
+            memset(&bp, 0, sizeof(bp));
+            bp.GroupDataCipher = UKE_WIFI_RSN_CIPHER_CCMP;
+            bp.PairwiseCipher  = UKE_WIFI_RSN_CIPHER_CCMP;
+            bp.AkmType         = UKE_WIFI_RSN_AKM_1X_SHA256;
+            bp.MfpCapable      = 1U;
+            bp.MfpRequired     = 1U;
+            bp.HasPmkid        = 1U;
+            memset(bp.Pmkid, 0xE7, 16U);
+            bp.GroupMgmtCipher = UKE_WIFI_RSN_CIPHER_BIP_CMAC_128;
+
+            CHECK(UkeWifiBuildRsnIe(&bp, rsnOut, sizeof(rsnOut), &rsnOutLen) == 1 &&
+                  rsnOutLen == 44U &&
+                  rsnOut[0] == 0x30U && rsnOut[1] == 42U &&
+                  rsnOut[22] == 1U && rsnOut[23] == 0U &&
+                  rsnOut[24] == 0xE7U && rsnOut[39] == 0xE7U &&
+                  rsnOut[43] == UKE_WIFI_RSN_CIPHER_BIP_CMAC_128,
+                  "Stage7 build 802.1X SHA-256 RSN IE with 16B PMKID + BIP (44 B exact)");
+            CHECK(UkeWifiParseRsnIe(rsnOut, rsnOutLen, &rt) == 1 &&
+                  (rt.AkmMask & UKE_WIFI_RSN_AKM_MASK_1X_SHA256) != 0U &&
+                  (rt.RsnCaps & 0x00C0U) == 0x00C0U &&
+                  rt.GroupMgmtCipher == UKE_WIFI_RSN_CIPHER_BIP_CMAC_128,
+                  "Stage7 round-trip parse built 802.1X + PMKID + BIP RSN IE");
+        }
+
+        /* 2f. Build RSNXE H2E IE */
+        CHECK(UkeWifiBuildRsnxeH2eIe(rsnOut, sizeof(rsnOut), &rsnOutLen) == 1 &&
+              rsnOutLen == 3U && rsnOut[0] == 0xF4U && rsnOut[1] == 0x01U && rsnOut[2] == 0x20U &&
+              UkeWifiParseRsnxeH2e(rsnOut, rsnOutLen) == 1,
+              "Stage7 build & parse RSNXE H2E IE {0xF4, 0x01, 0x20}");
+    }
+
+    /* ---- 3. Privacy Exemption List & Large 1500B MTU EAP-TLS Round-Trip ---- */
+    {
+        UKE_WIFI_EXEMPTION_ENTRY ex[2];
+        UINT8 eth[1514];
+        UINT8 dot11[1600];
+        UINT8 rt[1600];
+        UINT32 dot11Len = 0U, rtLen = 0U;
+        UINT8 bssid[6] = { 0x44, 0xF7, 0x70, 0xFC, 0x05, 0xFF };
+        UINT8 sta[6]   = { 0x02, 0x00, 0x67, 0x50, 0x00, 0x01 };
+
+        /* Big-endian 0x888E stored in host memory as bytes {0x88, 0x8E} => LE UINT16 0x8E88 */
+        ex[0].EtherTypeBe = 0x8E88U;
+        ex[0].ActionType  = UKE_WIFI_EXEMPT_ALWAYS;
+        ex[0].PacketType  = UKE_WIFI_EXEMPT_PKT_UNICAST;
+
+        memset(eth, 0, sizeof(eth));
+        memcpy(eth + 0U, bssid, 6U); /* unicast DA */
+        memcpy(eth + 6U, sta, 6U);
+        eth[12] = 0x88U; eth[13] = 0x8EU; /* EAPOL */
+        CHECK(UkeWifiSelectTxEncryptTypeEx(eth, 60U, 1U, UKE_DP_TX_ENC_AES_CCMP_128,
+                                           UKE_WIFI_EXEMPT_NO_EXEMPTION, ex, 1U) == UKE_DP_TX_ENC_NO_CIPHER,
+              "Stage7 Privacy Exemption ALWAYS keeps post-PTK EAPOL plaintext");
+
+        ex[0].ActionType = UKE_WIFI_EXEMPT_ON_KEY_UNAVAILABLE;
+        CHECK(UkeWifiSelectTxEncryptTypeEx(eth, 60U, 0U, UKE_DP_TX_ENC_AES_CCMP_128,
+                                           UKE_WIFI_EXEMPT_NO_EXEMPTION, ex, 1U) == UKE_DP_TX_ENC_NO_CIPHER,
+              "Stage7 Privacy Exemption ON_KEY_UNAVAILABLE keeps pre-PTK EAPOL plaintext");
+        CHECK(UkeWifiSelectTxEncryptTypeEx(eth, 60U, 1U, UKE_DP_TX_ENC_AES_CCMP_128,
+                                           UKE_WIFI_EXEMPT_NO_EXEMPTION, ex, 1U) == UKE_DP_TX_ENC_AES_CCMP_128,
+              "Stage7 Privacy Exemption ON_KEY_UNAVAILABLE encrypts post-PTK EAPOL");
+
+        eth[12] = 0x08U; eth[13] = 0x00U; /* IPv4 */
+        CHECK(UkeWifiSelectTxEncryptTypeEx(eth, 60U, 1U, UKE_DP_TX_ENC_AES_CCMP_128,
+                                           UKE_WIFI_EXEMPT_NO_EXEMPTION, ex, 1U) == UKE_DP_TX_ENC_AES_CCMP_128,
+              "Stage7 Privacy Exemption does not affect IPv4 frames");
+
+        /* Full 1500B MTU EAP-TLS certificate frame 802.3 <-> 802.11 round-trip */
+        eth[12] = 0x88U; eth[13] = 0x8EU;
+        memset(eth + 14U, 0x3CU, 1500U);
+        CHECK(UkeWifiEthTo80211Data(eth, 1514U, bssid, 99U, dot11, sizeof(dot11), &dot11Len) == 1 &&
+              dot11Len == 1532U &&
+              UkeWifi80211DataToEth(dot11, dot11Len, rt, sizeof(rt), &rtLen) == 1 &&
+              rtLen == 1514U && memcmp(rt, eth, 1514U) == 0,
+              "Stage7 full 1500B MTU EAP-TLS frame round-trips cleanly");
+    }
+
+    /* ---- 4 & 5. Mock CE/WMI Loopback: WPA2-Ent + IGTK, WPA3-SAE HnP+AC+Confirm+Assoc, H2E, Timeout, BMISS/Kickout, Positive-RSSI ---- */
+    {
+        UINT8 *bar    = (UINT8 *)calloc(1, UKE_CE_BAR_MIN_SIZE);
+        UINT8 *cePool = (UINT8 *)calloc(1, UKE_CE_DMA_POOL_MIN_SIZE);
+        UKE_WMI_CTX *wmi = (UKE_WMI_CTX *)calloc(1, sizeof(UKE_WMI_CTX));
+        UKE_CE_STATE ce;
+        MOCK_S7_ENV env;
+        MOCK_S7_TIME_CTX tctx;
+        UKE_WMI_STA_CONNECT_PARAMS cp;
+        UKE_WMI_STA_CONNECT_RESULT cr;
+        UKE_WMI_RX_AUTH_FRAME rxAuth;
+        UKE_WMI_INSTALL_KEY_PARAMS kp;
+        UINT8 saePay[UKE_WMI_SAE_MAX_AUTH_BODY];
+        UINT32 saePayLen = 0U;
+        UINT32 startPhy = 0U, startCenter1 = 0U;
+        UINT32 rc;
+
+        CHECK(bar && cePool && wmi, "Stage7 alloc loopback buffers");
+        CHECK(UkeCeInit(&ce, bar, UKE_CE_BAR_MIN_SIZE, cePool, 0xB0000000ULL, UKE_CE_DMA_POOL_MIN_SIZE, 0xC0000040ULL) == UKE_CE_OK,
+              "Stage7 CE init");
+
+        memset(&env, 0, sizeof(env));
+        env.Ce = &ce;
+        env.StaMac[0] = 0x02; env.StaMac[1] = 0x00; env.StaMac[2] = 0x67; env.StaMac[3] = 0x50; env.StaMac[4] = 0x00; env.StaMac[5] = 0x33;
+        env.TargetBssid[0] = 0x50; env.TargetBssid[1] = 0xC7; env.TargetBssid[2] = 0xBF; env.TargetBssid[3] = 0xAA; env.TargetBssid[4] = 0xBB; env.TargetBssid[5] = 0xCC;
+
+        tctx.Env = &env;
+        tctx.Wmi = wmi;
+
+        wmi->Ce               = &ce;
+        wmi->WmiEpId          = 2U;
+        wmi->WmiMaxMsgSize    = 2048U;
+        wmi->WmiTxCredits     = 4U;
+        wmi->WmiReadyReceived = 1U;
+        wmi->VdevCreated      = 1U;
+        memcpy(wmi->MacAddr, env.StaMac, 6U);
+        wmi->Ops.GetTimeUs    = MockS7GetTimeUs;
+        wmi->Ops.DelayUs      = MockS7DelayUs;
+        wmi->Ops.OnLinkLost   = MockS7OnLinkLost;
+        wmi->Ops.UserCtx      = &tctx;
+
+        /* 4a. Simulated WPA2-Enterprise SHA-256 + PMF + PMKID connect + PTK/GTK/IGTK install */
+        memset(&cp, 0, sizeof(cp));
+        memset(&cr, 0, sizeof(cr));
+        cp.VdevId      = 0U;
+        cp.IsProtected = 1U;
+        cp.IsMfp       = 1U;
+        cp.ChanFreqMhz = 5180U;
+        cp.BeaconInterval = 100U;
+        cp.CapInfo     = 0x0431U;
+        cp.TimeoutMs   = 2000U;
+        memcpy(cp.Bssid, env.TargetBssid, 6U);
+        cp.SsidLen     = 8U;
+        memcpy(cp.Ssid, "Corp-1X!", 8U);
+        {
+            UKE_WIFI_RSN_BUILD_PARAMS bp;
+            UINT32 rLen = 0U;
+            memset(&bp, 0, sizeof(bp));
+            bp.GroupDataCipher = UKE_WIFI_RSN_CIPHER_CCMP;
+            bp.PairwiseCipher  = UKE_WIFI_RSN_CIPHER_CCMP;
+            bp.AkmType         = UKE_WIFI_RSN_AKM_1X_SHA256;
+            bp.MfpCapable      = 1U;
+            bp.MfpRequired     = 1U;
+            bp.HasPmkid        = 1U;
+            memset(bp.Pmkid, 0x42, 16U);
+            bp.GroupMgmtCipher = UKE_WIFI_RSN_CIPHER_BIP_CMAC_128;
+            CHECK(UkeWifiBuildRsnIe(&bp, cp.RsnIe, sizeof(cp.RsnIe), &rLen) == 1, "Stage7 build Corp-1X RSN IE");
+            cp.RsnIeLen = (UINT16)rLen;
+        }
+        rc = UkeWmiConnectSta(wmi, &cp, &cr);
+        CHECK(rc == UKE_WMI_OK &&
+              cr.AssocId == 9U &&
+              (env.LastVdevStartFlags & 0x02U) != 0U &&
+              (env.LastPeerAssocFlags & (UKE_WMI_PEER_FLAG_PMF | UKE_WMI_PEER_FLAG_NEED_PTK_4_WAY)) ==
+                  (UKE_WMI_PEER_FLAG_PMF | UKE_WMI_PEER_FLAG_NEED_PTK_4_WAY),
+              "Stage7 WPA2-Enterprise SHA-256 + PMF connect succeeds with exact VDEV/PEER PMF flags");
+
+        /* Install PTK + GTK + IGTK (key_ix 4, AES_CMAC, GROUP|RX_USAGE) + AUTHORIZE */
+        memset(&kp, 0, sizeof(kp));
+        kp.VdevId = 0U; memcpy(kp.PeerMac, env.TargetBssid, 6U);
+        kp.KeyLen = 16U; kp.KeyIndex = 0U; kp.KeyFlags = UKE_WMI_KEY_FLAG_PAIRWISE; kp.KeyCipher = UKE_WMI_CIPHER_AES_CCM;
+        memset(kp.KeyData, 0x11, 16U);
+        CHECK(UkeWmiSendInstallKey(wmi, &kp) == UKE_WMI_OK, "Stage7 PTK install");
+        CHECK(UkeWmiSendPeerSetParam(wmi, 0U, env.TargetBssid, UKE_WMI_PEER_PARAM_AUTHORIZE, 1U) == UKE_WMI_OK, "Stage7 peer authorize");
+
+        kp.KeyIndex = 1U; kp.KeyFlags = UKE_WMI_KEY_FLAG_GROUP; kp.KeyCipher = UKE_WMI_CIPHER_AES_CCM;
+        memset(kp.KeyData, 0x22, 16U);
+        CHECK(UkeWmiSendInstallKey(wmi, &kp) == UKE_WMI_OK, "Stage7 GTK install");
+
+        kp.KeyIndex = 4U; kp.KeyFlags = UKE_WMI_KEY_FLAG_GROUP | UKE_WMI_KEY_FLAG_RX_USAGE; kp.KeyCipher = UKE_WMI_CIPHER_AES_CMAC;
+        memset(kp.KeyData, 0x44, 16U);
+        CHECK(UkeWmiSendInstallKey(wmi, &kp) == UKE_WMI_OK, "Stage7 IGTK install (AES_CMAC, key_ix 4)");
+        MockS7ProcessCe3(&env, wmi);
+        CHECK(env.InstallKeySeen == 3U && env.IgtkInstallSeen == 1U && env.PeerAuthSeen == 1U,
+              "Stage7 CE3 received PTK + GTK + IGTK + PEER_AUTHORIZE");
+
+        /* 4b. Simulated WPA3-SAE HnP connect: Commit -> Anti-Clogging (76) -> Commit retry -> Confirm -> Assoc -> VDEV_UP */
+        {
+            UINT8 scalar[32], elem[64], confirm[32];
+            memset(scalar, 0x1A, sizeof(scalar));
+            memset(elem, 0x2B, sizeof(elem));
+            memset(confirm, 0x3C, sizeof(confirm));
+
+            env.SaeCommitTxCount       = 0U;
+            env.SaeConfirmTxCount      = 0U;
+            env.InjectAntiCloggingOnce = 1U;
+            env.ExpectH2eCommit        = 0U;
+            memset(&cr, 0, sizeof(cr));
+            {
+                UKE_WIFI_RSN_BUILD_PARAMS bp;
+                UINT32 rLen = 0U;
+                memset(&bp, 0, sizeof(bp));
+                bp.GroupDataCipher = UKE_WIFI_RSN_CIPHER_CCMP;
+                bp.PairwiseCipher  = UKE_WIFI_RSN_CIPHER_CCMP;
+                bp.AkmType         = UKE_WIFI_RSN_AKM_SAE;
+                bp.MfpCapable      = 1U;
+                bp.MfpRequired     = 1U;
+                bp.GroupMgmtCipher = UKE_WIFI_RSN_CIPHER_BIP_CMAC_128;
+                CHECK(UkeWifiBuildRsnIe(&bp, cp.RsnIe, sizeof(cp.RsnIe), &rLen) == 1, "Stage7 build SAE RSN IE");
+                cp.RsnIeLen = (UINT16)rLen;
+            }
+
+            CHECK(UkeWmiStaPrepareChannel(wmi, &cp, &startPhy, &startCenter1, &cr) == UKE_WMI_OK,
+                  "Stage7 SAE PrepareChannel (VDEV_START + PEER_CREATE)");
+
+            /* Commit #1 (no token) -> AP responds status=76 + 32B Anti-Clogging Token */
+            CHECK(UkeWmiBuildSaeCommitPayload(0U, 19U, scalar, 32U, elem, 64U, NULL, 0U, NULL, 0U,
+                                              saePay, sizeof(saePay), &saePayLen) == 1 && saePayLen == 98U,
+                  "Stage7 build SAE HnP Commit #1 payload (98 B)");
+            rc = UkeWmiStaExchangeAuthFrame(wmi, 0U, 5180U, env.TargetBssid,
+                                            UKE_WMI_AUTH_ALGO_SAE, 1U, UKE_WMI_AUTH_STATUS_SUCCESS,
+                                            saePay, saePayLen, 1U, 1500U, &rxAuth);
+            CHECK(rc == UKE_WMI_OK &&
+                  rxAuth.AuthAlgo == UKE_WMI_AUTH_ALGO_SAE &&
+                  rxAuth.AuthSeq == 1U &&
+                  rxAuth.StatusCode == UKE_WMI_AUTH_STATUS_ANTI_CLOG_REQ &&
+                  rxAuth.BodyLen == 40U,
+                  "Stage7 SAE Commit #1 captures AP Anti-Clogging Token (status=76, 40 B body)");
+
+            /* Commit #2 (echoing 32B token from rxAuth.Body + 8) -> AP responds status=0 */
+            CHECK(UkeWmiBuildSaeCommitPayload(0U, 19U, scalar, 32U, elem, 64U,
+                                              rxAuth.Body + 8U, rxAuth.BodyLen - 8U,
+                                              NULL, 0U,
+                                              saePay, sizeof(saePay), &saePayLen) == 1 && saePayLen == 130U,
+                  "Stage7 build SAE HnP Commit #2 payload with Anti-Clogging Token (130 B)");
+            rc = UkeWmiStaExchangeAuthFrame(wmi, 0U, 5180U, env.TargetBssid,
+                                            UKE_WMI_AUTH_ALGO_SAE, 1U, UKE_WMI_AUTH_STATUS_SUCCESS,
+                                            saePay, saePayLen, 1U, 1500U, &rxAuth);
+            CHECK(rc == UKE_WMI_OK && rxAuth.StatusCode == 0U && rxAuth.BodyLen == 104U,
+                  "Stage7 SAE Commit #2 succeeds (status=0, 104 B peer Commit body)");
+
+            /* Confirm -> AP responds status=0 */
+            CHECK(UkeWmiBuildSaeConfirmPayload(1U, confirm, 32U, saePay, sizeof(saePay), &saePayLen) == 1 && saePayLen == 34U,
+                  "Stage7 build SAE Confirm payload (34 B)");
+            rc = UkeWmiStaExchangeAuthFrame(wmi, 0U, 5180U, env.TargetBssid,
+                                            UKE_WMI_AUTH_ALGO_SAE, 2U, UKE_WMI_AUTH_STATUS_SUCCESS,
+                                            saePay, saePayLen, 2U, 1500U, &rxAuth);
+            CHECK(rc == UKE_WMI_OK && rxAuth.AuthSeq == 2U && rxAuth.StatusCode == 0U && rxAuth.BodyLen == 40U,
+                  "Stage7 SAE Confirm succeeds (status=0, 40 B peer Confirm body)");
+
+            /* Assoc + PEER_ASSOC + VDEV_UP */
+            rc = UkeWmiStaAssocAndUp(wmi, &cp, startPhy, startCenter1, &cr);
+            CHECK(rc == UKE_WMI_OK && cr.AssocId == 9U &&
+                  env.SaeCommitTxCount == 2U && env.SaeConfirmTxCount == 1U,
+                  "Stage7 SAE HnP full handshake + Assoc + VDEV_UP succeeds");
+        }
+
+        /* 4c. Simulated WPA3-SAE H2E Commit (status 126 + Ext IE 255/93 & 255/92) + RSNXE in Assoc Req */
+        {
+            UINT8 scalar[32], elem[64], tok[16], rej[2] = { 20U, 0U };
+            UINT32 rsnxeLen = 0U;
+            memset(scalar, 0x55, sizeof(scalar));
+            memset(elem, 0x66, sizeof(elem));
+            memset(tok, 0x77, sizeof(tok));
+
+            env.ExpectH2eCommit = 1U;
+            env.SaeCommitTxCount = 0U;
+            CHECK(UkeWmiBuildSaeCommitPayload(1U, 19U, scalar, 32U, elem, 64U, tok, 16U, rej, 2U,
+                                              saePay, sizeof(saePay), &saePayLen) == 1,
+                  "Stage7 build SAE H2E Commit payload with Ext IE 255/93 & 255/92");
+            /* Verify Ext IE 255/93 immediately follows Group(2)+Scalar(32)+Element(64) = offset 98 */
+            CHECK(saePayLen == 98U + 19U + 5U &&
+                  saePay[98] == 255U && saePay[99] == 17U && saePay[100] == 93U &&
+                  saePay[117] == 255U && saePay[118] == 3U && saePay[119] == 92U,
+                  "Stage7 SAE H2E Commit places Ext IE 255/93 (token) & 255/92 (rejected groups) after Element");
+
+            CHECK(UkeWmiStaPrepareChannel(wmi, &cp, &startPhy, &startCenter1, &cr) == UKE_WMI_OK, "Stage7 H2E PrepareChannel");
+            rc = UkeWmiStaExchangeAuthFrame(wmi, 0U, 5180U, env.TargetBssid,
+                                            UKE_WMI_AUTH_ALGO_SAE, 1U, UKE_WMI_AUTH_STATUS_SAE_H2E,
+                                            saePay, saePayLen, 1U, 1500U, &rxAuth);
+            CHECK(rc == UKE_WMI_OK && rxAuth.StatusCode == UKE_WMI_AUTH_STATUS_SAE_H2E,
+                  "Stage7 SAE H2E Commit exchange succeeds with status 126");
+
+            CHECK(UkeWifiBuildRsnxeH2eIe(cp.ExtraIes, sizeof(cp.ExtraIes), &rsnxeLen) == 1, "Stage7 build RSNXE for Assoc");
+            cp.ExtraIeLen = (UINT16)rsnxeLen;
+            rc = UkeWmiStaAssocAndUp(wmi, &cp, startPhy, startCenter1, &cr);
+            CHECK(rc == UKE_WMI_OK && env.LastAssocReqLen > 32U &&
+                  UkeWifiParseRsnxeH2e(env.LastAssocReq + 28U, env.LastAssocReqLen - 28U) == 1,
+                  "Stage7 SAE H2E AssocReq carries exact RSNXE H2E IE");
+            cp.ExtraIeLen = 0U;
+            env.ExpectH2eCommit = 0U;
+        }
+
+        /* 4d. SAE Confirm Timeout + Failure Cleanup (VDEV_STOP + PEER_DELETE) */
+        {
+            UINT32 prevStop = env.VdevStopSeen;
+            UINT32 prevDel  = env.PeerDeleteSeen;
+            UINT8 confirm[32];
+            memset(confirm, 0x99, sizeof(confirm));
+
+            CHECK(UkeWmiStaPrepareChannel(wmi, &cp, &startPhy, &startCenter1, &cr) == UKE_WMI_OK, "Stage7 timeout PrepareChannel");
+            env.DropConfirmOnce = 1U;
+            (void)UkeWmiBuildSaeConfirmPayload(1U, confirm, 32U, saePay, sizeof(saePay), &saePayLen);
+            rc = UkeWmiStaExchangeAuthFrame(wmi, 0U, 5180U, env.TargetBssid,
+                                            UKE_WMI_AUTH_ALGO_SAE, 2U, 0U,
+                                            saePay, saePayLen, 2U, 50U, &rxAuth);
+            CHECK(rc == UKE_WMI_ERR_AUTH_TIMEOUT && wmi->ConnectCaptureActive == 0U,
+                  "Stage7 dropped SAE Confirm returns UKE_WMI_ERR_AUTH_TIMEOUT and clears capture");
+            UkeWmiStaCleanupFailedConnect(wmi, 0U, env.TargetBssid, 1U);
+            MockS7ProcessCe3(&env, wmi);
+            CHECK(env.VdevStopSeen == prevStop + 1U && env.PeerDeleteSeen == prevDel + 1U,
+                  "Stage7 SAE failure cleanup sends VDEV_STOP + PEER_DELETE");
+        }
+
+        /* 5a. Positive firmware RSSI bug fix in UkeWmiHandleMgmtRxEvent (must use snr-96 instead of clamping to 0 dBm full bars!) */
+        {
+            UINT8 bcn[64];
+            while (UkeWmiPumpRxOnce(wmi) == UKE_CE_OK) {}
+            memset(bcn, 0, sizeof(bcn));
+            bcn[0] = 0x80U;
+            bcn[16] = 0x10; bcn[17] = 0x20; bcn[18] = 0x30; bcn[19] = 0x40; bcn[20] = 0x50; bcn[21] = 0x60;
+            bcn[36] = 0U; bcn[37] = 6U; memcpy(bcn + 38U, "Far_AP", 6U);
+            wmi->ApCount = 0U;
+            MockS7InjectMgmtRx(&env, bcn, 44U, 2412U, +7, 15U); /* bogus positive rssi=+7, real snr=15 => -81 dBm */
+            while (UkeWmiPumpRxOnce(wmi) == UKE_CE_OK) {}
+            CHECK(wmi->ApCount == 1U && wmi->Aps[0].RssiDbm == -81,
+                  "Stage7 positive FW RSSI (+7) falls back to snr-96 (-81 dBm) instead of full bars");
+        }
+
+        /* 5b. Out-of-range firmware link-lost events: WMI_ROAM_EVENTID (BMISS) & WMI_PEER_STA_KICKOUT_EVENTID */
+        {
+            UINT8 roamEvt[16];
+            UINT8 kickEvt[12];
+
+            /* Non-BMISS roam event (reason=2) must NOT trigger link-lost */
+            WriteLe32(roamEvt, 0U, UKE_WMITLV_SET_HDR(0x0010U, 12U));
+            WriteLe32(roamEvt, 4U, 0U); /* vdev_id */
+            WriteLe32(roamEvt, 8U, 2U); /* non-BMISS reason */
+            WriteLe32(roamEvt, 12U, 0U);
+            MockS7InjectWmiEvt(&env, UKE_WMI_ROAM_EVENTID, roamEvt, sizeof(roamEvt));
+            while (UkeWmiPumpRxOnce(wmi) == UKE_CE_OK) {}
+            CHECK(env.LinkLostCount == 0U, "Stage7 non-BMISS WMI_ROAM_EVENTID ignored");
+
+            /* BMISS roam event (reason=1) MUST trigger OnLinkLost */
+            WriteLe32(roamEvt, 8U, UKE_WMI_ROAM_REASON_BMISS);
+            MockS7InjectWmiEvt(&env, UKE_WMI_ROAM_EVENTID, roamEvt, sizeof(roamEvt));
+            while (UkeWmiPumpRxOnce(wmi) == UKE_CE_OK) {}
+            CHECK(env.LinkLostCount == 1U && env.LastLinkLostReason == UKE_WMI_ROAM_REASON_BMISS,
+                  "Stage7 WMI_ROAM_EVENTID BMISS triggers OnLinkLost");
+
+            /* WMI_PEER_STA_KICKOUT_EVENTID MUST trigger OnLinkLost */
+            WriteLe32(kickEvt, 0U, UKE_WMITLV_SET_HDR(0x0010U, 8U));
+            memcpy(kickEvt + 4U, env.TargetBssid, 6U);
+            kickEvt[10] = 0U; kickEvt[11] = 0U;
+            MockS7InjectWmiEvt(&env, UKE_WMI_PEER_STA_KICKOUT_EVENTID, kickEvt, sizeof(kickEvt));
+            while (UkeWmiPumpRxOnce(wmi) == UKE_CE_OK) {}
+            CHECK(env.LinkLostCount == 2U &&
+                  wmi->PeerKickoutEventCount == 1U &&
+                  wmi->RoamBmissEventCount == 1U,
+                  "Stage7 WMI_PEER_STA_KICKOUT_EVENTID triggers OnLinkLost & increments counters");
+        }
+
+        UkeCeTeardown(&ce);
+        free(bar); free(cePool); free(wmi);
+    }
+
+    /* ---- 6. Stale BSS Cache Aging, HostTimeStamp, Protected BSSID & Oldest-First Eviction (#23) ---- */
+    {
+        UKE_WIFI_BSS_CACHE *bc = (UKE_WIFI_BSS_CACHE *)calloc(1U, sizeof(*bc));
+        UINT8 bcn[64];
+        UINT8 bssidGone[6] = { 0x44, 0xF7, 0x70, 0xAA, 0x00, 0x01 };
+        UINT8 bssidLive[6] = { 0x44, 0xF7, 0x70, 0xAA, 0x00, 0x02 };
+        UINT8 bssidConn[6] = { 0x44, 0xF7, 0x70, 0xAA, 0x00, 0x03 };
+        UINT32 gen, pruned, i;
+        CHECK(bc != NULL, "Stage7 alloc BSS cache for aging tests");
+        if (bc != NULL) {
+            UkeWifiBssCacheReset(bc);
+            memset(bcn, 0, sizeof(bcn));
+            bcn[0] = 0x80U; bcn[32] = 100U; bcn[34] = 0x31U;
+            bcn[36] = 0U; bcn[37] = 6U; memcpy(bcn + 38U, "HomeAP", 6U);
+
+            /* Scan #1 @ t=1s: hear GoneAP (-35 dBm full bars!), LiveAP (-72 dBm), ConnAP (-60 dBm) */
+            gen = UkeWifiBssCacheBeginFullScan(bc);
+            CHECK(gen == 1U, "Stage7 BeginFullScan increments ScanGen to 1");
+            memcpy(bcn + 16U, bssidGone, 6U);
+            CHECK(UkeWifiBssCacheUpsertEx(bc, bcn, 44U, 5180U, -35, 1000000ULL, 133800000010000000ULL) == 1,
+                  "Stage7 upsert GoneAP full-bar in scan 1");
+            memcpy(bcn + 16U, bssidLive, 6U);
+            CHECK(UkeWifiBssCacheUpsertEx(bc, bcn, 44U, 2412U, -72, 1000000ULL, 133800000010000000ULL) == 1,
+                  "Stage7 upsert LiveAP in scan 1");
+            memcpy(bcn + 16U, bssidConn, 6U);
+            CHECK(UkeWifiBssCacheUpsertEx(bc, bcn, 44U, 5200U, -60, 1000000ULL, 133800000010000000ULL) == 1,
+                  "Stage7 upsert ConnAP in scan 1");
+            CHECK(bc->Count == 3U && bc->Entries[0].LastSeenHostTime == 133800000010000000ULL,
+                  "Stage7 HostTimeStamp recorded accurately on beacon arrival");
+
+            /* Scan #2 @ t=6s: GoneAP & ConnAP not heard (1 missed scan -> kept; LiveAP refreshed) */
+            gen = UkeWifiBssCacheBeginFullScan(bc);
+            memcpy(bcn + 16U, bssidLive, 6U);
+            (void)UkeWifiBssCacheUpsertEx(bc, bcn, 44U, 2412U, -74, 6000000ULL, 133800000060000000ULL);
+            pruned = UkeWifiBssCachePruneStale(bc, 6000000ULL, UKE_WIFI_BSS_DEFAULT_TTL_US, 1U, 2U, bssidConn);
+            CHECK(pruned == 0U && bc->Count == 3U, "Stage7 1 missed scan does not prematurely evict");
+
+            /* Scan #3 @ t=12s: GoneAP & ConnAP still not heard (2 missed scans -> GoneAP EVICTED, ConnAP protected!) */
+            gen = UkeWifiBssCacheBeginFullScan(bc);
+            memcpy(bcn + 16U, bssidLive, 6U);
+            (void)UkeWifiBssCacheUpsertEx(bc, bcn, 44U, 2412U, -75, 12000000ULL, 133800000120000000ULL);
+            pruned = UkeWifiBssCachePruneStale(bc, 12000000ULL, UKE_WIFI_BSS_DEFAULT_TTL_US, 1U, 2U, bssidConn);
+            CHECK(pruned == 1U && bc->Count == 2U,
+                  "Stage7 departed full-bar GoneAP evicted after 2 missed full scans; protected ConnAP kept");
+
+            /* Scan #4 @ t=45s (past 30s TTL): ConnAP unprotected -> EVICTED cleanly; LiveAP refreshed -> kept */
+            gen = UkeWifiBssCacheBeginFullScan(bc);
+            memcpy(bcn + 16U, bssidLive, 6U);
+            (void)UkeWifiBssCacheUpsertEx(bc, bcn, 44U, 2412U, -76, 45000000ULL, 133800000450000000ULL);
+            pruned = UkeWifiBssCachePruneStale(bc, 45000000ULL, UKE_WIFI_BSS_DEFAULT_TTL_US, 1U, 2U, NULL);
+            CHECK(pruned == 1U && bc->Count == 1U &&
+                  memcmp(bc->Entries[0].Bssid, bssidLive, 6U) == 0 &&
+                  bc->Entries[0].RssiDbm == -76,
+                  "Stage7 unprotected stale ConnAP evicted past 30s TTL; live AP retained with updated RSSI");
+
+            /* Cache-full eviction: oldest unseen full-bar (-30 dBm) AP MUST be evicted before newer weaker (-80 dBm) APs */
+            UkeWifiBssCacheReset(bc);
+            (void)UkeWifiBssCacheBeginFullScan(bc);
+            bcn[16] = 0xDE; bcn[17] = 0xAD; bcn[18] = 0x00; bcn[19] = 0x00; bcn[20] = 0x00; bcn[21] = 0x01;
+            (void)UkeWifiBssCacheUpsertEx(bc, bcn, 44U, 5180U, -30, 1000ULL, 1000ULL);
+            (void)UkeWifiBssCacheBeginFullScan(bc);
+            for (i = 0U; i < UKE_WIFI_BSS_MAX_ENTRIES; ++i) {
+                bcn[16] = 0x02; bcn[17] = 0xAA; bcn[18] = 0xBB; bcn[19] = 0x00; bcn[20] = 0x01; bcn[21] = (UINT8)i;
+                (void)UkeWifiBssCacheUpsertEx(bc, bcn, 44U, 2412U, -80, 5000000ULL + i * 1000ULL, 5000000ULL + i);
+            }
+            {
+                UINT32 foundDead = 0U;
+                for (i = 0U; i < bc->Count; ++i) {
+                    if (bc->Entries[i].Bssid[0] == 0xDE && bc->Entries[i].Bssid[1] == 0xAD) {
+                        foundDead = 1U;
+                    }
+                }
+                CHECK(bc->Count == UKE_WIFI_BSS_MAX_ENTRIES && foundDead == 0U,
+                      "Stage7 cache-full eviction replaces oldest unseen full-bar (-30 dBm) AP before newer weaker APs");
+            }
+            free(bc);
+        }
+    }
+}
+
+/* =========================================================================
+ * Stage 8 Tests: Primary Channel IE, Leakage Rejection, Anti-False-Disconnect,
+ * and 802.11h DFS CSA / ECSA Following (v2.0.34)
+ * ========================================================================= */
+
+typedef struct _MOCK_S8_ENV {
+    UKE_CE_STATE *Ce;
+    UINT64        TimeUs;
+    UINT32        Ce2InjectSlot;
+    UINT32        Ce3TailSlot;
+    UINT32        VdevRestartSeen;
+    UINT32        LastRestartBodyLen;
+    UINT32        LastRestartFreqMhz;
+    UINT32        LastRestartCenter1Mhz;
+    UINT32        LastRestartChanInfo;
+    UINT32        VdevUpSeen;
+    UINT32        LastVdevUpAssocId;
+    UINT32        PeerPhyModeSeen;
+    UINT32        LastPeerPhyMode;
+    UINT32        PeerChWidthSeen;
+    UINT32        LastPeerChWidth;
+    UINT32        VdevStopSeen;
+    UINT32        VdevDownSeen;
+    UINT32        PeerDeleteSeen;
+    UINT32        FailFirstRestartOnce;
+} MOCK_S8_ENV;
+
+static void MockS8InjectWmiEvt(MOCK_S8_ENV *env, UINT32 evtId, const UINT8 *body, UINT32 bodyLen)
+{
+    UINT8 pkt[1024];
+    UINT32 total = UKE_HTC_HDR_BYTES + UKE_WMI_CMD_HDR_BYTES + bodyLen;
+    if (total > sizeof(pkt)) { return; }
+    memset(pkt, 0, total);
+    pkt[0] = 2U;
+    pkt[1] = 0U;
+    WriteLe16(pkt, 2U, (UINT16)(UKE_WMI_CMD_HDR_BYTES + bodyLen));
+    WriteLe32(pkt, UKE_HTC_HDR_BYTES, evtId & 0x00FFFFFFU);
+    if (bodyLen > 0U && body != NULL) {
+        memcpy(pkt + UKE_HTC_HDR_BYTES + UKE_WMI_CMD_HDR_BYTES, body, bodyLen);
+    }
+    MockFwInjectRx(env->Ce, 2U, &env->Ce2InjectSlot, pkt, total, 2U);
+}
+
+static void MockS8InjectCredit(MOCK_S8_ENV *env, UINT8 credits)
+{
+    UINT8 pkt[16];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0U;
+    pkt[1] = UKE_HTC_FLAG_RECV_TRAILER;
+    WriteLe16(pkt, 2U, 8U);
+    pkt[4] = 8U;
+    pkt[8] = UKE_HTC_RECORD_CREDITS;
+    pkt[9] = 4U;
+    pkt[12] = 2U;
+    pkt[13] = credits;
+    MockFwInjectRx(env->Ce, 2U, &env->Ce2InjectSlot, pkt, 16U, 2U);
+}
+
+static void MockS8ProcessCe3(MOCK_S8_ENV *env)
+{
+    UKE_CE_PIPE *p = &env->Ce->Pipes[3];
+    UKE_SRNG_RING *src = &p->PrimaryRing;
+
+    while ((env->Ce3TailSlot * src->EntrySizeDwords) % src->RingSizeDwords != src->SwHpDwords) {
+        UINT32 slot = env->Ce3TailSlot % p->NumEntries;
+        UINT32 descOff = slot * src->EntrySizeDwords;
+        UINT32 len = (src->RingVa[descOff + 1U] >> 16U) & 0xFFFFU;
+        const UINT8 *pkt = p->BufPoolVa + ((UINT64)slot * (UINT64)p->BufStride);
+        UINT32 cmdId;
+        const UINT8 *body;
+        UINT32 bodyLen;
+
+        env->Ce3TailSlot++;
+        src->SwTpDwords = (env->Ce3TailSlot % p->NumEntries) * src->EntrySizeDwords;
+        *src->WbPtrVa = src->SwTpDwords;
+
+        if (len < (UKE_HTC_HDR_BYTES + UKE_WMI_CMD_HDR_BYTES)) { continue; }
+        if ((pkt[1] & UKE_HTC_FLAG_NEED_CREDIT_UPDATE) != 0U) {
+            MockS8InjectCredit(env, 1U);
+        }
+        cmdId   = ReadLe32(pkt, UKE_HTC_HDR_BYTES) & 0x00FFFFFFU;
+        body    = pkt + UKE_HTC_HDR_BYTES + UKE_WMI_CMD_HDR_BYTES;
+        bodyLen = len - (UKE_HTC_HDR_BYTES + UKE_WMI_CMD_HDR_BYTES);
+
+        if (cmdId == UKE_WMI_VDEV_RESTART_REQUEST_CMDID) {
+            UINT8 resp[44];
+            UINT32 status = 0U;
+            env->VdevRestartSeen++;
+            env->LastRestartBodyLen = bodyLen;
+            if (bodyLen >= 160U) {
+                env->LastRestartFreqMhz    = ReadLe32(body, 136U);
+                env->LastRestartCenter1Mhz = ReadLe32(body, 140U);
+                env->LastRestartChanInfo   = ReadLe32(body, 148U);
+            }
+            if (env->FailFirstRestartOnce != 0U) {
+                env->FailFirstRestartOnce = 0U;
+                status = 1U;
+            }
+            memset(resp, 0, sizeof(resp));
+            WriteLe32(resp, 0U, UKE_WMITLV_SET_HDR(0x0025U, 40U));
+            WriteLe32(resp, 4U, 0U);      /* vdev_id */
+            WriteLe32(resp, 12U, 1U);     /* resp_type = RESTART */
+            WriteLe32(resp, 16U, status); /* status */
+            MockS8InjectWmiEvt(env, UKE_WMI_VDEV_START_RESP_EVENTID, resp, sizeof(resp));
+        } else if (cmdId == UKE_WMI_VDEV_UP_CMDID) {
+            env->VdevUpSeen++;
+            if (bodyLen >= 12U) {
+                env->LastVdevUpAssocId = ReadLe32(body, 8U);
+            }
+        } else if (cmdId == UKE_WMI_PEER_SET_PARAM_CMDID && bodyLen >= 24U) {
+            UINT32 pid = ReadLe32(body, 16U);
+            UINT32 val = ReadLe32(body, 20U);
+            if (pid == UKE_WMI_PEER_PARAM_PHYMODE) {
+                env->PeerPhyModeSeen++;
+                env->LastPeerPhyMode = val;
+            } else if (pid == UKE_WMI_PEER_PARAM_CHWIDTH) {
+                env->PeerChWidthSeen++;
+                env->LastPeerChWidth = val;
+            }
+        } else if (cmdId == UKE_WMI_VDEV_STOP_CMDID) {
+            env->VdevStopSeen++;
+        } else if (cmdId == UKE_WMI_VDEV_DOWN_CMDID) {
+            env->VdevDownSeen++;
+        } else if (cmdId == UKE_WMI_PEER_DELETE_CMDID) {
+            env->PeerDeleteSeen++;
+        }
+    }
+}
+
+static UINT64 MockS8GetTimeUs(void *userCtx)
+{
+    MOCK_S8_ENV *env = (MOCK_S8_ENV *)userCtx;
+    MockS8ProcessCe3(env);
+    return env->TimeUs;
+}
+
+static void MockS8DelayUs(void *userCtx, UINT32 us)
+{
+    MOCK_S8_ENV *env = (MOCK_S8_ENV *)userCtx;
+    MockS8ProcessCe3(env);
+    env->TimeUs += (UINT64)us;
+}
+
+static void TestStage8DfsCsaAndAntiDisconnect(void)
+{
+    /* ---- 1. True Primary Channel IE Parsing (DS IE 3 & HT Op IE 61) + Off-Channel Leakage Rejection ---- */
+    {
+        UKE_WIFI_BSS_CACHE *bc = (UKE_WIFI_BSS_CACHE *)calloc(1U, sizeof(*bc));
+        UKE_WMI_CTX *wmi = (UKE_WMI_CTX *)calloc(1U, sizeof(*wmi));
+        UINT8 bcn5g[96];
+        UINT8 bcn2g[96];
+        UINT32 pos;
+        UINT32 pfreq = 0U;
+        static const UINT8 kBssid5g[6] = { 0x88, 0xC3, 0x97, 0xF2, 0x9F, 0x52 };
+        static const UINT8 kBssid2g[6] = { 0x88, 0xC3, 0x97, 0xF2, 0x9F, 0x24 };
+
+        CHECK(bc != NULL && wmi != NULL, "Stage8 alloc BSS cache & WMI ctx");
+        if (bc != NULL && wmi != NULL) {
+            UkeWifiBssCacheReset(bc);
+
+            /* Build 5 GHz Beacon for Xiaomi_F29F on primary ch 52 (5260 MHz, HE80 spanning ch 52..64) */
+            memset(bcn5g, 0, sizeof(bcn5g));
+            bcn5g[0] = 0x80U; /* Beacon */
+            memcpy(bcn5g + 10U, kBssid5g, 6U);
+            memcpy(bcn5g + 16U, kBssid5g, 6U);
+            bcn5g[32] = 100U; bcn5g[34] = 0x31U;
+            pos = 36U;
+            bcn5g[pos++] = 0U; bcn5g[pos++] = 11U;
+            memcpy(bcn5g + pos, "Xiaomi_F29F", 11U); pos += 11U;
+            /* HT Operation IE (tag 61, len 22, byte 0 = primary channel 52) */
+            bcn5g[pos++] = 61U; bcn5g[pos++] = 22U;
+            bcn5g[pos++] = 52U; bcn5g[pos++] = 0x05U; /* sec above + 40MHz */
+            pos += 20U;
+
+            CHECK(UkeWifiExtractPrimaryFreqFromIes(bcn5g + 36U, pos - 36U, 5320U, &pfreq) == 1 &&
+                  pfreq == 5260U,
+                  "Stage8 HT Op IE resolves true primary ch 52 (5260 MHz) despite ch 64 (5320 MHz) leakage RX");
+
+            /* First hear on-channel ch 52 at strong -23 dBm */
+            (void)UkeWifiBssCacheBeginFullScan(bc);
+            CHECK(UkeWifiBssCacheUpsertEx(bc, bcn5g, pos, 5260U, -23, 1000000ULL, 10000000ULL) == 1,
+                  "Stage8 upsert on-channel ch 52 beacon (-23 dBm)");
+            CHECK(bc->Count == 1U && bc->Entries[0].FreqMhz == 5260U &&
+                  bc->Entries[0].Channel == 52U && bc->Entries[0].RssiDbm == -23,
+                  "Stage8 ch 52 entry stored with true primary ch 52 and -23 dBm");
+
+            /* Next hear adjacent-channel leakage on ch 64 (5320 MHz) at weak -75 dBm */
+            CHECK(UkeWifiBssCacheUpsertEx(bc, bcn5g, pos, 5320U, -75, 1100000ULL, 11000000ULL) == 1,
+                  "Stage8 process ch 64 leakage beacon");
+            CHECK(bc->Entries[0].FreqMhz == 5260U &&
+                  bc->Entries[0].Channel == 52U &&
+                  bc->Entries[0].RssiDbm == -23 &&
+                  bc->Entries[0].LinkQuality == 100U,
+                  "Stage8 ch 64 leakage does NOT overwrite ch 52 primary channel or -23 dBm RSSI");
+
+            /* Also verify UkeWmiParseMgmtFrame80211 resolves ch 52 and preserves -23 dBm */
+            CHECK(UkeWmiParseMgmtFrame80211(wmi, bcn5g, pos, 5260U, -23) == 1 &&
+                  UkeWmiParseMgmtFrame80211(wmi, bcn5g, pos, 5320U, -75) == 1 &&
+                  wmi->ApCount == 1U &&
+                  wmi->Aps[0].ChannelFreqMhz == 5260U &&
+                  wmi->Aps[0].RssiDbm == -23,
+                  "Stage8 WMI parser preserves true primary ch 52 (5260 MHz) and -23 dBm against ch 64 leakage");
+
+            /* Build 2.4 GHz Beacon on ch 6 (DS Parameter Set IE tag 3 = 6), leaked on ch 5 (2432 MHz) */
+            memset(bcn2g, 0, sizeof(bcn2g));
+            bcn2g[0] = 0x80U;
+            memcpy(bcn2g + 10U, kBssid2g, 6U);
+            memcpy(bcn2g + 16U, kBssid2g, 6U);
+            bcn2g[32] = 100U; bcn2g[34] = 0x31U;
+            pos = 36U;
+            bcn2g[pos++] = 0U; bcn2g[pos++] = 7U;
+            memcpy(bcn2g + pos, "Home_2G", 7U); pos += 7U;
+            bcn2g[pos++] = 3U; bcn2g[pos++] = 1U; bcn2g[pos++] = 6U; /* DS Param Set ch 6 */
+
+            CHECK(UkeWifiExtractPrimaryFreqFromIes(bcn2g + 36U, pos - 36U, 2432U, &pfreq) == 1 &&
+                  pfreq == 2437U,
+                  "Stage8 DS Param Set IE resolves true primary ch 6 (2437 MHz) despite ch 5 leakage");
+            CHECK(UkeWifiBssCacheUpsertEx(bc, bcn2g, pos, 2437U, -38, 2000000ULL, 20000000ULL) == 1 &&
+                  UkeWifiBssCacheUpsertEx(bc, bcn2g, pos, 2432U, -72, 2100000ULL, 21000000ULL) == 1 &&
+                  bc->Count == 2U &&
+                  bc->Entries[1].FreqMhz == 2437U && bc->Entries[1].Channel == 6U &&
+                  bc->Entries[1].RssiDbm == -38,
+                  "Stage8 2.4 GHz ch 5 leakage does NOT overwrite ch 6 primary channel or -38 dBm RSSI");
+
+            /* Verify UkeWifiBssCacheUpdateChannel moves Xiaomi_F29F cleanly from ch 52 -> ch 36 */
+            CHECK(UkeWifiBssCacheUpdateChannel(bc, kBssid5g, 5180U, 5000000ULL, 50000000ULL) == 1 &&
+                  bc->Entries[0].FreqMhz == 5180U &&
+                  bc->Entries[0].Channel == 36U &&
+                  bc->Entries[0].BandId == UKE_WIFI_BAND_ID_5000 &&
+                  bc->Entries[0].MissedScans == 0U,
+                  "Stage8 UkeWifiBssCacheUpdateChannel updates connected AP to ch 36 (5180 MHz)");
+        }
+        free(bc);
+        free(wmi);
+    }
+
+    /* ---- 2. Anti-False-Disconnect on 5 GHz DFS vs Non-DFS + Unconnected Eviction Preserved ---- */
+    {
+        UINT32 missed = 0U;
+        UINT32 missMax = 0U;
+
+        /* Factory ROM aligned constants check */
+        CHECK(UKE_WIFI_BSS_DEFAULT_TTL_US == 30000000ULL &&
+              UKE_WIFI_BSS_MAX_MISSED_SCANS == 2U &&
+              UKE_WIFI_CONN_MAX_MISSED_SCANS_NON_DFS == 4U &&
+              UKE_WIFI_CONN_MAX_MISSED_SCANS_DFS == 5U &&
+              UKE_WIFI_CONN_IDLE_LOSS_US == 50000000ULL,
+              "Stage8 factory-aligned aging & connected out-of-range thresholds verified");
+
+        CHECK(UkeWifiIsDfsFreqMhz(5260U) == 1 && UkeWifiIsDfsFreqMhz(5320U) == 1 &&
+              UkeWifiIsDfsFreqMhz(5500U) == 1 && UkeWifiIsDfsFreqMhz(5720U) == 1 &&
+              UkeWifiIsDfsFreqMhz(2412U) == 0 && UkeWifiIsDfsFreqMhz(5180U) == 0 &&
+              UkeWifiIsDfsFreqMhz(5745U) == 0,
+              "Stage8 UkeWifiIsDfsFreqMhz classifies DFS (ch 52..64, 100..144) accurately");
+
+        /* DFS ch 52 (5260 MHz): 2-3 missed passive scans + 10-30s idle MUST NOT disconnect */
+        CHECK(UkeWifiEvalConnectedScanMiss(5260U, 0U, 10000000ULL, 0ULL, &missed, &missMax) == 0 && missed == 1U,
+              "Stage8 DFS 1 missed scan @ 10s idle stays connected");
+        CHECK(UkeWifiEvalConnectedScanMiss(5260U, 0U, 20000000ULL, 0ULL, &missed, &missMax) == 0 && missed == 2U,
+              "Stage8 DFS 2 missed scans @ 20s idle stays connected (fixes 2.0.33 ch 52 false-disconnect)");
+        CHECK(UkeWifiEvalConnectedScanMiss(5260U, 0U, 30000000ULL, 0ULL, &missed, &missMax) == 0 && missed == 3U,
+              "Stage8 DFS 3 missed scans @ 30s idle stays connected");
+        CHECK(UkeWifiEvalConnectedScanMiss(5260U, 0U, 55000000ULL, 0ULL, &missed, &missMax) == 0 && missed == 4U,
+              "Stage8 DFS 4 missed scans @ 55s idle still waits for 5th miss");
+        CHECK(UkeWifiEvalConnectedScanMiss(5260U, 0U, 60000000ULL, 0ULL, &missed, &missMax) == 1 &&
+              missed == 5U && missMax == 5U,
+              "Stage8 DFS 5 missed scans + >=50s zero activity triggers clean software disconnect");
+
+        /* Seeing AP resets missed count while keeping missMax telemetry */
+        CHECK(UkeWifiEvalConnectedScanMiss(5260U, 1U, 61000000ULL, 61000000ULL, &missed, &missMax) == 0 &&
+              missed == 0U && missMax == 5U,
+              "Stage8 hearing connected AP resets missed counter and preserves missMax");
+
+        /* Non-DFS ch 36 (5180 MHz): requires BOTH >=4 missed scans AND >=50s idle */
+        missed = 0U; missMax = 0U;
+        CHECK(UkeWifiEvalConnectedScanMiss(5180U, 0U, 10000000ULL, 0ULL, &missed, &missMax) == 0, "Stage8 non-DFS miss 1");
+        CHECK(UkeWifiEvalConnectedScanMiss(5180U, 0U, 20000000ULL, 0ULL, &missed, &missMax) == 0, "Stage8 non-DFS miss 2");
+        CHECK(UkeWifiEvalConnectedScanMiss(5180U, 0U, 30000000ULL, 0ULL, &missed, &missMax) == 0, "Stage8 non-DFS miss 3");
+        CHECK(UkeWifiEvalConnectedScanMiss(5180U, 0U, 40000000ULL, 0ULL, &missed, &missMax) == 0 && missed == 4U,
+              "Stage8 non-DFS 4 missed scans @ 40s (<50s idle) stays connected");
+        CHECK(UkeWifiEvalConnectedScanMiss(5180U, 0U, 50000000ULL, 0ULL, &missed, &missMax) == 1 && missed == 5U,
+              "Stage8 non-DFS >=4 missed scans + >=50s idle triggers disconnect");
+
+        /* Verify unconnected Redmi K70E hotspot still evicts fast (2 missed scans / 30s TTL) */
+        {
+            UKE_WIFI_BSS_CACHE *bc = (UKE_WIFI_BSS_CACHE *)calloc(1U, sizeof(*bc));
+            UINT8 bcn[64];
+            static const UINT8 kRedmi[6] = { 0xAE, 0x11, 0x22, 0x33, 0x44, 0x55 };
+            CHECK(bc != NULL, "Stage8 alloc BSS cache for Redmi K70E check");
+            if (bc != NULL) {
+                UkeWifiBssCacheReset(bc);
+                memset(bcn, 0, sizeof(bcn));
+                bcn[0] = 0x80U; memcpy(bcn + 16U, kRedmi, 6U); bcn[32] = 100U;
+                bcn[36] = 0U; bcn[37] = 10U; memcpy(bcn + 38U, "Redmi K70E", 10U);
+                (void)UkeWifiBssCacheBeginFullScan(bc);
+                (void)UkeWifiBssCacheUpsertEx(bc, bcn, 48U, 5180U, -40, 1000000ULL, 10000000ULL);
+                (void)UkeWifiBssCacheBeginFullScan(bc);
+                CHECK(UkeWifiBssCachePruneStale(bc, 11000000ULL, UKE_WIFI_BSS_DEFAULT_TTL_US, 1U, UKE_WIFI_BSS_MAX_MISSED_SCANS, NULL) == 0U,
+                      "Stage8 unconnected Redmi K70E kept after 1 missed scan");
+                (void)UkeWifiBssCacheBeginFullScan(bc);
+                CHECK(UkeWifiBssCachePruneStale(bc, 21000000ULL, UKE_WIFI_BSS_DEFAULT_TTL_US, 1U, UKE_WIFI_BSS_MAX_MISSED_SCANS, NULL) == 1U &&
+                      bc->Count == 0U,
+                      "Stage8 unconnected Redmi K70E still evicted cleanly after 2 missed scans");
+                free(bc);
+            }
+        }
+    }
+
+    /* ---- 3. 802.11h CSA (IE 37) & ECSA (IE 60) Parsing in Beacons & Action Frames ---- */
+    {
+        UKE_WIFI_CSA_INFO csa;
+        UINT8 frame[128];
+        UINT32 pos;
+
+        /* 3a. Beacon with CSA IE (tag 37, mode=1, new_chan=36, count=1) + WBCS IE (tag 194, width=1, seg0=42) */
+        memset(frame, 0, sizeof(frame));
+        frame[0] = 0x80U; /* Beacon */
+        pos = 36U;
+        frame[pos++] = 0U; frame[pos++] = 4U; memcpy(frame + pos, "Test", 4U); pos += 4U;
+        frame[pos++] = UKE_WIFI_IE_CSA; frame[pos++] = 3U; frame[pos++] = 1U; frame[pos++] = 36U; frame[pos++] = 1U;
+        frame[pos++] = UKE_WIFI_IE_WBCS; frame[pos++] = 3U; frame[pos++] = 1U; frame[pos++] = 42U; frame[pos++] = 0U;
+        CHECK(UkeWifiParseCsaFromMgmtFrame(frame, pos, 5260U, &csa) == 1 &&
+              csa.Valid == 1U && csa.IsExtended == 0U && csa.Mode == 1U &&
+              csa.NewChannel == 36U && csa.Count == 1U && csa.NewFreqMhz == 5180U &&
+              csa.NewBwMhz == 80U && csa.NewCenter1Mhz == 5210U,
+              "Stage8 parse Beacon CSA IE (tag 37) + WBCS (tag 194): ch 52 -> ch 36 HE80 (5180/5210 MHz)");
+
+        /* 3b. Beacon with ECSA IE (tag 60, mode=0, op_class=128, new_chan=149, count=2) */
+        memset(frame, 0, sizeof(frame));
+        frame[0] = 0x80U;
+        pos = 36U;
+        frame[pos++] = UKE_WIFI_IE_ECSA; frame[pos++] = 4U;
+        frame[pos++] = 0U; frame[pos++] = 128U; frame[pos++] = 149U; frame[pos++] = 2U;
+        CHECK(UkeWifiParseCsaFromMgmtFrame(frame, pos, 5260U, &csa) == 1 &&
+              csa.Valid == 1U && csa.IsExtended == 1U && csa.OperatingClass == 128U &&
+              csa.NewChannel == 149U && csa.Count == 2U && csa.NewFreqMhz == 5745U,
+              "Stage8 parse Beacon ECSA IE (tag 60): ch 52 -> ch 149 (5745 MHz)");
+
+        /* 3c. Spectrum Management Action frame (Category 0, Action 4) with CSA IE + Channel Switch Wrapper (196 -> 194) */
+        memset(frame, 0, sizeof(frame));
+        frame[0] = 0xD0U; /* Mgmt / Action (subtype 13) */
+        frame[24] = 0U;   /* Category: Spectrum Management */
+        frame[25] = 4U;   /* Action: Channel Switch Announcement */
+        pos = 26U;
+        frame[pos++] = UKE_WIFI_IE_CSA; frame[pos++] = 3U; frame[pos++] = 1U; frame[pos++] = 149U; frame[pos++] = 1U;
+        frame[pos++] = UKE_WIFI_IE_CS_WRAPPER; frame[pos++] = 5U;
+        frame[pos++] = UKE_WIFI_IE_WBCS; frame[pos++] = 3U; frame[pos++] = 1U; frame[pos++] = 155U; frame[pos++] = 0U;
+        CHECK(UkeWifiParseCsaFromMgmtFrame(frame, pos, 5260U, &csa) == 1 &&
+              csa.Valid == 1U && csa.IsExtended == 0U && csa.NewChannel == 149U &&
+              csa.Count == 1U && csa.NewFreqMhz == 5745U &&
+              csa.NewBwMhz == 80U && csa.NewCenter1Mhz == 5775U,
+              "Stage8 parse Spectrum Mgmt Action (0/4) CSA + CS Wrapper WBCS: ch 149 HE80 (5745/5775 MHz)");
+
+        /* 3d. Public Action Extended CSA (Category 4, Action 4) fixed 4-byte payload [mode=0, op_class=115, ch=36, cnt=0] */
+        memset(frame, 0, sizeof(frame));
+        frame[0] = 0xD0U;
+        frame[24] = 4U; /* Category: Public Action */
+        frame[25] = 4U; /* Action: Extended CSA */
+        frame[26] = 0U; frame[27] = 115U; frame[28] = 36U; frame[29] = 0U;
+        CHECK(UkeWifiParseCsaFromMgmtFrame(frame, 30U, 5260U, &csa) == 1 &&
+              csa.Valid == 1U && csa.IsExtended == 1U && csa.OperatingClass == 115U &&
+              csa.NewChannel == 36U && csa.Count == 0U && csa.NewFreqMhz == 5180U,
+              "Stage8 parse Public Action ECSA (4/4): ch 36 (5180 MHz, count=0)");
+
+        /* 3e. Reject invalid channel / invalid mode / unrelated Action frame */
+        frame[28] = 250U;
+        CHECK(UkeWifiParseCsaFromMgmtFrame(frame, 30U, 5260U, &csa) == 0,
+              "Stage8 rejects invalid CSA channel 250");
+        frame[24] = 3U; frame[25] = 0U; /* Block Ack Action */
+        CHECK(UkeWifiParseCsaFromMgmtFrame(frame, 30U, 5260U, &csa) == 0,
+              "Stage8 ignores non-CSA Action frames");
+    }
+
+    /* ---- 4. Full Simulated WMI CSA Channel Switch (ch 52 -> ch 36 HE80 & ch 52 -> ch 149 HE80 + 20MHz fallback) ---- */
+    {
+        UINT8 *bar    = (UINT8 *)calloc(1U, UKE_CE_BAR_MIN_SIZE);
+        UINT8 *cePool = (UINT8 *)calloc(1U, UKE_CE_DMA_POOL_MIN_SIZE);
+        UKE_WMI_CTX *wmi = (UKE_WMI_CTX *)calloc(1U, sizeof(*wmi));
+        UKE_CE_STATE ce;
+        MOCK_S8_ENV env;
+        UKE_WMI_STA_CSA_PARAMS csaP;
+        UKE_WMI_STA_CSA_RESULT csaRes;
+        static const UINT8 kApBssid[6] = { 0x88, 0xC3, 0x97, 0xF2, 0x9F, 0x52 };
+        UINT32 rc;
+
+        CHECK(bar != NULL && cePool != NULL && wmi != NULL, "Stage8 alloc WMI CSA loopback buffers");
+        CHECK(UkeCeInit(&ce, bar, UKE_CE_BAR_MIN_SIZE, cePool, 0xB0000000ULL, UKE_CE_DMA_POOL_MIN_SIZE, 0xC0000040ULL) == UKE_CE_OK,
+              "Stage8 CE init");
+
+        memset(&env, 0, sizeof(env));
+        env.Ce = &ce;
+
+        wmi->Ce                   = &ce;
+        wmi->WmiEpId              = 2U;
+        wmi->WmiMaxMsgSize        = 2048U;
+        wmi->WmiTxCredits         = 8U;
+        wmi->WmiReadyReceived     = 1U;
+        wmi->VdevCreated          = 1U;
+        wmi->ConnectedChanFreqMhz = 5260U; /* Currently on DFS ch 52 */
+        wmi->Ops.GetTimeUs        = MockS8GetTimeUs;
+        wmi->Ops.DelayUs          = MockS8DelayUs;
+        wmi->Ops.UserCtx          = &env;
+
+        /* 4a. Smooth DFS switch: ch 52 HE80 -> ch 36 HE80 (5180 MHz, center1=5210 MHz) */
+        memset(&csaP, 0, sizeof(csaP));
+        csaP.VdevId         = 0U;
+        memcpy(csaP.Bssid, kApBssid, 6U);
+        csaP.AssocId        = 9U;
+        csaP.NewChanFreqMhz = 5180U;
+        csaP.NewCenter1Mhz  = 5210U;
+        csaP.NewBwMhz       = 80U;
+        csaP.CurrentPhyMode = UKE_WMI_PHYMODE_11AX_HE80;
+        csaP.BeaconInterval = 100U;
+        csaP.IsMfp          = 1U;
+        csaP.SsidLen        = 11U;
+        memcpy(csaP.Ssid, "Xiaomi_F29F", 11U);
+        csaP.TimeoutMs      = 2000U;
+
+        rc = UkeWmiStaChannelSwitch(wmi, &csaP, &csaRes);
+        CHECK(rc == UKE_WMI_OK &&
+              env.VdevRestartSeen == 1U &&
+              env.LastRestartBodyLen == 164U &&
+              env.LastRestartFreqMhz == 5180U &&
+              env.LastRestartCenter1Mhz == 5210U &&
+              (env.LastRestartChanInfo & 0x3FU) == UKE_WMI_PHYMODE_11AX_HE80 &&
+              (env.LastRestartChanInfo & UKE_WMI_CHAN_INFO_DFS) == 0U,
+              "Stage8 CSA ch 52 -> ch 36 sends exact 164 B WMI_VDEV_RESTART_REQUEST (5180/5210 HE80 non-DFS)");
+        CHECK(env.PeerPhyModeSeen == 1U && env.LastPeerPhyMode == UKE_WMI_PHYMODE_11AX_HE80 &&
+              env.PeerChWidthSeen == 1U && env.LastPeerChWidth == 2U &&
+              env.VdevUpSeen == 1U && env.LastVdevUpAssocId == 9U,
+              "Stage8 CSA updates peer PHYMODE/CHWIDTH and brings VDEV UP with preserved AssocId=9");
+        CHECK(env.VdevStopSeen == 0U && env.VdevDownSeen == 0U && env.PeerDeleteSeen == 0U &&
+              wmi->ConnectedChanFreqMhz == 5180U && wmi->CsaSwitchCount == 1U &&
+              csaRes.NewLinkSpeedKbps == 1201000U,
+              "Stage8 CSA keeps keys & peer intact (0 VDEV_STOP/VDEV_DOWN/PEER_DELETE) at 1201 Mbps");
+
+        /* 4b. Switch to ch 149 (5745 MHz) with wide-BW status-error fallback -> retries cleanly at HE20 */
+        env.FailFirstRestartOnce = 1U;
+        csaP.NewChanFreqMhz = 5745U;
+        csaP.NewCenter1Mhz  = 0U; /* auto -> 5775 MHz HE80 first, then fallback 5745 MHz HE20 */
+        csaP.NewBwMhz       = 0U;
+        rc = UkeWmiStaChannelSwitch(wmi, &csaP, &csaRes);
+        CHECK(rc == UKE_WMI_OK &&
+              env.VdevRestartSeen == 3U &&
+              env.LastRestartFreqMhz == 5745U &&
+              env.LastRestartCenter1Mhz == 5745U &&
+              (env.LastRestartChanInfo & 0x3FU) == UKE_WMI_PHYMODE_11AX_HE20 &&
+              env.LastPeerChWidth == 0U &&
+              env.VdevUpSeen == 2U &&
+              wmi->ConnectedChanFreqMhz == 5745U &&
+              wmi->CsaSwitchCount == 2U &&
+              csaRes.NewPhyMode == UKE_WMI_PHYMODE_11AX_HE20,
+              "Stage8 CSA ch 149 gracefully falls back to HE20 if wide-BW VDEV_RESTART is rejected");
+
+        UkeCeTeardown(&ce);
+        free(bar); free(cePool); free(wmi);
     }
 }
 
@@ -5114,6 +6625,8 @@ int main(void)
     /* 11. Stage 2: WiFiCx 1.2 + NetAdapterCx 2.5 BSS Cache, RSN IE, RX Ring, TX Exemption */
     TestStage2WifiCxHelpers();
     TestStage6Wifi6He80();
+    TestStage7Wpa3EapAndBssAging();
+    TestStage8DfsCsaAndAntiDisconnect();
 
     free(smem);
     printf("UKE_WPSS_HOST_TEST=PASS (%d assertions passed)\n", g_AssertCount);

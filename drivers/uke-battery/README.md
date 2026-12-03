@@ -7,7 +7,7 @@
 
 ## Verification
 
-Host tests pass; PnP status 0; capacity/SOC read back. Independent VBUS/current verification is still open.
+Host tests pass (314 assertions); PnP status 0 (1.0.0.9); capacity/SOC and magnetic pen-dock charger/MAC/SOC properties verified on device. Independent VBUS/current verification is still open.
 
 ## Limits
 

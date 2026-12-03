@@ -18,18 +18,20 @@ Status values: `ACCEPTED` (hardware-verified baseline), `PARTIAL` (some paths ve
 | `uke-spmi` | ACCEPTED | SPMI PMIC arbiter v7 bus | `ACPI\UKEM0001` | Host tests pass; PnP status 0 in the golden baseline. |
 | `uke-spmi-buttons` | ACCEPTED | SPMI hardware buttons | `ACPI\UKEB0001` | Host tests pass; PnP status 0 in the golden baseline. |
 | `uke-pmic-rtc` | ACCEPTED | PMK8550 SPMI PMIC RTC | `UKE\SPMI_RTC` | Host tests pass; PnP status 0 in the golden baseline. |
-| `uke-battery` | PARTIAL | PM7550BA BCL battery | `UKE\SPMI_BATTERY` | Host tests pass; PnP status 0; capacity/SOC read back. Independent VBUS/current verification is still open. |
+| `uke-battery` | PARTIAL | PM7550BA BCL battery | `UKE\SPMI_BATTERY` | Host tests pass (314 assertions); PnP status 0 (1.0.0.9); capacity/SOC and magnetic pen-dock charger/MAC/SOC properties verified on device. Independent VBUS/current verification is still open. |
 | `uke-backlight` | ACCEPTED | Dual KTZ8866 I2C backlight controller | `ACPI\UKEL0001` | Host tests pass; WMI brightness control verified on device (68 -> 40 -> 68); PnP status 0. |
 | `uke-tsens` | ACCEPTED | TSENS v2 thermal sensor | `ACPI\UKET0002` | Host tests pass; PnP status 0 in the golden baseline. |
-| `uke-wpss` | PARTIAL | QCA6750 Wi-Fi 6E | `ACPI\UKEW6750` | Host tests pass; PnP status 0; 5 GHz bidirectional throughput measured. 2.4 GHz A/B and long-run tests remain open. |
+| `uke-wpss` | PARTIAL | QCA6750 Wi-Fi 6E | `ACPI\UKEW6750` | Host tests pass; PnP status 0 (2.0.34.0); 5 GHz WPA3-Personal (H2E) 1201 Mbps link, DFS/CSA handling, and WDI scan/close lifecycle verified on device. 2.4 GHz A/B and multi-day soak tests remain open. |
 | `uke-bt` | PARTIAL | WCN6750 Bluetooth UART BTHX bus | `ACPI\UKEB0002` | Host tests pass; PnP status 0; a Bluetooth headset enumerated. Audio latency and input stability remain open. |
-| `uke-kbd` | PARTIAL | Nanosic Pogo keyboard and touchpad | `ACPI\UKEK0001` | Host tests pass; PnP status 0; Pogo hot-plug works. The ~32 ms low-pulse recovery path is still under test. |
+| `uke-kbd` | ACCEPTED | Nanosic Pogo keyboard and touchpad | `ACPI\UKEK0001` | Host tests pass; PnP status 0 (1.0.0.9); Pogo hot-plug, cold boot, typing, and touchpad verified on device. |
 | `uke-ir` | DEPLOYED | SPI infrared blaster (QUP0 SE1) | `ACPI\UKEI0001` | Host tests pass; PnP status 0 in the golden baseline. |
-| `uke-sensors` | PARTIAL | ADSP SSC sensor hub | `ACPI\UKES0005` | Host tests pass; PnP status 0; accelerometer/gyro and front ALS report data. Rear SIP1328 has no independent SUID; dynamic response is open. |
-| `uke-touch-hid` | ACCEPTED | Novatek NT36532 touchscreen (SPI + VHF) | `ACPI\UKET0001` | Host tests pass; PnP status 0; multi-touch input works in the golden session. |
+| `uke-sensors` | ACCEPTED | ADSP SSC sensor hub | `ACPI\UKES0005` | Host tests pass (56 assertions + worker shutdown); PnP status 0 (1.0.0.18); accelerometer, gyroscope, magnetometer, front ALS, rear SIP1328 ALS (ambient_light_back), and Windows auto-rotation verified on device. |
+| `uke-touch-hid` | ACCEPTED | Novatek NT36532 touchscreen (SPI + VHF) | `ACPI\UKET0001` | Host tests pass (375 assertions); PnP status 0 (1.0.0.11); multi-touch input and 0x1D hand-frame capture IOCTL for integrated pen handoff verified on device. |
 | `uke-hall` | ACCEPTED | Dual hall sensor HID | `ACPI\UKEH0001` | Host tests pass (47 assertions); PnP status 0 and problem CM_PROB_NONE in the golden baseline (device-resources.log:95). |
-| `uke-audio` | PARTIAL | AudioReach + 4x FS19xx + WCD939x | `ROOT\UKEAUDIO0`<br>`ACPI\UKEA0001` | Host tests pass; PnP status 0; playback through the four speakers works. Microphone capture is silent and remains under investigation. |
-| `uke-adsp` | PARTIAL | ADSP core subsystem (PIL/GLINK/GPR/QRTR) | `ROOT\UKEADSP0`<br>`ACPI\UKEA0000` | Host tests pass; PnP status 0; GLINK, QRTR, and FastRPC paths are up. Firmware version/hash reporting is still open. |
+| `uke-audio` | ACCEPTED | AudioReach + 4x FS19xx + WCD939x | `ROOT\UKEAUDIO0`<br>`ACPI\UKEA0001` | Host tests pass (542 assertions); PnP status 0 (1.0.0.64); 4-speaker FS19xx playback (stock FSM_Volume=243), built-in WCD939x/TX_DEC5 microphone capture (+6 dB ADC3 / +18 dB TX_DEC5, exact 10 ms framing), and CoreAudio hardware volume/mute (hw=0x3) verified on device. |
+| `uke-adsp` | PARTIAL | ADSP core subsystem (PIL/GLINK/GPR/QRTR) | `ROOT\UKEADSP0`<br>`ACPI\UKEA0000` | Host tests pass; PnP status 0 (1.0.0.14); GLINK, QRTR, and concurrent FastRPC listener/peer open/close under active audio playback verified on device. Firmware version/hash reporting is still open. |
+| `uke-pen` | ACCEPTED | Integrated stylus digitizer (panel hand + BLE pressure) | `ACPI\UKEP0001` | Host tests pass (335+114 assertions + bridge 60 assertions); PnP status 0 (1.0.0.7); ~310 Hz high-resolution polling, sub-channel slope interpolation, real BLE pressure, hover/tip transitions, and hardened UkePenBridge verified on device. |
+| `uke-camera` | PARTIAL | Dual camera control plane (Rear OV13B10 + Front OV08D10) | `ACPI\UKEC0001` | Host tests pass (448 assertions); PnP status 0 (1.0.0.6); native Windows power/clock/GPIO/CCI0/QUP1_SE0-I2C/SMMU bring-up and chip-ID reads verified on device for Rear OV13B10 (0x560D42) and Front OV08D10 (0x560847) with clean unwind. MIPI CSI-2 frame streaming and AVStream camera interface remain open. |
 
 ## GPL component
 
@@ -42,6 +44,4 @@ Status values: `ACCEPTED` (hardware-verified baseline), `PARTIAL` (some paths ve
 | Driver | Status | Reason |
 |---|---|---|
 | `uke-display` | FAILED_POST_START | KMDOD install failed with Problem 43; based on the Microsoft MS-PL KMDOD sample. Excluded from the first release; if published later, use a separate MS-PL directory and keep its notice. |
-| `uke-gpu` | RESEARCHING | Active GPU bring-up with large offline research and Mesa reference material. Not hardware-validated. Excluded from the first release. |
-| `uke-pen` | OFFLINE_BUILT/PHYSICAL_TEST_DEFERRED | Signed package built on the VM but not hardware-validated (host 103 assertions). Not in the first release or image. If added later, use experimental/uke-pen with this status. |
-| `uke-camera` | HARDWARE_BLOCKED_RAILS_MCLK | Signed package built on the VM but blocked at rails/MCLK (host 90 assertions). Not in the first release or image. If added later, use experimental/uke-camera with this status. |
+| `uke-gpu` | RESEARCHING | Active GPU bring-up with large offline research and Mesa reference material. Not hardware-validated. Excluded from the release. |

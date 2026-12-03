@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+/* Shared ABI between uke_pen.sys and UkePenBridge.exe. */
+
+#ifdef UKE_KERNEL_BUILD
+#include <ntddk.h>
+#else
+#include <windows.h>
+#include <winioctl.h>
+#endif
+
+#include "uke_pen_proto.h"
+
+#define UKE_PEN_ABI_VERSION 2U
+#define UKE_PEN_DEVICE_PATH L"\\\\.\\UkePen"
+
+/* Version 1 submit was exactly 64 bytes and carried no tilt.  Version 2
+ * appends TiltX/TiltY and accepts version 1 buffers so an older bridge or
+ * drone can keep submitting without a rebuild. */
+#define UKE_PEN_SUBMIT_V1_SIZE 64U
+
+#define UKE_PEN_IOCTL_BASE 0x800
+
+#define IOCTL_UKE_PEN_SUBMIT \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_PEN_IOCTL_BASE + 1, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_UKE_PEN_GET_STATUS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_PEN_IOCTL_BASE + 2, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_UKE_PEN_RESET \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_PEN_IOCTL_BASE + 3, METHOD_BUFFERED, FILE_WRITE_DATA)
+
+enum {
+    UKE_PEN_SUBMIT_PANEL = 1,
+    UKE_PEN_SUBMIT_BLE = 2,
+    UKE_PEN_SUBMIT_DISCONNECT = 3,
+    UKE_PEN_SUBMIT_TICK = 4,
+    UKE_PEN_SUBMIT_CONNECTED = 5
+};
+
+#define UKE_PEN_SUBMIT_F_USE_TIMESTAMP 0x00000001U
+
+typedef struct _UKE_PEN_SUBMIT {
+    ULONG Size;
+    ULONG Version;
+    ULONG Kind;
+    ULONG Flags;
+    LONGLONG Time100ns;
+    ULONG X;
+    ULONG Y;
+    UCHAR Tip;
+    UCHAR Hover;
+    UCHAR BleConnected;
+    UCHAR Reserved;
+    ULONG BleReportId;
+    ULONG BleBodyLen;
+    UCHAR BleBody[UKE_PEN_BLE_BODY_LEN_MOTION];
+    /* Version 2.  Signed tilt in whole degrees (-60..60); clamped by the
+     * driver.  Version 1 callers leave these bytes absent and get tilt 0. */
+    LONG TiltX;
+    LONG TiltY;
+} UKE_PEN_SUBMIT, *PUKE_PEN_SUBMIT;
+
+typedef struct _UKE_PEN_STATUS {
+    ULONG Size;
+    ULONG Version;
+    UKE_PEN_STATE State;
+    ULONG LastNtStatus;
+    ULONG SubmitCount;
+    ULONG RejectedCount;
+    ULONG TimerTicks;
+    /* Version 2 kernel panel-source diagnostics. */
+    ULONG PanelSource;
+    ULONG PanelPolls;
+    ULONG PanelFrames;
+    ULONG PanelDuplicates;
+    ULONG PanelStaleReleases;
+} UKE_PEN_STATUS, *PUKE_PEN_STATUS;
+
+/* v1 bridge queried status with a 240-byte buffer.  Accept it and truncate
+ * the v2 status rather than failing the old binary's --selftest. */
+#define UKE_PEN_STATUS_V1_SIZE 240U
+
+#ifdef UKE_KERNEL_BUILD
+C_ASSERT(sizeof(UKE_PEN_SUBMIT) == 72);
+C_ASSERT(FIELD_OFFSET(UKE_PEN_SUBMIT, TiltX) == 64);
+C_ASSERT(FIELD_OFFSET(UKE_PEN_SUBMIT, TiltY) == 68);
+C_ASSERT(FIELD_OFFSET(UKE_PEN_STATUS, State) == 2 * sizeof(ULONG));
+C_ASSERT(FIELD_OFFSET(UKE_PEN_STATUS, LastNtStatus) ==
+         2 * sizeof(ULONG) + sizeof(UKE_PEN_STATE));
+C_ASSERT(FIELD_OFFSET(UKE_PEN_STATUS, PanelSource) ==
+         2 * sizeof(ULONG) + sizeof(UKE_PEN_STATE) + 4 * sizeof(ULONG));
+#endif

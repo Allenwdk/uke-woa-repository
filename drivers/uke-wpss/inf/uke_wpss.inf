@@ -10,7 +10,7 @@ Class       = Net
 ClassGuid   = {4D36E972-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
 CatalogFile = uke_wpss.cat
-DriverVer   = 11/28/2026,2.0.15.0
+DriverVer   = 12/03/2026,2.0.34.0
 PnpLockdown = 1
 
 [DestinationDirs]

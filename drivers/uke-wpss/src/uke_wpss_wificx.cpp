@@ -29,6 +29,11 @@
 #define UKE_WIFI_DEF_LINK_SPEED_BPS     150000000ULL
 #define UKE_WIFI_INTERNAL_AP_DEAUTH     0xFFFFU
 #define UKE_WIFI_INTERNAL_BOOT          0xFFFEU
+#define UKE_WIFI_INTERNAL_CSA_SWITCH    0xFFFDU
+#define UKE_WIFI_BSS_MAX_ENTRIES_PER_IND   8U
+#define UKE_WIFI_BSS_BODY_BUDGET_PER_IND   6144U
+#define UKE_WIFI_SAE_MAX_ROUNDS            8U
+#define UKE_WIFI_SAE_OS_WAIT_MS            5000U
 
 /* =========================================================================
  * C++ Kernel Pool Allocators Required by WificxTLVGenParse.lib
@@ -111,6 +116,26 @@ typedef struct _UKE_WIFI_ADAPTER_CTX {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_WIFI_ADAPTER_CTX, UkeWifiGetAdapterCtx);
 
+typedef struct _UKE_WIFI_SAE_INBOX {
+    BOOLEAN              Valid;
+    WDI_SAE_REQUEST_TYPE RequestType;
+    WDI_SAE_STATUS       SaeStatus;
+    UINT8                Bssid[6];
+    UINT16               FiniteCyclicGroup;
+    UINT16               CommitStatusCode;
+    UINT16               SendConfirm;
+    UINT16               ScalarLen;
+    UINT16               ElementLen;
+    UINT16               AntiCloggingLen;
+    UINT16               RejectedGroupsLen;
+    UINT16               ConfirmLen;
+    UINT8                Scalar[128];
+    UINT8                Element[256];
+    UINT8                AntiClogging[128];
+    UINT8                RejectedGroups[64];
+    UINT8                Confirm[128];
+} UKE_WIFI_SAE_INBOX;
+
 typedef struct _UKE_WIFI_DEV_CTX {
     WDFDEVICE           Device;
     NETADAPTER          StaAdapter;
@@ -121,12 +146,31 @@ typedef struct _UKE_WIFI_DEV_CTX {
     LIST_ENTRY          CmdListHead;
     WDFWORKITEM         CmdWorkItem;
 
+    /* Synchronous SAE handoff from EvtSendCommand -> active WDI_TASK_CONNECT (avoids CmdWorkItem deadlock) */
+    KSPIN_LOCK          SaeLock;
+    KEVENT              SaeParamsEvent;
+    volatile LONG       SaeActive;
+    volatile LONG       ConnectAbortRequested;
+    UKE_WIFI_SAE_INBOX *SaeInbox;
+
     /* Background DP/WMI poll thread (active between WDI_TASK_OPEN and WDI_TASK_CLOSE/Release) */
     PKTHREAD            PollThreadObj;
+    PDEVICE_OBJECT      PollDeviceObj;   /* ObReferenceObject(WdmDeviceObject) held while the thread runs */
     KEVENT              PollStopEvent;
     KEVENT              PollWakeEvent;
     volatile LONG       PollRunning;
+    volatile LONG       Removing;
+    volatile LONG       PollGeneration;
+    volatile LONG       PollLeaked;      /* stop could not prove exit: refs intentionally leaked */
+    /* Stop-call state machine: a second stop caller must never claim success
+     * while the first caller is still waiting on the KTHREAD reference. */
+    volatile LONG       PollEverStarted; /* a thread object was successfully referenced */
+    volatile LONG       PollStopCompleted; /* that thread was proven stopped and dereferenced */
     volatile LONG       ControlOpBusy;
+    volatile LONG       ShutdownQuiesce; /* F2B IOCTL/release gate: no BootStack while set */
+    volatile LONG       Releasing;       /* ReleaseHardware started; never cleared until a new Prepare */
+    volatile LONG       ReleaseFailed;   /* ReleaseHardware failed: cleanup must free nothing */
+    KEVENT              CmdIdleEvent;    /* signaled when the command work item is not running */
 
     /* Radio / Port / STA connection state */
     BOOLEAN             StackOpened;
@@ -141,15 +185,38 @@ typedef struct _UKE_WIFI_DEV_CTX {
     BOOLEAN             Connected;
     UINT8               ConnectedBssid[6];
     UINT32              ConnectedFreqMhz;
+    UINT32              ConnectedCenter1Mhz;
     UINT32              ConnectedChannel;
     UINT32              ConnectedBandId;
+    UINT32              ConnectedPhyMode;
+    UINT32              ConnectedHeOps;
+    UINT16              ConnectedAssocId;
+    UINT16              ConnectedBeaconInterval;
+    UINT8               ConnectedIsMfp;
+    UINT8               ConnectedSsidLen;
+    UINT8               ConnectedSsid[32];
     INT32               ConnectedRssi;
+    UINT32              ConnectedLinkSpeedKbps;
+    UINT32              ConnectedMissedScans;
+    UINT32              ConnectedMissedScansMax;
+    volatile LONG64     LastConnectedActivityUs;
+    /* 802.11h DFS CSA / ECSA pending state (protected by StateLock) */
+    BOOLEAN             CsaPending;
+    BOOLEAN             CsaWorkQueued;
+    UINT8               CsaTargetBwMhz;
+    UINT8               CsaCount;
+    UINT32              CsaTargetFreqMhz;
+    UINT32              CsaTargetCenter1Mhz;
+    UINT64              CsaDetectedUs;
     WDI_AUTH_ALGORITHM  ConnectedAuthAlgo;
     WDI_CIPHER_ALGORITHM ConnectedUnicastCipher;
     WDI_CIPHER_ALGORITHM ConnectedMulticastCipher;
     UINT8               PtkInstalled;
     UINT8               GtkInstalled;
+    UINT8               IgtkInstalled;
     UINT8               InstalledHwEncType;
+    UINT32              PrivacyExemptionCount;
+    UKE_WIFI_EXEMPTION_ENTRY PrivacyExemptions[UKE_WIFI_MAX_PRIVACY_EXEMPTIONS];
 
     /* BSS cache (NonPagedPool, protected by BssLock) */
     KSPIN_LOCK          BssLock;
@@ -171,11 +238,24 @@ typedef struct _UKE_WIFI_DEV_CTX {
     volatile LONG       QueueFlags;
     volatile LONG       WdogDumped;
     volatile LONG       DisconnectCount;
+    volatile LONG       CsaSwitchCount;
+    volatile LONG       CsaLastFreq;
+    volatile LONG       CsaLastErr;
     UINT16              CmdHist[16];
     ULONG               CmdHistCount;
+    volatile LONG       CloseQueued;      /* accepted CLOSE commands not yet retired */
+    BOOLEAN             CmdWorkerActive;  /* protected by CmdListLock */
 } UKE_WIFI_DEV_CTX, *PUKE_WIFI_DEV_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_WIFI_DEV_CTX, UkeWifiGetDevCtx);
+
+/* Start parameter block for the poll thread. It carries the generation token so
+ * a thread that outlives a timed-out stop can never be "revived" by a later
+ * start: it observes a generation mismatch and exits instead of polling. */
+typedef struct _UKE_WIFI_POLL_START {
+    PUKE_WIFI_DEV_CTX DevCtx;
+    LONG              Generation;
+} UKE_WIFI_POLL_START, *PUKE_WIFI_POLL_START;
 
 /* =========================================================================
  * Forward Declarations
@@ -239,8 +319,10 @@ static VOID UkeWifiSendRawIndication(
     }
 
     RtlCopyMemory(memBuf, GeneratedBufWithReservedHdr, TotalBufLen);
+    /* WifiDeviceReceiveIndication queues the indication; deleting the
+     * WDFMEMORY here races the framework's asynchronous consumer and was the
+     * crash after scan completion. Ownership transfers with the call. */
     WifiDeviceReceiveIndication(Device, IndicationId, mem);
-    WdfObjectDelete(mem);
 }
 
 static VOID UkeWifiSendEmptyTaskComplete(
@@ -323,10 +405,126 @@ static VOID UkeWifiUpdateAdapterLinkState(
     NetAdapterSetLinkState(DevCtx->StaAdapter, &linkState);
 }
 
-static VOID UkeWifiIndicateBssCache(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ WDI_PORT_ID PortId)
+static UINT64 UkeWifiQueryHostTime100ns(void)
+{
+    LARGE_INTEGER sysTime;
+    KeQuerySystemTimePrecise(&sysTime);
+    return (UINT64)sysTime.QuadPart;
+}
+
+static VOID UkeWifiIndicateLinkState(
+    _In_ PUKE_WIFI_DEV_CTX DevCtx,
+    _In_ WDI_PORT_ID PortId,
+    _In_reads_bytes_(6) const UINT8 Bssid[6],
+    _In_ UINT32 LinkKbps,
+    _In_ INT32 RssiDbm
+)
+{
+    TLV_CONTEXT tlvCtx;
+    WDI_INDICATION_LINK_STATE_CHANGE_PARAMETERS linkParams;
+    ULONG bufLen = 0U;
+    UINT8 *buf = NULL;
+    INT32 clampedRssi = UkeWifiBssClampRssi(RssiDbm);
+
+    UkeWifiInitTlvCtx(DevCtx, &tlvCtx);
+    RtlZeroMemory(&linkParams, sizeof(linkParams));
+    RtlCopyMemory(linkParams.LinkStateChangeParameters.PeerMACAddress.Address, Bssid, 6U);
+    linkParams.LinkStateChangeParameters.TxLinkSpeed = (LinkKbps != 0U) ? LinkKbps : UKE_WIFI_DEF_LINK_SPEED_KBPS;
+    linkParams.LinkStateChangeParameters.RxLinkSpeed = (LinkKbps != 0U) ? LinkKbps : UKE_WIFI_DEF_LINK_SPEED_KBPS;
+    linkParams.LinkStateChangeParameters.LinkQuality = (UINT8)UkeWifiRssiToLinkQuality(clampedRssi);
+
+    if (GenerateWdiIndicationLinkStateChangeFromIhv(
+            &linkParams,
+            (ULONG)sizeof(WDI_MESSAGE_HEADER),
+            &tlvCtx,
+            &bufLen,
+            &buf) == NDIS_STATUS_SUCCESS && buf != NULL) {
+        UkeWifiSendRawIndication(
+            DevCtx->Device,
+            WDI_INDICATION_LINK_STATE_CHANGE,
+            PortId,
+            0U,
+            NDIS_STATUS_SUCCESS,
+            buf,
+            bufLen
+        );
+        FreeGenerated(buf);
+    }
+}
+
+static VOID UkeWifiIndicateSaeParamsNeeded(
+    _In_ PUKE_WIFI_DEV_CTX DevCtx,
+    _In_ WDI_PORT_ID PortId,
+    _In_reads_bytes_(6) const UINT8 Bssid[6],
+    _In_ WDI_SAE_INDICATION_TYPE IndType,
+    _In_reads_bytes_opt_(FrameBodyLen) const UINT8 *FrameBody,
+    _In_ UINT32 FrameBodyLen,
+    _In_ BOOLEAN IncludeStatus,
+    _In_ WDI_SAE_STATUS SaeStatus
+)
+{
+    TLV_CONTEXT tlvCtx;
+    WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED_PARAMETERS params;
+    ULONG bufLen = 0U;
+    UINT8 *buf = NULL;
+
+    UkeWifiInitTlvCtx(DevCtx, &tlvCtx);
+    RtlZeroMemory(&params, sizeof(params));
+    RtlCopyMemory(params.BssId.Address, Bssid, 6U);
+    params.SAEIndicationType = IndType;
+
+    if (FrameBody != NULL && FrameBodyLen > 0U) {
+        if (IndType == WDI_SAE_INDICATION_TYPE_COMMIT_FRAME) {
+            if (params.SAECommitFrame.AllocateElements(FrameBodyLen, tlvCtx.AllocationContext) == NDIS_STATUS_SUCCESS) {
+                RtlCopyMemory(params.SAECommitFrame.pElements, FrameBody, FrameBodyLen);
+                params.Optional.SAECommitFrame_IsPresent = TRUE;
+            }
+        } else if (IndType == WDI_SAE_INDICATION_TYPE_CONFIRM_FRAME) {
+            if (params.SAEConfirmFrame.AllocateElements(FrameBodyLen, tlvCtx.AllocationContext) == NDIS_STATUS_SUCCESS) {
+                RtlCopyMemory(params.SAEConfirmFrame.pElements, FrameBody, FrameBodyLen);
+                params.Optional.SAEConfirmFrame_IsPresent = TRUE;
+            }
+        }
+    }
+    if (IncludeStatus) {
+        params.SAEStatus = SaeStatus;
+        params.Optional.SAEStatus_IsPresent = TRUE;
+    }
+
+    if (GenerateWdiIndicationSaeAuthParamsNeededFromIhv(
+            &params,
+            (ULONG)sizeof(WDI_MESSAGE_HEADER),
+            &tlvCtx,
+            &bufLen,
+            &buf) == NDIS_STATUS_SUCCESS && buf != NULL) {
+        UkeWifiSendRawIndication(
+            DevCtx->Device,
+            WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED,
+            PortId,
+            0U,
+            NDIS_STATUS_SUCCESS,
+            buf,
+            bufLen
+        );
+        FreeGenerated(buf);
+    }
+}
+
+static VOID UkeWifiIndicateBssCacheEx(
+    _In_ PUKE_WIFI_DEV_CTX DevCtx,
+    _In_ WDI_PORT_ID PortId,
+    _In_ BOOLEAN FreshScanOnly,
+    _In_ UINT32 FreshScanGen
+)
 {
     UKE_WIFI_BSS_ENTRY *snap = NULL;
     UINT32 count = 0U;
+    ULONG filtered = 0U;
+    UINT32 curScanGen = 0U;
+    UINT64 nowUs;
+    UINT64 fallbackHostTime;
+    BOOLEAN protValid = FALSE;
+    UINT8 protBssid[6];
     KIRQL oldIrql;
     TLV_CONTEXT tlvCtx;
     UINT32 i;
@@ -344,35 +542,92 @@ static VOID UkeWifiIndicateBssCache(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ WDI_PORT
         return;
     }
 
-    KeAcquireSpinLock(&DevCtx->BssLock, &oldIrql);
-    for (i = 0U; i < DevCtx->BssCache->Count && i < UKE_WIFI_BSS_MAX_ENTRIES; ++i) {
-        if (DevCtx->BssCache->Entries[i].Valid != 0U &&
-            (DevCtx->BssCache->Entries[i].BeaconBodyLen > 0U || DevCtx->BssCache->Entries[i].ProbeRespBodyLen > 0U)) {
-            snap[count++] = DevCtx->BssCache->Entries[i];
+    nowUs = UkeWpssWifiGetTimeUs(DevCtx->Device);
+    fallbackHostTime = UkeWifiQueryHostTime100ns();
+
+    /* Protect the connected BSSID while associated & within the 60 s protection window */
+    KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+    if (DevCtx->Connected) {
+        UINT64 lastAct = (UINT64)InterlockedCompareExchange64(&DevCtx->LastConnectedActivityUs, 0LL, 0LL);
+        if (nowUs >= lastAct && (nowUs - lastAct) <= UKE_WIFI_CONN_PROTECT_US) {
+            RtlCopyMemory(protBssid, DevCtx->ConnectedBssid, 6U);
+            protValid = TRUE;
         }
+    }
+    KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+
+    KeAcquireSpinLock(&DevCtx->BssLock, &oldIrql);
+    if (!FreshScanOnly) {
+        (VOID)UkeWifiBssCachePruneStale(
+            DevCtx->BssCache,
+            nowUs,
+            UKE_WIFI_BSS_DEFAULT_TTL_US,
+            0U,
+            0U,
+            protValid ? protBssid : NULL
+        );
+    }
+    curScanGen = DevCtx->BssCache->ScanGen;
+    for (i = 0U; i < DevCtx->BssCache->Count && i < UKE_WIFI_BSS_MAX_ENTRIES; ++i) {
+        const UKE_WIFI_BSS_ENTRY *e = &DevCtx->BssCache->Entries[i];
+
+        if (e->Valid == 0U) {
+            continue;
+        }
+        if (FreshScanOnly && e->LastScanGen != FreshScanGen) {
+            filtered++;
+            continue;
+        }
+        if (!FreshScanOnly &&
+            !(protValid && RtlEqualMemory(e->Bssid, protBssid, 6U)) &&
+            nowUs >= e->LastSeenUs &&
+            (nowUs - e->LastSeenUs) > UKE_WIFI_BSS_DEFAULT_TTL_US) {
+            filtered++;
+            continue;
+        }
+        if (e->SsidLen == 0U || e->SsidLen > UKE_WIFI_BSS_MAX_SSID_LEN ||
+            e->BeaconBodyLen < UKE_WIFI_BEACON_FIXED_LEN ||
+            e->BeaconBodyLen > UKE_WIFI_BSS_MAX_BODY_BYTES ||
+            e->FreqMhz == 0U ||
+            !UkeWifiBssBssidIsUnicast(e->Bssid) ||
+            !UkeWifiBssChannelBandValid(e->Channel, e->BandId)) {
+            filtered++;
+            continue;
+        }
+        snap[count++] = *e;
     }
     KeReleaseSpinLock(&DevCtx->BssLock, oldIrql);
 
     UkeWifiInitTlvCtx(DevCtx, &tlvCtx);
 
-    LARGE_INTEGER hostSysTime;
-    KeQuerySystemTimePrecise(&hostSysTime);
     ULONG indicatedTotal = 0U;
     ULONG indicatedBatches = 0U;
     NDIS_STATUS lastGenStatus = NDIS_STATUS_SUCCESS;
 
-    /* Indicate in batches of up to 8 BSS entries to stay well under TLV size limits */
+    /* Batch by both entry count and total beacon-body bytes so one
+     * indication never carries an outsized TLV stream. */
     for (i = 0U; i < count; ) {
-        UINT32 batch = count - i;
+        UINT32 batch = 0U;
+        UINT32 bodyBytes = 0U;
         UINT32 j;
         WDI_INDICATION_BSS_ENTRY_LIST_PARAMETERS params;
         ULONG bufLen = 0U;
         UINT8 *buf = NULL;
         NDIS_STATUS ndisStatus;
 
-        if (batch > 8U) {
-            batch = 8U;
+        while (i + batch < count && batch < UKE_WIFI_BSS_MAX_ENTRIES_PER_IND) {
+            UINT32 bodyLen = (UINT32)snap[i + batch].BeaconBodyLen;
+            if (batch > 0U && bodyBytes + bodyLen > UKE_WIFI_BSS_BODY_BUDGET_PER_IND) {
+                break;
+            }
+            bodyBytes += bodyLen;
+            batch++;
         }
+        if (batch == 0U) {
+            break;
+        }
+
+        RtlZeroMemory(&params, sizeof(params));
 
         ndisStatus = params.DeviceDescriptor.AllocateElements(batch, tlvCtx.AllocationContext);
         if (ndisStatus != NDIS_STATUS_SUCCESS) {
@@ -382,28 +637,28 @@ static VOID UkeWifiIndicateBssCache(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ WDI_PORT
         params.Optional.DeviceDescriptor_IsPresent = TRUE;
 
         for (j = 0U; j < batch; ++j) {
-            const UKE_WIFI_BSS_ENTRY *e = &snap[i + j];
+            UKE_WIFI_BSS_ENTRY *e = &snap[i + j];
             WDI_BSS_ENTRY_CONTAINER *dst = &params.DeviceDescriptor.pElements[j];
 
+            RtlZeroMemory(dst, sizeof(*dst));
             RtlCopyMemory(dst->BSSID.Address, e->Bssid, 6U);
-            dst->SignalInfo.RSSI        = e->RssiDbm;
-            dst->SignalInfo.LinkQuality = e->LinkQuality;
+            dst->SignalInfo.RSSI           = UkeWifiBssClampRssi(e->RssiDbm);
+            dst->SignalInfo.LinkQuality    = UkeWifiRssiToLinkQuality(dst->SignalInfo.RSSI);
             dst->ChannelInfo.ChannelNumber = e->Channel;
             dst->ChannelInfo.BandId        = (WDI_BAND_ID)e->BandId;
-            dst->EntryAgeInfo.HostTimeStamp = (UINT64)hostSysTime.QuadPart;
+
+            /* Report actual Beacon/ProbeResp arrival FILETIME so Windows ages
+             * departed APs accurately instead of stamping them as brand-new. */
+            dst->EntryAgeInfo.HostTimeStamp     = (e->LastSeenHostTime != 0ULL) ? e->LastSeenHostTime : fallbackHostTime;
+            dst->EntryAgeInfo.CachedInformation = (!FreshScanOnly && e->LastScanGen != curScanGen) ? TRUE : FALSE;
             dst->Optional.EntryAgeInfo_IsPresent = TRUE;
 
-            if (e->BeaconBodyLen > 0U) {
-                if (dst->BeaconFrame.AllocateElements(e->BeaconBodyLen, tlvCtx.AllocationContext) == NDIS_STATUS_SUCCESS) {
-                    RtlCopyMemory(dst->BeaconFrame.pElements, e->BeaconBody, e->BeaconBodyLen);
-                    dst->Optional.BeaconFrame_IsPresent = TRUE;
-                }
-            }
-            if (e->ProbeRespBodyLen > 0U) {
-                if (dst->ProbeResponseFrame.AllocateElements(e->ProbeRespBodyLen, tlvCtx.AllocationContext) == NDIS_STATUS_SUCCESS) {
-                    RtlCopyMemory(dst->ProbeResponseFrame.pElements, e->ProbeRespBody, e->ProbeRespBodyLen);
-                    dst->Optional.ProbeResponseFrame_IsPresent = TRUE;
-                }
+            if (dst->BeaconFrame.AllocateElements(
+                    (UINT32)e->BeaconBodyLen, tlvCtx.AllocationContext) ==
+                NDIS_STATUS_SUCCESS) {
+                RtlCopyMemory(dst->BeaconFrame.pElements, e->BeaconBody,
+                              e->BeaconBodyLen);
+                dst->Optional.BeaconFrame_IsPresent = TRUE;
             }
         }
 
@@ -437,12 +692,92 @@ static VOID UkeWifiIndicateBssCache(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ WDI_PORT
     UkeWpssWifiWriteDiag(L"WifiBssBatches", indicatedBatches);
     UkeWpssWifiWriteDiag(L"WifiBssGenStatus", (ULONG)lastGenStatus);
     UkeWpssWifiWriteDiag(L"WifiBssPortId", (ULONG)PortId);
+    UkeWpssWifiWriteDiag(L"WifiBssFiltered", filtered);
     ExFreePoolWithTag(snap, UKE_WIFI_POOL_TAG);
+}
+
+static VOID UkeWifiIndicateBssCache(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ WDI_PORT_ID PortId)
+{
+    UkeWifiIndicateBssCacheEx(DevCtx, PortId, FALSE, 0U);
 }
 
 /* =========================================================================
  * Callbacks From uke_wpss.c (WMI Mgmt RX & DP REO RX / WBM TX Comp)
  * ========================================================================= */
+
+static VOID UkeWifiEnqueueCsaSwitch(_In_ PUKE_WIFI_DEV_CTX DevCtx)
+{
+    KIRQL oldIrql;
+
+    if (DevCtx == NULL || DevCtx->CmdWorkItem == NULL ||
+        InterlockedCompareExchange(&DevCtx->Releasing, 0L, 0L) != 0L ||
+        UkeWifiCommandsQuiescing(DevCtx->Device)) {
+        if (DevCtx != NULL) {
+            KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+            DevCtx->CsaWorkQueued = FALSE;
+            KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+        }
+        return;
+    }
+
+    UKE_WIFI_CMD_NODE *node = (UKE_WIFI_CMD_NODE *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        sizeof(UKE_WIFI_CMD_NODE),
+        UKE_WIFI_POOL_TAG
+    );
+    if (node == NULL) {
+        KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+        DevCtx->CsaWorkQueued = FALSE;
+        KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+        return;
+    }
+
+    RtlZeroMemory(node, sizeof(*node));
+    node->MessageId     = UKE_WIFI_INTERNAL_CSA_SWITCH;
+    node->IsTask        = TRUE;
+    node->Header.PortId = DevCtx->StaPortId;
+
+    KeAcquireSpinLock(&DevCtx->CmdListLock, &oldIrql);
+    InsertTailList(&DevCtx->CmdListHead, &node->Link);
+    KeReleaseSpinLock(&DevCtx->CmdListLock, oldIrql);
+    WdfWorkItemEnqueue(DevCtx->CmdWorkItem);
+}
+
+static VOID UkeWifiRecordCsaIfApplicable(
+    _In_ PUKE_WIFI_DEV_CTX DevCtx,
+    _In_ const UKE_WIFI_CSA_INFO *Csa,
+    _In_ UINT64 NowUs
+)
+{
+    BOOLEAN queueCsa = FALSE;
+    KIRQL oldIrql;
+
+    if (DevCtx == NULL || Csa == NULL || Csa->Valid == 0U || Csa->NewFreqMhz == 0U) {
+        return;
+    }
+    if (InterlockedCompareExchange(&DevCtx->Releasing, 0L, 0L) != 0L) {
+        return;
+    }
+
+    KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+    if (DevCtx->Connected && Csa->NewFreqMhz != DevCtx->ConnectedFreqMhz) {
+        DevCtx->CsaPending          = TRUE;
+        DevCtx->CsaTargetFreqMhz    = Csa->NewFreqMhz;
+        DevCtx->CsaTargetCenter1Mhz = Csa->NewCenter1Mhz;
+        DevCtx->CsaTargetBwMhz      = Csa->NewBwMhz;
+        DevCtx->CsaCount            = Csa->Count;
+        DevCtx->CsaDetectedUs       = NowUs;
+        if (Csa->Count <= 1U && !DevCtx->CsaWorkQueued) {
+            DevCtx->CsaWorkQueued = TRUE;
+            queueCsa = TRUE;
+        }
+    }
+    KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+
+    if (queueCsa) {
+        UkeWifiEnqueueCsaSwitch(DevCtx);
+    }
+}
 
 static void UkeWifiOnMgmtRxFromHw(
     void *CbCtx,
@@ -467,20 +802,87 @@ static void UkeWifiOnMgmtRxFromHw(
         return;
     }
 
-    /* Beacon (8) or Probe Response (5) -> update BSS cache */
+    /* Beacon (8) or Probe Response (5) -> update BSS cache with true primary channel IE & FILETIME */
     if ((subtype == 8U || subtype == 5U) && devCtx->BssCache != NULL) {
         KIRQL oldIrql;
         UINT64 nowUs = UkeWpssWifiGetTimeUs(devCtx->Device);
+        UINT64 hostTime100ns = UkeWifiQueryHostTime100ns();
+        INT32 clampedRssi = UkeWifiBssClampRssi(RssiDbm);
+        UINT32 primaryFreq = FreqMhz;
+        BOOLEAN isOffChannelLeak = FALSE;
+        BOOLEAN fromConnectedAp = FALSE;
+        UINT32 connFreq = 0U;
+
+        if (FrameLen > (UKE_WIFI_MGMT_HDR_LEN + UKE_WIFI_BEACON_FIXED_LEN)) {
+            if (UkeWifiExtractPrimaryFreqFromIes(
+                    FrameBuf + UKE_WIFI_MGMT_HDR_LEN + UKE_WIFI_BEACON_FIXED_LEN,
+                    FrameLen - (UKE_WIFI_MGMT_HDR_LEN + UKE_WIFI_BEACON_FIXED_LEN),
+                    FreqMhz,
+                    &primaryFreq) &&
+                primaryFreq != 0U && FreqMhz != 0U && primaryFreq != FreqMhz) {
+                isOffChannelLeak = TRUE;
+            }
+        }
+
         KeAcquireSpinLock(&devCtx->BssLock, &oldIrql);
-        (VOID)UkeWifiBssCacheUpsertFromMgmtRx(
+        (VOID)UkeWifiBssCacheUpsertEx(
             devCtx->BssCache,
             FrameBuf,
             FrameLen,
             FreqMhz,
-            RssiDbm,
-            nowUs
+            clampedRssi,
+            nowUs,
+            hostTime100ns
         );
         KeReleaseSpinLock(&devCtx->BssLock, oldIrql);
+
+        /* Refresh real-time RSSI (only on-channel!) & activity timestamp if from our connected AP */
+        KeAcquireSpinLock(&devCtx->StateLock, &oldIrql);
+        if (devCtx->Connected && RtlEqualMemory(FrameBuf + 16U, devCtx->ConnectedBssid, 6U)) {
+            fromConnectedAp = TRUE;
+            connFreq = devCtx->ConnectedFreqMhz;
+            if (!isOffChannelLeak) {
+                devCtx->ConnectedRssi = clampedRssi;
+            }
+            devCtx->ConnectedMissedScans = 0U;
+            InterlockedExchange64(&devCtx->LastConnectedActivityUs, (LONG64)nowUs);
+        }
+        KeReleaseSpinLock(&devCtx->StateLock, oldIrql);
+
+        /* Check Beacon/ProbeResp from connected AP for 802.11h CSA (IE 37) / ECSA (IE 60) */
+        if (fromConnectedAp) {
+            UKE_WIFI_CSA_INFO csa;
+            if (UkeWifiParseCsaFromMgmtFrame(FrameBuf, FrameLen, connFreq, &csa)) {
+                UkeWifiRecordCsaIfApplicable(devCtx, &csa, nowUs);
+            }
+        }
+        return;
+    }
+
+    /* Spectrum Management (0/4) or Public Action (4/4) Channel Switch Announcement from connected AP */
+    if ((subtype == 13U || subtype == 14U) && FrameLen >= 30U) {
+        static const UINT8 kBcastMac[6] = { 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU };
+        BOOLEAN match = FALSE;
+        UINT32 connFreq = 0U;
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&devCtx->StateLock, &oldIrql);
+        if (devCtx->Connected &&
+            RtlEqualMemory(FrameBuf + 16U, devCtx->ConnectedBssid, 6U) &&
+            (RtlEqualMemory(FrameBuf + 4U, devCtx->PermanentMac, 6U) ||
+             RtlEqualMemory(FrameBuf + 4U, kBcastMac, 6U))) {
+            match = TRUE;
+            connFreq = devCtx->ConnectedFreqMhz;
+        }
+        KeReleaseSpinLock(&devCtx->StateLock, oldIrql);
+
+        if (match) {
+            UKE_WIFI_CSA_INFO csa;
+            if (UkeWifiParseCsaFromMgmtFrame(FrameBuf, FrameLen, connFreq, &csa)) {
+                UINT64 nowUs = UkeWpssWifiGetTimeUs(devCtx->Device);
+                UkeWifiRecordCsaIfApplicable(devCtx, &csa, nowUs);
+            }
+        }
         return;
     }
 
@@ -559,10 +961,62 @@ static void UkeWifiOnRxEthFromHw(
     KeReleaseSpinLock(&devCtx->RxRingLock, oldIrql);
 
     if (pushed != 0) {
+        UINT64 nowUs = UkeWpssWifiGetTimeUs(devCtx->Device);
         InterlockedIncrement(&devCtx->RxFramesQueued);
+        InterlockedExchange64(&devCtx->LastConnectedActivityUs, (LONG64)nowUs);
+        KeAcquireSpinLock(&devCtx->StateLock, &oldIrql);
+        if (devCtx->Connected) {
+            devCtx->ConnectedMissedScans = 0U;
+        }
+        KeReleaseSpinLock(&devCtx->StateLock, oldIrql);
         if (rxQueue != NULL) {
             NetRxQueueNotifyMoreReceivedPacketsAvailable(rxQueue);
             WdfObjectDereferenceWithTag(rxQueue, (PVOID)UKE_WIFI_POOL_TAG);
+        }
+    }
+}
+
+static void UkeWifiOnLinkLostFromHw(
+    void *CbCtx,
+    UINT32 VdevId,
+    UINT32 Reason
+)
+{
+    PUKE_WIFI_DEV_CTX devCtx = (PUKE_WIFI_DEV_CTX)CbCtx;
+    BOOLEAN isConn;
+    KIRQL oldIrql;
+
+    UNREFERENCED_PARAMETER(VdevId);
+
+    if (devCtx == NULL ||
+        InterlockedCompareExchange(&devCtx->ControlOpBusy, 0L, 0L) != 0L) {
+        return;
+    }
+
+    KeAcquireSpinLock(&devCtx->StateLock, &oldIrql);
+    isConn = devCtx->Connected;
+    KeReleaseSpinLock(&devCtx->StateLock, oldIrql);
+
+    if (isConn && devCtx->CmdWorkItem != NULL) {
+        SIZE_T nodeBytes = FIELD_OFFSET(UKE_WIFI_CMD_NODE, Payload) + 2U;
+        UKE_WIFI_CMD_NODE *node = (UKE_WIFI_CMD_NODE *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            nodeBytes,
+            UKE_WIFI_POOL_TAG
+        );
+        if (node != NULL) {
+            RtlZeroMemory(node, nodeBytes);
+            node->MessageId     = UKE_WIFI_INTERNAL_AP_DEAUTH;
+            node->IsTask        = TRUE;
+            node->Header.PortId = devCtx->StaPortId;
+            node->PayloadLen    = 2U;
+            node->Payload[0]    = (UINT8)(Reason & 0xFFU);
+            node->Payload[1]    = (UINT8)((Reason >> 8U) & 0xFFU);
+
+            KeAcquireSpinLock(&devCtx->CmdListLock, &oldIrql);
+            InsertTailList(&devCtx->CmdListHead, &node->Link);
+            KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
+            WdfWorkItemEnqueue(devCtx->CmdWorkItem);
         }
     }
 }
@@ -573,23 +1027,34 @@ static void UkeWifiOnTxCompFromHw(
     UINT32 ReleaseStatus
 )
 {
-    UNREFERENCED_PARAMETER(CbCtx);
+    PUKE_WIFI_DEV_CTX devCtx = (PUKE_WIFI_DEV_CTX)CbCtx;
     UNREFERENCED_PARAMETER(SwCookie);
-    UNREFERENCED_PARAMETER(ReleaseStatus);
+
+    /* An ACKed TX completion (TQM RelReason == 0) proves live RF link with the AP */
+    if (devCtx != NULL && ReleaseStatus == 0U) {
+        UINT64 nowUs = UkeWpssWifiGetTimeUs(devCtx->Device);
+        KIRQL oldIrql;
+        InterlockedExchange64(&devCtx->LastConnectedActivityUs, (LONG64)nowUs);
+        KeAcquireSpinLock(&devCtx->StateLock, &oldIrql);
+        if (devCtx->Connected) {
+            devCtx->ConnectedMissedScans = 0U;
+        }
+        KeReleaseSpinLock(&devCtx->StateLock, oldIrql);
+    }
 }
 
 /* =========================================================================
  * Background DP/WMI Poll Thread (Active When Opened)
  * ========================================================================= */
 
-static VOID UkeWifiDumpDiag(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ PCSTR Tag, _In_ ULONG P1, _In_ ULONG P2)
+static NTSTATUS UkeWifiDumpDiag(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ PCSTR Tag, _In_ ULONG P1, _In_ ULONG P2)
 {
     UINT16 histCopy[16];
     ULONG histCnt = 0U;
     KIRQL oldIrql;
 
     if (DevCtx == NULL || DevCtx->Device == NULL) {
-        return;
+        return STATUS_INVALID_PARAMETER;
     }
     KeAcquireSpinLock(&DevCtx->CmdListLock, &oldIrql);
     histCnt = DevCtx->CmdHistCount;
@@ -601,7 +1066,7 @@ static VOID UkeWifiDumpDiag(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ PCSTR Tag, _In_ 
     }
     KeReleaseSpinLock(&DevCtx->CmdListLock, oldIrql);
 
-    UkeWpssWifiDumpDiagLog(
+    return UkeWpssWifiDumpDiagLog(
         DevCtx->Device,
         Tag,
         P1,
@@ -618,10 +1083,21 @@ static VOID UkeWifiDumpDiag(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ PCSTR Tag, _In_ 
 
 static VOID UkeWifiPollThreadMain(_In_ PVOID StartContext)
 {
-    PUKE_WIFI_DEV_CTX devCtx = (PUKE_WIFI_DEV_CTX)StartContext;
+    PUKE_WIFI_POLL_START startCtx = (PUKE_WIFI_POLL_START)StartContext;
+    PUKE_WIFI_DEV_CTX devCtx;
+    LONG generation;
     PVOID waitObjs[3];
-    PEX_TIMER activeTimer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
+    PEX_TIMER activeTimer;
 
+    if (startCtx == NULL) {
+        PsTerminateSystemThread(STATUS_INVALID_PARAMETER);
+        return;
+    }
+    devCtx = startCtx->DevCtx;
+    generation = startCtx->Generation;
+    ExFreePoolWithTag(startCtx, UKE_WIFI_POOL_TAG);
+
+    activeTimer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
     waitObjs[0] = &devCtx->PollStopEvent;
     waitObjs[1] = &devCtx->PollWakeEvent;
     waitObjs[2] = activeTimer;
@@ -631,18 +1107,58 @@ static VOID UkeWifiPollThreadMain(_In_ PVOID StartContext)
         KIRQL oldIrql;
         UINT32 work = 0U;
 
+        /* Checked between work items: a timed-out stop that leaked the thread
+         * reference (or a newer generation) makes this thread exit instead of
+         * touching a DevCtx that the next open is reusing. */
+        if (InterlockedCompareExchange(&devCtx->Removing, 0L, 0L) != 0L ||
+            InterlockedCompareExchange(&devCtx->PollGeneration, 0L, 0L) != generation) {
+            break;
+        }
+
         KeAcquireSpinLock(&devCtx->StateLock, &oldIrql);
         isConnected = devCtx->Connected;
         KeReleaseSpinLock(&devCtx->StateLock, oldIrql);
 
-        if (InterlockedCompareExchange(&devCtx->ControlOpBusy, 0L, 0L) == 0L &&
-            UkeWpssWifiIsStackReady(devCtx->Device)) {
+        if (InterlockedCompareExchange(&devCtx->ControlOpBusy, 0L, 0L) == 0L) {
+            /* The watchdog latch makes IsStackReady FALSE, so check the latch
+             * first: still capture the one-shot WDOG diagnostic, but never poll
+             * WMI/HTT against firmware that has stopped responding. */
             if (UkeWpssWifiIsWdogFired(devCtx->Device)) {
                 if (InterlockedCompareExchange(&devCtx->WdogDumped, 1L, 0L) == 0L) {
-                    UkeWifiDumpDiag(devCtx, "WDOG_POLL", isConnected ? 1U : 0U, (ULONG)InterlockedCompareExchange(&devCtx->ConnCount, 0L, 0L));
+                    /* Only a dump that actually ran keeps the one-shot latch.
+                     * A lock timeout/skip/allocation failure resets it so a
+                     * later watchdog (or a later tick) can still capture the
+                     * crash reason instead of losing it forever. */
+                    if (!NT_SUCCESS(UkeWifiDumpDiag(devCtx, "WDOG_POLL", isConnected ? 1U : 0U,
+                                                    (ULONG)InterlockedCompareExchange(&devCtx->ConnCount, 0L, 0L)))) {
+                        InterlockedExchange(&devCtx->WdogDumped, 0L);
+                        UkeWpssWifiWriteDiag(L"WifiWdogDumpRetry", 1U);
+                    }
                 }
             } else {
+                /* PollOnce checks readiness and consumes WMI/DP under one lock. */
                 work = UkeWpssWifiPollOnce(devCtx->Device);
+
+                /* If a pending CSA countdown expired (e.g. count=1 beacon missed), trigger switch via CmdWorkItem */
+                if (isConnected && InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) == 0L) {
+                    BOOLEAN triggerCsa = FALSE;
+                    UINT64 nowUs = UkeWpssWifiGetTimeUs(devCtx->Device);
+                    KeAcquireSpinLock(&devCtx->StateLock, &oldIrql);
+                    if (devCtx->Connected && devCtx->CsaPending && !devCtx->CsaWorkQueued &&
+                        devCtx->CsaTargetFreqMhz != 0U) {
+                        UINT64 bi = (devCtx->ConnectedBeaconInterval != 0U) ? (UINT64)devCtx->ConnectedBeaconInterval : 100ULL;
+                        UINT64 remTbtts = (devCtx->CsaCount > 1U) ? (UINT64)(devCtx->CsaCount - 1U) : 0ULL;
+                        UINT64 waitUs = remTbtts * bi * 1024ULL;
+                        if (nowUs >= devCtx->CsaDetectedUs && (nowUs - devCtx->CsaDetectedUs) >= waitUs) {
+                            devCtx->CsaWorkQueued = TRUE;
+                            triggerCsa = TRUE;
+                        }
+                    }
+                    KeReleaseSpinLock(&devCtx->StateLock, oldIrql);
+                    if (triggerCsa) {
+                        UkeWifiEnqueueCsaSwitch(devCtx);
+                    }
+                }
             }
         }
 
@@ -669,6 +1185,9 @@ static VOID UkeWifiPollThreadMain(_In_ PVOID StartContext)
             NULL
         );
         if (waitStatus == STATUS_WAIT_0) {
+            /* Stop event. STATUS_TIMEOUT (0x102) is positive/success-severity
+             * but means "not signaled": every non-WAIT_0 status (timeout,
+             * wake event, high-res timer) correctly loops and re-polls. */
             break;
         }
     }
@@ -684,13 +1203,77 @@ static VOID UkeWifiStartPollThread(_In_ PUKE_WIFI_DEV_CTX DevCtx)
     HANDLE threadHandle = NULL;
     OBJECT_ATTRIBUTES oa;
     NTSTATUS status;
+    PUKE_WIFI_POLL_START startCtx;
+    PDEVICE_OBJECT wdmDevice;
+
+    /*
+     * Never start polling once a stop/release/shutdown has begun. This is the
+     * final check after UkeWpssWifiBootStack returns: a boot that raced with
+     * release must not (re)create the poll thread that StopPollThread just
+     * fenced off. PollLeaked is included defensively: a leaked thread still
+     * owns this DevCtx.
+     */
+    if (InterlockedCompareExchange(&DevCtx->Removing, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&DevCtx->Releasing, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&DevCtx->PollLeaked, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&DevCtx->ReleaseFailed, 0L, 0L) != 0L ||
+        UkeWpssWifiIsShutdownInProgress(DevCtx->Device)) {
+        UkeWpssWifiWriteDiag(L"WifiPollStartRefused", 1U);
+        return;
+    }
 
     if (InterlockedCompareExchange(&DevCtx->PollRunning, 1L, 0L) != 0L) {
         return;
     }
 
+    startCtx = (PUKE_WIFI_POLL_START)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        sizeof(*startCtx),
+        UKE_WIFI_POOL_TAG
+    );
+    if (startCtx == NULL) {
+        InterlockedExchange(&DevCtx->PollRunning, 0L);
+        return;
+    }
+
+    /*
+     * Hold an ObReferenceObject on the WDM device object for the lifetime of
+     * the thread. It keeps the DEVICE_OBJECT itself alive, but it does NOT
+     * protect WDF contexts/locks: WDF destroys those at removal regardless.
+     * The real defence is fail-safe ReleaseHardware (fail + free nothing when
+     * the stop wait cannot prove the thread exited). A normal stop dereferences
+     * both objects; a timed-out stop deliberately leaks them.
+     */
+    wdmDevice = WdfDeviceWdmGetDeviceObject(DevCtx->Device);
+    if (wdmDevice == NULL) {
+        ExFreePoolWithTag(startCtx, UKE_WIFI_POOL_TAG);
+        InterlockedExchange(&DevCtx->PollRunning, 0L);
+        return;
+    }
+    ObReferenceObject(wdmDevice);
+    DevCtx->PollDeviceObj = wdmDevice;
+
+    /*
+     * Re-check after the allocations/delay: a close/release that started in
+     * between must not get a thread created behind its back. Removing was
+     * already cleared safely by UkeWifiEnsureStackBooted (previous stop
+     * proven complete), so seeing it set here means a stop raced this start.
+     */
+    if (InterlockedCompareExchange(&DevCtx->Releasing, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&DevCtx->Removing, 0L, 0L) != 0L ||
+        UkeWpssWifiIsShutdownInProgress(DevCtx->Device)) {
+        ExFreePoolWithTag(startCtx, UKE_WIFI_POOL_TAG);
+        InterlockedExchange(&DevCtx->PollRunning, 0L);
+        ObDereferenceObject(wdmDevice);
+        DevCtx->PollDeviceObj = NULL;
+        UkeWpssWifiWriteDiag(L"WifiPollStartRefused", 2U);
+        return;
+    }
+
     KeClearEvent(&DevCtx->PollStopEvent);
     KeClearEvent(&DevCtx->PollWakeEvent);
+    startCtx->DevCtx     = DevCtx;
+    startCtx->Generation = InterlockedIncrement(&DevCtx->PollGeneration);
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
 
     status = PsCreateSystemThread(
@@ -700,10 +1283,13 @@ static VOID UkeWifiStartPollThread(_In_ PUKE_WIFI_DEV_CTX DevCtx)
         NULL,
         NULL,
         UkeWifiPollThreadMain,
-        DevCtx
+        startCtx
     );
     if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(startCtx, UKE_WIFI_POOL_TAG);
         InterlockedExchange(&DevCtx->PollRunning, 0L);
+        ObDereferenceObject(wdmDevice);
+        DevCtx->PollDeviceObj = NULL;
         return;
     }
 
@@ -717,23 +1303,90 @@ static VOID UkeWifiStartPollThread(_In_ PUKE_WIFI_DEV_CTX DevCtx)
     );
     ZwClose(threadHandle);
     if (!NT_SUCCESS(status)) {
+        /* The thread already owns startCtx; it will exit on PollRunning==0.
+         * We cannot wait for it (no object reference), so treat the thread as
+         * unclaimable: keep the device reference and latch PollLeaked. The
+         * leak is not a safety proof (WDF still destroys its contexts); it
+         * makes release/cleanup refuse to free driver memory for this device. */
         DevCtx->PollThreadObj = NULL;
+        InterlockedExchange(&DevCtx->PollRunning, 0L);
+        InterlockedExchange(&DevCtx->PollEverStarted, 1L);
+        InterlockedExchange(&DevCtx->PollStopCompleted, 0L);
+        InterlockedExchange(&DevCtx->PollLeaked, 1L);
+        KeSetEvent(&DevCtx->PollStopEvent, IO_NO_INCREMENT, FALSE);
+        return;
     }
+
+    /* A live, claimable thread exists: a stop now has real work to do and
+     * must not report "completed" until the KTHREAD wait succeeds. */
+    InterlockedExchange(&DevCtx->PollEverStarted, 1L);
+    InterlockedExchange(&DevCtx->PollStopCompleted, 0L);
 }
 
-static VOID UkeWifiStopPollThread(_In_ PUKE_WIFI_DEV_CTX DevCtx)
+static NTSTATUS UkeWifiStopPollThread(_In_ PUKE_WIFI_DEV_CTX DevCtx)
 {
     PKTHREAD threadObj;
+    PDEVICE_OBJECT deviceObj;
+    LARGE_INTEGER timeout;
+    NTSTATUS waitStatus;
 
+    InterlockedExchange(&DevCtx->Removing, 1L);
     InterlockedExchange(&DevCtx->PollRunning, 0L);
     KeSetEvent(&DevCtx->PollStopEvent, IO_NO_INCREMENT, FALSE);
 
-    threadObj = DevCtx->PollThreadObj;
-    DevCtx->PollThreadObj = NULL;
-    if (threadObj != NULL) {
-        (VOID)KeWaitForSingleObject(threadObj, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(threadObj);
+    /* Claim the thread reference exactly once; a concurrent close/release can
+     * never observe a stale pointer and double-dereference it. */
+    threadObj = (PKTHREAD)InterlockedExchangePointer((PVOID volatile *)&DevCtx->PollThreadObj, NULL);
+    if (threadObj == NULL) {
+        /* A previous stop already claimed the reference. Only report success
+         * when that stop provably completed (or no thread ever existed).
+         * While the owning caller is still inside its 25 s wait, this caller
+         * must fail conservatively: the thread is NOT proven dead. */
+        if (InterlockedCompareExchange(&DevCtx->PollLeaked, 0L, 0L) != 0L) {
+            return STATUS_DEVICE_BUSY;
+        }
+        if (InterlockedCompareExchange(&DevCtx->PollStopCompleted, 0L, 0L) != 0L) {
+            return STATUS_SUCCESS;
+        }
+        if (InterlockedCompareExchange(&DevCtx->PollEverStarted, 0L, 0L) != 0L) {
+            /* Stop in progress (or its outcome unknown): cannot prove exit. */
+            return STATUS_DEVICE_BUSY;
+        }
+        return STATUS_SUCCESS;
     }
+
+    /* 25 s = the 20 s ctx->Lock bound one poll iteration can wait on + the 2 s
+     * iteration budget + margin. The stop event is also checked between work
+     * items inside UkeWpssWifiPollOnce, so a healthy thread exits promptly. */
+    timeout.QuadPart = -((LONGLONG)UKE_WPSS_POLL_STOP_TIMEOUT_MS * 10000LL);
+    waitStatus = KeWaitForSingleObject(threadObj, Executive, KernelMode, FALSE, &timeout);
+    if (waitStatus != STATUS_SUCCESS) {
+        /* KeWaitForSingleObject returns STATUS_TIMEOUT (0x102) when the wait
+         * expires. STATUS_TIMEOUT is success-severity, so NT_SUCCESS() is TRUE
+         * for it; only STATUS_SUCCESS means the thread actually signaled.
+         * On timeout do NOT ObDereferenceObject: the thread may still be
+         * running and freeing its object would turn a hang into a
+         * use-after-free. Keep both the KTHREAD reference and the WDM device
+         * object reference leaked (PollDeviceObj stays set) and latch
+         * PollLeaked. ReleaseHardware and cleanup then free nothing this
+         * thread could touch. */
+        InterlockedExchange(&DevCtx->PollLeaked, 1L);
+        UkeWpssWifiWriteDiag(L"WifiStopPollTo", 1U);
+        UkeWpssWifiWriteDiag(L"WifiStopPollStatus", (ULONG)waitStatus);
+        UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_STOP_POLL_TIMEOUT);
+        return STATUS_DEVICE_BUSY;
+    }
+    ObDereferenceObject(threadObj);
+
+    /* The thread has provably exited: release the device reference held for it
+     * and publish the completed stop so a concurrent/later caller may rely on
+     * STATUS_SUCCESS. */
+    deviceObj = (PDEVICE_OBJECT)InterlockedExchangePointer((PVOID volatile *)&DevCtx->PollDeviceObj, NULL);
+    if (deviceObj != NULL) {
+        ObDereferenceObject(deviceObj);
+    }
+    InterlockedExchange(&DevCtx->PollStopCompleted, 1L);
+    return STATUS_SUCCESS;
 }
 
 /* =========================================================================
@@ -744,9 +1397,34 @@ static BOOLEAN UkeWifiEnsureStackBooted(_In_ PUKE_WIFI_DEV_CTX DevCtx)
 {
     NTSTATUS status;
 
+    /* An F2B shutdown / release owns the stack: never start (or retry) a WPSS
+     * boot from a queued WDI command while the teardown gate is set. A leaked
+     * poll thread means the stack is permanently unsafe to reuse. */
+    if (InterlockedCompareExchange(&DevCtx->Releasing, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&DevCtx->ShutdownQuiesce, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&DevCtx->PollLeaked, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&DevCtx->ReleaseFailed, 0L, 0L) != 0L) {
+        UkeWpssWifiWriteDiag(L"WifiBootQuiesced", 1U);
+        DevCtx->StackOpened = FALSE;
+        return FALSE;
+    }
+
     if (UkeWpssWifiIsStackReady(DevCtx->Device)) {
         DevCtx->StackOpened = TRUE;
         return TRUE;
+    }
+
+    /*
+     * This boot may follow a clean WDI close, which left Removing=1 to fence
+     * the old (now proven-dead) poll thread. Clear it only when no stop is in
+     * progress and nothing leaked; a stop that starts during this boot sets it
+     * again and the post-BootStack check below fails the boot. Clearing it is
+     * what lets a normal close -> open sequence boot again.
+     */
+    if (InterlockedCompareExchange(&DevCtx->PollLeaked, 0L, 0L) == 0L &&
+        (InterlockedCompareExchange(&DevCtx->PollStopCompleted, 0L, 0L) != 0L ||
+         InterlockedCompareExchange(&DevCtx->PollEverStarted, 0L, 0L) == 0L)) {
+        InterlockedExchange(&DevCtx->Removing, 0L);
     }
 
     InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
@@ -756,6 +1434,22 @@ static BOOLEAN UkeWifiEnsureStackBooted(_In_ PUKE_WIFI_DEV_CTX DevCtx)
     if (NT_SUCCESS(status)) {
         ULONG macLo;
         ULONG macHi;
+
+        /*
+         * The boot may have completed while a close/release/F2B shutdown was
+         * starting. A successful UkeWpssWifiBootStack is not enough: if the
+         * stop gate or the F2B flag is now set, fail the boot WITHOUT reading
+         * WmiCtx/GetPermanentMac, without marking StackOpened and without
+         * starting the poll thread. This is what stops an in-flight BootStack
+         * from resurrecting polling after StopPollThread ran.
+         */
+        if (InterlockedCompareExchange(&DevCtx->Removing, 0L, 0L) != 0L ||
+            UkeWpssWifiIsShutdownInProgress(DevCtx->Device)) {
+            UkeWpssWifiWriteDiag(L"WifiBootAborted", 1U);
+            DevCtx->StackOpened = FALSE;
+            return FALSE;
+        }
+
         DevCtx->StackOpened = TRUE;
         UkeWpssWifiGetPermanentMac(DevCtx->Device, DevCtx->PermanentMac);
         macLo = ((ULONG)DevCtx->PermanentMac[0]) |
@@ -797,20 +1491,47 @@ static VOID UkeWifiHandleTaskOpen(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const UKE_
 static VOID UkeWifiHandleTaskClose(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const UKE_WIFI_CMD_NODE *Node)
 {
     KIRQL oldIrql;
+    NTSTATUS stopStatus;
 
-    UkeWifiStopPollThread(DevCtx);
+    /* Lock-free close-path breadcrumbs: identify the exact hang site next time. */
+    UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_CLOSE_ENTER);
+
+    stopStatus = UkeWifiStopPollThread(DevCtx);
 
     KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
     DevCtx->Connected = FALSE;
     DevCtx->PtkInstalled = 0U;
     DevCtx->GtkInstalled = 0U;
+    DevCtx->IgtkInstalled = 0U;
+    DevCtx->ConnectedMissedScans = 0U;
+    DevCtx->CsaPending = FALSE;
+    DevCtx->CsaWorkQueued = FALSE;
+    DevCtx->CsaTargetFreqMhz = 0U;
+    DevCtx->CsaCount = 0U;
     DevCtx->InstalledHwEncType = UKE_DP_TX_ENC_NO_CIPHER;
     KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
 
     UkeWifiUpdateAdapterLinkState(DevCtx, FALSE, 0ULL);
 
+    if (stopStatus != STATUS_SUCCESS) {
+        /* Fail-safe: the poll thread is not proven stopped, so never run the
+         * stack shutdown that would free/unmap memory it may still touch.
+         * Fail the close instead; release handles the rest (or fails). */
+        UkeWpssWifiWriteDiag(L"WifiCloseStopFail", (ULONG)stopStatus);
+        UkeWifiSendEmptyTaskComplete(
+            DevCtx->Device,
+            WDI_INDICATION_CLOSE_COMPLETE,
+            Node->Header.PortId,
+            Node->Header.TransactionId,
+            NDIS_STATUS_FAILURE
+        );
+        return;
+    }
+
     InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+    UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_CLOSE_PRE_SHUTDOWN);
     UkeWpssWifiShutdownStack(DevCtx->Device);
+    UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_CLOSE_POST_SHUTDOWN);
     InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
 
     DevCtx->StackOpened = FALSE;
@@ -898,6 +1619,12 @@ static VOID UkeWifiDisconnectIfConnected(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UIN
     DevCtx->Connected = FALSE;
     DevCtx->PtkInstalled = 0U;
     DevCtx->GtkInstalled = 0U;
+    DevCtx->IgtkInstalled = 0U;
+    DevCtx->ConnectedMissedScans = 0U;
+    DevCtx->CsaPending = FALSE;
+    DevCtx->CsaWorkQueued = FALSE;
+    DevCtx->CsaTargetFreqMhz = 0U;
+    DevCtx->CsaCount = 0U;
     DevCtx->InstalledHwEncType = UKE_DP_TX_ENC_NO_CIPHER;
     KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
 
@@ -907,14 +1634,17 @@ static VOID UkeWifiDisconnectIfConnected(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UIN
         UkeWifiDumpDiag(DevCtx, "DISC_PRE", discNum, (ULONG)ReasonCode);
         UkeWifiUpdateAdapterLinkState(DevCtx, FALSE, 0ULL);
         InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
-        UkeWpssWifiLock(DevCtx->Device);
-        {
+        if (UkeWpssWifiLock(DevCtx->Device) == STATUS_SUCCESS) {
             UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
             if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
                 discRc = UkeWmiDisconnectSta(wmi, 0U, bssid, ReasonCode);
             }
+            UkeWpssWifiUnlock(DevCtx->Device);
+        } else {
+            /* Timed out on a wedged control lock: never block the WDI work item. */
+            discRc = UKE_WMI_ERR_NOT_READY;
+            UkeWpssWifiWriteDiag(L"WifiDiscLockTo", 1U);
         }
-        UkeWpssWifiUnlock(DevCtx->Device);
         InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
         UkeWifiDumpDiag(DevCtx, "DISC_POST", discNum, discRc);
     }
@@ -970,6 +1700,9 @@ static VOID UkeWifiHandleTaskScan(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const UKE_
     NDIS_STATUS wdiStatus = NDIS_STATUS_SUCCESS;
     UINT32 wmiErr = UKE_WMI_OK;
     LONG scanNum = InterlockedIncrement(&DevCtx->ScanCount);
+    BOOLEAN isFullScan = TRUE;
+    UINT32 scanGen = 0U;
+    KIRQL oldIrql;
 
     UkeWpssWifiWriteDiag(L"WifiScanCount", (ULONG)scanNum);
 
@@ -979,26 +1712,181 @@ static VOID UkeWifiHandleTaskScan(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const UKE_
         goto complete;
     }
 
+    if (Node->PayloadLen > 0U) {
+        TLV_CONTEXT tlvCtx;
+        WDI_SCAN_PARAMETERS scanParams;
+        UkeWifiInitTlvCtx(DevCtx, &tlvCtx);
+        if (ParseWdiTaskScanToIhv(Node->PayloadLen, Node->Payload, &tlvCtx, &scanParams) == NDIS_STATUS_SUCCESS) {
+            if (scanParams.Optional.BandChannelList_IsPresent &&
+                scanParams.BandChannelList.ElementCount == 1U &&
+                scanParams.BandChannelList.pElements != NULL &&
+                scanParams.BandChannelList.pElements[0].ChannelList.ElementCount > 0U &&
+                scanParams.BandChannelList.pElements[0].ChannelList.ElementCount < 6U) {
+                isFullScan = FALSE;
+            }
+        }
+    }
+
+    if (DevCtx->BssCache != NULL) {
+        KeAcquireSpinLock(&DevCtx->BssLock, &oldIrql);
+        if (isFullScan) {
+            scanGen = UkeWifiBssCacheBeginFullScan(DevCtx->BssCache);
+        } else {
+            scanGen = DevCtx->BssCache->ScanGen;
+        }
+        KeReleaseSpinLock(&DevCtx->BssLock, oldIrql);
+    }
+
     InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
-    UkeWpssWifiLock(DevCtx->Device);
-    {
+    if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
+        wmiErr = UKE_WMI_ERR_NOT_READY;
+        UkeWpssWifiWriteDiag(L"WifiScanLockTo", 1U);
+    } else {
         UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
         if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
             wmiErr = UkeWmiRunScan(wmi, NULL, 0U, 0U, UKE_WMI_DEFAULT_SCAN_TIMEOUT_MS);
         } else {
             wmiErr = UKE_WMI_ERR_NOT_READY;
         }
+        UkeWpssWifiUnlock(DevCtx->Device);
     }
-    UkeWpssWifiUnlock(DevCtx->Device);
     InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
 
     UkeWpssWifiWriteDiag(L"WifiLastScanErr", wmiErr);
     if (wmiErr == UKE_WMI_OK || wmiErr == UKE_WMI_ERR_SCAN_TIMEOUT) {
-        /* Even if scan hit timeout with partial APs discovered, report all cached BSS entries */
-        UkeWifiIndicateBssCache(DevCtx, Node->Header.PortId);
+        UINT64 nowUs = UkeWpssWifiGetTimeUs(DevCtx->Device);
+        UINT64 lastActUs = (UINT64)InterlockedCompareExchange64(&DevCtx->LastConnectedActivityUs, 0LL, 0LL);
+        BOOLEAN isConn = FALSE;
+        BOOLEAN protValid = FALSE;
+        BOOLEAN connSeenInScan = FALSE;
+        BOOLEAN triggerOutOfRange = FALSE;
+        UINT8 connBssid[6];
+        UINT32 connFreq = 0U;
+        INT32 connRssi = -75;
+        UINT32 connLinkKbps = UKE_WIFI_DEF_LINK_SPEED_KBPS;
+
+        RtlZeroMemory(connBssid, sizeof(connBssid));
+        KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+        isConn = DevCtx->Connected;
+        if (isConn) {
+            RtlCopyMemory(connBssid, DevCtx->ConnectedBssid, 6U);
+            connFreq     = DevCtx->ConnectedFreqMhz;
+            connRssi     = DevCtx->ConnectedRssi;
+            connLinkKbps = DevCtx->ConnectedLinkSpeedKbps;
+            if (nowUs >= lastActUs && (nowUs - lastActUs) <= UKE_WIFI_CONN_PROTECT_US) {
+                protValid = TRUE;
+            }
+        }
+        KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+
+        if (DevCtx->BssCache != NULL) {
+            UINT32 i;
+            UINT32 evicted;
+            KeAcquireSpinLock(&DevCtx->BssLock, &oldIrql);
+            if (isConn && isFullScan && wmiErr == UKE_WMI_OK) {
+                for (i = 0U; i < DevCtx->BssCache->Count && i < UKE_WIFI_BSS_MAX_ENTRIES; ++i) {
+                    const UKE_WIFI_BSS_ENTRY *e = &DevCtx->BssCache->Entries[i];
+                    if (e->Valid != 0U && RtlEqualMemory(e->Bssid, connBssid, 6U) && e->LastScanGen == scanGen) {
+                        connSeenInScan = TRUE;
+                        connRssi = e->RssiDbm;
+                        break;
+                    }
+                }
+            }
+            evicted = UkeWifiBssCachePruneStale(
+                DevCtx->BssCache,
+                nowUs,
+                UKE_WIFI_BSS_DEFAULT_TTL_US,
+                (isFullScan && wmiErr == UKE_WMI_OK) ? 1U : 0U,
+                UKE_WIFI_BSS_MAX_MISSED_SCANS,
+                protValid ? connBssid : NULL
+            );
+            KeReleaseSpinLock(&DevCtx->BssLock, oldIrql);
+            UkeWpssWifiWriteDiag(L"WifiBssEvicted", evicted);
+        }
+
+        /* On a completed full scan, indicate ONLY APs actually heard in this scan
+         * so departed SSIDs are never refreshed as full-bar entries in Windows! */
+        if (isFullScan && wmiErr == UKE_WMI_OK) {
+            UkeWifiIndicateBssCacheEx(DevCtx, Node->Header.PortId, TRUE, scanGen);
+        } else {
+            UkeWifiIndicateBssCache(DevCtx, Node->Header.PortId);
+        }
+
+        /* Connected AP real-time signal refresh & DFS-safe software out-of-range fallback.
+         * Primary disconnect path is FW HW events (WMI_ROAM_EVENTID BMISS 10+20 beacons &
+         * WMI_PEER_STA_KICKOUT_EVENTID); software fallback requires >= 4 missed full scans
+         * (>= 5 on 5 GHz DFS passive channels 52..144) AND >= 50 s zero RX/TX/beacon activity. */
+        if (isConn && isFullScan && wmiErr == UKE_WMI_OK) {
+            if (connSeenInScan) {
+                KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+                if (DevCtx->Connected) {
+                    DevCtx->ConnectedRssi        = connRssi;
+                    DevCtx->ConnectedMissedScans = 0U;
+                }
+                KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+                UkeWifiIndicateLinkState(DevCtx, Node->Header.PortId, connBssid, connLinkKbps, connRssi);
+            } else {
+                UINT32 missMax = 0U;
+                UINT64 freshActUs = (UINT64)InterlockedCompareExchange64(&DevCtx->LastConnectedActivityUs, 0LL, 0LL);
+                KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+                if (DevCtx->Connected) {
+                    if (UkeWifiEvalConnectedScanMiss(
+                            connFreq,
+                            0U,
+                            nowUs,
+                            freshActUs,
+                            &DevCtx->ConnectedMissedScans,
+                            &DevCtx->ConnectedMissedScansMax) != 0) {
+                        triggerOutOfRange = TRUE;
+                    }
+                    missMax = DevCtx->ConnectedMissedScansMax;
+                }
+                KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+                if (missMax > 0U) {
+                    UkeWpssWifiWriteDiag(L"WifiConnMissMax", missMax);
+                }
+            }
+        }
+
+        if (triggerOutOfRange) {
+            TLV_CONTEXT tlvCtx;
+            WDI_INDICATION_DISASSOCIATION_PARAMETERS disParams;
+            ULONG genLen = 0U;
+            UINT8 *genBuf = NULL;
+
+            UkeWifiDisconnectIfConnected(DevCtx, 3U);
+            if (DevCtx->BssCache != NULL) {
+                KeAcquireSpinLock(&DevCtx->BssLock, &oldIrql);
+                (VOID)UkeWifiBssCachePruneStale(DevCtx->BssCache, nowUs, 0ULL, 1U, 1U, NULL);
+                KeReleaseSpinLock(&DevCtx->BssLock, oldIrql);
+            }
+            UkeWifiInitTlvCtx(DevCtx, &tlvCtx);
+            RtlZeroMemory(&disParams, sizeof(disParams));
+            RtlCopyMemory(disParams.DisconnectIndicationParameters.MacAddress.Address, connBssid, 6U);
+            disParams.DisconnectIndicationParameters.DisassociationWABIReason = WDI_ASSOC_STATUS_UNREACHABLE;
+            if (GenerateWdiIndicationDisassociationFromIhv(
+                    &disParams,
+                    (ULONG)sizeof(WDI_MESSAGE_HEADER),
+                    &tlvCtx,
+                    &genLen,
+                    &genBuf) == NDIS_STATUS_SUCCESS && genBuf != NULL) {
+                UkeWifiSendRawIndication(
+                    DevCtx->Device,
+                    WDI_INDICATION_DISASSOCIATION,
+                    Node->Header.PortId,
+                    0U,
+                    NDIS_STATUS_SUCCESS,
+                    genBuf,
+                    genLen
+                );
+                FreeGenerated(genBuf);
+            }
+        }
+
         wdiStatus = NDIS_STATUS_SUCCESS;
     } else {
-        wdiStatus = NDIS_STATUS_FAILURE;
+        wdiStatus = wmiErr == UKE_WMI_ERR_SCAN_QUIESCED ? NDIS_STATUS_REQUEST_ABORTED : NDIS_STATUS_FAILURE;
     }
 
 complete:
@@ -1009,6 +1897,329 @@ complete:
         Node->Header.TransactionId,
         wdiStatus
     );
+}
+
+static UINT32 UkeWifiRunSaeConnect(
+    _In_ PUKE_WIFI_DEV_CTX DevCtx,
+    _In_ WDI_PORT_ID PortId,
+    _Inout_ UKE_WMI_STA_CONNECT_PARAMS *ConnParams,
+    _Out_ UKE_WMI_STA_CONNECT_RESULT *ConnRes,
+    _Out_ WDI_ASSOC_STATUS *OutAssocStatus
+)
+{
+    UINT32 startPhy = 0U;
+    UINT32 startCenter1 = 0U;
+    UINT32 wmiErr = UKE_WMI_ERR_NOT_READY;
+    BOOLEAN vdevStarted = FALSE;
+    BOOLEAN usedH2e = FALSE;
+    BOOLEAN saeSucceeded = FALSE;
+    BOOLEAN osFailed = FALSE;
+    UKE_WIFI_SAE_INBOX *localInbox = NULL;
+    UKE_WMI_RX_AUTH_FRAME *rxAuth = NULL;
+    UINT8 *saePayload = NULL;
+    KIRQL oldIrql;
+    UINT32 round;
+
+    *OutAssocStatus = WDI_ASSOC_STATUS_FAILURE;
+
+    if (DevCtx->SaeInbox == NULL) {
+        return UKE_WMI_ERR_NOT_READY;
+    }
+
+    localInbox = (UKE_WIFI_SAE_INBOX *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*localInbox), UKE_WIFI_POOL_TAG);
+    rxAuth     = (UKE_WMI_RX_AUTH_FRAME *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxAuth), UKE_WIFI_POOL_TAG);
+    saePayload = (UINT8 *)ExAllocatePool2(POOL_FLAG_NON_PAGED, UKE_WMI_SAE_MAX_AUTH_BODY, UKE_WIFI_POOL_TAG);
+    if (localInbox == NULL || rxAuth == NULL || saePayload == NULL) {
+        if (localInbox != NULL) { ExFreePoolWithTag(localInbox, UKE_WIFI_POOL_TAG); }
+        if (rxAuth != NULL)     { ExFreePoolWithTag(rxAuth, UKE_WIFI_POOL_TAG); }
+        if (saePayload != NULL) { ExFreePoolWithTag(saePayload, UKE_WIFI_POOL_TAG); }
+        return UKE_WMI_ERR_NOT_READY;
+    }
+
+    /* 1. Prepare AP peer and STA VDEV on target channel */
+    InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+    if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
+        wmiErr = UKE_WMI_ERR_NOT_READY;
+        UkeWpssWifiWriteDiag(L"WifiConnLockTo", 1U);
+    } else {
+        UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
+        if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
+            wmiErr = UkeWmiStaPrepareChannel(wmi, ConnParams, &startPhy, &startCenter1, ConnRes);
+            if (wmiErr == UKE_WMI_OK) {
+                vdevStarted = TRUE;
+            }
+        }
+        UkeWpssWifiUnlock(DevCtx->Device);
+    }
+    InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+
+    if (wmiErr != UKE_WMI_OK) {
+        goto done;
+    }
+
+    /* 2. Arm SAE inbox and request initial Commit parameters from Windows */
+    InterlockedExchange(&DevCtx->ConnectAbortRequested, 0L);
+    KeAcquireSpinLock(&DevCtx->SaeLock, &oldIrql);
+    RtlZeroMemory(DevCtx->SaeInbox, sizeof(*DevCtx->SaeInbox));
+    KeClearEvent(&DevCtx->SaeParamsEvent);
+    KeReleaseSpinLock(&DevCtx->SaeLock, oldIrql);
+    InterlockedExchange(&DevCtx->SaeActive, 1L);
+
+    UkeWifiIndicateSaeParamsNeeded(
+        DevCtx,
+        PortId,
+        ConnParams->Bssid,
+        WDI_SAE_INDICATION_TYPE_COMMIT_REQUEST_PARAMS_NEEDED,
+        NULL,
+        0U,
+        FALSE,
+        WDI_SAE_STATUS_SUCCESS
+    );
+
+    /* 3. Drive Commit (HnP/H2E + Anti-Clogging retry) & Confirm exchange with OS */
+    for (round = 0U; round < UKE_WIFI_SAE_MAX_ROUNDS; ++round) {
+        LARGE_INTEGER saeTimeout;
+        NTSTATUS waitStatus;
+        BOOLEAN gotInbox = FALSE;
+
+        if (InterlockedCompareExchange(&DevCtx->ConnectAbortRequested, 0L, 0L) != 0L ||
+            UkeWifiCommandsQuiescing(DevCtx->Device)) {
+            wmiErr = UKE_WMI_ERR_AUTH_TIMEOUT;
+            *OutAssocStatus = WDI_ASSOC_STATUS_ABORTED;
+            break;
+        }
+
+        saeTimeout.QuadPart = -((LONGLONG)UKE_WIFI_SAE_OS_WAIT_MS * 10000LL);
+        waitStatus = KeWaitForSingleObject(&DevCtx->SaeParamsEvent, Executive, KernelMode, FALSE, &saeTimeout);
+        if (waitStatus != STATUS_SUCCESS) {
+            wmiErr = UKE_WMI_ERR_AUTH_TIMEOUT;
+            *OutAssocStatus = WDI_ASSOC_STATUS_AUTH_EXCHANGE_FAILURE;
+            break;
+        }
+
+        if (InterlockedCompareExchange(&DevCtx->ConnectAbortRequested, 0L, 0L) != 0L ||
+            UkeWifiCommandsQuiescing(DevCtx->Device)) {
+            wmiErr = UKE_WMI_ERR_AUTH_TIMEOUT;
+            *OutAssocStatus = WDI_ASSOC_STATUS_ABORTED;
+            break;
+        }
+
+        KeAcquireSpinLock(&DevCtx->SaeLock, &oldIrql);
+        if (DevCtx->SaeInbox->Valid) {
+            *localInbox = *DevCtx->SaeInbox;
+            DevCtx->SaeInbox->Valid = FALSE;
+            gotInbox = TRUE;
+        }
+        KeReleaseSpinLock(&DevCtx->SaeLock, oldIrql);
+
+        if (!gotInbox) {
+            continue;
+        }
+
+        if (localInbox->RequestType == WDI_SAE_REQUEST_TYPE_SUCCESS) {
+            saeSucceeded = TRUE;
+            wmiErr = UKE_WMI_OK;
+            break;
+        }
+        if (localInbox->RequestType == WDI_SAE_REQUEST_TYPE_FAILURE) {
+            osFailed = TRUE;
+            wmiErr = UKE_WMI_ERR_AUTH_REJECTED;
+            *OutAssocStatus = WDI_ASSOC_STATUS_AUTH_FAILED_BY_PEER;
+            break;
+        }
+
+        if (localInbox->RequestType == WDI_SAE_REQUEST_TYPE_COMMIT_PARAMS ||
+            localInbox->RequestType == WDI_SAE_REQUEST_TYPE_COMMIT_H2E_PARAMS) {
+            UINT8 isH2e = (localInbox->RequestType == WDI_SAE_REQUEST_TYPE_COMMIT_H2E_PARAMS) ? 1U : 0U;
+            UINT16 txStatus = (localInbox->CommitStatusCode != 0U)
+                ? localInbox->CommitStatusCode
+                : (isH2e != 0U ? UKE_WMI_AUTH_STATUS_SAE_H2E : UKE_WMI_AUTH_STATUS_SUCCESS);
+            UINT32 payLen = 0U;
+            UINT32 attempt;
+
+            if (isH2e != 0U) {
+                usedH2e = TRUE;
+            }
+            if (!UkeWmiBuildSaeCommitPayload(
+                    isH2e,
+                    localInbox->FiniteCyclicGroup,
+                    localInbox->Scalar, localInbox->ScalarLen,
+                    localInbox->Element, localInbox->ElementLen,
+                    localInbox->AntiClogging, localInbox->AntiCloggingLen,
+                    localInbox->RejectedGroups, localInbox->RejectedGroupsLen,
+                    saePayload, UKE_WMI_SAE_MAX_AUTH_BODY, &payLen)) {
+                wmiErr = UKE_WMI_ERR_PKT_TOO_LARGE;
+                *OutAssocStatus = WDI_ASSOC_STATUS_AUTH_EXCHANGE_FAILURE;
+                break;
+            }
+
+            ConnRes->ConnectStep = 4U;
+            wmiErr = UKE_WMI_ERR_AUTH_TIMEOUT;
+            for (attempt = 0U; attempt < 2U; ++attempt) {
+                InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+                if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
+                    wmiErr = UKE_WMI_ERR_NOT_READY;
+                } else {
+                    UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
+                    if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
+                        wmiErr = UkeWmiStaExchangeAuthFrame(
+                            wmi, ConnParams->VdevId, ConnParams->ChanFreqMhz, ConnParams->Bssid,
+                            UKE_WMI_AUTH_ALGO_SAE, 1U, txStatus,
+                            saePayload, payLen, 1U, 1500U, rxAuth
+                        );
+                    } else {
+                        wmiErr = UKE_WMI_ERR_NOT_READY;
+                    }
+                    UkeWpssWifiUnlock(DevCtx->Device);
+                }
+                InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+
+                if (wmiErr == UKE_WMI_OK || wmiErr != UKE_WMI_ERR_AUTH_TIMEOUT) {
+                    break;
+                }
+            }
+
+            if (wmiErr != UKE_WMI_OK) {
+                *OutAssocStatus = WDI_ASSOC_STATUS_NO_AUTH_RESPONSE;
+                break;
+            }
+
+            ConnRes->AuthStatus = rxAuth->StatusCode;
+            UkeWifiIndicateSaeParamsNeeded(
+                DevCtx,
+                PortId,
+                ConnParams->Bssid,
+                WDI_SAE_INDICATION_TYPE_COMMIT_FRAME,
+                rxAuth->Body,
+                rxAuth->BodyLen,
+                FALSE,
+                WDI_SAE_STATUS_SUCCESS
+            );
+        } else if (localInbox->RequestType == WDI_SAE_REQUEST_TYPE_CONFIRM_PARAMS) {
+            UINT32 payLen = 0U;
+            UINT32 attempt;
+
+            if (!UkeWmiBuildSaeConfirmPayload(
+                    localInbox->SendConfirm,
+                    localInbox->Confirm, localInbox->ConfirmLen,
+                    saePayload, UKE_WMI_SAE_MAX_AUTH_BODY, &payLen)) {
+                wmiErr = UKE_WMI_ERR_PKT_TOO_LARGE;
+                *OutAssocStatus = WDI_ASSOC_STATUS_AUTH_EXCHANGE_FAILURE;
+                break;
+            }
+
+            ConnRes->ConnectStep = 5U;
+            wmiErr = UKE_WMI_ERR_AUTH_TIMEOUT;
+            for (attempt = 0U; attempt < 2U; ++attempt) {
+                InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+                if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
+                    wmiErr = UKE_WMI_ERR_NOT_READY;
+                } else {
+                    UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
+                    if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
+                        wmiErr = UkeWmiStaExchangeAuthFrame(
+                            wmi, ConnParams->VdevId, ConnParams->ChanFreqMhz, ConnParams->Bssid,
+                            UKE_WMI_AUTH_ALGO_SAE, 2U, UKE_WMI_AUTH_STATUS_SUCCESS,
+                            saePayload, payLen, 2U, 1500U, rxAuth
+                        );
+                    } else {
+                        wmiErr = UKE_WMI_ERR_NOT_READY;
+                    }
+                    UkeWpssWifiUnlock(DevCtx->Device);
+                }
+                InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+
+                if (wmiErr == UKE_WMI_OK || wmiErr != UKE_WMI_ERR_AUTH_TIMEOUT) {
+                    break;
+                }
+            }
+
+            if (wmiErr != UKE_WMI_OK) {
+                *OutAssocStatus = WDI_ASSOC_STATUS_NO_AUTH_RESPONSE;
+                break;
+            }
+
+            ConnRes->AuthStatus = rxAuth->StatusCode;
+            UkeWifiIndicateSaeParamsNeeded(
+                DevCtx,
+                PortId,
+                ConnParams->Bssid,
+                WDI_SAE_INDICATION_TYPE_CONFIRM_FRAME,
+                rxAuth->Body,
+                rxAuth->BodyLen,
+                FALSE,
+                WDI_SAE_STATUS_SUCCESS
+            );
+        }
+    }
+
+    InterlockedExchange(&DevCtx->SaeActive, 0L);
+
+    if (!saeSucceeded) {
+        if (!osFailed) {
+            UkeWifiIndicateSaeParamsNeeded(
+                DevCtx,
+                PortId,
+                ConnParams->Bssid,
+                WDI_SAE_INDICATION_TYPE_ERROR,
+                NULL,
+                0U,
+                TRUE,
+                WDI_SAE_STATUS_FAILURE
+            );
+        }
+        if (wmiErr == UKE_WMI_OK) {
+            wmiErr = UKE_WMI_ERR_AUTH_TIMEOUT;
+        }
+        goto fail_cleanup;
+    }
+
+    /* 4. Append RSNXE H2E IE if H2E was used, then complete Assoc + PEER_ASSOC + VDEV_UP */
+    if (usedH2e && (UINT32)ConnParams->ExtraIeLen + 3U <= sizeof(ConnParams->ExtraIes)) {
+        UINT32 rsnxeLen = 0U;
+        if (UkeWifiBuildRsnxeH2eIe(
+                ConnParams->ExtraIes + ConnParams->ExtraIeLen,
+                (UINT32)sizeof(ConnParams->ExtraIes) - (UINT32)ConnParams->ExtraIeLen,
+                &rsnxeLen)) {
+            ConnParams->ExtraIeLen = (UINT16)(ConnParams->ExtraIeLen + rsnxeLen);
+        }
+    }
+
+    InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+    if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
+        wmiErr = UKE_WMI_ERR_NOT_READY;
+        UkeWpssWifiWriteDiag(L"WifiConnLockTo", 1U);
+    } else {
+        UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
+        if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
+            wmiErr = UkeWmiStaAssocAndUp(wmi, ConnParams, startPhy, startCenter1, ConnRes);
+        } else {
+            wmiErr = UKE_WMI_ERR_NOT_READY;
+        }
+        UkeWpssWifiUnlock(DevCtx->Device);
+    }
+    InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+    vdevStarted = FALSE; /* UkeWmiStaAssocAndUp cleans up on error */
+    goto done;
+
+fail_cleanup:
+    if (vdevStarted) {
+        InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+        if (UkeWpssWifiLock(DevCtx->Device) == STATUS_SUCCESS) {
+            UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
+            if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
+                UkeWmiStaCleanupFailedConnect(wmi, ConnParams->VdevId, ConnParams->Bssid, 1U);
+            }
+            UkeWpssWifiUnlock(DevCtx->Device);
+        }
+        InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+    }
+
+done:
+    if (localInbox != NULL) { ExFreePoolWithTag(localInbox, UKE_WIFI_POOL_TAG); }
+    if (rxAuth != NULL)     { ExFreePoolWithTag(rxAuth, UKE_WIFI_POOL_TAG); }
+    if (saePayload != NULL) { ExFreePoolWithTag(saePayload, UKE_WIFI_POOL_TAG); }
+    return wmiErr;
 }
 
 static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const UKE_WIFI_CMD_NODE *Node)
@@ -1030,14 +2241,29 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
     WDI_AUTH_ALGORITHM selAuth = WDI_AUTH_ALGO_80211_OPEN;
     WDI_CIPHER_ALGORITHM selUnicast = WDI_CIPHER_ALGO_NONE;
     WDI_CIPHER_ALGORITHM selMulticast = WDI_CIPHER_ALGO_NONE;
+    WDI_CIPHER_ALGORITHM selMgmt = WDI_CIPHER_ALGO_NONE;
+    UKE_WIFI_RSN_INFO apRsnInfo;
+    UKE_WIFI_SECURITY_PLAN secPlan;
+    UINT32 authList[8];
+    UINT32 uniList[8];
+    UINT32 multiList[8];
+    UINT32 authCnt = 0U;
+    UINT32 uniCnt = 0U;
+    UINT32 multiCnt = 0U;
     BOOLEAN isRsn = FALSE;
     BOOLEAN mfpEnabled = FALSE;
+    BOOLEAN hasPmkid = FALSE;
+    UINT8 pmkidBytes[16];
     UKE_WMI_STA_CONNECT_PARAMS *connParams = NULL;
     UKE_WMI_STA_CONNECT_RESULT *connRes = NULL;
     UINT32 wmiErr = UKE_WMI_ERR_NOT_READY;
     WDI_ASSOC_STATUS assocStatus = WDI_ASSOC_STATUS_FAILURE;
     NDIS_STATUS connectCompleteStatus = NDIS_STATUS_FAILURE;
     UINT32 i;
+
+    RtlZeroMemory(&apRsnInfo, sizeof(apRsnInfo));
+    RtlZeroMemory(&secPlan, sizeof(secPlan));
+    RtlZeroMemory(pmkidBytes, sizeof(pmkidBytes));
 
     if (targetBss == NULL) {
         connectCompleteStatus = NDIS_STATUS_RESOURCES;
@@ -1071,37 +2297,14 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
         }
     }
 
-    /* Determine requested auth & cipher */
-    for (i = 0U; i < reqParams.ConnectParameters.AuthenticationAlgorithms.ElementCount; ++i) {
-        WDI_AUTH_ALGORITHM a = reqParams.ConnectParameters.AuthenticationAlgorithms.pElements[i];
-        if (a == WDI_AUTH_ALGO_RSNA_PSK || a == WDI_AUTH_ALGO_RSNA || a == WDI_AUTH_ALGO_WPA_PSK) {
-            selAuth = a;
-            isRsn = TRUE;
-            break;
-        }
-        selAuth = a;
+    for (i = 0U; i < reqParams.ConnectParameters.AuthenticationAlgorithms.ElementCount && authCnt < 8U; ++i) {
+        authList[authCnt++] = (UINT32)reqParams.ConnectParameters.AuthenticationAlgorithms.pElements[i];
     }
-    for (i = 0U; i < reqParams.ConnectParameters.UnicastCipherAlgorithms.ElementCount; ++i) {
-        WDI_CIPHER_ALGORITHM c = reqParams.ConnectParameters.UnicastCipherAlgorithms.pElements[i];
-        if (c == WDI_CIPHER_ALGO_CCMP) {
-            selUnicast = c;
-            break;
-        }
-        selUnicast = c;
+    for (i = 0U; i < reqParams.ConnectParameters.UnicastCipherAlgorithms.ElementCount && uniCnt < 8U; ++i) {
+        uniList[uniCnt++] = (UINT32)reqParams.ConnectParameters.UnicastCipherAlgorithms.pElements[i];
     }
-    for (i = 0U; i < reqParams.ConnectParameters.MulticastCipherAlgorithms.ElementCount; ++i) {
-        WDI_CIPHER_ALGORITHM c = reqParams.ConnectParameters.MulticastCipherAlgorithms.pElements[i];
-        if (c == WDI_CIPHER_ALGO_CCMP) {
-            selMulticast = c;
-            break;
-        }
-        selMulticast = c;
-    }
-    if (isRsn && selUnicast == WDI_CIPHER_ALGO_NONE) {
-        selUnicast = WDI_CIPHER_ALGO_CCMP;
-    }
-    if (isRsn && selMulticast == WDI_CIPHER_ALGO_NONE) {
-        selMulticast = WDI_CIPHER_ALGO_CCMP;
+    for (i = 0U; i < reqParams.ConnectParameters.MulticastCipherAlgorithms.ElementCount && multiCnt < 8U; ++i) {
+        multiList[multiCnt++] = (UINT32)reqParams.ConnectParameters.MulticastCipherAlgorithms.pElements[i];
     }
 
     /* Disconnect any prior STA session cleanly first */
@@ -1128,16 +2331,21 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
 
     if (!foundBss && UkeWpssWifiIsStackReady(DevCtx->Device)) {
         InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
-        UkeWpssWifiLock(DevCtx->Device);
-        {
+        if (UkeWpssWifiLock(DevCtx->Device) == STATUS_SUCCESS) {
             UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
             if (wmi != NULL) {
-                (VOID)UkeWmiRunScan(wmi, NULL, 0U, 0U, UKE_WMI_DEFAULT_SCAN_TIMEOUT_MS);
+                wmiErr = UkeWmiRunScan(wmi, NULL, 0U, 0U, UKE_WMI_DEFAULT_SCAN_TIMEOUT_MS);
             }
+            UkeWpssWifiUnlock(DevCtx->Device);
+        } else {
+            UkeWpssWifiWriteDiag(L"WifiConnScanLockTo", 1U);
         }
-        UkeWpssWifiUnlock(DevCtx->Device);
         InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
 
+        if (wmiErr == UKE_WMI_ERR_SCAN_QUIESCED) {
+            connectCompleteStatus = NDIS_STATUS_REQUEST_ABORTED;
+            goto cleanup;
+        }
         if (DevCtx->BssCache != NULL) {
             KeAcquireSpinLock(&DevCtx->BssLock, &oldIrql);
             const UKE_WIFI_BSS_ENTRY *e = UkeWifiBssCacheFindBest(
@@ -1180,13 +2388,72 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
     RtlZeroMemory(connParams, sizeof(*connParams));
     RtlZeroMemory(connRes, sizeof(*connRes));
 
-    mfpEnabled = (isRsn && reqParams.ConnectParameters.ConnectionSettings.MFPEnabled != FALSE) ? TRUE : FALSE;
+    /* Extract beacon interval, HT/VHT/HE channel plan, and AP RSN/RSNXE security info */
+    {
+        const UINT8 *bbody = (targetBss->BeaconBodyLen >= 12U) ? targetBss->BeaconBody
+                             : (targetBss->ProbeRespBodyLen >= 12U) ? targetBss->ProbeRespBody : NULL;
+        UINT32 bbodyLen = (targetBss->BeaconBodyLen >= 12U) ? (UINT32)targetBss->BeaconBodyLen
+                        : (targetBss->ProbeRespBodyLen >= 12U) ? (UINT32)targetBss->ProbeRespBodyLen : 0U;
+        if (bbody != NULL) {
+            UINT16 bi = (UINT16)((UINT16)bbody[8] | ((UINT16)bbody[9] << 8U));
+            if (bi >= 20U && bi <= 1000U) {
+                connParams->BeaconInterval = bi;
+            }
+            if (bbodyLen > 12U) {
+                const UINT8 *ies = bbody + 12U;
+                UINT32 iesLen = bbodyLen - 12U;
+                const UINT8 *rsnPtr = NULL;
+                UINT32 rsnLen = 0U;
+                UkeWmiPopulatePlanFromApIes(targetBss->FreqMhz, ies, iesLen, connParams);
+                if (UkeWifiFindIeInStream(ies, iesLen, UKE_WIFI_IE_RSN, &rsnPtr, &rsnLen)) {
+                    (VOID)UkeWifiParseRsnIe(rsnPtr, rsnLen, &apRsnInfo);
+                }
+                apRsnInfo.HasRsnxeH2e = (UINT8)UkeWifiParseRsnxeH2e(ies, iesLen);
+            }
+        }
+    }
+
+    /* Negotiate exact Auth/Cipher/AKM/PMF plan from OS request intersected with AP RSN IE */
+    (VOID)UkeWifiSelectSecurityPlan(
+        authList, authCnt,
+        uniList, uniCnt,
+        multiList, multiCnt,
+        (reqParams.ConnectParameters.ConnectionSettings.MFPEnabled != FALSE) ? 1U : 0U,
+        &apRsnInfo,
+        &secPlan
+    );
+
+    selAuth      = (WDI_AUTH_ALGORITHM)secPlan.WdiAuth;
+    selUnicast   = (WDI_CIPHER_ALGORITHM)secPlan.WdiUnicastCipher;
+    selMulticast = (WDI_CIPHER_ALGORITHM)secPlan.WdiMulticastCipher;
+    selMgmt      = (WDI_CIPHER_ALGORITHM)secPlan.WdiMgmtCipher;
+    isRsn        = (secPlan.IsProtected != 0U) ? TRUE : FALSE;
+    mfpEnabled   = (secPlan.MfpCapable != 0U) ? TRUE : FALSE;
+
+    /* Check PreferredBSSEntryList for cached 16-byte PMKID (WPA2/WPA3-Enterprise fast reconnect) */
+    if (!secPlan.UseSae &&
+        reqParams.PreferredBSSEntryList.ElementCount > 0U &&
+        reqParams.PreferredBSSEntryList.pElements != NULL) {
+        for (i = 0U; i < reqParams.PreferredBSSEntryList.ElementCount; ++i) {
+            const WDI_CONNECT_BSS_ENTRY_CONTAINER *pe = &reqParams.PreferredBSSEntryList.pElements[i];
+            if (RtlEqualMemory(pe->BSSID.Address, targetBss->Bssid, 6U) &&
+                pe->Optional.PMKID_IsPresent &&
+                pe->PMKID.ElementCount == 16U &&
+                pe->PMKID.pElements != NULL) {
+                RtlCopyMemory(pmkidBytes, pe->PMKID.pElements, 16U);
+                hasPmkid = TRUE;
+                break;
+            }
+        }
+    }
 
     connParams->VdevId         = 0U;
     connParams->IsProtected    = isRsn ? 1U : 0U;
     connParams->IsMfp          = mfpEnabled ? 1U : 0U;
     connParams->ChanFreqMhz    = targetBss->FreqMhz;
-    connParams->BeaconInterval = 100U;
+    if (connParams->BeaconInterval == 0U) {
+        connParams->BeaconInterval = 100U;
+    }
     connParams->CapInfo        = isRsn ? 0x0431U : 0x0421U; /* ESS | ShortPreamble | ShortSlot | (Privacy if RSN) */
     connParams->TimeoutMs      = 5000U;
     RtlCopyMemory(connParams->Bssid, targetBss->Bssid, 6U);
@@ -1199,24 +2466,7 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
         RtlCopyMemory(connParams->Ssid, targetBss->Ssid, targetBss->SsidLen);
     }
 
-    /* Extract beacon interval and HT/VHT/HE Wi-Fi 6 channel plan from cached Beacon/ProbeResp body */
-    {
-        const UINT8 *bbody = (targetBss->BeaconBodyLen >= 12U) ? targetBss->BeaconBody
-                             : (targetBss->ProbeRespBodyLen >= 12U) ? targetBss->ProbeRespBody : NULL;
-        UINT32 bbodyLen = (targetBss->BeaconBodyLen >= 12U) ? (UINT32)targetBss->BeaconBodyLen
-                        : (targetBss->ProbeRespBodyLen >= 12U) ? (UINT32)targetBss->ProbeRespBodyLen : 0U;
-        if (bbody != NULL) {
-            UINT16 bi = (UINT16)((UINT16)bbody[8] | ((UINT16)bbody[9] << 8U));
-            if (bi >= 20U && bi <= 1000U) {
-                connParams->BeaconInterval = bi;
-            }
-            if (bbodyLen > 12U) {
-                UkeWmiPopulatePlanFromApIes(targetBss->FreqMhz, bbody + 12U, bbodyLen - 12U, connParams);
-            }
-        }
-    }
-
-    /* Attach RSN IE for WPA2-PSK/RSNA connections */
+    /* Build exact RSN IE matching selected Auth (WPA2-PSK, WPA2-Ent SHA1/SHA256, WPA3-Ent, WPA3-SAE) */
     if (isRsn) {
         const UINT8 *vendorRsn = NULL;
         UINT32 vendorRsnLen = 0U;
@@ -1236,25 +2486,47 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
             }
         }
         if (connParams->RsnIeLen == 0U) {
+            UKE_WIFI_RSN_BUILD_PARAMS rsnP;
             UINT32 builtLen = 0U;
-            UINT8 mfpCap = mfpEnabled ? 1U : 0U;
-            if (UkeWifiBuildWpa2CcmpRsnIe(mfpCap, connParams->RsnIe, (UINT32)sizeof(connParams->RsnIe), &builtLen)) {
+            RtlZeroMemory(&rsnP, sizeof(rsnP));
+            rsnP.GroupDataCipher = secPlan.GroupDataCipher;
+            rsnP.PairwiseCipher  = secPlan.PairwiseCipher;
+            rsnP.AkmType         = secPlan.AkmType;
+            rsnP.MfpCapable      = secPlan.MfpCapable;
+            rsnP.MfpRequired     = secPlan.MfpRequired;
+            rsnP.GroupMgmtCipher = mfpEnabled
+                ? ((apRsnInfo.GroupMgmtCipher != 0U) ? apRsnInfo.GroupMgmtCipher : UKE_WIFI_RSN_CIPHER_BIP_CMAC_128)
+                : 0U;
+            if (hasPmkid) {
+                rsnP.HasPmkid = 1U;
+                RtlCopyMemory(rsnP.Pmkid, pmkidBytes, 16U);
+            }
+            if (UkeWifiBuildRsnIe(&rsnP, connParams->RsnIe, (UINT32)sizeof(connParams->RsnIe), &builtLen)) {
                 connParams->RsnIeLen = (UINT16)builtLen;
             }
         }
     }
 
-    /* Execute full QCA6750 WMI STA connect: PEER_CREATE -> VDEV_START -> Auth -> Assoc -> PEER_ASSOC -> VDEV_UP */
-    InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
-    UkeWpssWifiLock(DevCtx->Device);
-    {
-        UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
-        if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
-            wmiErr = UkeWmiConnectSta(wmi, connParams, connRes);
+    UkeWpssWifiWriteDiag(L"WifiConnAuthAlgo", (ULONG)selAuth);
+    UkeWpssWifiWriteDiag(L"WifiConnAkm", ((ULONG)secPlan.AkmType << 8U) | (mfpEnabled ? 1U : 0U));
+
+    /* Execute STA connect: WPA3-SAE uses Commit/Confirm handshake with OS; Open/WPA2 use Open System Auth */
+    if (secPlan.UseSae != 0U) {
+        wmiErr = UkeWifiRunSaeConnect(DevCtx, Node->Header.PortId, connParams, connRes, &assocStatus);
+    } else {
+        InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+        if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
+            wmiErr = UKE_WMI_ERR_NOT_READY;
+            UkeWpssWifiWriteDiag(L"WifiConnLockTo", 1U);
+        } else {
+            UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
+            if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
+                wmiErr = UkeWmiConnectSta(wmi, connParams, connRes);
+            }
+            UkeWpssWifiUnlock(DevCtx->Device);
         }
+        InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
     }
-    UkeWpssWifiUnlock(DevCtx->Device);
-    InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
 
     UkeWpssWifiWriteDiag(L"WifiLastConnErr", wmiErr);
     UkeWpssWifiWriteDiag(L"WifiConnStep", connRes->ConnectStep);
@@ -1270,6 +2542,11 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
     UkeWifiDumpDiag(DevCtx, (wmiErr == UKE_WMI_OK) ? "CONN_OK" : "CONN_ERR", wmiErr, (connRes->ConnectStep << 16U) | (targetBss->FreqMhz & 0xFFFFU));
 
     if (wmiErr == UKE_WMI_OK) {
+        UINT64 nowUs = UkeWpssWifiGetTimeUs(DevCtx->Device);
+        UINT32 linkKbps = (connRes->NegotiatedLinkSpeedKbps != 0U)
+            ? connRes->NegotiatedLinkSpeedKbps
+            : UKE_WIFI_DEF_LINK_SPEED_KBPS;
+
         assocStatus = WDI_ASSOC_STATUS_SUCCESS;
         connectCompleteStatus = NDIS_STATUS_SUCCESS;
 
@@ -1277,27 +2554,48 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
         DevCtx->Connected                = TRUE;
         RtlCopyMemory(DevCtx->ConnectedBssid, targetBss->Bssid, 6U);
         DevCtx->ConnectedFreqMhz         = targetBss->FreqMhz;
+        DevCtx->ConnectedCenter1Mhz      = (connRes->NegotiatedCenterFreq1Mhz != 0U)
+            ? connRes->NegotiatedCenterFreq1Mhz
+            : targetBss->FreqMhz;
         DevCtx->ConnectedChannel         = targetBss->Channel;
         DevCtx->ConnectedBandId          = targetBss->BandId;
-        DevCtx->ConnectedRssi            = targetBss->RssiDbm;
+        DevCtx->ConnectedPhyMode         = connRes->NegotiatedPhyMode;
+        DevCtx->ConnectedHeOps           = connParams->ApHeOps;
+        DevCtx->ConnectedAssocId         = connRes->AssocId;
+        DevCtx->ConnectedBeaconInterval  = connParams->BeaconInterval;
+        DevCtx->ConnectedIsMfp           = connParams->IsMfp;
+        DevCtx->ConnectedSsidLen         = connParams->SsidLen;
+        RtlZeroMemory(DevCtx->ConnectedSsid, sizeof(DevCtx->ConnectedSsid));
+        if (connParams->SsidLen > 0U && connParams->SsidLen <= sizeof(DevCtx->ConnectedSsid)) {
+            RtlCopyMemory(DevCtx->ConnectedSsid, connParams->Ssid, connParams->SsidLen);
+        }
+        DevCtx->ConnectedRssi            = UkeWifiBssClampRssi(targetBss->RssiDbm);
+        DevCtx->ConnectedLinkSpeedKbps   = linkKbps;
+        DevCtx->ConnectedMissedScans     = 0U;
+        DevCtx->CsaPending               = FALSE;
+        DevCtx->CsaWorkQueued            = FALSE;
+        DevCtx->CsaTargetFreqMhz         = 0U;
+        DevCtx->CsaCount                 = 0U;
         DevCtx->ConnectedAuthAlgo        = selAuth;
         DevCtx->ConnectedUnicastCipher   = selUnicast;
         DevCtx->ConnectedMulticastCipher = selMulticast;
         DevCtx->PtkInstalled             = 0U;
         DevCtx->GtkInstalled             = 0U;
+        DevCtx->IgtkInstalled            = 0U;
         DevCtx->InstalledHwEncType       = UKE_DP_TX_ENC_NO_CIPHER;
+        InterlockedExchange64(&DevCtx->LastConnectedActivityUs, (LONG64)nowUs);
         KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
 
-        /* Wake poll thread immediately so EAPOL M1 & HTT PEER_MAP arrive with <1ms latency */
+        /* Wake poll thread immediately so EAPOL M1 / EAP-Identity & HTT PEER_MAP arrive with <1ms latency */
         KeSetEvent(&DevCtx->PollWakeEvent, IO_NO_INCREMENT, FALSE);
-    } else if (wmiErr == UKE_WMI_ERR_AUTH_TIMEOUT) {
-        assocStatus = WDI_ASSOC_STATUS_NO_AUTH_RESPONSE;
-    } else if (wmiErr == UKE_WMI_ERR_AUTH_REJECTED) {
-        assocStatus = WDI_ASSOC_STATUS_AUTH_FAILED_BY_PEER;
-    } else if (wmiErr == UKE_WMI_ERR_ASSOC_TIMEOUT) {
-        assocStatus = WDI_ASSOC_STATUS_NO_ASSOC_RESPONSE;
-    } else {
-        assocStatus = WDI_ASSOC_STATUS_FAILURE;
+    } else if (assocStatus == WDI_ASSOC_STATUS_FAILURE) {
+        if (wmiErr == UKE_WMI_ERR_AUTH_TIMEOUT) {
+            assocStatus = WDI_ASSOC_STATUS_NO_AUTH_RESPONSE;
+        } else if (wmiErr == UKE_WMI_ERR_AUTH_REJECTED) {
+            assocStatus = WDI_ASSOC_STATUS_AUTH_FAILED_BY_PEER;
+        } else if (wmiErr == UKE_WMI_ERR_ASSOC_TIMEOUT) {
+            assocStatus = WDI_ASSOC_STATUS_NO_ASSOC_RESPONSE;
+        }
     }
 
     /* Indicate WDI_INDICATION_ASSOCIATION_RESULT */
@@ -1315,7 +2613,7 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
             ar->AssociationResultParameters.AuthAlgorithm                  = selAuth;
             ar->AssociationResultParameters.UnicastCipherAlgorithm         = selUnicast;
             ar->AssociationResultParameters.MulticastDataCipherAlgorithm   = selMulticast;
-            ar->AssociationResultParameters.MulticastMgmtCipherAlgorithm   = mfpEnabled ? WDI_CIPHER_ALGO_BIP : WDI_CIPHER_ALGO_NONE;
+            ar->AssociationResultParameters.MulticastMgmtCipherAlgorithm   = selMgmt;
             ar->AssociationResultParameters.FourAddressSupported           = FALSE;
 
             /* ActivePhyTypeList: report actual negotiated 802.11ax (HE) / 802.11ac (VHT) / 802.11n (HT) */
@@ -1483,7 +2781,11 @@ static NDIS_STATUS UkeWifiHandleSetAddCipherKeys(_In_ PUKE_WIFI_DEV_CTX DevCtx, 
     }
 
     InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
-    UkeWpssWifiLock(DevCtx->Device);
+    if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
+        InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+        UkeWpssWifiWriteDiag(L"WifiKeyLockTo", 1U);
+        return NDIS_STATUS_FAILURE;
+    }
     {
         UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
         for (i = 0U; i < reqParams.SetCipherKey.ElementCount; ++i) {
@@ -1504,6 +2806,8 @@ static NDIS_STATUS UkeWifiHandleSetAddCipherKeys(_In_ PUKE_WIFI_DEV_CTX DevCtx, 
 
             if (k->CipherKeyTypeInfo.KeyType == WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY) {
                 kp.KeyFlags = UKE_WMI_KEY_FLAG_PAIRWISE;
+            } else if (k->CipherKeyTypeInfo.KeyType == WDI_CIPHER_KEY_TYPE_IGTK) {
+                kp.KeyFlags = UKE_WMI_KEY_FLAG_GROUP | UKE_WMI_KEY_FLAG_RX_USAGE;
             } else {
                 kp.KeyFlags = UKE_WMI_KEY_FLAG_GROUP;
             }
@@ -1574,15 +2878,21 @@ static NDIS_STATUS UkeWifiHandleSetAddCipherKeys(_In_ PUKE_WIFI_DEV_CTX DevCtx, 
                 if (err != UKE_WMI_OK) {
                     lastWmiErr = err;
                 } else if (k->CipherKeyTypeInfo.KeyType == WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY) {
-                    /* Authorize peer in QCA6750 FW & enable hardware encryption on data TX! */
-                    (VOID)UkeWmiSendPeerSetParam(wmi, 0U, kp.PeerMac, UKE_WMI_PEER_PARAM_AUTHORIZE, 1U);
-                    KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
-                    DevCtx->InstalledHwEncType = UkeWifiWdiCipherToHwEncType((UINT32)k->CipherKeyTypeInfo.CipherAlgorithm);
-                    DevCtx->PtkInstalled       = 1U;
-                    KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+                    if (k->CipherKeyTypeInfo.Direction != WDI_CIPHER_KEY_DIRECTION_INBOUND) {
+                        /* Authorize peer in QCA6750 FW & enable hardware encryption on data TX! */
+                        (VOID)UkeWmiSendPeerSetParam(wmi, 0U, kp.PeerMac, UKE_WMI_PEER_PARAM_AUTHORIZE, 1U);
+                        KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+                        DevCtx->InstalledHwEncType = UkeWifiWdiCipherToHwEncType((UINT32)k->CipherKeyTypeInfo.CipherAlgorithm);
+                        DevCtx->PtkInstalled       = 1U;
+                        KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+                    }
                 } else if (k->CipherKeyTypeInfo.KeyType == WDI_CIPHER_KEY_TYPE_GROUP_KEY) {
                     KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
                     DevCtx->GtkInstalled = 1U;
+                    KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+                } else if (k->CipherKeyTypeInfo.KeyType == WDI_CIPHER_KEY_TYPE_IGTK) {
+                    KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+                    DevCtx->IgtkInstalled = 1U;
                     KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
                 }
                 {
@@ -1640,12 +2950,76 @@ static VOID UkeWifiHandlePropertySync(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UKE_WI
         break;
 
     case WDI_SET_DELETE_CIPHER_KEYS: {
+        TLV_CONTEXT tlvCtx;
+        WDI_SET_DELETE_CIPHER_KEYS_PARAMETERS delParams;
         KIRQL oldIrql;
-        KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
-        DevCtx->PtkInstalled = 0U;
-        DevCtx->GtkInstalled = 0U;
-        DevCtx->InstalledHwEncType = UKE_DP_TX_ENC_NO_CIPHER;
-        KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+
+        UkeWifiInitTlvCtx(DevCtx, &tlvCtx);
+        if (Node->PayloadLen > 0U &&
+            ParseWdiSetDeleteCipherKeysToIhv(Node->PayloadLen, Node->Payload, &tlvCtx, &delParams) == NDIS_STATUS_SUCCESS &&
+            delParams.CipherKeyInfo.ElementCount > 0U &&
+            delParams.CipherKeyInfo.pElements != NULL) {
+            UINT32 ki;
+            KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+            for (ki = 0U; ki < delParams.CipherKeyInfo.ElementCount; ++ki) {
+                WDI_CIPHER_KEY_TYPE kt = delParams.CipherKeyInfo.pElements[ki].CipherKeyTypeInfo.KeyType;
+                if (kt == WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY) {
+                    DevCtx->PtkInstalled = 0U;
+                    DevCtx->InstalledHwEncType = UKE_DP_TX_ENC_NO_CIPHER;
+                } else if (kt == WDI_CIPHER_KEY_TYPE_GROUP_KEY) {
+                    DevCtx->GtkInstalled = 0U;
+                } else if (kt == WDI_CIPHER_KEY_TYPE_IGTK) {
+                    DevCtx->IgtkInstalled = 0U;
+                } else if (kt == WDI_CIPHER_KEY_TYPE_NONE) {
+                    DevCtx->PtkInstalled = 0U;
+                    DevCtx->GtkInstalled = 0U;
+                    DevCtx->IgtkInstalled = 0U;
+                    DevCtx->InstalledHwEncType = UKE_DP_TX_ENC_NO_CIPHER;
+                }
+            }
+            KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+        } else {
+            KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+            DevCtx->PtkInstalled = 0U;
+            DevCtx->GtkInstalled = 0U;
+            DevCtx->IgtkInstalled = 0U;
+            DevCtx->InstalledHwEncType = UKE_DP_TX_ENC_NO_CIPHER;
+            KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+        }
+        wdiStatus = NDIS_STATUS_SUCCESS;
+        break;
+    }
+
+    case WDI_SET_PRIVACY_EXEMPTION_LIST: {
+        TLV_CONTEXT tlvCtx;
+        WDI_SET_PRIVACY_EXEMPTION_LIST_PARAMETERS exParams;
+        KIRQL oldIrql;
+
+        UkeWifiInitTlvCtx(DevCtx, &tlvCtx);
+        if (Node->PayloadLen > 0U &&
+            ParseWdiSetPrivacyExemptionListToIhv(Node->PayloadLen, Node->Payload, &tlvCtx, &exParams) == NDIS_STATUS_SUCCESS) {
+            UINT32 count = 0U;
+            if (exParams.Optional.PrivacyExemptionEntry_IsPresent &&
+                exParams.PrivacyExemptionEntry.pElements != NULL) {
+                count = exParams.PrivacyExemptionEntry.ElementCount;
+                if (count > 16U) {
+                    count = 16U;
+                }
+            }
+            KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+            DevCtx->PrivacyExemptionCount = count;
+            for (UINT32 ei = 0U; ei < count; ++ei) {
+                const WDI_PRIVACY_EXEMPTION_PARAMETERS_STRUCT *src = &exParams.PrivacyExemptionEntry.pElements[ei];
+                DevCtx->PrivacyExemptions[ei].EtherTypeBe = src->EtherType;
+                DevCtx->PrivacyExemptions[ei].ActionType  = (UINT8)src->ExemptionActionType;
+                DevCtx->PrivacyExemptions[ei].PacketType  = (UINT8)src->ExemptionPacketType;
+            }
+            KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+        } else {
+            KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+            DevCtx->PrivacyExemptionCount = 0U;
+            KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+        }
         wdiStatus = NDIS_STATUS_SUCCESS;
         break;
     }
@@ -1660,61 +3034,13 @@ static VOID UkeWifiHandlePropertySync(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UKE_WI
         wdiStatus = NDIS_STATUS_SUCCESS;
         break;
 
-    case WDI_GET_STATISTICS: {
-        TLV_CONTEXT tlvCtx;
-        WDI_GET_STATISTICS_PARAMETERS stats;
-        ULONG genLen = 0U;
-        UINT8 *genBuf = NULL;
-        KIRQL sIrql;
-        UINT8 statMac[6];
-        BOOLEAN isConn;
-
-        UkeWifiInitTlvCtx(DevCtx, &tlvCtx);
-        KeAcquireSpinLock(&DevCtx->StateLock, &sIrql);
-        isConn = DevCtx->Connected;
-        RtlCopyMemory(statMac, DevCtx->ConnectedBssid, 6U);
-        KeReleaseSpinLock(&DevCtx->StateLock, sIrql);
-
-        if (stats.PeerMACStatistics.AllocateElements(1U, tlvCtx.AllocationContext) != NDIS_STATUS_SUCCESS ||
-            stats.PhyStatistics.AllocateElements(1U, tlvCtx.AllocationContext) != NDIS_STATUS_SUCCESS) {
-            wdiStatus = NDIS_STATUS_RESOURCES;
-            break;
-        }
-        if (isConn) {
-            RtlCopyMemory(stats.PeerMACStatistics.pElements[0].MACAddress.Address, statMac, 6U);
-        } else {
-            RtlFillMemory(stats.PeerMACStatistics.pElements[0].MACAddress.Address, 6U, 0xFFU);
-        }
-        stats.PeerMACStatistics.pElements[0].TransmittedFrameCount =
-            (UINT64)(ULONG)InterlockedCompareExchange(&DevCtx->TxFramesOk, 0L, 0L);
-        stats.PeerMACStatistics.pElements[0].ReceivedFrameCount =
-            (UINT64)(ULONG)InterlockedCompareExchange(&DevCtx->RxFramesDelivered, 0L, 0L);
-
-        if (GenerateWdiGetStatisticsFromIhv(
-                &stats,
-                (ULONG)sizeof(WDI_MESSAGE_HEADER),
-                &tlvCtx,
-                &genLen,
-                &genBuf) == NDIS_STATUS_SUCCESS && genBuf != NULL) {
-            if (outLen < genLen) {
-                FreeGenerated(genBuf);
-                WifiRequestSetBytesNeeded(req, (UINT)genLen);
-                WifiRequestComplete(req, STATUS_BUFFER_TOO_SMALL, 0U);
-                return;
-            }
-            RtlCopyMemory(
-                (UINT8 *)buf + sizeof(WDI_MESSAGE_HEADER),
-                genBuf + sizeof(WDI_MESSAGE_HEADER),
-                genLen - sizeof(WDI_MESSAGE_HEADER)
-            );
-            bytesWritten = (UINT)genLen;
-            FreeGenerated(genBuf);
-            wdiStatus = NDIS_STATUS_SUCCESS;
-        } else {
-            wdiStatus = NDIS_STATUS_FAILURE;
-        }
+    case WDI_GET_STATISTICS:
+        /* The full TLV statistics response crashed the WDI framework on the
+         * Control Center Wi-Fi flyout even after zero-initializing the
+         * parameter block. Return NOT_SUPPORTED for now; the UI treats it as
+         * "statistics unavailable" and the adapter stays usable. */
+        wdiStatus = NDIS_STATUS_NOT_SUPPORTED;
         break;
-    }
 
     case WDI_GET_BSS_ENTRY_LIST:
         UkeWifiIndicateBssCache(DevCtx, Node->Header.PortId);
@@ -1722,7 +3048,6 @@ static VOID UkeWifiHandlePropertySync(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UKE_WI
         break;
 
     case WDI_SET_DEFAULT_KEY_ID:
-    case WDI_SET_PRIVACY_EXEMPTION_LIST:
     case WDI_SET_RECEIVE_PACKET_FILTER:
     case WDI_SET_MULTICAST_LIST:
     case WDI_SET_OPERATION_MODE:
@@ -1739,33 +3064,196 @@ static VOID UkeWifiHandlePropertySync(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UKE_WI
     WifiRequestComplete(req, ntStatus, bytesWritten);
 }
 
+static VOID UkeWifiHandleInternalCsaSwitch(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ WDI_PORT_ID PortId)
+{
+    UKE_WMI_STA_CSA_PARAMS csaP;
+    UKE_WMI_STA_CSA_RESULT csaRes;
+    BOOLEAN shouldSwitch = FALSE;
+    INT32 connRssi = -65;
+    UINT32 wmiErr = UKE_WMI_ERR_NOT_READY;
+    KIRQL oldIrql;
+
+    if (DevCtx == NULL ||
+        InterlockedCompareExchange(&DevCtx->Releasing, 0L, 0L) != 0L ||
+        UkeWifiCommandsQuiescing(DevCtx->Device)) {
+        if (DevCtx != NULL) {
+            KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+            DevCtx->CsaPending = FALSE;
+            DevCtx->CsaWorkQueued = FALSE;
+            KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+        }
+        return;
+    }
+
+    RtlZeroMemory(&csaP, sizeof(csaP));
+    RtlZeroMemory(&csaRes, sizeof(csaRes));
+
+    KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+    if (DevCtx->Connected && DevCtx->CsaPending &&
+        DevCtx->CsaTargetFreqMhz != 0U &&
+        DevCtx->CsaTargetFreqMhz != DevCtx->ConnectedFreqMhz) {
+        shouldSwitch        = TRUE;
+        csaP.VdevId         = 0U;
+        RtlCopyMemory(csaP.Bssid, DevCtx->ConnectedBssid, 6U);
+        csaP.AssocId        = DevCtx->ConnectedAssocId;
+        csaP.NewChanFreqMhz = DevCtx->CsaTargetFreqMhz;
+        csaP.NewCenter1Mhz  = DevCtx->CsaTargetCenter1Mhz;
+        csaP.NewBwMhz       = (UINT32)DevCtx->CsaTargetBwMhz;
+        csaP.CurrentPhyMode = DevCtx->ConnectedPhyMode;
+        csaP.BeaconInterval = DevCtx->ConnectedBeaconInterval;
+        csaP.HeOps          = DevCtx->ConnectedHeOps;
+        csaP.IsMfp          = DevCtx->ConnectedIsMfp;
+        csaP.SsidLen        = DevCtx->ConnectedSsidLen;
+        if (csaP.SsidLen > 0U && csaP.SsidLen <= sizeof(csaP.Ssid)) {
+            RtlCopyMemory(csaP.Ssid, DevCtx->ConnectedSsid, csaP.SsidLen);
+        }
+        csaP.TimeoutMs      = 3000U;
+        connRssi            = DevCtx->ConnectedRssi;
+    }
+    DevCtx->CsaPending    = FALSE;
+    DevCtx->CsaWorkQueued = FALSE;
+    KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+
+    if (!shouldSwitch) {
+        return;
+    }
+
+    InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+    if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
+        wmiErr = UKE_WMI_ERR_NOT_READY;
+        UkeWpssWifiWriteDiag(L"WifiCsaLockTo", 1U);
+    } else {
+        UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
+        if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
+            wmiErr = UkeWmiStaChannelSwitch(wmi, &csaP, &csaRes);
+        }
+        UkeWpssWifiUnlock(DevCtx->Device);
+    }
+    InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+
+    InterlockedExchange(&DevCtx->CsaLastFreq, (LONG)csaP.NewChanFreqMhz);
+    InterlockedExchange(&DevCtx->CsaLastErr, (LONG)wmiErr);
+    UkeWpssWifiWriteDiag(L"WifiCsaLastFreq", csaP.NewChanFreqMhz);
+    UkeWpssWifiWriteDiag(L"WifiCsaErr", wmiErr);
+
+    if (wmiErr == UKE_WMI_OK) {
+        UINT64 nowUs = UkeWpssWifiGetTimeUs(DevCtx->Device);
+        UINT64 hostTime100ns = UkeWifiQueryHostTime100ns();
+        UINT32 newCh = 0U;
+        UINT32 newBand = UKE_WIFI_BAND_ID_UNKNOWN;
+        UINT32 newLinkKbps = (csaRes.NewLinkSpeedKbps != 0U)
+            ? csaRes.NewLinkSpeedKbps
+            : UKE_WIFI_DEF_LINK_SPEED_KBPS;
+        LONG csaNum = InterlockedIncrement(&DevCtx->CsaSwitchCount);
+        BOOLEAN stillSameAp = FALSE;
+
+        (VOID)UkeWifiFreqToChannelAndBand(csaP.NewChanFreqMhz, &newCh, &newBand);
+
+        KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+        if (DevCtx->Connected && RtlEqualMemory(DevCtx->ConnectedBssid, csaP.Bssid, 6U)) {
+            stillSameAp                   = TRUE;
+            DevCtx->ConnectedFreqMhz      = csaP.NewChanFreqMhz;
+            DevCtx->ConnectedCenter1Mhz   = csaRes.NewCenter1Mhz;
+            DevCtx->ConnectedChannel      = newCh;
+            DevCtx->ConnectedBandId       = newBand;
+            DevCtx->ConnectedPhyMode      = csaRes.NewPhyMode;
+            DevCtx->ConnectedLinkSpeedKbps = newLinkKbps;
+            DevCtx->ConnectedMissedScans  = 0U;
+            connRssi                      = DevCtx->ConnectedRssi;
+            InterlockedExchange64(&DevCtx->LastConnectedActivityUs, (LONG64)nowUs);
+            /* PTK/GTK/IGTK and InstalledHwEncType remain intact across VDEV_RESTART! */
+        }
+        KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+
+        if (DevCtx->BssCache != NULL) {
+            KeAcquireSpinLock(&DevCtx->BssLock, &oldIrql);
+            (VOID)UkeWifiBssCacheUpdateChannel(DevCtx->BssCache, csaP.Bssid, csaP.NewChanFreqMhz, nowUs, hostTime100ns);
+            KeReleaseSpinLock(&DevCtx->BssLock, oldIrql);
+        }
+
+        UkeWpssWifiWriteDiag(L"WifiCsaCount", (ULONG)csaNum);
+        UkeWpssWifiWriteDiag(L"WifiConnFreq", csaP.NewChanFreqMhz);
+        UkeWpssWifiWriteDiag(L"WifiConnCenter1", csaRes.NewCenter1Mhz);
+        UkeWpssWifiWriteDiag(L"WifiConnPhyMode", csaRes.NewPhyMode);
+        UkeWpssWifiWriteDiag(L"WifiConnLinkKbps", newLinkKbps);
+
+        if (stillSameAp) {
+            UkeWifiIndicateLinkState(DevCtx, PortId, csaP.Bssid, newLinkKbps, connRssi);
+            UkeWifiUpdateAdapterLinkState(DevCtx, TRUE, (ULONG64)newLinkKbps * 1000ULL);
+        }
+        UkeWifiDumpDiag(DevCtx, "CSA_OK", csaP.NewChanFreqMhz, csaRes.NewPhyMode);
+    } else {
+        UkeWifiDumpDiag(DevCtx, "CSA_ERR", wmiErr, csaP.NewChanFreqMhz);
+    }
+}
+
+static VOID UkeWifiRetireCmd(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UKE_WIFI_CMD_NODE *Node)
+{
+    if (Node->MessageId == WDI_TASK_CLOSE) {
+        InterlockedDecrement(&DevCtx->CloseQueued);
+    }
+    ExFreePoolWithTag(Node, UKE_WIFI_POOL_TAG);
+}
+
 static VOID UkeWifiEvtCmdWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx(device);
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&devCtx->CmdListLock, &oldIrql);
+    if (devCtx->CmdWorkerActive) {
+        KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
+        return;
+    }
+    devCtx->CmdWorkerActive = TRUE;
+    KeClearEvent(&devCtx->CmdIdleEvent);
+    KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
 
     for (;;) {
         UKE_WIFI_CMD_NODE *node = NULL;
-        KIRQL oldIrql;
 
         KeAcquireSpinLock(&devCtx->CmdListLock, &oldIrql);
-        if (!IsListEmpty(&devCtx->CmdListHead)) {
-            PLIST_ENTRY entry = RemoveHeadList(&devCtx->CmdListHead);
-            node = CONTAINING_RECORD(entry, UKE_WIFI_CMD_NODE, Link);
+        if (IsListEmpty(&devCtx->CmdListHead) ||
+            (InterlockedCompareExchange(&devCtx->ShutdownQuiesce, 0L, 0L) != 0L &&
+             InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) == 0L)) {
+            devCtx->CmdWorkerActive = FALSE;
+            KeSetEvent(&devCtx->CmdIdleEvent, IO_NO_INCREMENT, FALSE);
+            KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
+            return;
         }
+        PLIST_ENTRY entry = RemoveHeadList(&devCtx->CmdListHead);
+        node = CONTAINING_RECORD(entry, UKE_WIFI_CMD_NODE, Link);
         KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
 
-        if (node == NULL) {
-            break;
+        /*
+         * ReleaseHardware quiesces this work item first (bounded). If the
+         * quiesce timed out and release has already started, never dispatch
+         * another WDI operation against the leaving device: cancel the queued
+         * node instead and let the drain/fail-safe path finish.
+         */
+        if (InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) != 0L) {
+            if (node->PendingRequest != NULL) {
+                WifiRequestComplete(node->PendingRequest, STATUS_CANCELLED, 0U);
+                node->PendingRequest = NULL;
+            }
+            UkeWifiRetireCmd(devCtx, node);
+            continue;
         }
 
         UkeWpssWifiWriteDiag(L"WifiCmdCount", (ULONG)InterlockedCompareExchange(&devCtx->CmdCount, 0L, 0L));
         UkeWpssWifiWriteDiag(L"WifiLastMsgId", (ULONG)node->MessageId);
+        /* Breadcrumb before any handler can block: which WDI task is running. */
+        UkeWpssWifiWriteDiag(L"WifiLastTask", (ULONG)node->MessageId);
+        UkeWpssWifiWriteDiag(L"WifiTaskStep", 0x200U | ((ULONG)node->MessageId & 0xFFU));
 
         if (node->IsTask) {
             switch (node->MessageId) {
             case UKE_WIFI_INTERNAL_BOOT:
                 (VOID)UkeWifiEnsureStackBooted(devCtx);
+                break;
+            case UKE_WIFI_INTERNAL_CSA_SWITCH:
+                UkeWifiHandleInternalCsaSwitch(devCtx, node->Header.PortId);
                 break;
             case WDI_TASK_OPEN:
                 UkeWifiHandleTaskOpen(devCtx, node);
@@ -1959,7 +3447,8 @@ static VOID UkeWifiEvtCmdWorkItem(_In_ WDFWORKITEM WorkItem)
             UkeWifiHandlePropertySync(devCtx, node);
         }
 
-        ExFreePoolWithTag(node, UKE_WIFI_POOL_TAG);
+        UkeWpssWifiWriteDiag(L"WifiTaskDone", (ULONG)node->MessageId);
+        UkeWifiRetireCmd(devCtx, node);
     }
 }
 
@@ -2020,6 +3509,89 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
         return;
     }
 
+    /*
+     * WDI_SET_SAE_AUTH_PARAMS arrives WHILE WDI_TASK_CONNECT is running on
+     * CmdWorkItem, so queueing it behind CmdWorkItem would deadlock. Parse and
+     * deliver it synchronously into DevCtx->SaeInbox, then signal SaeParamsEvent.
+     */
+    if (msgId == WDI_SET_SAE_AUTH_PARAMS) {
+        WDI_MESSAGE_HEADER *hdr = (WDI_MESSAGE_HEADER *)buf;
+        TLV_CONTEXT tlvCtx;
+        WDI_SET_SAE_AUTH_PARAMS_COMMAND saeCmd;
+        NDIS_STATUS saeStatus = NDIS_STATUS_FAILURE;
+
+        UkeWifiInitTlvCtx(devCtx, &tlvCtx);
+        if (devCtx->SaeInbox != NULL &&
+            payloadLen > 0U &&
+            ParseWdiSetSaeAuthParamsToIhv(
+                payloadLen,
+                (const UINT8 *)buf + sizeof(WDI_MESSAGE_HEADER),
+                &tlvCtx,
+                &saeCmd) == NDIS_STATUS_SUCCESS) {
+            KeAcquireSpinLock(&devCtx->SaeLock, &oldIrql);
+            RtlZeroMemory(devCtx->SaeInbox, sizeof(*devCtx->SaeInbox));
+            devCtx->SaeInbox->Valid       = TRUE;
+            devCtx->SaeInbox->RequestType = saeCmd.SAERequestType;
+            devCtx->SaeInbox->SaeStatus   = saeCmd.Optional.SAEStatus_IsPresent ? saeCmd.SAEStatus : WDI_SAE_STATUS_SUCCESS;
+            RtlCopyMemory(devCtx->SaeInbox->Bssid, saeCmd.BssId.Address, 6U);
+
+            if (saeCmd.Optional.SAECommitParams_IsPresent) {
+                devCtx->SaeInbox->FiniteCyclicGroup = saeCmd.SAECommitParams.FiniteCyclicGroup;
+                devCtx->SaeInbox->CommitStatusCode  = saeCmd.SAECommitParams.StatusCode;
+                if (saeCmd.SAECommitParams.Optional.Scalar_IsPresent &&
+                    saeCmd.SAECommitParams.Scalar.pElements != NULL &&
+                    saeCmd.SAECommitParams.Scalar.ElementCount <= sizeof(devCtx->SaeInbox->Scalar)) {
+                    devCtx->SaeInbox->ScalarLen = (UINT16)saeCmd.SAECommitParams.Scalar.ElementCount;
+                    RtlCopyMemory(devCtx->SaeInbox->Scalar, saeCmd.SAECommitParams.Scalar.pElements, devCtx->SaeInbox->ScalarLen);
+                }
+                if (saeCmd.SAECommitParams.Optional.Element_IsPresent &&
+                    saeCmd.SAECommitParams.Element.pElements != NULL &&
+                    saeCmd.SAECommitParams.Element.ElementCount <= sizeof(devCtx->SaeInbox->Element)) {
+                    devCtx->SaeInbox->ElementLen = (UINT16)saeCmd.SAECommitParams.Element.ElementCount;
+                    RtlCopyMemory(devCtx->SaeInbox->Element, saeCmd.SAECommitParams.Element.pElements, devCtx->SaeInbox->ElementLen);
+                }
+                if (saeCmd.SAECommitParams.Optional.AntiCloggingToken_IsPresent &&
+                    saeCmd.SAECommitParams.AntiCloggingToken.pElements != NULL &&
+                    saeCmd.SAECommitParams.AntiCloggingToken.ElementCount <= sizeof(devCtx->SaeInbox->AntiClogging)) {
+                    devCtx->SaeInbox->AntiCloggingLen = (UINT16)saeCmd.SAECommitParams.AntiCloggingToken.ElementCount;
+                    RtlCopyMemory(devCtx->SaeInbox->AntiClogging, saeCmd.SAECommitParams.AntiCloggingToken.pElements, devCtx->SaeInbox->AntiCloggingLen);
+                }
+                if (saeCmd.SAECommitParams.Optional.RejectedGroups_IsPresent &&
+                    saeCmd.SAECommitParams.RejectedGroups.pElements != NULL &&
+                    saeCmd.SAECommitParams.RejectedGroups.ElementCount <= sizeof(devCtx->SaeInbox->RejectedGroups)) {
+                    devCtx->SaeInbox->RejectedGroupsLen = (UINT16)saeCmd.SAECommitParams.RejectedGroups.ElementCount;
+                    RtlCopyMemory(devCtx->SaeInbox->RejectedGroups, saeCmd.SAECommitParams.RejectedGroups.pElements, devCtx->SaeInbox->RejectedGroupsLen);
+                }
+            }
+
+            if (saeCmd.Optional.SAEConfirmParams_IsPresent) {
+                devCtx->SaeInbox->SendConfirm = saeCmd.SAEConfirmParams.SendConfirm;
+                if (saeCmd.SAEConfirmParams.Confirm.pElements != NULL &&
+                    saeCmd.SAEConfirmParams.Confirm.ElementCount <= sizeof(devCtx->SaeInbox->Confirm)) {
+                    devCtx->SaeInbox->ConfirmLen = (UINT16)saeCmd.SAEConfirmParams.Confirm.ElementCount;
+                    RtlCopyMemory(devCtx->SaeInbox->Confirm, saeCmd.SAEConfirmParams.Confirm.pElements, devCtx->SaeInbox->ConfirmLen);
+                }
+            }
+            KeReleaseSpinLock(&devCtx->SaeLock, oldIrql);
+
+            KeSetEvent(&devCtx->SaeParamsEvent, IO_NO_INCREMENT, FALSE);
+            saeStatus = NDIS_STATUS_SUCCESS;
+        }
+
+        hdr->Status = saeStatus;
+        WifiRequestComplete(SendRequest, STATUS_SUCCESS, (UINT)sizeof(WDI_MESSAGE_HEADER));
+        return;
+    }
+
+    if (msgId == WDI_ABORT_TASK) {
+        WDI_MESSAGE_HEADER *hdr = (WDI_MESSAGE_HEADER *)buf;
+        InterlockedExchange(&devCtx->ConnectAbortRequested, 1L);
+        KeSetEvent(&devCtx->SaeParamsEvent, IO_NO_INCREMENT, FALSE);
+        hdr->Status = NDIS_STATUS_SUCCESS;
+        WifiRequestComplete(SendRequest, STATUS_SUCCESS, (UINT)sizeof(WDI_MESSAGE_HEADER));
+        return;
+    }
+
     nodeBytes = FIELD_OFFSET(UKE_WIFI_CMD_NODE, Payload) + (SIZE_T)(payloadLen > 0U ? payloadLen : 1U);
     node = (UKE_WIFI_CMD_NODE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, nodeBytes, UKE_WIFI_POOL_TAG);
     if (node == NULL) {
@@ -2039,6 +3611,12 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
         /* Tasks complete the initial request immediately, then indicate *_COMPLETE asynchronously */
         WDI_MESSAGE_HEADER *hdr = (WDI_MESSAGE_HEADER *)buf;
         node->PendingRequest = NULL;
+        if (msgId == WDI_TASK_CLOSE) {
+            /* The same worker may still own a 15 s scan or SAE handshake. Publish
+             * the close before acknowledging it and wake any SAE wait. */
+            InterlockedIncrement(&devCtx->CloseQueued);
+            KeSetEvent(&devCtx->SaeParamsEvent, IO_NO_INCREMENT, FALSE);
+        }
         hdr->Status = NDIS_STATUS_SUCCESS;
         WifiRequestComplete(SendRequest, STATUS_SUCCESS, (UINT)sizeof(WDI_MESSAGE_HEADER));
     } else {
@@ -2077,6 +3655,8 @@ static void NTAPI UkeWifiEvtTxQueueAdvance(_In_ NETPACKETQUEUE PacketQueue)
     UINT8 peerBssid[6];
     UINT8 ptkInstalled;
     UINT8 installedHwEnc;
+    UINT32 exCount;
+    UKE_WIFI_EXEMPTION_ENTRY exemptions[16];
     KIRQL oldIrql;
 
     KeAcquireSpinLock(&devCtx->StateLock, &oldIrql);
@@ -2084,6 +3664,13 @@ static void NTAPI UkeWifiEvtTxQueueAdvance(_In_ NETPACKETQUEUE PacketQueue)
     RtlCopyMemory(peerBssid, devCtx->ConnectedBssid, 6U);
     ptkInstalled   = devCtx->PtkInstalled;
     installedHwEnc = devCtx->InstalledHwEncType;
+    exCount        = devCtx->PrivacyExemptionCount;
+    if (exCount > 16U) {
+        exCount = 16U;
+    }
+    if (exCount > 0U) {
+        RtlCopyMemory(exemptions, devCtx->PrivacyExemptions, exCount * sizeof(exemptions[0]));
+    }
     KeReleaseSpinLock(&devCtx->StateLock, oldIrql);
 
     while (pktIdx != endIdx) {
@@ -2127,12 +3714,14 @@ static void NTAPI UkeWifiEvtTxQueueAdvance(_In_ NETPACKETQUEUE PacketQueue)
                             }
                         }
 
-                        hwEnc = UkeWifiSelectTxEncryptType(
+                        hwEnc = UkeWifiSelectTxEncryptTypeEx(
                             txCtx->EthScratch,
                             ethLen,
                             ptkInstalled,
                             installedHwEnc,
-                            exemption
+                            exemption,
+                            (exCount > 0U) ? exemptions : NULL,
+                            exCount
                         );
 
                         txStatus = UkeWpssWifiTransmitEthFrame(
@@ -2588,14 +4177,14 @@ static NTSTATUS UkeWifiRegisterCapabilities(_In_ WDFDEVICE Device)
     devCaps.ActionFramesSupported        = FALSE;
     devCaps.NumRxStreams                 = 2U;
     devCaps.NumTxStreams                 = 2U;
-    devCaps.Support_eCSA                 = FALSE;
+    devCaps.Support_eCSA                 = TRUE;
     devCaps.MACAddressRandomization      = FALSE;
     devCaps.BluetoothCoexistenceSupport  = WDI_BLUETOOTH_COEXISTENCE_UNKNOWN;
     devCaps.SupportsNonWdiOidRequests    = FALSE;
     devCaps.FastTransitionSupported      = FALSE;
     devCaps.MU_MIMOSupported             = TRUE;
     devCaps.BSSTransitionSupported       = FALSE;
-    devCaps.SAEAuthenticationSupported   = FALSE; /* Use WPA2-PSK on WPA2/WPA3 transition APs */
+    devCaps.SAEAuthenticationSupported   = TRUE; /* WPA3-Personal (SAE HnP & H2E) + Transition APs */
     devCaps.MBOSupported                 = FALSE;
     devCaps.BeaconReportsImplemented     = FALSE;
     devCaps.NumRadios                    = 1U;
@@ -2605,18 +4194,34 @@ static NTSTATUS UkeWifiRegisterCapabilities(_In_ WDFDEVICE Device)
         return status;
     }
 
-    /* 2. Station Capabilities (Open + WPA2-PSK / RSNA-PSK + AES-CCMP + TKIP + BIP) */
+    /* 2. Station Capabilities (Open + WPA2-PSK/Ent + WPA3-SAE/Ent-128 + CCMP/GCMP/TKIP + PMF/BIP) */
     static DOT11_AUTH_CIPHER_PAIR kUnicastPairs[] = {
         { DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE },
         { DOT11_AUTH_ALGO_RSNA_PSK,   DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_RSNA_PSK,   DOT11_CIPHER_ALGO_GCMP },
+        { DOT11_AUTH_ALGO_RSNA_PSK,   DOT11_CIPHER_ALGO_TKIP },
         { DOT11_AUTH_ALGO_RSNA,       DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_RSNA,       DOT11_CIPHER_ALGO_GCMP },
+        { DOT11_AUTH_ALGO_RSNA,       DOT11_CIPHER_ALGO_TKIP },
+        { DOT11_AUTH_ALGO_WPA3_SAE,   DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_WPA3_SAE,   DOT11_CIPHER_ALGO_GCMP },
+        { DOT11_AUTH_ALGO_WPA3_ENT,   DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_WPA3_ENT,   DOT11_CIPHER_ALGO_GCMP },
         { DOT11_AUTH_ALGO_WPA_PSK,    DOT11_CIPHER_ALGO_CCMP },
         { DOT11_AUTH_ALGO_WPA_PSK,    DOT11_CIPHER_ALGO_TKIP },
-        { DOT11_AUTH_ALGO_RSNA_PSK,   DOT11_CIPHER_ALGO_TKIP },
     };
     static DOT11_AUTH_CIPHER_PAIR kMulticastMgmtPairs[] = {
         { DOT11_AUTH_ALGO_RSNA_PSK,   DOT11_CIPHER_ALGO_BIP },
         { DOT11_AUTH_ALGO_RSNA,       DOT11_CIPHER_ALGO_BIP },
+        { DOT11_AUTH_ALGO_WPA3_SAE,   DOT11_CIPHER_ALGO_BIP },
+        { DOT11_AUTH_ALGO_WPA3_ENT,   DOT11_CIPHER_ALGO_BIP },
+    };
+    static RSNA_AKM_SUITE kSupportedAkms[] = {
+        rsna_akm_1x,
+        rsna_akm_psk,
+        rsna_akm_1x_sha256,
+        rsna_akm_psk_sha256,
+        rsna_akm_sae_pmk256,
     };
 
     WIFI_STATION_CAPABILITIES staCaps;
@@ -2630,7 +4235,7 @@ static NTSTATUS UkeWifiRegisterCapabilities(_In_ WDFDEVICE Device)
     staCaps.MaxNumPerSTA                  = 4U;
     staCaps.SupportedQOSFlags             = 1U;
     staCaps.HostFIPSModeImplemented       = 0U;
-    staCaps.MFPCapable                    = 0U;
+    staCaps.MFPCapable                    = 1U;
     staCaps.AutoPowerSaveMode             = FALSE;
     staCaps.BSSListCachemanagement        = FALSE;
     staCaps.ConnectBSSSelectionOverride   = TRUE;
@@ -2641,6 +4246,8 @@ static NTSTATUS UkeWifiRegisterCapabilities(_In_ WDFDEVICE Device)
     staCaps.MulticastDataAlgorithmsList         = kUnicastPairs;
     staCaps.NumSupportedMulticastMgmtAlgorithms = RTL_NUMBER_OF(kMulticastMgmtPairs);
     staCaps.MulticastMgmtAlgorithmsList         = kMulticastMgmtPairs;
+    staCaps.NumAkmsSupported                    = RTL_NUMBER_OF(kSupportedAkms);
+    staCaps.AkmsList                            = kSupportedAkms;
 
     status = WifiDeviceSetStationCapabilities(Device, &staCaps);
     if (!NT_SUCCESS(status)) {
@@ -2788,20 +4395,40 @@ static VOID UkeWifiDrainPendingCmds(_In_ PUKE_WIFI_DEV_CTX DevCtx)
             WifiRequestComplete(node->PendingRequest, STATUS_CANCELLED, 0U);
             node->PendingRequest = NULL;
         }
-        ExFreePoolWithTag(node, UKE_WIFI_POOL_TAG);
+        UkeWifiRetireCmd(DevCtx, node);
     }
 }
 
 static VOID NTAPI UkeWifiEvtDevCtxCleanup(_In_ WDFOBJECT DeviceObject)
 {
     PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx((WDFDEVICE)DeviceObject);
+    NTSTATUS stopStatus;
+
     if (devCtx == NULL) {
         return;
     }
 
     UkeWpssWifiRegisterCallbacks(devCtx->Device, NULL, NULL, NULL, NULL);
-    UkeWifiStopPollThread(devCtx);
+    UkeWpssWifiRegisterLinkLostCallback(devCtx->Device, NULL);
+    stopStatus = UkeWifiStopPollThread(devCtx);
     UkeWifiDrainPendingCmds(devCtx);
+
+    /*
+     * LAST-RESORT GUARD ONLY. The primary defence is fail-safe
+     * UkeWifiOnReleaseHardware(): when the stop wait cannot prove the thread
+     * exited, ReleaseHardware returns failure and performs none of the
+     * driver frees. If this cleanup callback still runs with PollLeaked (or a
+     * repeated stop just failed), WDF is already destroying the device object
+     * and its contexts (a WDM device reference does not prevent that), so
+     * skipping BssCache/RxRing here does NOT make this path use-after-free
+     * safe; it only avoids gratuitously handing the still-running thread
+     * memory this callback just freed. The normal path (thread stopped and
+     * waited for) frees everything.
+     */
+    if (stopStatus != STATUS_SUCCESS || UkeWifiIsPollThreadLeaked(devCtx->Device)) {
+        UkeWpssWifiWriteDiag(L"WifiPollLeakCleanup", 1U);
+        return;
+    }
 
     if (devCtx->BssCache != NULL) {
         ExFreePoolWithTag(devCtx->BssCache, UKE_WIFI_POOL_TAG);
@@ -2810,6 +4437,10 @@ static VOID NTAPI UkeWifiEvtDevCtxCleanup(_In_ WDFOBJECT DeviceObject)
     if (devCtx->RxRing != NULL) {
         ExFreePoolWithTag(devCtx->RxRing, UKE_WIFI_POOL_TAG);
         devCtx->RxRing = NULL;
+    }
+    if (devCtx->SaeInbox != NULL) {
+        ExFreePoolWithTag(devCtx->SaeInbox, UKE_WIFI_POOL_TAG);
+        devCtx->SaeInbox = NULL;
     }
 }
 
@@ -2847,11 +4478,15 @@ extern "C" NTSTATUS UkeWifiOnDeviceCreated(_In_ WDFDEVICE Device)
     devCtx->HardwareRadioOn = TRUE;
     KeInitializeSpinLock(&devCtx->CmdListLock);
     InitializeListHead(&devCtx->CmdListHead);
+    KeInitializeSpinLock(&devCtx->SaeLock);
+    KeInitializeEvent(&devCtx->SaeParamsEvent, SynchronizationEvent, FALSE);
     KeInitializeSpinLock(&devCtx->StateLock);
     KeInitializeSpinLock(&devCtx->BssLock);
     KeInitializeSpinLock(&devCtx->RxRingLock);
     KeInitializeEvent(&devCtx->PollStopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&devCtx->PollWakeEvent, SynchronizationEvent, FALSE);
+    /* Signaled while no command work item is running (bounded F2B flush). */
+    KeInitializeEvent(&devCtx->CmdIdleEvent, NotificationEvent, TRUE);
 
     devCtx->BssCache = (UKE_WIFI_BSS_CACHE *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
@@ -2863,7 +4498,12 @@ extern "C" NTSTATUS UkeWifiOnDeviceCreated(_In_ WDFDEVICE Device)
         sizeof(UKE_WIFI_RX_RING),
         UKE_WIFI_POOL_TAG
     );
-    if (devCtx->BssCache == NULL || devCtx->RxRing == NULL) {
+    devCtx->SaeInbox = (UKE_WIFI_SAE_INBOX *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        sizeof(UKE_WIFI_SAE_INBOX),
+        UKE_WIFI_POOL_TAG
+    );
+    if (devCtx->BssCache == NULL || devCtx->RxRing == NULL || devCtx->SaeInbox == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     UkeWifiBssCacheReset(devCtx->BssCache);
@@ -2902,27 +4542,203 @@ extern "C" NTSTATUS UkeWifiOnDeviceCreated(_In_ WDFDEVICE Device)
         UkeWifiOnTxCompFromHw,
         devCtx
     );
+    UkeWpssWifiRegisterLinkLostCallback(Device, UkeWifiOnLinkLostFromHw);
 
     return STATUS_SUCCESS;
 }
 
 extern "C" NTSTATUS UkeWifiOnPrepareHardware(_In_ WDFDEVICE Device)
 {
+    PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx(Device);
+
+    /*
+     * A successful (re)prepare re-arms the WDI stack: clear the release latch
+     * and the boot gate left by the previous release. A leaked poll thread is
+     * permanent, though: keep every latch set so this device instance can
+     * never boot or poll again. A failed release never reaches a new prepare
+     * in the normal removal path, so this cannot resurrect a leaked thread.
+     */
+    if (devCtx != NULL &&
+        InterlockedCompareExchange(&devCtx->PollLeaked, 0L, 0L) == 0L) {
+        InterlockedExchange(&devCtx->ShutdownQuiesce, 0L);
+        InterlockedExchange(&devCtx->Releasing, 0L);
+        InterlockedExchange(&devCtx->ReleaseFailed, 0L);
+    }
     return UkeWifiRegisterCapabilities(Device);
 }
 
-extern "C" VOID UkeWifiOnReleaseHardware(_In_ WDFDEVICE Device)
+extern "C" VOID UkeWifiOnD0Entry(_In_ WDFDEVICE Device)
+{
+    PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx(Device);
+
+    if (devCtx == NULL) {
+        return;
+    }
+    /* A PnP restart runs ReleaseHardware and then D0Entry, but not
+     * PrepareHardware. Clear the release gate for the new start so the WDI
+     * stack can reopen and scan. A leaked thread or failed release keeps
+     * every latch set. */
+    if (InterlockedCompareExchange(&devCtx->PollLeaked, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&devCtx->ReleaseFailed, 0L, 0L) != 0L) {
+        return;
+    }
+    InterlockedExchange(&devCtx->ShutdownQuiesce, 0L);
+    InterlockedExchange(&devCtx->Releasing, 0L);
+}
+
+extern "C" NTSTATUS UkeWifiOnReleaseHardware(_In_ WDFDEVICE Device)
+{
+    PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx(Device);
+    NTSTATUS status;
+
+    if (devCtx == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    /* From this point the device is leaving service: no new boot may start,
+     * and an in-flight F2B IOCTL must not clear the quiesce gate below. */
+    InterlockedExchange(&devCtx->Releasing, 1L);
+
+    /*
+     * 1. Quiesce the WDI command work item FIRST, bounded (10 s). The old
+     *    order stopped polling and then flushed, so an in-flight BootStack
+     *    could finish after the stop and start a fresh poll thread. The gate
+     *    also refuses any new BootStack attempt and is deliberately NOT
+     *    resumed: once release has started the stack must never reopen.
+     */
+    UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_RELEASE_PRE_FLUSH);
+    status = UkeWifiQuiesceCmdWorkItem(Device, UKE_WPSS_CMD_QUIESCE_TIMEOUT_MS);
+    UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_RELEASE_POST_FLUSH);
+    if (status != STATUS_SUCCESS) {
+        /* The command work item is still executing (CmdIdleEvent was never
+         * signaled). Do not stop/shutdown/free: a BootStack in flight can
+         * still touch WmiCtx/DpState/MMIO. Fail the removal instead. */
+        InterlockedExchange(&devCtx->ReleaseFailed, 1L);
+        UkeWpssWifiWriteDiag(L"WifiReleaseQuiesce", (ULONG)status);
+        UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_CMD_QUIESCE_TIMEOUT);
+        return STATUS_DEVICE_BUSY;
+    }
+
+    /*
+     * 2. Stop and wait for the poll thread (25 s bound) BEFORE any stack
+     *    teardown. Only STATUS_SUCCESS proves it exited.
+     */
+    UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_RELEASE_PRE_STOP);
+    status = UkeWifiStopPollThread(devCtx);
+    UkeWifiDrainPendingCmds(devCtx);
+    if (status != STATUS_SUCCESS) {
+        /* Leave DiagStep=0x109 / WifiStopPollStatus as the final markers (the
+         * stop path wrote them) and return without ShutdownStack/unmap: the
+         * caller (EvtReleaseHardware) must not free anything the thread can
+         * touch. ReleaseFailed covers the conservative "stop in progress"
+         * case where PollLeaked is not (yet) set. */
+        InterlockedExchange(&devCtx->ReleaseFailed, 1L);
+        UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_STOP_POLL_TIMEOUT);
+        return STATUS_DEVICE_BUSY;
+    }
+    UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_RELEASE_POST_STOP);
+
+    /* 3. The thread is dead; the stack can now be torn down safely. */
+    if (devCtx->StackOpened) {
+        UkeWpssWifiShutdownStack(Device);
+        devCtx->StackOpened = FALSE;
+    }
+    return STATUS_SUCCESS;
+}
+
+extern "C" VOID UkeWifiOnStackBooted(_In_ WDFDEVICE Device)
 {
     PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx(Device);
     if (devCtx != NULL) {
-        UkeWifiStopPollThread(devCtx);
-        if (devCtx->CmdWorkItem != NULL) {
-            WdfWorkItemFlush(devCtx->CmdWorkItem);
+        /* Re-arm the one-shot watchdog dump for the next latch. Only called
+         * after a REAL BootStack (PIL actually ran), never by the fast path. */
+        InterlockedExchange(&devCtx->WdogDumped, 0L);
+    }
+}
+
+extern "C" BOOLEAN UkeWifiIsPollThreadLeaked(_In_ WDFDEVICE Device)
+{
+    PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx(Device);
+    if (devCtx == NULL) {
+        return FALSE;
+    }
+    /* Either latch means the removal failed: a stop could not prove exit
+     * (PollLeaked) or the fail-safe release aborted (ReleaseFailed, including
+     * the conservative "another stop is still in progress" case). Cleanup
+     * must not free driver memory in either case. */
+    return (InterlockedCompareExchange(&devCtx->PollLeaked, 0L, 0L) != 0L ||
+            InterlockedCompareExchange(&devCtx->ReleaseFailed, 0L, 0L) != 0L) ? TRUE : FALSE;
+}
+
+extern "C" BOOLEAN UkeWpssWifiPollAbortRequested(_In_ WDFDEVICE Device)
+{
+    PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx(Device);
+    if (devCtx == NULL) {
+        return FALSE;
+    }
+    return (InterlockedCompareExchange(&devCtx->Removing, 0L, 0L) != 0L) ? TRUE : FALSE;
+}
+
+extern "C" BOOLEAN UkeWifiCommandsQuiescing(_In_ WDFDEVICE Device)
+{
+    PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx(Device);
+    return devCtx != NULL &&
+           (InterlockedCompareExchange(&devCtx->CloseQueued, 0L, 0L) != 0L ||
+            InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) != 0L ||
+            InterlockedCompareExchange(&devCtx->ShutdownQuiesce, 0L, 0L) != 0L);
+}
+
+extern "C" NTSTATUS UkeWifiQuiesceCmdWorkItem(_In_ WDFDEVICE Device, _In_ ULONG TimeoutMs)
+{
+    PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx(Device);
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+
+    if (devCtx == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    /* Gate first: even if the idle wait below times out, no new BootStack can
+     * start while an F2B shutdown owns the stack. Also wake any in-flight SAE
+     * handshake wait so CmdWorkItem drains immediately instead of timing out. */
+    InterlockedExchange(&devCtx->ShutdownQuiesce, 1L);
+    InterlockedExchange(&devCtx->ConnectAbortRequested, 1L);
+    KeSetEvent(&devCtx->SaeParamsEvent, IO_NO_INCREMENT, FALSE);
+
+    if (TimeoutMs == 0U) {
+        TimeoutMs = 1U;
+    }
+    timeout.QuadPart = -((LONGLONG)TimeoutMs * 10000LL);
+    status = KeWaitForSingleObject(&devCtx->CmdIdleEvent, Executive, KernelMode, FALSE, &timeout);
+    if (status != STATUS_SUCCESS) {
+        /* STATUS_TIMEOUT (0x102) is positive/success-severity: NT_SUCCESS()
+         * is TRUE but the event is NOT signaled. Only STATUS_SUCCESS means the
+         * command work item is idle. Bounded failure is safe: the gate above
+         * refuses new boots and a boot already holding ctx->Lock is excluded
+         * by ShutdownInProgress/the lock wait in the F2B orchestrator. */
+        UkeWpssWifiWriteDiag(L"WifiCmdQuiesceTo", 1U);
+        UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_CMD_QUIESCE_TIMEOUT);
+        return STATUS_DEVICE_BUSY;
+    }
+    return STATUS_SUCCESS;
+}
+
+extern "C" VOID UkeWifiResumeCmdWorkItem(_In_ WDFDEVICE Device)
+{
+    PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx(Device);
+    KIRQL oldIrql;
+    BOOLEAN schedule = FALSE;
+    if (devCtx != NULL) {
+        /* Once release has started the gate stays shut for this device
+         * instance: a concurrent/queued F2B IOCTL must not reopen it. */
+        KeAcquireSpinLock(&devCtx->CmdListLock, &oldIrql);
+        if (InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) == 0L) {
+            InterlockedExchange(&devCtx->ShutdownQuiesce, 0L);
+            schedule = !devCtx->CmdWorkerActive && !IsListEmpty(&devCtx->CmdListHead);
         }
-        UkeWifiDrainPendingCmds(devCtx);
-        if (devCtx->StackOpened) {
-            UkeWpssWifiShutdownStack(Device);
-            devCtx->StackOpened = FALSE;
+        KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
+        if (schedule) {
+            WdfWorkItemEnqueue(devCtx->CmdWorkItem);
         }
     }
 }

@@ -11,7 +11,7 @@ Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = uke_audio.cat
-DriverVer   = 11/29/2026,1.0.0.52
+DriverVer   = 12/03/2026,1.0.0.64
 PnpLockdown = 1
 
 [DestinationDirs]

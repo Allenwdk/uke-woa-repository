@@ -26,6 +26,54 @@ static void TestNanosicAuditExtensions(int *passCount, int *failCount)
         (*failCount)++;
     }
 
+    /* 1b. ROM bootloader (0x5C) frame classification, 0x57 control, short read */
+    for (i = 0U; i < sizeof(frame); ++i) frame[i] = 0U;
+    frame[0] = 0x5CU;
+    frame[1] = 0x04U;
+    frame[2] = 0x00U;
+    frame[3] = 0xC8U;
+    if (UkeKbdIsBootloaderFrame(frame, sizeof(frame)) == 1 &&
+        UkeKbdIsBootloaderFrame(frame, UKE_KBD_I2C_FRAME_HDR_LEN) == 0) {
+        for (i = 0U; i < sizeof(frame); ++i) frame[i] = 0U;
+        frame[0] = 0x57U;
+        frame[2] = 0x39U;
+        if (UkeKbdIsBootloaderFrame(frame, sizeof(frame)) == 0) {
+            (*passCount)++;
+        } else {
+            (*failCount)++;
+        }
+    } else {
+        (*failCount)++;
+    }
+
+    /* 1c. Two consecutive 0x5C frames inside 2 s confirm a ROM bootloader */
+    {
+        const uke_u64 t0 = 10000000ULL; /* 1 s in 100 ns units */
+        const uke_u64 win = UKE_KBD_BOOTLOADER_CONFIRM_WINDOW_100NS;
+        uke_u64 lastTick = 0ULL;
+        uke_u32 streak = 0U;
+        int ok = 1;
+
+        /* A single 0x5C frame is a retryable abort, not a bootloader. */
+        ok &= (UkeKbdNoteBootloaderFrame(&lastTick, &streak, t0) == 0 && streak == 1U);
+        /* The second frame inside the window confirms it. */
+        ok &= (UkeKbdNoteBootloaderFrame(&lastTick, &streak, t0 + win) == 1 && streak == 2U);
+        /* One tick past the window restarts the chain without confirming. */
+        ok &= (UkeKbdNoteBootloaderFrame(&lastTick, &streak, t0 + (2U * win) + 1U) == 0 && streak == 1U);
+        /* Any non-0x5C frame clears the chain. */
+        UkeKbdClearBootloaderFrameStreak(&streak, &lastTick);
+        ok &= (streak == 0U && lastTick == 0ULL);
+        ok &= (UkeKbdNoteBootloaderFrame(&lastTick, &streak, t0 + (3U * win)) == 0 && streak == 1U);
+        /* NULL arguments are rejected, not dereferenced. */
+        ok &= (UkeKbdNoteBootloaderFrame(0, &streak, 0ULL) == 0);
+
+        if (ok) {
+            (*passCount)++;
+        } else {
+            (*failCount)++;
+        }
+    }
+
     /* 2. Multi-packet frame: Consumer (0x06, wire 5B -> HID 3B) + KBD (0x05, 9B) + Mouse (0x02, 8B) + TP (0x19, 21B) */
     for (i = 0U; i < sizeof(frame); ++i) frame[i] = 0U;
     frame[0] = 0x57U;
@@ -398,6 +446,200 @@ static void TestNanosicAuditExtensions(int *passCount, int *failCount)
     }
 }
 
+/*
+ * 11. Input-only health watchdog arithmetic.
+ *
+ * The engine has no ISR or status-reply input at all: the only progress value
+ * is VhfReportCount. These scenarios freeze that count (exactly the field
+ * failure: ISR/status replies still flowing, no HID reports) and check that
+ * probing, probe-failure accounting and the 30 s activation limit follow the
+ * input-only rules.
+ */
+static void TestHealthWatchdog(int *passCount, int *failCount)
+{
+    const uke_u64 sec = 10000000ULL; /* 1 s in 100 ns units */
+    int ok;
+
+    /* 11a. Idle keyboard, no VHF report ever: never probes, never activates. */
+    {
+        UKE_KBD_HEALTH_STATE st;
+        uke_u64 t;
+
+        ok = 1;
+        UkeKbdHealthInit(&st, 0U);
+        for (t = 1U; t <= 120U; ++t) {
+            if (UkeKbdHealthTick(&st, 0U, 0ULL, 0ULL, t * sec) != UKE_KBD_HEALTH_ACTION_NONE) {
+                ok = 0;
+            }
+        }
+        ok &= (st.InputStallTicks == 0U && st.ProbeNoInputCount == 0U &&
+               st.ProbeOutstanding == 0U && st.LastInputTick == 0ULL);
+        if (ok) { (*passCount)++; } else { (*failCount)++; }
+    }
+
+    /* 11b. Report at t=1, then silence: first probe at t=4 (3 s), each sent
+     * probe fails after its 5 s window with no VHF input, and the third
+     * consecutive failure re-activates. Status replies are absent from the
+     * engine and cannot shorten this timeline. */
+    {
+        UKE_KBD_HEALTH_STATE st;
+        uke_u64 t;
+        uke_u64 sent = 0ULL;
+        uke_u64 lastInput = 0ULL;
+        uke_u32 vhf = 0U;
+        int probes = 0;
+        int timeouts = 0;
+        int reactivations = 0;
+        int firstProbe = 0;
+        int firstReactivate = 0;
+
+        ok = 1;
+        UkeKbdHealthInit(&st, 0U);
+        for (t = 1U; t <= 25U; ++t) {
+            uke_u32 a;
+            if (t == 1U) {
+                vhf = 1U;       /* one submitted keyboard/touchpad/consumer report */
+                lastInput = 1U; /* recorded by the read path at submission */
+            }
+            a = UkeKbdHealthTick(&st, vhf, lastInput * sec, sent * sec, t * sec);
+            if ((a & UKE_KBD_HEALTH_ACTION_SEND_PROBE) != 0U) {
+                probes++;
+                if (firstProbe == 0) {
+                    firstProbe = (int)t;
+                }
+                sent = t; /* the PASSIVE work item completes the probe write now */
+            }
+            if ((a & UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT) != 0U) {
+                timeouts++;
+            }
+            if ((a & UKE_KBD_HEALTH_ACTION_REACTIVATE) != 0U) {
+                reactivations++;
+                if (firstReactivate == 0) {
+                    firstReactivate = (int)t;
+                }
+            }
+        }
+        ok &= (firstProbe == 4);
+        ok &= (timeouts == 3 && reactivations == 1 && firstReactivate == 19);
+        ok &= (probes == 4); /* monitoring restarted 3 s after the activation */
+        ok &= (st.ProbeNoInputCount == 3U && st.ProbeFailStreak == 0U);
+        if (ok) { (*passCount)++; } else { (*failCount)++; }
+    }
+
+    /* 11c. A VHF report inside the probe window clears the stall; no failure
+     * is charged and the next probe obeys the 5 s probe rate limit. */
+    {
+        UKE_KBD_HEALTH_STATE st;
+        uke_u64 t;
+        uke_u64 sent = 0ULL;
+        uke_u64 lastInput = 0ULL;
+        uke_u32 vhf = 0U;
+        int probes = 0;
+        int timeouts = 0;
+        int reactivations = 0;
+
+        ok = 1;
+        UkeKbdHealthInit(&st, 0U);
+        for (t = 1U; t <= 12U; ++t) {
+            uke_u32 a;
+            if (t == 1U) {
+                vhf = 1U; lastInput = 1U;
+            } else if (t == 5U) {
+                vhf = 2U; lastInput = 5U; /* report inside probe #1's window */
+            }
+            a = UkeKbdHealthTick(&st, vhf, lastInput * sec, sent * sec, t * sec);
+            if ((a & UKE_KBD_HEALTH_ACTION_SEND_PROBE) != 0U) {
+                probes++;
+                sent = t;
+            }
+            if ((a & UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT) != 0U) {
+                timeouts++;
+            }
+            if ((a & UKE_KBD_HEALTH_ACTION_REACTIVATE) != 0U) {
+                reactivations++;
+            }
+        }
+        /* Probe #1 at t=4; input at t=5; probe #2 at t=9 (5 s rate limit). */
+        ok &= (probes == 2 && timeouts == 0 && reactivations == 0);
+        ok &= (st.ProbeNoInputCount == 0U && st.ProbeFailStreak == 0U);
+        if (ok) { (*passCount)++; } else { (*failCount)++; }
+    }
+
+    /* 11d. A probe that never reached the wire expires quietly (no fail
+     * charge) and the next one is armed after the 5 s probe rate limit. */
+    {
+        UKE_KBD_HEALTH_STATE st;
+        uke_u64 t;
+        uke_u64 lastInput = 0ULL;
+        uke_u32 vhf = 0U;
+        int probes = 0;
+        int timeouts = 0;
+        int reactivations = 0;
+
+        ok = 1;
+        UkeKbdHealthInit(&st, 0U);
+        for (t = 1U; t <= 9U; ++t) {
+            uke_u32 a;
+            if (t == 1U) {
+                vhf = 1U; lastInput = 1U;
+            }
+            /* ProbeSentTick stays 0: the work item never took ReadLock. */
+            a = UkeKbdHealthTick(&st, vhf, lastInput * sec, 0ULL, t * sec);
+            if ((a & UKE_KBD_HEALTH_ACTION_SEND_PROBE) != 0U) {
+                probes++;
+            }
+            if ((a & UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT) != 0U) {
+                timeouts++;
+            }
+            if ((a & UKE_KBD_HEALTH_ACTION_REACTIVATE) != 0U) {
+                reactivations++;
+            }
+        }
+        /* Armed at t=4, expired at t=9, re-armed immediately (5 s elapsed). */
+        ok &= (probes == 2 && timeouts == 0 && reactivations == 0);
+        ok &= (st.ProbeNoInputCount == 0U);
+        if (ok) { (*passCount)++; } else { (*failCount)++; }
+    }
+
+    /* 11e. Third input-less probe inside 30 s of the previous activation is
+     * rate-limited; the same failure after 30 s activates once. */
+    {
+        UKE_KBD_HEALTH_STATE st;
+        uke_u32 a;
+
+        ok = 1;
+        UkeKbdHealthInit(&st, 0U);
+        st.LastInputTick = 10ULL * sec;
+        st.LastVhfReportCount = 1U;
+        st.InputStallTicks = 5U;
+        st.ProbeFailStreak = 2U;
+        st.ProbeNoInputCount = 2U;
+        st.ProbeOutstanding = 1U;
+        st.LastProbeTick = 15ULL * sec;
+        st.LastReactivateTick = 19ULL * sec;
+        a = UkeKbdHealthTick(&st, 1U, st.LastInputTick, 15ULL * sec, 20ULL * sec);
+        ok &= ((a & UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT) != 0U);
+        ok &= ((a & UKE_KBD_HEALTH_ACTION_REACTIVATE) == 0U);
+        ok &= (st.ProbeFailStreak == 0U && st.ProbeNoInputCount == 3U);
+
+        UkeKbdHealthInit(&st, 0U);
+        st.LastInputTick = 30ULL * sec;
+        st.LastVhfReportCount = 1U;
+        st.InputStallTicks = 5U;
+        st.ProbeFailStreak = 2U;
+        st.ProbeNoInputCount = 2U;
+        st.ProbeOutstanding = 1U;
+        st.LastProbeTick = 45ULL * sec;
+        st.LastReactivateTick = 19ULL * sec; /* 31 s before now: allowed */
+        a = UkeKbdHealthTick(&st, 1U, st.LastInputTick, 45ULL * sec, 50ULL * sec);
+        ok &= ((a & UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT) != 0U);
+        ok &= ((a & UKE_KBD_HEALTH_ACTION_REACTIVATE) != 0U);
+        ok &= (st.ProbeNoInputCount == 3U && st.LastReactivateTick == 50ULL * sec);
+
+        if (ok) { (*passCount)++; } else { (*failCount)++; }
+    }
+}
+
 int main(void)
 {
     UKE_KBD_PARSED_REPORT rep;
@@ -461,7 +703,8 @@ int main(void)
         int extPass = 0;
         int extFail = 0;
         TestNanosicAuditExtensions(&extPass, &extFail);
-        if (extFail != 0 || extPass != 17) {
+        TestHealthWatchdog(&extPass, &extFail);
+        if (extFail != 0 || extPass != 24) {
             printf("UKE_KBD_HOST_TEST=FAIL (extPass=%d extFail=%d)\n", extPass, extFail);
             return 1;
         }

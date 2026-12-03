@@ -1,17 +1,17 @@
 # uke-audio
 
-**Status:** `PARTIAL`  
+**Status:** `ACCEPTED`  
 **License:** MIT  
 **Role:** AudioReach + 4x FS19xx + WCD939x  
 **Device IDs:** `ROOT\UKEAUDIO0`, `ACPI\UKEA0001`
 
 ## Verification
 
-Host tests pass; PnP status 0; playback through the four speakers works. Microphone capture is silent and remains under investigation.
+Host tests pass (542 assertions); PnP status 0 (1.0.0.64); 4-speaker FS19xx playback (stock FSM_Volume=243), built-in WCD939x/TX_DEC5 microphone capture (+6 dB ADC3 / +18 dB TX_DEC5, exact 10 ms framing), and CoreAudio hardware volume/mute (hw=0x3) verified on device.
 
 ## Limits
 
-Requires ADSP firmware and fs19xx.fsm from the user's own device; firmware is not in this repository. The host test skips the stock fs19xx.fsm checks when the file is absent; place it at firmware/fs19xx.fsm to run them. The in-tree source may be newer than the signed package used on the device.
+Requires ADSP firmware and fs19xx.fsm from the user's own device; firmware is not in this repository. The host test skips the stock fs19xx.fsm checks when the file is absent; place it at firmware/fs19xx.fsm to run them.
 
 ## Build
 

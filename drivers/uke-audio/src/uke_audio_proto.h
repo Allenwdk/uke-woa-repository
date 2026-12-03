@@ -3,7 +3,9 @@
 
 #if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
 #include <ntddk.h>
+typedef WCHAR UKE_AUDIO_WCHAR;
 #else
+#include <stddef.h>
 #include <stdint.h>
 #ifndef UKE_BASIC_TYPES_DEFINED
 #define UKE_BASIC_TYPES_DEFINED
@@ -15,6 +17,7 @@ typedef int16_t  INT16;
 typedef int32_t  INT32;
 typedef int64_t  INT64;
 #endif
+typedef wchar_t UKE_AUDIO_WCHAR;
 #endif
 
 #ifdef __cplusplus
@@ -73,7 +76,18 @@ extern "C" {
 #define UKE_FS19XX_PLL_C1               0x0260U
 #define UKE_FS19XX_PLL_C2               0x0540U
 #define UKE_FS19XX_PLL_C3               0x0018U
-#define UKE_FS19XX_VOL_DEFAULT          0xFFU   /* 0 dB full rated output (matches fs19xx.fsm S1:r0x16=0x03FF) */
+/* OS4 mixer_paths_overlay_static.xml <path name="speaker"> FSM_Volume = 243 (0xF3, -4.5 dB below digital full scale) */
+#define UKE_FS19XX_VOL_DEFAULT          0xF3U
+
+/* OS4 mixer_paths_overlay_static.xml <path name="main-mic">/<path name="top-mic"> factory capture gains:
+ *   WCD9395 ADC3 Volume (0x3010[4:0]) = +6 dB (hw range 0..20 dB)
+ *   LPASS TX_DEC5 Volume (0x068C)     = 102 -> +18 dB (signed 8-bit 0x12; 84 = 0 dB)
+ * Windows Mic hardware volume slider exposes [-36 dB .. +6 dB] around OS4 +18 dB (-18 .. +24 dB on TX_DEC5). */
+#define UKE_AUDIO_MIC_ADC3_GAIN_DEFAULT     6U
+#define UKE_AUDIO_MIC_ADC3_GAIN_MAX         20U
+#define UKE_AUDIO_MIC_TX5_GAIN_DB_DEFAULT   18
+#define UKE_AUDIO_MIC_VOL_MIN_DB            (-36)
+#define UKE_AUDIO_MIC_VOL_MAX_DB            6
 
 #define UKE_FS19XX_SCENE_MUSIC          0x0001U
 #define UKE_FS19XX_DSC_SPK_INFO         1U
@@ -133,8 +147,33 @@ typedef struct _UKE_FS19XX_PRESET_TABLE {
 #define UKE_AUDIO_MIC_BIAS_FIX_DEFAULT  UKE_AUDIO_MIC_BIAS_FIX_LEGACY
 
 /* .51 frame-shape A/B: 0 = current 50x16 / SSP 3, 1 = vendor 4.8 MHz 50x2 / SSP 24. */
-#define UKE_AUDIO_MIC_FRAME_DEFAULT     0U
-#define UKE_AUDIO_MIC_FRAME_VENDOR      1U
+#define UKE_AUDIO_MIC_FRAME_DEFAULT         0U
+#define UKE_AUDIO_MIC_FRAME_VENDOR          1U
+#define UKE_AUDIO_MIC_SWR_FRAME             0x0FU /* 50 rows, 16 columns */
+#define UKE_AUDIO_MIC_SWR_FRAME_MASK        0x00FF07FFU
+#define UKE_AUDIO_MIC_SWR_FRAME_CFG         (UKE_AUDIO_MIC_SWR_FRAME | (1U << 8U) | (2U << 16U))
+#define UKE_AUDIO_MIC_SWR_FRAME_VENDOR      0x08U
+#define UKE_AUDIO_MIC_SWR_FRAME_CFG_VENDOR  0x00170008U
+
+/* .59/.61 LPASS_CDC_TX5_TX_PATH_CFG0 (TxMacroBase + 0x0684): preserve bit 4
+ * (0x10, HPF enable) by default -> 0x32, matching OS4 lpass_cdc_tx_macro_dlkm.ko.
+ * When registry MicHpfBypass=1 (diagnostic Half-2 bisect), clear bit 4 -> 0x22. */
+#define UKE_AUDIO_TX5_PATH_CFG0_BIT4        0x10U
+#define UKE_AUDIO_TX5_PATH_CFG0_MASK        0xEFU
+#define UKE_AUDIO_TX5_PATH_CFG0_VALUE       0x22U
+
+#define UKE_AUDIO_MIC_HPF_BYPASS_OFF        0U
+#define UKE_AUDIO_MIC_HPF_BYPASS_ON         1U
+#define UKE_AUDIO_MIC_HPF_BYPASS_DEFAULT    UKE_AUDIO_MIC_HPF_BYPASS_OFF
+
+/* .61 OS4 lpass_cdc_va_macro_init (0x15b4..0x15ec):
+ * CDC_VA_TOP_CSR_SWR_MIC_CTL0..2 at VA_MACRO (0x06D44000) + 0x00D0/0x00D4/0x00D8.
+ * Switch from reset default 0xEE -> 0xCC (DIV1) via RMW(mask=0xEE, val=0xCC). */
+#define UKE_AUDIO_VA_SWR_MIC_CTL0_OFF       0x00D0U
+#define UKE_AUDIO_VA_SWR_MIC_CTL1_OFF       0x00D4U
+#define UKE_AUDIO_VA_SWR_MIC_CTL2_OFF       0x00D8U
+#define UKE_AUDIO_VA_SWR_MIC_CTL_MASK       0xEEU
+#define UKE_AUDIO_VA_SWR_MIC_CTL_DIV1       0xCCU
 
 /* .52 master horizontal-control A/B: 0 = legacy HCTRL 0xF0/BC3 0 writes,
  * 1 = leave HCTRL/BC3 at their reset values (vendor TX leaves them 0xFF). */
@@ -171,6 +210,250 @@ typedef struct _UKE_AUDIO_MICB_WRITE {
     UINT8  Mask;
     UINT8  Value;
 } UKE_AUDIO_MICB_WRITE;
+
+/* =========================================================================
+ * .53 read-only codec/SoundWire snapshot (registry MicSnapEn) and vendor
+ * TXFE static init (registry MicTxfeInit)
+ *
+ * Both selectors default to 0.  With 0 the driver performs no snapshot reads
+ * and no TXFE writes, so the .52 register sequence is unchanged.
+ * ========================================================================= */
+
+#define UKE_AUDIO_MIC_SNAP_OFF              0U
+#define UKE_AUDIO_MIC_SNAP_ON               1U
+#define UKE_AUDIO_MIC_SNAP_DEFAULT          UKE_AUDIO_MIC_SNAP_OFF
+
+#define UKE_AUDIO_MIC_TXFE_INIT_OFF         0U
+#define UKE_AUDIO_MIC_TXFE_INIT_ON          1U
+#define UKE_AUDIO_MIC_TXFE_INIT_DEFAULT     UKE_AUDIO_MIC_TXFE_INIT_OFF
+
+/* .54 input selector: 0 = ADC3 on AMIC3 + MICBIAS3 (current behavior),
+ * 1 = ADC3 on AMIC1 + MICBIAS1 (OS4 runtime route). */
+#define UKE_AUDIO_MIC_INPUT_AMIC3           0U
+#define UKE_AUDIO_MIC_INPUT_AMIC1           1U
+#define UKE_AUDIO_MIC_INPUT_DEFAULT         UKE_AUDIO_MIC_INPUT_AMIC3
+
+#define UKE_AUDIO_SNAP_PHASE_P0             0U
+#define UKE_AUDIO_SNAP_PHASE_P1             1U
+#define UKE_AUDIO_SNAP_PHASE_P2             2U
+#define UKE_AUDIO_SNAP_PHASE_P3             3U
+#define UKE_AUDIO_SNAP_PHASE_COUNT          4U
+#define UKE_AUDIO_SNAP_MAX_REGS             96U
+#define UKE_AUDIO_SNAP_READ_FAILED          0xFFFFFFFFU
+
+#define UKE_AUDIO_SNAP_SRC_CODEC            0U  /* WCD939x slave register over SoundWire */
+#define UKE_AUDIO_SNAP_SRC_MASTER           1U  /* SWR TX master register (MMIO window) */
+#define UKE_AUDIO_SNAP_SRC_TXMACRO          2U  /* LPASS TX macro register (MMIO window) */
+#define UKE_AUDIO_SNAP_SRC_VAMACRO          3U  /* LPASS VA macro register (MMIO window) */
+#define UKE_AUDIO_SNAP_SRC_VAMUX            4U  /* LPASS VA MCLK mode mux (MMIO 0x06E28000) */
+
+typedef struct _UKE_AUDIO_SNAP_REG {
+    const UKE_AUDIO_WCHAR *Name;    /* exported <Service>\Parameters value name */
+    UINT16                 Reg;
+    UINT8                  Source;
+} UKE_AUDIO_SNAP_REG;
+
+typedef struct _UKE_AUDIO_SNAP_PACK {
+    UINT32 Phase;
+    UINT32 Seq;
+    UINT32 Ms;
+    UINT32 CapBuffers;
+    UINT32 CapRunning;
+    UINT32 Count;
+    UINT32 Values[UKE_AUDIO_SNAP_MAX_REGS];
+} UKE_AUDIO_SNAP_PACK;
+
+/* Effective MicSnapEn selector: 1 only for the enable value, else 0. */
+UINT32 UkeAudioSelectMicSnap(UINT32 requestedSel);
+
+/* Effective MicTxfeInit selector: 1 only for the enable value, else 0. */
+UINT32 UkeAudioSelectMicTxfeInit(UINT32 requestedSel);
+
+/* Register table for one snapshot phase.  Returns the table and its count;
+ * an unknown phase returns NULL and count 0. */
+const UKE_AUDIO_SNAP_REG *UkeAudioSnapPhaseRegs(UINT32 phase, UINT32 *outCount);
+
+/* Read result -> exported DWORD: a failed read exports 0xFFFFFFFF. */
+UINT32 UkeAudioSnapValue(UINT32 readOk, UINT32 rawValue);
+
+/* Pack one phase's read values with the Snap* metadata; returns the packed
+ * count (clamped to UKE_AUDIO_SNAP_MAX_REGS).  NULL values export
+ * UKE_AUDIO_SNAP_READ_FAILED. */
+UINT32 UkeAudioPackSnap(
+    UKE_AUDIO_SNAP_PACK *outPack,
+    UINT32 phase,
+    UINT32 seq,
+    UINT32 ms,
+    UINT32 capBuffers,
+    UINT32 capRunning,
+    const UINT32 *values,
+    UINT32 valueCount
+);
+
+/* Register read-modify-write arithmetic: (oldValue & ~mask) | (value & mask). */
+UINT32 UkeAudioRmwValue(UINT32 oldValue, UINT32 mask, UINT32 value);
+
+/* Compute LPASS_CDC_TX5_TX_PATH_CFG0 (TxMacroBase + 0x0684) preserving bit 4 (0x10 -> 0x32). */
+UINT32 UkeAudioTx5PathCfg0Value(UINT32 oldValue);
+
+/* Compute LPASS_CDC_TX5_TX_PATH_CFG0 with optional MicHpfBypass (0 -> 0x32, 1 -> 0x22). */
+UINT32 UkeAudioTx5PathCfg0ValueEx(UINT32 oldValue, UINT32 hpfBypass);
+
+/* Effective MicHpfBypass selector: 1 only for bypass, else 0. */
+UINT32 UkeAudioSelectMicHpfBypass(UINT32 requestedSel);
+
+/* Compute VA_MACRO CDC_VA_TOP_CSR_SWR_MIC_CTL0..2 RMW value: (old & ~0xEE) | 0xCC (DIV1). */
+UINT32 UkeAudioVaSwrMicCtlValue(UINT32 oldValue);
+
+typedef struct _UKE_AUDIO_MMIO_RMW {
+    UINT32 Offset;
+    UINT32 Mask;
+    UINT32 Value;
+} UKE_AUDIO_MMIO_RMW;
+
+/* OS4 lpass_cdc_tx_macro_mclk_enable (is-used-swr-gpio=0):
+ * writes only +0x0000 (|=1), +0x0004 (|=1), and +0x042C (mask 0x7F -> 0x0A);
+ * never writes +0x0008 or +0x0090. */
+UINT32 UkeAudioBuildTxMacroInitWrites(UKE_AUDIO_MMIO_RMW outWrites[3]);
+
+typedef struct _UKE_AUDIO_PRM_CLOCK {
+    UINT32 ClockId;
+    UINT32 Hz;
+} UKE_AUDIO_PRM_CLOCK;
+
+/* OS4 lpass_cdc_clk_rsc_request_clock / lpass_cdc_va_macro_tx_va_mclk_enable:
+ * VA_CORE_CLK (0x307) and TX_CORE_CLK (0x30C) are mutually exclusive; request
+ * ONLY TX_CORE_CLK (0x30C @ 19.2 MHz) for TX/VA SWR capture. */
+const UKE_AUDIO_PRM_CLOCK *UkeAudioGetPrmCoreClocks(UINT32 *outCount);
+
+/* OS4 wcd939x_enable_req (0x45c4..0x4618) TXD2 clock-edge order:
+ * clear 0x3409 bit 6 -> write 0x3411[3:0]=0x05 -> raise 0x3409 bit 6 (0 -> 1). */
+UINT32 UkeAudioBuildTxd2EnableWrites(UKE_AUDIO_MICB_WRITE outWrites[3]);
+
+/* Effective MicBias1Order: 0 always valid; 1 or 2 valid only when AMIC1 is selected. */
+UINT32 UkeAudioSelectMicBias1Order(UINT32 effectiveMicInputSel, UINT32 requestedOrder);
+
+typedef struct _UKE_AUDIO_MIC_SELECTORS_RAW {
+    UINT32 MicMapSel;
+    UINT32 MicBiasFix;
+    UINT32 MicFrameSel;
+    UINT32 MicHCtrlSel;
+    UINT32 MicSnapEn;
+    UINT32 MicTxfeInit;
+    UINT32 MicInputSel;
+    UINT32 MicAdc3Gain;
+    UINT32 MicBias1Order;
+    UINT32 MicHpfBypass;
+} UKE_AUDIO_MIC_SELECTORS_RAW;
+
+typedef struct _UKE_AUDIO_MIC_SELECTORS {
+    UINT32            MicMapSelRequested;
+    UINT32            MicMapSel;
+    UINT32            MicMapRejected;
+    UKE_AUDIO_MIC_MAP MicMap;
+
+    UINT32            MicBiasFixRequested;
+    UINT32            MicBiasFix;
+    UINT32            MicBiasFixRejected;
+
+    UINT32            MicFrameSelRequested;
+    UINT32            MicFrameSel;
+    UINT32            MicFrameRejected;
+    UINT32            MicSwrFrameEffective;
+
+    UINT32            MicHCtrlSelRequested;
+    UINT32            MicHCtrlSel;
+    UINT32            MicHCtrlRejected;
+
+    UINT32            MicSnapEnRequested;
+    UINT32            MicSnapEn;
+    UINT32            MicSnapRejected;
+
+    UINT32            MicTxfeInitRequested;
+    UINT32            MicTxfeInit;
+    UINT32            MicTxfeInitRejected;
+
+    UINT32            MicInputSelRequested;
+    UINT32            MicInputSel;
+    UINT32            MicInputSelRejected;
+
+    UINT32            MicAdc3GainRequested;
+
+    UINT32            MicBias1OrderRequested;
+    UINT32            MicBias1Order;
+    UINT32            MicBias1OrderRejected;
+
+    UINT32            MicHpfBypassRequested;
+    UINT32            MicHpfBypass;
+    UINT32            MicHpfBypassRejected;
+} UKE_AUDIO_MIC_SELECTORS;
+
+/* Resolve raw registry selector DWORDs fail-closed into effective values and rejection flags. */
+void UkeAudioResolveMicSelectors(
+    const UKE_AUDIO_MIC_SELECTORS_RAW *raw,
+    UKE_AUDIO_MIC_SELECTORS *out
+);
+
+/* Return 1 if changing from prev to next requires re-initializing WCD939x / SoundWire / TX5. */
+UINT32 UkeAudioMicCodecNeedsReinit(
+    const UKE_AUDIO_MIC_SELECTORS *prev,
+    const UKE_AUDIO_MIC_SELECTORS *next
+);
+
+/* Dynamically refresh selectors only when CapGraphOpen == 0.
+ * Returns 1 if refreshed (with *outCodecReinit set), 0 if blocked or invalid args. */
+UINT32 UkeAudioRefreshMicSelectors(
+    UINT32 capGraphOpen,
+    const UKE_AUDIO_MIC_SELECTORS *current,
+    const UKE_AUDIO_MIC_SELECTORS_RAW *raw,
+    UKE_AUDIO_MIC_SELECTORS *outNext,
+    UINT32 *outCodecReinit
+);
+
+/* Fill the four installed-module wcd939x_init_reg TXFE read-modify-write
+ * updates in module order.  Returns 4 when enabled, 0 when disabled. */
+UINT32 UkeAudioBuildMicTxfeWrites(UINT32 micTxfeInit, UKE_AUDIO_MICB_WRITE outWrites[4]);
+
+/* Effective MicInputSel: AMIC3 for 0, AMIC1 for 1, unknown falls back to 0. */
+UINT32 UkeAudioSelectMicInput(UINT32 requestedSel);
+
+/* WCD939x PMIC5 VRM rail votes (RPMh VRM raw hardware mode values):
+ *   ldob7 (pmxr2230_l7, pmic5-ldo, 1.800 V): 7 = NPM (4 was LPM)
+ *   bobb1 (pmxr2230_bob, pmic5-bob, 3.296 V): 2 = AUTO (0=PASS,1=PFM,2=AUTO,3=PWM; 4 was invalid) */
+#define UKE_AUDIO_PMIC5_LDO_MODE_NPM        7U
+#define UKE_AUDIO_PMIC5_BOB_MODE_AUTO       2U
+
+typedef struct _UKE_AUDIO_WCD_RAIL {
+    const char *Name;
+    UINT32      Mv;
+    UINT32      HasMode;
+    UINT32      Mode;
+    UINT32      Bit;
+} UKE_AUDIO_WCD_RAIL;
+
+const UKE_AUDIO_WCD_RAIL *UkeAudioGetWcdRails(UINT32 *outCount);
+
+/* The board overlay sets ADC3 Volume to 6 at mixer initialization. Other
+ * selector values retain the pre-existing gain when enabling the ADC. */
+UKE_AUDIO_MICB_WRITE UkeAudioAdc3EnableWrite(UINT32 requestedGain);
+
+/* Fill the AMIC1 + MICBIAS1 read-modify-write updates (0x3128, 0x3022,
+ * 0x306B, 0x306C).  Returns 4 when AMIC1 is selected, 0 otherwise. */
+UINT32 UkeAudioBuildMicInputWrites(UINT32 micInputSel, UKE_AUDIO_MICB_WRITE outWrites[4]);
+
+/* Opt-in first-enable sequence for ADC3 on AMIC1. Rollback bits follow
+ * the register order in UkeAudioEnableMicBias1. */
+typedef int (*UKE_MIC_REG_READ)(void *context, UINT16 reg, UINT8 *value);
+typedef int (*UKE_MIC_REG_WRITE)(void *context, UINT16 reg, UINT8 value);
+typedef struct _UKE_MIC_BIAS_RESULT {
+    UINT32 FailedReg;
+    UINT32 RollbackPending;
+    UINT32 AlreadyPowered;
+} UKE_MIC_BIAS_RESULT;
+
+/* 1 = factory precedence, 2 = original .57 order with identical checking. */
+int UkeAudioEnableMicBias1(UINT32 order, void *context, UKE_MIC_REG_READ readReg,
+                          UKE_MIC_REG_WRITE writeReg, UKE_MIC_BIAS_RESULT *result);
 
 /* =========================================================================
  * AudioReach GPR Packet Definitions (Xiaomi Pad 7 / SM7675 uke)
@@ -248,6 +531,16 @@ typedef struct _UKE_AR_ANSWER {
     UINT32 TimestampLow;
 } UKE_AR_ANSWER;
 
+#define UKE_AUDIO_DMA_RING_CHUNKS 8U
+typedef struct _UKE_AUDIO_DMA_PENDING {
+    UINT32 Mask;
+    UINT32 Tokens[UKE_AUDIO_DMA_RING_CHUNKS];
+} UKE_AUDIO_DMA_PENDING;
+
+void UkeAudioSubmitSlot(UKE_AUDIO_DMA_PENDING *pending, UINT32 slot, UINT32 token);
+int UkeAudioCompleteSlot(UKE_AUDIO_DMA_PENDING *pending, UINT64 base, UINT32 stride,
+                         UINT32 handle, const UKE_AR_ANSWER *answer);
+
 /* =========================================================================
  * Public Pure-C API
  * ========================================================================= */
@@ -262,6 +555,9 @@ UINT32 UkeFs19xxParsePreset(
 
 /* Scale Windows volume [0..100] -> FS19xx register value [0..UKE_FS19XX_VOL_DEFAULT] */
 UINT16 UkeFs19xxScaleVolumeReg(UINT32 percent, UINT32 muted);
+
+/* Map relative Windows mic hardware gain [-36..+6 dB] around OS4 +18 dB -> LPASS TX5_TX_VOL_CTL (0x068C) */
+UINT32 UkeAudioMicTx5VolRegFromGainDb(INT32 relGainDb);
 
 #define UKE_AUDIO_DSP_EQ_STAGES         8U
 #define UKE_AUDIO_DSP_XTC_RING          16U

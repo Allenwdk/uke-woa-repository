@@ -456,6 +456,7 @@ typedef struct _UKE_WPSS_SMMU_RO_REPORT {
 #define UKE_F2B_PIL_FLAG_HANDOVER       (1U << 4)
 #define UKE_F2B_PIL_FLAG_PROXY_DROPPED  (1U << 5)
 #define UKE_F2B_PIL_FLAG_CRASH_READ     (1U << 6)
+#define UKE_F2B_PIL_FLAG_POWER_OFF_ON_FAIL (1U << 7) /* auth/reset failed; QMP/VRM power-off used, no PAS_SHUTDOWN */
 
 /* Bitmask for UKE_WPSS_F2B_SMMU_REPORT.Flags */
 #define UKE_F2B_SMMU_FLAG_DISCOVERED    (1U << 0)
@@ -546,7 +547,7 @@ typedef struct _UKE_WPSS_F2B_PIL_REPORT {
     UINT32 SmcEbusyRetries;         /* +0x4C: -12 EBUSY retry count */
     UKE_SMC_RESULT LastSmcResult;   /* +0x50..+0x77: last PAS SMC64 result (40 B) */
     UINT32 CrashReasonLen;          /* +0x78: SMEM 0x272 SFR string length */
-    UINT32 Reserved0;               /* +0x7C: explicit 8-byte alignment pad */
+    UINT32 PowerOffError;           /* +0x7C: QMP/VRM power-off status after auth/reset failure (0 if none) */
     char   CrashReason[128];        /* +0x80..+0xFF: SMEM 0x272 crash reason string */
 } UKE_WPSS_F2B_PIL_REPORT;          /* 256 bytes (0x100) */
 
@@ -648,6 +649,13 @@ typedef struct _UKE_WPSS_F2B_MISSION_REPORT {
     UINT32 Reserved0;               /* +0x104: explicit 8-byte alignment pad */
     char   FwBuildId[64];           /* +0x108..+0x147: NUL-terminated FW build string */
 } UKE_WPSS_F2B_MISSION_REPORT;      /* 328 bytes (0x148) */
+
+/* Bitmask for UKE_WPSS_F2B_SHUTDOWN_REPORT.Flags */
+#define UKE_F2B_SD_FLAG_LOCK_TIMEOUT    (1U << 0) /* ctx->Lock not acquired within budget */
+#define UKE_F2B_SD_FLAG_DEADLINE        (1U << 1) /* overall F2B shutdown budget expired */
+#define UKE_F2B_SD_FLAG_STOP_TIMEOUT    (1U << 2) /* SMP2P stop-ack missing; PAS_SHUTDOWN skipped */
+#define UKE_F2B_SD_FLAG_STALE_ACK       (1U << 3) /* stop-ack was latched 1 before the request; PAS_SHUTDOWN skipped */
+#define UKE_F2B_SD_FLAG_ACK_UNKNOWN     (1U << 4) /* 0x269 was not visible before the request; no visible 0->1 edge provable; PAS_SHUTDOWN skipped */
 
 typedef struct _UKE_WPSS_F2B_SHUTDOWN_REPORT {
     UINT32 Version;                 /* +0x00: UKE_WPSS_IOCTL_VERSION */

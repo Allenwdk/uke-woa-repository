@@ -582,10 +582,14 @@ enum {
     NODE_MIC_MUTE
 };
 
-/* Match FS19xx register 0x16 range (~ -95.625 dB to 0 dB in 0.375 dB steps) */
-static const LONG UKE_VOL_MIN_DB = -96 * 65536;
-static const LONG UKE_VOL_MAX_DB = 0;
-static const LONG UKE_VOL_STEP_DB = 65536 / 2; /* 0.5 dB */
+/* Speaker: FS19xx register 0x16 range (-96 dB to 0 dB = OS4 FSM_Volume 243 / 0xF3).
+ * Mic: LPASS TX_DEC5 register 0x068C around OS4 +18 dB (-36 dB .. +6 dB -> -18 .. +24 dB). */
+static const LONG UKE_VOL_MIN_DB     = -96 * 65536;
+static const LONG UKE_VOL_MAX_DB     = 0;
+static const LONG UKE_VOL_STEP_DB    = 65536 / 2; /* 0.5 dB */
+static const LONG UKE_MIC_VOL_MIN_DB = UKE_AUDIO_MIC_VOL_MIN_DB * 65536;
+static const LONG UKE_MIC_VOL_MAX_DB = UKE_AUDIO_MIC_VOL_MAX_DB * 65536;
+static const LONG UKE_MIC_VOL_STEP_DB = 65536;    /* 1.0 dB */
 
 static LONG DbToPct(LONG db)
 {
@@ -601,57 +605,104 @@ static LONG PctToDb(LONG pct)
     return UKE_VOL_MIN_DB + (LONG)(((LONGLONG)pct * (LONGLONG)(UKE_VOL_MAX_DB - UKE_VOL_MIN_DB)) / 100LL);
 }
 
+static NTSTATUS PropertyHandler_CpuResources(_In_ PPCPROPERTY_REQUEST Req)
+{
+    if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
+        if (Req->ValueSize == 0) {
+            Req->ValueSize = sizeof(ULONG);
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        if (Req->ValueSize < sizeof(ULONG)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        *(PULONG)Req->Value = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT;
+        Req->ValueSize = sizeof(ULONG);
+        return STATUS_SUCCESS;
+    }
+    if (Req->Verb & KSPROPERTY_TYPE_GET) {
+        if (Req->ValueSize < sizeof(ULONG)) {
+            Req->ValueSize = sizeof(ULONG);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        *(PULONG)Req->Value = KSAUDIO_CPU_RESOURCES_NOT_HOST_CPU;
+        Req->ValueSize = sizeof(ULONG);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_PARAMETER;
+}
+
 static NTSTATUS PropertyHandler_Volume(_In_ PPCPROPERTY_REQUEST Req)
 {
     BOOLEAN isMic = (Req->Node == NODE_MIC_VOLUME);
+    LONG minDb  = isMic ? UKE_MIC_VOL_MIN_DB  : UKE_VOL_MIN_DB;
+    LONG maxDb  = isMic ? UKE_MIC_VOL_MAX_DB  : UKE_VOL_MAX_DB;
+    LONG stepDb = isMic ? UKE_MIC_VOL_STEP_DB : UKE_VOL_STEP_DB;
 
     if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
         ULONG needed = sizeof(KSPROPERTY_DESCRIPTION) + sizeof(KSPROPERTY_MEMBERSHEADER) + sizeof(KSPROPERTY_STEPPING_LONG);
+        if (Req->ValueSize == 0) {
+            Req->ValueSize = needed;
+            return STATUS_BUFFER_OVERFLOW;
+        }
         if (Req->ValueSize == sizeof(ULONG)) {
             *(PULONG)Req->Value = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
+            Req->ValueSize = sizeof(ULONG);
             return STATUS_SUCCESS;
         }
-        if (Req->ValueSize < needed) {
+        if (Req->ValueSize < sizeof(KSPROPERTY_DESCRIPTION)) {
             Req->ValueSize = needed;
             return STATUS_BUFFER_TOO_SMALL;
         }
         PKSPROPERTY_DESCRIPTION desc = (PKSPROPERTY_DESCRIPTION)Req->Value;
-        RtlZeroMemory(desc, needed);
-        desc->AccessFlags       = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
-        desc->DescriptionSize   = needed;
-        desc->PropTypeSet.Set   = KSPROPTYPESETID_General;
-        desc->PropTypeSet.Id    = VT_I4;
-        desc->MembersListCount  = 1;
+        RtlZeroMemory(desc, sizeof(*desc));
+        desc->AccessFlags      = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
+        desc->DescriptionSize  = needed;
+        desc->PropTypeSet.Set  = KSPROPTYPESETID_General;
+        desc->PropTypeSet.Id   = VT_I4;
+        desc->MembersListCount = 1;
+        if (Req->ValueSize < needed) {
+            Req->ValueSize = sizeof(KSPROPERTY_DESCRIPTION);
+            return STATUS_SUCCESS;
+        }
 
         PKSPROPERTY_MEMBERSHEADER hdr = (PKSPROPERTY_MEMBERSHEADER)(desc + 1);
+        RtlZeroMemory(hdr, sizeof(*hdr));
         hdr->MembersFlags = KSPROPERTY_MEMBER_STEPPEDRANGES;
         hdr->MembersSize  = sizeof(KSPROPERTY_STEPPING_LONG);
         hdr->MembersCount = 1;
+        hdr->Flags        = KSPROPERTY_MEMBER_FLAG_BASICSUPPORT_MULTICHANNEL |
+                            KSPROPERTY_MEMBER_FLAG_BASICSUPPORT_UNIFORM;
 
         PKSPROPERTY_STEPPING_LONG step = (PKSPROPERTY_STEPPING_LONG)(hdr + 1);
-        step->SteppingDelta       = (ULONG)UKE_VOL_STEP_DB;
-        step->Bounds.SignedMinimum = UKE_VOL_MIN_DB;
-        step->Bounds.SignedMaximum = UKE_VOL_MAX_DB;
+        RtlZeroMemory(step, sizeof(*step));
+        step->SteppingDelta        = (ULONG)stepDb;
+        step->Bounds.SignedMinimum = minDb;
+        step->Bounds.SignedMaximum = maxDb;
         Req->ValueSize = needed;
         return STATUS_SUCCESS;
     }
 
     if (Req->ValueSize < sizeof(LONG)) {
+        Req->ValueSize = sizeof(LONG);
         return STATUS_BUFFER_TOO_SMALL;
     }
 
     if (Req->Verb & KSPROPERTY_TYPE_GET) {
-        LONG pct = isMic ? UkeAudioHwGetMicVolume(&g_UkeAudioHw) : UkeAudioHwGetSpeakerVolume(&g_UkeAudioHw);
-        *(PLONG)Req->Value = PctToDb(pct);
+        if (isMic) {
+            *(PLONG)Req->Value = UkeAudioHwGetMicGainDb(&g_UkeAudioHw) * 65536;
+        } else {
+            *(PLONG)Req->Value = PctToDb(UkeAudioHwGetSpeakerVolume(&g_UkeAudioHw));
+        }
         Req->ValueSize = sizeof(LONG);
         return STATUS_SUCCESS;
     }
     if (Req->Verb & KSPROPERTY_TYPE_SET) {
-        LONG pct = DbToPct(*(PLONG)Req->Value);
+        LONG dbVal = *(PLONG)Req->Value;
         if (isMic) {
-            UkeAudioHwSetMicVolume(&g_UkeAudioHw, pct);
+            LONG relDb = (dbVal >= 0) ? ((dbVal + 32768) / 65536) : ((dbVal - 32768) / 65536);
+            UkeAudioHwSetMicGainDb(&g_UkeAudioHw, relDb);
         } else {
-            UkeAudioHwSetSpeakerVolume(&g_UkeAudioHw, pct);
+            UkeAudioHwSetSpeakerVolume(&g_UkeAudioHw, DbToPct(dbVal));
         }
         return STATUS_SUCCESS;
     }
@@ -663,6 +714,10 @@ static NTSTATUS PropertyHandler_Mute(_In_ PPCPROPERTY_REQUEST Req)
     BOOLEAN isMic = (Req->Node == NODE_MIC_MUTE);
 
     if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
+        if (Req->ValueSize == 0) {
+            Req->ValueSize = sizeof(ULONG);
+            return STATUS_BUFFER_OVERFLOW;
+        }
         if (Req->ValueSize >= sizeof(ULONG)) {
             *(PULONG)Req->Value = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
             Req->ValueSize = sizeof(ULONG);
@@ -671,6 +726,7 @@ static NTSTATUS PropertyHandler_Mute(_In_ PPCPROPERTY_REQUEST Req)
         return STATUS_BUFFER_TOO_SMALL;
     }
     if (Req->ValueSize < sizeof(BOOL)) {
+        Req->ValueSize = sizeof(BOOL);
         return STATUS_BUFFER_TOO_SMALL;
     }
     if (Req->Verb & KSPROPERTY_TYPE_GET) {
@@ -696,6 +752,12 @@ static PCPROPERTY_ITEM g_VolProps[] = {
         KSPROPERTY_AUDIO_VOLUMELEVEL,
         PCPROPERTY_ITEM_FLAG_GET | PCPROPERTY_ITEM_FLAG_SET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT,
         PropertyHandler_Volume
+    },
+    {
+        &KSPROPSETID_Audio,
+        KSPROPERTY_AUDIO_CPU_RESOURCES,
+        PCPROPERTY_ITEM_FLAG_GET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT,
+        PropertyHandler_CpuResources
     }
 };
 DEFINE_PCAUTOMATION_TABLE_PROP(g_VolAutomation, g_VolProps);
@@ -706,6 +768,12 @@ static PCPROPERTY_ITEM g_MuteProps[] = {
         KSPROPERTY_AUDIO_MUTE,
         PCPROPERTY_ITEM_FLAG_GET | PCPROPERTY_ITEM_FLAG_SET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT,
         PropertyHandler_Mute
+    },
+    {
+        &KSPROPSETID_Audio,
+        KSPROPERTY_AUDIO_CPU_RESOURCES,
+        PCPROPERTY_ITEM_FLAG_GET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT,
+        PropertyHandler_CpuResources
     }
 };
 DEFINE_PCAUTOMATION_TABLE_PROP(g_MuteAutomation, g_MuteProps);

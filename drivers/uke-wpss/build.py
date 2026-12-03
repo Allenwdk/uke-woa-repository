@@ -338,9 +338,157 @@ def verify_prepare_hardware_no_smc(dumpbin: str, obj_path: Path, env: dict[str, 
         raise RuntimeError(f"Unexpected __imp_MmMapIoSpace reference count in EvtPrepareHardware: {map_refs} (expected 4 for 2 callsites)")
 
 
+def check_lock_status_semantics() -> None:
+    """
+    STATUS_TIMEOUT (0x102) is a success-severity NTSTATUS, so NT_SUCCESS() is
+    TRUE for it. A timed WdfWaitLockAcquire/KeWaitForSingleObject that timed out
+    must therefore be compared against STATUS_SUCCESS exactly, otherwise the
+    caller proceeds without the lock / without the object being signaled.
+    Guard both driver translation units against a regression.
+    """
+    drv = (ROOT / "src/uke_wpss.c").read_text(encoding="utf-8", errors="replace")
+    cx = (ROOT / "src/uke_wpss_wificx.cpp").read_text(encoding="utf-8", errors="replace")
+
+    if re.search(r"NT_SUCCESS\s*\(\s*lockStatus\s*\)", drv):
+        raise RuntimeError("NT_SUCCESS(lockStatus) found: STATUS_TIMEOUT would pass as success")
+    if re.search(r"!?\s*NT_SUCCESS\s*\(\s*UkeWpssWifiLock\s*\(", cx):
+        raise RuntimeError("NT_SUCCESS(UkeWpssWifiLock(...)) found: STATUS_TIMEOUT would pass as success")
+
+    for m in re.finditer(r"lockStatus\s*=\s*WdfWaitLockAcquire\s*\(", drv):
+        tail = drv[m.end():m.end() + 600]
+        if not re.search(r"lockStatus\s*(?:!=|==)\s*STATUS_SUCCESS", tail):
+            raise RuntimeError("WdfWaitLockAcquire result is not compared exactly to STATUS_SUCCESS")
+    for m in re.finditer(r"(?:waitStatus|status)\s*=\s*KeWaitForSingleObject\s*\(", cx):
+        tail = cx[m.end():m.end() + 400]
+        if not re.search(r"(?:waitStatus|status)\s*!=\s*STATUS_SUCCESS", tail):
+            raise RuntimeError("KeWaitForSingleObject result is not compared exactly to STATUS_SUCCESS")
+
+    for m in re.finditer(r"UkeWpssWifiLock\s*\(", cx):
+        tail = cx[m.end():m.end() + 120]
+        if not re.search(r"(?:==|!=)\s*STATUS_SUCCESS", tail):
+            raise RuntimeError("UkeWpssWifiLock result is not compared exactly to STATUS_SUCCESS")
+
+
+def extract_c_function(text: str, decl_regex: str) -> str:
+    m = re.search(decl_regex, text)
+    if not m:
+        raise RuntimeError(f"Could not locate function matching /{decl_regex}/")
+    brace_start = text.find("{", m.end())
+    if brace_start < 0:
+        raise RuntimeError(f"Could not locate body of /{decl_regex}/")
+    depth = 0
+    pos = brace_start
+    while pos < len(text):
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace_start:pos + 1]
+        pos += 1
+    raise RuntimeError(f"Unbalanced braces in /{decl_regex}/")
+
+
+def check_release_failsafe_semantics() -> None:
+    """
+    The poll-thread stop is a handshake that cannot be host-tested (WiFiCx is
+    ARM64-only). Guard the source ordering/visibility contract instead:
+      1. ReleaseHardware quiesces the command work item, THEN stops the poll
+         thread, THEN shuts the stack down (bounded, no unbounded WdfWorkItemFlush);
+      2. the stop wait is 25 s and only STATUS_SUCCESS proves the thread exited;
+      3. a failed stop makes ReleaseHardware fail without touching the stack;
+      4. StartPollThread / EnsureStackBooted refuse to start polling once
+         Removing/ShutdownInProgress is set;
+      5. UkePilBoot issues no PAS_SHUTDOWN on auth/reset failure;
+      6. UkePilStop requires a visible 0x269 pre-sample.
+    """
+    cx = (ROOT / "src/uke_wpss_wificx.cpp").read_text(encoding="utf-8", errors="replace")
+    drv = (ROOT / "src/uke_wpss.c").read_text(encoding="utf-8", errors="replace")
+    pil = (ROOT / "src/uke_wpss_pil.c").read_text(encoding="utf-8", errors="replace")
+
+    release = extract_c_function(cx, r'extern\s+"C"\s+NTSTATUS\s+UkeWifiOnReleaseHardware\s*\(')
+    i_quiesce = release.find("UkeWifiQuiesceCmdWorkItem")
+    i_stop = release.find("UkeWifiStopPollThread")
+    i_shutdown = release.find("UkeWpssWifiShutdownStack")
+    if not (0 <= i_quiesce < i_stop < i_shutdown):
+        raise RuntimeError("UkeWifiOnReleaseHardware must order quiesce -> stop poll -> shutdown")
+    if "WdfWorkItemFlush" in release:
+        raise RuntimeError("Unbounded WdfWorkItemFlush reintroduced in UkeWifiOnReleaseHardware")
+    if re.search(r"if\s*\(\s*status\s*!=\s*STATUS_SUCCESS\s*\)\s*\{\s*[^}]*return\s+STATUS_DEVICE_BUSY",
+                 release, re.S) is None:
+        raise RuntimeError("UkeWifiOnReleaseHardware does not fail on a non-success poll stop")
+    if "ReleaseFailed" not in release:
+        raise RuntimeError("UkeWifiOnReleaseHardware does not latch ReleaseFailed for cleanup")
+    if "UkeWifiResumeCmdWorkItem" in release:
+        raise RuntimeError("UkeWifiOnReleaseHardware must not resume the boot gate")
+
+    stop = extract_c_function(cx, r"static\s+NTSTATUS\s+UkeWifiStopPollThread\s*\(")
+    if "UKE_WPSS_POLL_STOP_TIMEOUT_MS" not in stop:
+        raise RuntimeError("UkeWifiStopPollThread does not use the 25 s bound")
+    if "waitStatus != STATUS_SUCCESS" not in stop:
+        raise RuntimeError("UkeWifiStopPollThread does not compare the wait to STATUS_SUCCESS exactly")
+    if "PollLeaked" not in stop or "return STATUS_DEVICE_BUSY" not in stop:
+        raise RuntimeError("UkeWifiStopPollThread does not latch PollLeaked and fail on timeout")
+    if "PollStopCompleted" not in stop or "PollEverStarted" not in stop:
+        raise RuntimeError("UkeWifiStopPollThread can report success while another stop is in progress")
+
+    start = extract_c_function(cx, r"static\s+VOID\s+UkeWifiStartPollThread\s*\(")
+    if "Removing" not in start or "UkeWpssWifiIsShutdownInProgress" not in start:
+        raise RuntimeError("UkeWifiStartPollThread must refuse when Removing/ShutdownInProgress is set")
+    if start.find("UkeWpssWifiIsShutdownInProgress") > start.find("PsCreateSystemThread"):
+        raise RuntimeError("UkeWifiStartPollThread checks shutdown only after creating the thread")
+
+    boot = extract_c_function(cx, r"static\s+BOOLEAN\s+UkeWifiEnsureStackBooted\s*\(")
+    i_boot_call = boot.find("UkeWpssWifiBootStack")
+    i_recheck = boot.find("UkeWpssWifiIsShutdownInProgress")
+    i_opened = boot.find("StackOpened = TRUE", i_recheck) if i_recheck >= 0 else -1
+    i_mac = boot.find("UkeWpssWifiGetPermanentMac")
+    if not (0 <= i_boot_call < i_recheck < i_opened and i_recheck < i_mac):
+        raise RuntimeError("UkeWifiEnsureStackBooted must re-check shutdown/Removing after BootStack "
+                           "and before StackOpened/GetPermanentMac/StartPollThread")
+    if "Removing" not in boot[i_boot_call:i_recheck]:
+        raise RuntimeError("UkeWifiEnsureStackBooted post-boot re-check does not include Removing")
+
+    release_hw = extract_c_function(drv, r"static\s+NTSTATUS\s+UkeWpssEvtReleaseHardware\s*\(")
+    i_wdi = release_hw.find("UkeWifiOnReleaseHardware")
+    i_fail = release_hw.find("return STATUS_DEVICE_BUSY")
+    i_unmap = release_hw.find("UkeWpssUnmapCoreResources")
+    i_f2b = release_hw.find("UkeWpssExecuteF2bShutdown")
+    if not (0 <= i_wdi < i_fail < i_unmap and i_fail < i_f2b):
+        raise RuntimeError("UkeWpssEvtReleaseHardware must fail before ShutdownStack/unmap when the "
+                           "poll thread could not be stopped")
+
+    pil_boot = extract_c_function(pil, r"UINT32\s+UkePilBoot\s*\(")
+    if "UKE_SCM_PIL_PAS_SHUTDOWN" in pil_boot:
+        raise RuntimeError("UkePilBoot must not issue PAS_SHUTDOWN on the auth/reset failure path")
+
+    pil_stop = extract_c_function(pil, r"UINT32\s+UkePilStop\s*\(")
+    if "UKE_PIL_ERR_STOP_ACK_UNKNOWN" not in pil_stop:
+        raise RuntimeError("UkePilStop does not fail distinctly on an invisible 0x269 pre-sample")
+    if "UkeSmp2pInStateVisible" not in pil_stop:
+        raise RuntimeError("UkePilStop does not require a visible pre-sample before accepting an edge")
+
+
+def check_baseline_bss_semantics() -> None:
+    cx = (ROOT / "src/uke_wpss_wificx.cpp").read_text(encoding="utf-8")
+    if "UKE_WIFI_INTERNAL_BSS_INDICATE" in cx or "BssIndicateQueued" in cx:
+        raise RuntimeError("The .24 lifecycle candidate must retain inline BSS reporting")
+    prop = extract_c_function(cx, r"static\s+VOID\s+UkeWifiHandlePropertySync\s*\(")
+    branch = prop.split("case WDI_GET_BSS_ENTRY_LIST:", 1)[1].split("break;", 1)[0]
+    if "UkeWifiIndicateBssCache(DevCtx, Node->Header.PortId)" not in branch:
+        raise RuntimeError("The .24 GET handler must indicate its cache before completion")
+    print("BASELINE_2_0_24_BSS_ORDER=PASS")
+
+
 def main() -> None:
     check_no_readme()
     check_ro_boundaries()
+    check_lock_status_semantics()
+    print("LOCK_STATUS_SEMANTICS_CHECK=PASS")
+    check_release_failsafe_semantics()
+    print("RELEASE_FAILSAFE_CHECK=PASS")
+    check_baseline_bss_semantics()
     for d in (OUT, OUT_X64, OUT_ARM64, OUT_PKG):
         d.mkdir(parents=True, exist_ok=True)
 

@@ -89,7 +89,7 @@ def is_text(path: Path) -> bool:
 def transform_text(text: str, path: Path) -> tuple[str, bool]:
     """Apply reproducible public-tree transformations. Returns (text, changed)."""
     original = text
-    if path.name == "build.py":
+    if path.suffix.lower() == ".py":
         text, n1 = VC_RE.subn('VC = Path(os.environ.get("UKE_MSVC_DIR", ""))', text)
         text, n2 = SDK_RE.subn(lambda m: SDK_LINE, text)
         text, n3 = WDK_RE.subn(lambda m: f'{m.group(1)} = Path(os.environ.get("UKE_WDK_ROOT", ""))', text)

@@ -58,6 +58,14 @@ typedef struct _UKE_BATT_CTX {
     uke_u32                LastAppliedThermalLevel;
     uke_u32                PrevUsbOnline;
     UKE_PMIC_BATT_DATA     PmicData;
+    /* Atomic v1 volatile dock snapshot + legacy compat change detection */
+    uke_u64                PenDockSequence;
+    uke_u32                LastPenValidMask;
+    uke_u32                LastPenMacLo;
+    uke_u32                LastPenMacHi;
+    uke_u32                LastPenSoc;
+    uke_u32                LastPenHall3;
+    uke_u32                LastPenHall4;
 } UKE_BATT_CTX, *PUKE_BATT_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_BATT_CTX, UkeBattGetCtx);
@@ -204,6 +212,83 @@ static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx)
             RtlInitUnicodeString(&uVal, entries[i].Name);
             (void)ZwSetValueKey(paramsKey, &uVal, 0, REG_DWORD, &val, (ULONG)sizeof(val));
         }
+        /* Advertise atomic v1 volatile dock publisher and keep legacy compat keys. */
+        {
+            const UKE_PMIC_BATT_DATA *pen = &Ctx->PmicData;
+            ULONG pubVer = UKE_PEN_DOCK_PUBLISHER_VERSION;
+            struct {
+                PCWSTR Name;
+                ULONG  Present;
+                ULONG  Value;
+            } penDwords[] = {
+                { L"PenMacLo",      (pen->PenValidMask & UKE_PEN_VALID_MAC_LO) ? 1U : 0U, pen->PenMacLo },
+                { L"PenMacHi",      (pen->PenValidMask & UKE_PEN_VALID_MAC_HI) ? 1U : 0U, pen->PenMacHi },
+                { L"PenSoc",        (pen->PenValidMask & UKE_PEN_VALID_SOC) ? 1U : 0U,    pen->PenSoc },
+                { L"PenHall3",      (pen->PenValidMask & UKE_PEN_VALID_HALL3) ? 1U : 0U,  pen->PenHall3 },
+                { L"PenHall4",      (pen->PenValidMask & UKE_PEN_VALID_HALL4) ? 1U : 0U,  pen->PenHall4 },
+                { L"PenPropsValid", 1U,                                                   pen->PenValidMask }
+            };
+            uke_u64 penMac = 0ULL;
+            uke_wchar macText[18];
+            int macLen = 0;
+            ULONG k;
+
+            RtlInitUnicodeString(&uVal, L"PenDockPublisherVersion");
+            (void)ZwSetValueKey(paramsKey, &uVal, 0, REG_DWORD, &pubVer, (ULONG)sizeof(pubVer));
+
+            for (k = 0U; k < ARRAYSIZE(penDwords); ++k) {
+                RtlInitUnicodeString(&uVal, penDwords[k].Name);
+                if (penDwords[k].Present != 0U) {
+                    ULONG val = penDwords[k].Value;
+                    (void)ZwSetValueKey(paramsKey, &uVal, 0, REG_DWORD, &val, (ULONG)sizeof(val));
+                } else {
+                    (void)ZwDeleteValueKey(paramsKey, &uVal);
+                }
+            }
+
+            RtlInitUnicodeString(&uVal, L"PenMac");
+            if (UkePmicGetPenMac(pen, &penMac) != 0) {
+                macLen = UkePmicFormatPenMac(penMac, macText);
+            }
+            if (macLen > 0) {
+                (void)ZwSetValueKey(paramsKey, &uVal, 0, REG_SZ, macText,
+                                    (ULONG)((macLen + 1) * (int)sizeof(uke_wchar)));
+            } else {
+                (void)ZwDeleteValueKey(paramsKey, &uVal);
+            }
+        }
+        ZwClose(paramsKey);
+    }
+    ZwClose(svcKey);
+}
+
+static VOID UkeBattPublishPenDockSnapshot(_In_ const UKE_PEN_DOCK_SNAPSHOT *Snapshot)
+{
+    OBJECT_ATTRIBUTES oaSvc, oaParams, oaLive;
+    HANDLE svcKey = NULL, paramsKey = NULL, liveKey = NULL;
+    UNICODE_STRING paramsSubkey, liveSubkey, uVal;
+    ULONG pubVer = UKE_PEN_DOCK_PUBLISHER_VERSION;
+
+    if (Snapshot == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL || g_UkeBattSvcPath.Length == 0) {
+        return;
+    }
+    InitializeObjectAttributes(&oaSvc, &g_UkeBattSvcPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&svcKey, KEY_CREATE_SUB_KEY | KEY_SET_VALUE, &oaSvc))) {
+        return;
+    }
+    RtlInitUnicodeString(&paramsSubkey, L"Parameters");
+    InitializeObjectAttributes(&oaParams, &paramsSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, svcKey, NULL);
+    if (NT_SUCCESS(ZwCreateKey(&paramsKey, KEY_CREATE_SUB_KEY | KEY_SET_VALUE, &oaParams, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
+        RtlInitUnicodeString(&uVal, L"PenDockPublisherVersion");
+        (void)ZwSetValueKey(paramsKey, &uVal, 0, REG_DWORD, &pubVer, (ULONG)sizeof(pubVer));
+
+        RtlInitUnicodeString(&liveSubkey, L"PenDockLive");
+        InitializeObjectAttributes(&oaLive, &liveSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, paramsKey, NULL);
+        if (NT_SUCCESS(ZwCreateKey(&liveKey, KEY_SET_VALUE, &oaLive, 0, NULL, REG_OPTION_VOLATILE, NULL))) {
+            RtlInitUnicodeString(&uVal, L"PenDockSnapshot");
+            (void)ZwSetValueKey(liveKey, &uVal, 0, REG_BINARY, (PVOID)Snapshot, (ULONG)sizeof(*Snapshot));
+            ZwClose(liveKey);
+        }
         ZwClose(paramsKey);
     }
     ZwClose(svcKey);
@@ -288,7 +373,7 @@ static BOOLEAN UkeBattQueryPmicGlinkProp(
             st = iosb.Status;
         }
         if (NT_SUCCESS(st)) {
-            for (tries = 0U; tries < 3U && !ok; ++tries) {
+            for (tries = 0U; tries < 6U && !ok; ++tries) {
                 RtlZeroMemory(rxReq, sizeof(*rxReq));
                 rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
                 rxReq->TimeoutMs    = 250U;
@@ -480,7 +565,13 @@ static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_FG1_FASTCHARGE },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_FG1_RSOC },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_SOC_DECIMAL },
-        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PDO2 }
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PDO2 },
+        /* Pen dock identity/presence (XM_GET 0x50, verified live in pen-pmic-attached.json) */
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_MAC_LO },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_MAC_HI },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_SOC },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_HALL3 },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_HALL4 }
     };
     ULONG i, hits = 0U;
     UKE_PMIC_BATT_DATA sample = { 0 };
@@ -1254,6 +1345,7 @@ static NTSTATUS UkeBattEvtPrepareHardware(
 static NTSTATUS UkeBattEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)
 {
     PUKE_BATT_CTX ctx = UkeBattGetCtx(Device);
+    UKE_PEN_DOCK_SNAPSHOT clearedSnap;
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     InterlockedExchange(&ctx->PollingActive, 0L);
@@ -1287,6 +1379,8 @@ static NTSTATUS UkeBattEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLI
         ctx->AdspDevObj  = NULL;
     }
 
+    UkePmicClearPenDockSnapshot(&clearedSnap);
+    UkeBattPublishPenDockSnapshot(&clearedSnap);
     UkeBattPublishTelemetry(ctx);
     return STATUS_SUCCESS;
 }
@@ -1294,13 +1388,26 @@ static NTSTATUS UkeBattEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLI
 static NTSTATUS UkeBattEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_BATT_CTX ctx = UkeBattGetCtx(Device);
+    UKE_PEN_DOCK_SNAPSHOT dockSnap;
     UNREFERENCED_PARAMETER(PreviousState);
 
     WdfWaitLockAcquire(ctx->DataLock, NULL);
     UkeBattSampleLocked(ctx);
     ctx->DiagStep = 4U;
+    if (ctx->PmicGlinkOk) {
+        UkePmicBuildPenDockSnapshot(&ctx->PmicData, &ctx->PenDockSequence, KeQueryInterruptTime(), &dockSnap);
+    } else {
+        UkePmicClearPenDockSnapshot(&dockSnap);
+    }
+    ctx->LastPenValidMask = ctx->PmicData.PenValidMask;
+    ctx->LastPenMacLo = ctx->PmicData.PenMacLo;
+    ctx->LastPenMacHi = ctx->PmicData.PenMacHi;
+    ctx->LastPenSoc = ctx->PmicData.PenSoc;
+    ctx->LastPenHall3 = ctx->PmicData.PenHall3;
+    ctx->LastPenHall4 = ctx->PmicData.PenHall4;
     WdfWaitLockRelease(ctx->DataLock);
 
+    UkeBattPublishPenDockSnapshot(&dockSnap);
     UkeBattPublishTelemetry(ctx);
     InterlockedExchange(&ctx->PollingActive, 1L);
     (VOID)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(UKE_BATT_POLL_INTERVAL_MS));
@@ -1310,6 +1417,7 @@ static NTSTATUS UkeBattEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_S
 static NTSTATUS UkeBattEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     PUKE_BATT_CTX ctx = UkeBattGetCtx(Device);
+    UKE_PEN_DOCK_SNAPSHOT clearedSnap;
     UNREFERENCED_PARAMETER(TargetState);
 
     InterlockedExchange(&ctx->PollingActive, 0L);
@@ -1319,6 +1427,8 @@ static NTSTATUS UkeBattEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     if (ctx->PollWorkItem != NULL) {
         WdfWorkItemFlush(ctx->PollWorkItem);
     }
+    UkePmicClearPenDockSnapshot(&clearedSnap);
+    UkeBattPublishPenDockSnapshot(&clearedSnap);
     UkeBattPublishTelemetry(ctx);
     return STATUS_SUCCESS;
 }
@@ -1337,10 +1447,12 @@ static VOID UkeBattEvtPollTimer(_In_ WDFTIMER Timer)
 static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_BATT_CTX ctx = UkeBattGetCtx(WdfWorkItemGetParentObject(WorkItem));
+    UKE_PEN_DOCK_SNAPSHOT dockSnap;
     uke_u32 newPower;
     uke_u32 newCap;
     BOOLEAN shouldNotify = FALSE;
     BOOLEAN stateChanged;
+    BOOLEAN penChanged;
     ULONGLONG pc;
 
     if (InterlockedCompareExchange(&ctx->PollingActive, 1L, 1L) != 1L) {
@@ -1357,6 +1469,25 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
     newCap = ctx->Diag.CapacityMwh;
     pc = ctx->PollCount;
 
+    if (ctx->PmicGlinkOk) {
+        UkePmicBuildPenDockSnapshot(&ctx->PmicData, &ctx->PenDockSequence, KeQueryInterruptTime(), &dockSnap);
+    } else {
+        UkePmicClearPenDockSnapshot(&dockSnap);
+    }
+    penChanged =
+        ctx->PmicData.PenValidMask != ctx->LastPenValidMask ||
+        ctx->PmicData.PenMacLo != ctx->LastPenMacLo ||
+        ctx->PmicData.PenMacHi != ctx->LastPenMacHi ||
+        ctx->PmicData.PenSoc != ctx->LastPenSoc ||
+        ctx->PmicData.PenHall3 != ctx->LastPenHall3 ||
+        ctx->PmicData.PenHall4 != ctx->LastPenHall4;
+    ctx->LastPenValidMask = ctx->PmicData.PenValidMask;
+    ctx->LastPenMacLo = ctx->PmicData.PenMacLo;
+    ctx->LastPenMacHi = ctx->PmicData.PenMacHi;
+    ctx->LastPenSoc = ctx->PmicData.PenSoc;
+    ctx->LastPenHall3 = ctx->PmicData.PenHall3;
+    ctx->LastPenHall4 = ctx->PmicData.PenHall4;
+
     stateChanged = newPower != ctx->LastNotifiedPower || ctx->BatteryTag != ctx->LastNotifiedTag;
     shouldNotify = stateChanged ||
         (ctx->NotifyActive &&
@@ -1372,7 +1503,10 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
         (VOID)BatteryClassStatusNotify(ctx->ClassData);
     }
 
-    if (pc <= 2ULL || (pc % 15ULL) == 0ULL || stateChanged) {
+    /* Refresh volatile 48B dock snapshot every 3s poll so it never hits the 10s expiry. */
+    UkeBattPublishPenDockSnapshot(&dockSnap);
+
+    if (pc <= 2ULL || (pc % 15ULL) == 0ULL || stateChanged || penChanged) {
         UkeBattPublishTelemetry(ctx);
     }
 }

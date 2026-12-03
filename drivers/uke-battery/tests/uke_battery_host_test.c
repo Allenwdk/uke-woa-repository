@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include "uke_battery_hw.h"
 #include "uke_batt_glink.h"
 
@@ -235,6 +237,86 @@ int main(void)
         rsp[8] = UKE_PMIC_OP_BATTERY_SET;
         rsp[12] = UKE_PMIC_BATT_PROP_THERMAL_LEVEL;
         CHECK(UkePmicParseSetRsp(rsp, sizeof(rsp), UKE_PMIC_OP_BATTERY_SET, UKE_PMIC_BATT_PROP_THERMAL_LEVEL) == 1, "parse set rsp");
+    }
+
+    /* 10. Pen dock XM_GET (0x50) properties & atomic 48B v1 volatile dock snapshot */
+    {
+        UKE_PMIC_BATT_DATA pd;
+        UKE_PEN_DOCK_SNAPSHOT snap;
+        uke_u64 seq = 0ULL;
+        uke_u64 mac = 0ULL;
+        uke_wchar macText[18];
+        /* Exact 16-byte stray notification captured in pen-pmic-attached.json */
+        const uke_u8 stray16[16] = {
+            0x0AU, 0x80U, 0x00U, 0x00U, 0x02U, 0x00U, 0x00U, 0x00U,
+            0x07U, 0x00U, 0x00U, 0x00U, 0x50U, 0x00U, 0x00U, 0x00U
+        };
+        /* Exact 24-byte PEN_MAC_LO response captured in pen-pmic-attached.json */
+        const uke_u8 macLoRsp[24] = {
+            0x0AU, 0x80U, 0x00U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U,
+            0x50U, 0x00U, 0x00U, 0x00U, 0x5FU, 0x00U, 0x00U, 0x00U,
+            0x32U, 0x50U, 0xDDU, 0xEEU, 0x00U, 0x00U, 0x00U, 0x00U
+        };
+        uke_i32 val = 0;
+
+        CHECK(sizeof(UKE_PEN_DOCK_SNAPSHOT) == UKE_PEN_DOCK_SNAPSHOT_BYTES, "dock snapshot is exactly 48 bytes");
+        CHECK(offsetof(UKE_PEN_DOCK_SNAPSHOT, Version) == 0U, "snap Version @ 0");
+        CHECK(offsetof(UKE_PEN_DOCK_SNAPSHOT, Size) == 4U, "snap Size @ 4");
+        CHECK(offsetof(UKE_PEN_DOCK_SNAPSHOT, ValidMask) == 8U, "snap ValidMask @ 8");
+        CHECK(offsetof(UKE_PEN_DOCK_SNAPSHOT, MacLo) == 12U, "snap MacLo @ 12");
+        CHECK(offsetof(UKE_PEN_DOCK_SNAPSHOT, MacHi) == 16U, "snap MacHi @ 16");
+        CHECK(offsetof(UKE_PEN_DOCK_SNAPSHOT, Soc) == 20U, "snap Soc @ 20");
+        CHECK(offsetof(UKE_PEN_DOCK_SNAPSHOT, Hall3) == 24U, "snap Hall3 @ 24");
+        CHECK(offsetof(UKE_PEN_DOCK_SNAPSHOT, Hall4) == 28U, "snap Hall4 @ 28");
+        CHECK(offsetof(UKE_PEN_DOCK_SNAPSHOT, Sequence) == 32U, "snap Sequence @ 32");
+        CHECK(offsetof(UKE_PEN_DOCK_SNAPSHOT, InterruptTime100ns) == 40U, "snap InterruptTime100ns @ 40");
+
+        /* Stray 16B notification rejected; real 24B PEN_MAC_LO response accepted */
+        CHECK(UkePmicParsePropRsp(stray16, sizeof(stray16), UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_MAC_LO, &val) == 0,
+              "reject 16B stray notification");
+        CHECK(UkePmicParsePropRsp(macLoRsp, sizeof(macLoRsp), UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_MAC_LO, &val) == 1,
+              "accept live PEN_MAC_LO response");
+        CHECK((uke_u32)val == 0xEEDD5032U, "live PEN_MAC_LO == 0xEEDD5032");
+
+        /* Apply all 5 attached-pen properties from pen-pmic-attached.json */
+        memset(&pd, 0, sizeof(pd));
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_MAC_LO, (uke_i32)0xEEDD5032U);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_MAC_HI, 0x7061);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_SOC, 97);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_HALL3, 0);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_HALL4, 1);
+        CHECK(pd.PenValidMask == UKE_PEN_VALID_ALL, "all 5 pen props valid");
+        CHECK(UkePmicGetPenMac(&pd, &mac) == 1 && mac == 0x7061EEDD5032ULL, "combined pen MAC");
+        CHECK(UkePmicFormatPenMac(mac, macText) == 17 && wcscmp(macText, L"70:61:EE:DD:50:32") == 0, "canonical MAC format");
+
+        /* Build atomic 48B snapshot & verify freshness bounds (10s window) */
+        UkePmicBuildPenDockSnapshot(&pd, &seq, 500000000ULL, &snap);
+        CHECK(snap.Version == 1U && snap.Size == 48U && snap.ValidMask == UKE_PEN_VALID_ALL, "snap header");
+        CHECK(snap.MacLo == 0xEEDD5032U && snap.MacHi == 0x7061U && snap.Soc == 97U && snap.Hall3 == 0U && snap.Hall4 == 1U, "snap payload");
+        CHECK(snap.Sequence == 1ULL && seq == 1ULL && snap.InterruptTime100ns == 500000000ULL, "snap seq & time");
+        CHECK(UkePmicValidatePenDockSnapshot(&snap, 500000000ULL) == 1, "fresh at t=0");
+        CHECK(UkePmicValidatePenDockSnapshot(&snap, 500000000ULL + UKE_PEN_DOCK_MAX_AGE_100NS) == 1, "fresh at exact 10s");
+        CHECK(UkePmicValidatePenDockSnapshot(&snap, 500000000ULL + UKE_PEN_DOCK_MAX_AGE_100NS + 1ULL) == 0, "stale at 10s+100ns");
+        CHECK(UkePmicValidatePenDockSnapshot(&snap, 499999999ULL) == 0, "future timestamp rejected");
+
+        /* Sequence wrap skips 0 */
+        seq = 0xFFFFFFFFFFFFFFFFULL;
+        UkePmicBuildPenDockSnapshot(&pd, &seq, 600000000ULL, &snap);
+        CHECK(snap.Sequence == 1ULL && seq == 1ULL, "64-bit wrap skips zero sequence");
+
+        /* D0Exit/ReleaseHardware cleared snapshot has sequence=0 and fails validation */
+        UkePmicClearPenDockSnapshot(&snap);
+        CHECK(snap.Version == 1U && snap.Size == 48U && snap.Sequence == 0ULL && snap.ValidMask == 0U, "cleared snap");
+        CHECK(UkePmicValidatePenDockSnapshot(&snap, 600000000ULL) == 0, "cleared snap invalid");
+
+        /* Out-of-range pen properties are rejected and never set their valid bit */
+        memset(&pd, 0, sizeof(pd));
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_MAC_HI, 0x10000);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_SOC, 101);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_HALL3, 2);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_HALL4, -1);
+        CHECK(pd.PenValidMask == 0U, "out-of-range pen props rejected");
+        CHECK(UkePmicIsValidPenMac(0ULL) == 0 && UkePmicIsValidPenMac(0xFFFFFF123456ULL) == 0, "placeholder MACs rejected");
     }
 
     printf("UKE_BATTERY_HOST_TEST=PASS (%d assertions passed)\n", g_AssertCount);

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Build and offline-verify UKE clean-room NT36532 SPI + VHF Touchscreen driver."""
 from pathlib import Path
+import importlib.util
 import hashlib
 import json
 import os
@@ -21,7 +22,7 @@ if not WDK_ROOT.is_dir():
     raise SystemExit("UKE_WDK_ROOT must point to the extracted WDK toolchain root")
 VERSION = "10.0.26100.0"
 
-OUT = ROOT / "out"
+OUT = ROOT / "out/1.0.0.11"
 OUT_X64 = OUT / "x64"
 OUT_ARM64 = OUT / "arm64"
 OUT_PKG = OUT / "pkg"
@@ -40,7 +41,7 @@ def run_step(cmd, cwd, env, log_path):
 
 
 def sha(p: Path) -> str:
-    return hashlib.file_digest(p.open("rb"), "sha256").hexdigest()
+    return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
 def verify_wdf_bind(sys_path: Path) -> dict:
@@ -111,7 +112,7 @@ def main() -> None:
         ],
         OUT_X64, env_x64, OUT_X64 / "build.log",
     )
-    test_out = run_step([str(test_exe)], OUT_X64, env_x64, OUT_X64 / "test.log").strip()
+    test_out = run_step([str(test_exe)], ROOT, env_x64, OUT_X64 / "test.log").strip()
     print(test_out)
 
     env_arm64 = os.environ.copy()
@@ -144,7 +145,7 @@ def main() -> None:
             "/nodefaultlib", "/incremental:no", "/integritycheck",
             "bufferoverflowfastfailk.lib",
             "wdfdriverentry.lib", "wdfldr.lib", "vhfkm.lib", "libcntpr.lib",
-            "ntoskrnl.lib", "hal.lib",
+            "ntoskrnl.lib", "hal.lib", "wdmsec.lib",
         ],
         OUT_ARM64, env_arm64, OUT_ARM64 / "build.log",
     )
@@ -172,6 +173,11 @@ def main() -> None:
     pkg_cat = OUT_PKG / "uke_touch_hid.cat"
     assert pkg_cat.exists(), "Inf2Cat did not produce uke_touch_hid.cat"
 
+    pen_build_path = ROOT.parent / "uke-pen/build.py"
+    spec = importlib.util.spec_from_file_location("uke_pen_build", pen_build_path)
+    pen_build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pen_build)
+    pen_build.build_panel_capture(OUT)
     manifest = {
         "status": "OFFLINE BUILT & VERIFIED; PHYSICAL TEST DEFERRED",
         "physical_verified": False,

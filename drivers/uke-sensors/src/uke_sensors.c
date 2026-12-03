@@ -1686,6 +1686,18 @@ static NTSTATUS CreateOneSensor(
     return st;
 }
 
+static VOID JoinWorker(_Inout_ HANDLE *Thread)
+{
+    if (*Thread == NULL) return;
+    /* The worker may be between testing StopEvent and issuing synchronous I/O.
+     * Retry cancellation until it really exits before closing its shared handles. */
+    do {
+        (void)CancelSynchronousIo(*Thread);
+    } while (WaitForSingleObject(*Thread, 100U) == WAIT_TIMEOUT);
+    CloseHandle(*Thread);
+    *Thread = NULL;
+}
+
 static VOID StopWorkerThreads(_In_ PUKE_DEV_CTX dev)
 {
     if (dev->StopEvent != NULL) {
@@ -1694,24 +1706,9 @@ static VOID StopWorkerThreads(_In_ PUKE_DEV_CTX dev)
     if (dev->WakeEvent != NULL) {
         SetEvent(dev->WakeEvent);
     }
-    if (dev->FastRpcThread != NULL) {
-        (void)CancelSynchronousIo(dev->FastRpcThread);
-        WaitForSingleObject(dev->FastRpcThread, 2000);
-        CloseHandle(dev->FastRpcThread);
-        dev->FastRpcThread = NULL;
-    }
-    if (dev->TftpThread != NULL) {
-        (void)CancelSynchronousIo(dev->TftpThread);
-        WaitForSingleObject(dev->TftpThread, 2000);
-        CloseHandle(dev->TftpThread);
-        dev->TftpThread = NULL;
-    }
-    if (dev->WorkerThread != NULL) {
-        (void)CancelSynchronousIo(dev->WorkerThread);
-        WaitForSingleObject(dev->WorkerThread, 2000);
-        CloseHandle(dev->WorkerThread);
-        dev->WorkerThread = NULL;
-    }
+    JoinWorker(&dev->FastRpcThread);
+    JoinWorker(&dev->TftpThread);
+    JoinWorker(&dev->WorkerThread);
     if (dev->AdspHandle != INVALID_HANDLE_VALUE && dev->AdspHandle != NULL) {
         CloseHandle(dev->AdspHandle);
         dev->AdspHandle = INVALID_HANDLE_VALUE;
@@ -1749,12 +1746,20 @@ static NTSTATUS EvtDeviceD0Entry(
     }
     dev->StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     dev->WakeEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (dev->StopEvent == NULL || dev->WakeEvent == NULL) {
+        StopWorkerThreads(dev);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     dev->AdspHandle = INVALID_HANDLE_VALUE;
     dev->TftpAdspHandle = INVALID_HANDLE_VALUE;
     dev->FastRpcAdspHandle = INVALID_HANDLE_VALUE;
     dev->TftpThread    = CreateThread(NULL, 0, TftpWorkerThread, dev, 0, NULL);
     dev->FastRpcThread = CreateThread(NULL, 0, FastRpcWorkerThread, dev, 0, NULL);
     dev->WorkerThread  = CreateThread(NULL, 0, SscWorkerThread, dev, 0, NULL);
+    if (dev->TftpThread == NULL || dev->FastRpcThread == NULL || dev->WorkerThread == NULL) {
+        StopWorkerThreads(dev);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     FlushTelemetry(dev);
     return STATUS_SUCCESS;
 }
@@ -1872,7 +1877,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
         return st;
     }
 
-    st = CreateOneSensor(dev, UKE_SENSOR_IDX_REAR_ALS, "ambient_light", TRUE,
+    st = CreateOneSensor(dev, UKE_SENSOR_IDX_REAR_ALS, "ambient_light_back", TRUE,
                          &GUID_SensorType_AmbientLight, &GUID_SensorCategory_Light,
                          &g_PuidRearAls, L"Xiaomi Pad 7 Rear Ambient Light Sensor", L"SIP1328 SSC Rear ALS");
     WriteDevDiag(device, L"InitStep", 6U);

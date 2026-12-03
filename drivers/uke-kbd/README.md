@@ -1,13 +1,13 @@
 # uke-kbd
 
-**Status:** `PARTIAL`  
+**Status:** `ACCEPTED`  
 **License:** MIT  
 **Role:** Nanosic Pogo keyboard and touchpad  
 **Device IDs:** `ACPI\UKEK0001`
 
 ## Verification
 
-Host tests pass; PnP status 0; Pogo hot-plug works. The ~32 ms low-pulse recovery path is still under test.
+Host tests pass; PnP status 0 (1.0.0.9); Pogo hot-plug, cold boot, typing, and touchpad verified on device.
 
 ## Limits
 

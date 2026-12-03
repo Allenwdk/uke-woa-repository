@@ -22,7 +22,7 @@ Xiaomi Pad 7（`uke`，Qualcomm SM7675，Adreno 732）的 Windows on ARM 驱动�
 
 | 路径 | 内容 |
 |---|---|
-| `drivers/` | 21 个 MIT 驱动 |
+| `drivers/` | 23 个 MIT 驱动 |
 | `gpl/uke-touch-thp/` | GPL-3.0-or-later 离线 THP 解码组件 |
 | `docs/` | 架构、驱动状态、构建、安全、参考、固件 |
 | `tools/` | `sync_from_woa.py`、`verify_repo.py`、`apply_license.py` |
@@ -46,13 +46,15 @@ Xiaomi Pad 7（`uke`，Qualcomm SM7675，Adreno 732）的 Windows on ARM 驱动�
 | `uke-tsens` | ACCEPTED | SM7675 TSENS v2 35 通道温度传感器驱动。 |
 | `uke-wpss` | PARTIAL | QCA6750 Wi-Fi 6E WLAN 驱动（PIL、QMI、SMMU、WifiCx）。 |
 | `uke-bt` | PARTIAL | WCN6750 蓝牙 UART 传输驱动。 |
-| `uke-kbd` | PARTIAL | Nanosic Pogo 键盘/触控板 VHF 驱动。 |
+| `uke-kbd` | ACCEPTED | Nanosic Pogo 键盘/触控板 VHF 驱动。 |
 | `uke-ir` | DEPLOYED | QUP0 SE1 SPI 红外发射驱动。 |
-| `uke-sensors` | PARTIAL | ADSP SSC 传感器中枢驱动（QMI、TFTP、FastRPC）。 |
+| `uke-sensors` | ACCEPTED | ADSP SSC 传感器中枢驱动（QMI、TFTP、FastRPC）。 |
 | `uke-touch-hid` | ACCEPTED | Novatek NT36532 SPI 触摸屏驱动，提供 VHF HID 上报。 |
 | `uke-hall` | ACCEPTED | 双霍尔传感器驱动，上报翻盖与平板模式状态（HID）。 |
-| `uke-audio` | PARTIAL | AudioReach 播放/采集驱动，含四路 FS19xx 功放与 WCD939x codec 配置。 |
+| `uke-audio` | ACCEPTED | AudioReach 播放/采集驱动，含四路 FS19xx 功放与 WCD939x codec 配置。 |
 | `uke-adsp` | PARTIAL | ADSP PIL/GLINK/GPR/QRTR 核心子系统驱动。 |
+| `uke-pen` | ACCEPTED | 集成手写笔 HID 驱动，融合 Novatek 触控面板手笔帧与 BLE 压感上报。 |
+| `uke-camera` | PARTIAL | SM7675 双摄 KMDF 控制面驱动，支持后摄 OV13B10（CCI0）与前摄 OV08D10（QUP1 SE0 I2C + SMMU）原生上电与读 ID。 |
 | `uke-touch-thp` | OFFLINE | 离线 Novatek THP 帧解码组件（5432 字节帧、60x40 矩阵、几何校验、触点跟踪）。 |
 
 

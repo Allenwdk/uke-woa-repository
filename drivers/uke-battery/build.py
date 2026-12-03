@@ -10,7 +10,7 @@ import struct
 import subprocess
 
 ROOT = Path(__file__).resolve().parent
-OUT = ROOT / "out"
+OUT = ROOT / "out" / "1.0.0.9"
 OUT_X64 = OUT / "x64"
 OUT_ARM64 = OUT / "arm64"
 OUT_PKG = OUT / "pkg"
@@ -142,7 +142,7 @@ def verify_wdf_bind(sys_path: Path, map_path: Path) -> dict:
 
 
 def check_no_readme() -> None:
-    readmes = [p for p in ROOT.rglob("*") if p.is_file() and p.name.lower().startswith("readme") and p.name != "README.md"]
+    readmes = [p for p in OUT_PKG.glob("*") if p.is_file() and p.name.lower().startswith("readme")]
     if readmes:
         raise RuntimeError(f"Forbidden README file(s) found: {readmes}")
 

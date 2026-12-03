@@ -14,6 +14,31 @@
 #define UKE_KBD_POOL_TAG      'dbKU'
 #define UKE_KBD_IO_TIMEOUT_MS 1500U
 
+/*
+ * Conservative hardening limits. Recovery paths are bounded and rate-limited so
+ * that a healthy keyboard never waits on them and a broken one cannot wedge the
+ * PnP worker, an interrupt, or a work item forever.
+ */
+#define UKE_KBD_READ_LOCK_TIMEOUT_MS        2000U
+#define UKE_KBD_WORKITEM_FLUSH_TIMEOUT_MS   5000U
+/*
+ * Health-watchdog timing (stall window, probe window/rate limit, fail limit,
+ * 30 s activation limit and the 30 s input-arm window) lives in
+ * uke_kbd_proto.h so the arithmetic is host-testable.
+ */
+#define UKE_KBD_FW_RETRY_INTERVAL_100NS       (30ULL * 10000000ULL)
+/*
+ * A 0x5C frame aborts host activation but does not itself prove a ROM
+ * bootloader. The 1 Hz diag timer re-enqueues the read work item for a retry
+ * even while HostInitDone is clear; attempts are spaced 2 s apart and capped so
+ * a dead MCU cannot keep the worker busy forever.
+ */
+#define UKE_KBD_ACTIVATION_RETRY_INTERVAL_100NS (2ULL * 10000000ULL)
+#define UKE_KBD_ACTIVATION_RETRY_MAX          10L
+
+/* Distinct internal status: a 0x5C ROM-bootloader frame, not a 0x57 HID frame. */
+#define UKE_KBD_STATUS_BOOTLOADER_FRAME ((NTSTATUS)0xE0000101L)
+
 typedef struct _UKE_KBD_CTX {
     WDFDEVICE       Device;
     WDFINTERRUPT    Interrupt;
@@ -63,6 +88,46 @@ typedef struct _UKE_KBD_CTX {
     volatile LONG   TpGetFeatCount;
     volatile LONG   TpSetFeatCount;
     volatile LONG   DiagDirty;
+
+    /* Hardening / recovery state (telemetry and bounded waits). */
+    volatile LONG   WorkItemsRunning;
+    KEVENT          WorkItemsIdleEvent;
+    volatile LONG   ReadLockTimeoutCount;
+    volatile LONG   InvalidFrameCount;
+    volatile LONG   BootloaderSeen;
+    volatile LONG   BootloaderFrameCount;
+    volatile LONG   BootloaderRetryPending;
+    volatile LONG   FwRetryInProgress;
+    volatile LONG   FwRetryAttemptCount;
+    volatile LONG   FwUploadDoneFlag;
+    volatile LONG   FwBootloaderDetected;
+    volatile LONG   FwActivationPending;
+    volatile LONG   BootloaderConfirmed;
+    volatile LONG   ActivationRetryPending;
+    volatile LONG   ActivationRetryCount;
+    volatile LONG   ActivationAbortCount;
+    volatile LONG64 LastActivationRetryTick;
+    uke_u64         LastBootloaderFrameTick;
+    uke_u32         BootloaderFrameStreak;
+    volatile LONG64 LastFwRetryTick;
+    volatile LONG   HealthStallTicks;      /* legacy name: mirrors Health.InputStallTicks */
+    volatile LONG   InputStallTicks;       /* consecutive 1 Hz samples without VHF input */
+    volatile LONG   WatchdogTriggerCount;
+    volatile LONG   HealthStallPending;
+    volatile LONG   ProbePending;
+    volatile LONG   ProbeOutstanding;      /* mirror of Health.ProbeOutstanding */
+    volatile LONG   ProbeReplySeen;        /* probe read captured a valid 0x57 frame */
+    volatile LONG   ProbeFailStreak;       /* legacy name: mirrors Health.ProbeFailStreak */
+    volatile LONG   ProbeCount;
+    volatile LONG   ProbeFailCount;
+    volatile LONG   ProbeNoInputCount;     /* cumulative probes with no VHF input */
+    volatile LONG   ProbeTimeoutPending;
+    LONG            LastProbeWriteStatus;
+    LONG            LastProbeReadStatus;
+    volatile LONG64 LastInputTick;         /* 100 ns interrupt time of the newest VHF input */
+    volatile LONG64 LastProbeSentTick;     /* completed-write time of the outstanding probe */
+    UKE_KBD_HEALTH_STATE Health;
+
     BOOLEAN         InHostInit;
     BOOLEAN         LastConnected;
     uke_u8          BacklightLevel;
@@ -144,6 +209,17 @@ enum {
     UKE_KBD_STEP_VHF_START       = 9,
     UKE_KBD_STEP_D0_ENTRY_OK     = 10,
     UKE_KBD_STEP_SELF_MANAGED_OK = 11
+};
+
+/* DiagStep sub-codes for bounded-recovery events (written without ReadLock). */
+enum {
+    UKE_KBD_DIAG_SUB_READLOCK_TIMEOUT = 0x20,
+    UKE_KBD_DIAG_SUB_INVALID_FRAME    = 0x21,
+    UKE_KBD_DIAG_SUB_BOOTLOADER_SEEN  = 0x22,
+    UKE_KBD_DIAG_SUB_HEALTH_STALL     = 0x23,
+    UKE_KBD_DIAG_SUB_REACTIVATION     = 0x24,
+    UKE_KBD_DIAG_SUB_FLUSH_TIMEOUT    = 0x25,
+    UKE_KBD_DIAG_SUB_PROBE_TIMEOUT    = 0x26
 };
 
 static WCHAR g_UkeKbdSvcPathBuf[UKE_KBD_REG_MAX_CHARS + 1];
@@ -236,6 +312,17 @@ static VOID UkeKbdRecordStep(_In_ ULONG Step)
 static VOID UkeKbdRecordFailure(_In_ ULONG Step, _In_ NTSTATUS Status)
 {
     UkeKbdWriteParamDword(L"FailStep", Step);
+    UkeKbdWriteParamDword(L"LastError", (ULONG)Status);
+}
+
+/*
+ * Recovery-path telemetry. These writes never take ReadLock: a lock timeout must
+ * be recordable while the lock is unavailable, and diag must not create a second
+ * serialization point with the I2C path.
+ */
+static VOID UkeKbdRecordDiagSubStep(_In_ ULONG SubStep, _In_ NTSTATUS Status)
+{
+    UkeKbdWriteParamDword(L"DiagStep", SubStep);
     UkeKbdWriteParamDword(L"LastError", (ULONG)Status);
 }
 
@@ -367,6 +454,8 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
     UKE_KBD_VENDOR_INFO vendorInfo;
     NTSTATUS status;
     BOOLEAN logI2cDiag;
+    BOOLEAN validHdr;
+    BOOLEAN bootloaderFrame = FALSE;
 
     if (Ctx->SpbTarget == NULL || !Ctx->VhfStarted ||
         InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
@@ -399,6 +488,57 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
     readLen = (bytesDone > (ULONG_PTR)sizeof(Ctx->RawReadBuf))
         ? (uke_u32)sizeof(Ctx->RawReadBuf)
         : (uke_u32)bytesDone;
+
+    validHdr = (BOOLEAN)(UkeKbdValidateFrameHeader(Ctx->RawReadBuf, readLen) != 0);
+
+    /*
+     * A Nanosic 803 ROM bootloader reply is a 0x5C-prefixed frame that is not a
+     * valid 0x57 HID frame. A single 0x5C is only a retryable activation abort:
+     * 0x57 ^ 0x5C = 0x0B, so one flipped HID byte can fake it. Two consecutive
+     * 0x5C frames within 2 s are required before the MCU is treated as a real
+     * bootloader and the (30 s rate-limited) re-upload is armed.
+     */
+    if (!validHdr && UkeKbdIsBootloaderFrame(Ctx->RawReadBuf, readLen)) {
+        BOOLEAN confirmed;
+
+        bootloaderFrame = TRUE;
+        InterlockedIncrement(&Ctx->BootloaderFrameCount);
+        confirmed = (BOOLEAN)(UkeKbdNoteBootloaderFrame(
+            &Ctx->LastBootloaderFrameTick,
+            &Ctx->BootloaderFrameStreak,
+            (uke_u64)KeQueryInterruptTime()) != 0);
+
+        if (InterlockedCompareExchange(&Ctx->BootloaderSeen, 1, 0) == 0) {
+            UkeKbdWriteParamDword(L"BootloaderSeen", 1U);
+        }
+
+        /*
+         * The retryable-abort path must work before any activation has run (the
+         * very first read can already be 0x5C), so arm it whenever host init is
+         * still incomplete. A successful activation clears it.
+         */
+        if (InterlockedCompareExchange(&Ctx->HostInitDone, 0, 0) == 0) {
+            InterlockedExchange(&Ctx->ActivationRetryPending, 1);
+        }
+
+        if (confirmed) {
+            InterlockedExchange(&Ctx->BootloaderRetryPending, 1);
+            if (InterlockedCompareExchange(&Ctx->BootloaderConfirmed, 1, 0) == 0) {
+                UkeKbdWriteParamDword(L"BootloaderConfirmed", 1U);
+                UkeKbdRecordDiagSubStep(UKE_KBD_DIAG_SUB_BOOTLOADER_SEEN, STATUS_SUCCESS);
+            }
+        }
+    } else {
+        /*
+         * Any non-0x5C frame (valid HID frame or an ordinary corrupt frame)
+         * breaks the consecutive-bootloader-frame chain.
+         */
+        UkeKbdClearBootloaderFrameStreak(&Ctx->BootloaderFrameStreak, &Ctx->LastBootloaderFrameTick);
+        if (!validHdr) {
+            InterlockedIncrement(&Ctx->InvalidFrameCount);
+            UkeKbdRecordDiagSubStep(UKE_KBD_DIAG_SUB_INVALID_FRAME, STATUS_UNSUCCESSFUL);
+        }
+    }
 
     hdr = ((ULONG)Ctx->RawReadBuf[0]) |
           ((ULONG)Ctx->RawReadBuf[1] << 8U) |
@@ -575,6 +715,12 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
 
         if (submitted) {
             Ctx->VhfReportCount++;
+            /*
+             * VHF report progress is the watchdog's ONLY health signal. Record
+             * the arrival time here, where the report is actually submitted,
+             * rather than at the 1 Hz sample.
+             */
+            InterlockedExchange64(&Ctx->LastInputTick, (LONG64)KeQueryInterruptTime());
             if (!NT_SUCCESS(vhfSt) || Ctx->VhfReportCount == 1U) {
                 Ctx->LastVhfStatus = (ULONG)vhfSt;
             }
@@ -616,7 +762,45 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
         UkeKbdWriteParamDword(L"TpVersion", (ULONG)vendorInfo.TpVersion);
     }
 
+    /*
+     * Recording a valid 0x57 frame here only lets UkeKbdRunHealthProbe skip its
+     * confirming read; it is NOT health progress. An A01/A2 status reply must
+     * never clear an input stall or answer a probe: the watchdog counts only a
+     * new VHF input report (recorded above when `submitted` is set).
+     */
+    if (validHdr) {
+        InterlockedExchange(&Ctx->ProbeReplySeen, 1);
+    }
+
+    /*
+     * Preserve baseline v1.0.0.6 semantics for ordinary invalid frames: the
+     * first post-D0 read on this platform is a 0x57 00 00 00 status frame that
+     * fails header validation, and activation must still run on it. Only a
+     * 0x5C ROM-bootloader frame gets a distinct status so callers know not to
+     * set HostInitDone or consume the one-shot version query.
+     */
+    if (bootloaderFrame) {
+        return UKE_KBD_STATUS_BOOTLOADER_FRAME;
+    }
+
     return STATUS_SUCCESS;
+}
+
+/*
+ * Clear the passive-level probe handoff and its telemetry mirrors after any
+ * activation. The input-stall engine itself is owned by the 1 Hz timer (it is
+ * reset on D0 entry and whenever host init or the pogo link is down), so this
+ * never writes UKE_KBD_CTX::Health from the work item.
+ */
+static VOID UkeKbdResetHealthProbeState(_In_ PUKE_KBD_CTX Ctx)
+{
+    InterlockedExchange(&Ctx->HealthStallTicks, 0);
+    InterlockedExchange(&Ctx->InputStallTicks, 0);
+    InterlockedExchange(&Ctx->ProbeFailStreak, 0);
+    InterlockedExchange(&Ctx->ProbePending, 0);
+    InterlockedExchange(&Ctx->ProbeOutstanding, 0);
+    InterlockedExchange(&Ctx->ProbeReplySeen, 0);
+    InterlockedExchange64(&Ctx->LastProbeSentTick, 0);
 }
 
 static VOID UkeKbdSleepMs(_In_ ULONG Millis);
@@ -642,9 +826,67 @@ static NTSTATUS UkeKbdSendHostCmd1(
     return WdfIoTargetSendWriteSynchronously(Ctx->SpbTarget, NULL, &writeDesc, NULL, &reqOpts, &written);
 }
 
+/*
+ * One lightweight health probe: the same 0xA1 MCU/pogo status query that the
+ * activation sequence sends as its step 3, but without power-on, touchpad
+ * enable, version queries, backlight or LED writes. Executed at PASSIVE_LEVEL
+ * by EvtReadWorkItem under ReadLock.
+ *
+ * The probe is only a liveness *hint* for the MCU. Its A2 status reply never
+ * counts as health success: the watchdog alone decides success/failure from a
+ * new VHF input report within 5 s of the completed write below. The confirming
+ * read merely captures the late A2 frame so the I2C stream stays drained.
+ */
+static VOID UkeKbdRunHealthProbe(_In_ PUKE_KBD_CTX Ctx)
+{
+    NTSTATUS writeSt;
+    NTSTATUS readSt;
+    ULONGLONG sentTick;
+
+    writeSt = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0xA1U, 0x01U);
+    Ctx->LastProbeWriteStatus = writeSt;
+    if (!NT_SUCCESS(writeSt)) {
+        /*
+         * The probe never reached the MCU. Do not let the watchdog charge it as
+         * a failed probe: drop the outstanding mark and let the normal 5 s
+         * probe rate limit re-arm one.
+         */
+        InterlockedExchange(&Ctx->ProbeOutstanding, 0);
+        InterlockedExchange(&Ctx->ProbePending, 0);
+        InterlockedExchange(&Ctx->DiagDirty, 1);
+        return;
+    }
+
+    /*
+     * Only a probe the SPB layer accepted on the wire counts as issued. Both
+     * ProbeCount and the 5 s input window start after the write completed.
+     */
+    sentTick = KeQueryInterruptTime();
+    InterlockedIncrement(&Ctx->ProbeCount);
+    InterlockedExchange64(&Ctx->LastProbeSentTick, (LONG64)sentTick);
+
+    UkeKbdSleepMs(20U);
+    readSt = UkeKbdReadAndDispatchOnce(Ctx);
+    Ctx->LastProbeReadStatus = readSt;
+
+    /*
+     * One confirming read for a slow A2 reply. This is still the same single
+     * 0xA1 query; it only widens the passive-side capture window.
+     */
+    if (InterlockedCompareExchange(&Ctx->ProbeReplySeen, 0, 0) == 0) {
+        UkeKbdSleepMs(20U);
+        readSt = UkeKbdReadAndDispatchOnce(Ctx);
+        Ctx->LastProbeReadStatus = readSt;
+    }
+
+    InterlockedExchange(&Ctx->DiagDirty, 1);
+}
+
 static VOID UkeKbdActivateKeyboardAndTouchpad(_In_ PUKE_KBD_CTX Ctx)
 {
     NTSTATUS st;
+    NTSTATUS readSt;
+    BOOLEAN completed = FALSE;
 
     if (Ctx->SpbTarget == NULL || !Ctx->VhfStarted ||
         InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
@@ -653,43 +895,65 @@ static VOID UkeKbdActivateKeyboardAndTouchpad(_In_ PUKE_KBD_CTX Ctx)
 
     if (InterlockedCompareExchange(&Ctx->HostInitDone, 0, 0) != 0) {
         Ctx->ReactivateCount++;
+        UkeKbdRecordDiagSubStep(UKE_KBD_DIAG_SUB_REACTIVATION, STATUS_SUCCESS);
     }
     Ctx->InHostInit = TRUE;
 
     /* 1. Screen ON / Set keyboard power on (0x25 = 0x01) */
     st = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x25U, 0x01U);
     UkeKbdWriteParamDword(L"PowerOnWriteSt", (ULONG)st);
+    if (!NT_SUCCESS(st)) {
+        goto HostInitEnd;
+    }
     UkeKbdSleepMs(30U);
-    (void)UkeKbdReadAndDispatchOnce(Ctx);
+    readSt = UkeKbdReadAndDispatchOnce(Ctx);
+    if (!NT_SUCCESS(readSt)) {
+        goto HostInitEnd;
+    }
 
     if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
-        Ctx->InHostInit = FALSE;
-        return;
+        goto HostInitEnd;
     }
 
     /* 2. Enable Precision Touchpad HID reporting (0x21 = 0x01) */
     st = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x21U, 0x01U);
     UkeKbdWriteParamDword(L"TpEnableWriteSt", (ULONG)st);
+    if (!NT_SUCCESS(st)) {
+        goto HostInitEnd;
+    }
     UkeKbdSleepMs(20U);
-    (void)UkeKbdReadAndDispatchOnce(Ctx);
+    readSt = UkeKbdReadAndDispatchOnce(Ctx);
+    if (!NT_SUCCESS(readSt)) {
+        goto HostInitEnd;
+    }
 
-    /* 3. Query MCU / Pogo status (0xA1 = 0x01 -> expects A2 reply) */
+    /* 3. Query MCU / Pogo status (0xA1 = 0x01 -> expects A2 reply). The health
+     *    watchdog sends this same query on its own, without re-activation. */
     st = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0xA1U, 0x01U);
     UkeKbdWriteParamDword(L"StatusQueryWriteSt", (ULONG)st);
     UkeKbdSleepMs(20U);
-    (void)UkeKbdReadAndDispatchOnce(Ctx);
+    readSt = UkeKbdReadAndDispatchOnce(Ctx);
+    if (readSt == UKE_KBD_STATUS_BOOTLOADER_FRAME) {
+        goto HostInitEnd;
+    }
 
     /* 4. Query Keyboard & Touchpad firmware versions (dst=0x30, target=0x38, cmd=0x01, val=0x00) */
     st = UkeKbdSendHostCmd1(Ctx, 0x30U, 0x38U, 0x01U, 0x00U);
     UkeKbdWriteParamDword(L"KbdVerQueryWriteSt", (ULONG)st);
     UkeKbdSleepMs(20U);
-    (void)UkeKbdReadAndDispatchOnce(Ctx);
+    readSt = UkeKbdReadAndDispatchOnce(Ctx);
+    if (readSt == UKE_KBD_STATUS_BOOTLOADER_FRAME) {
+        goto HostInitEnd;
+    }
 
     /* 5. Set keyboard backlight level (default 60% = 0x3C on initial boot; preserve on reattach) */
     st = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x23U, Ctx->BacklightLevel);
     UkeKbdWriteParamDword(L"BacklightWriteSt", (ULONG)st);
     UkeKbdSleepMs(15U);
-    (void)UkeKbdReadAndDispatchOnce(Ctx);
+    readSt = UkeKbdReadAndDispatchOnce(Ctx);
+    if (readSt == UKE_KBD_STATUS_BOOTLOADER_FRAME) {
+        goto HostInitEnd;
+    }
 
     /* 6. Sync Caps Lock LED preserving DesiredCapsLed (0x2E = 0xFD ON / 0xFC OFF) */
     {
@@ -701,10 +965,34 @@ static VOID UkeKbdActivateKeyboardAndTouchpad(_In_ PUKE_KBD_CTX Ctx)
         InterlockedExchange(&Ctx->DiagDirty, 1);
     }
 
-    Ctx->LastConnected = TRUE;
+    completed = TRUE;
+HostInitEnd:
     Ctx->InHostInit = FALSE;
-    InterlockedExchange(&Ctx->HostInitDone, 1);
-    UkeKbdWriteParamDword(L"HostInitDone", 1U);
+    if (completed && InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) != 0) {
+        Ctx->LastConnected = TRUE;
+        InterlockedExchange(&Ctx->HostInitDone, 1);
+        /*
+         * Consume the one-shot version query only now that activation actually
+         * completed. A successful activation also clears the bootloader-abort
+         * retry bookkeeping regardless of which path ran it.
+         */
+        InterlockedExchange(&Ctx->VersionQueried, 1);
+        InterlockedExchange(&Ctx->ActivationRetryPending, 0);
+        InterlockedExchange(&Ctx->ActivationRetryCount, 0);
+        InterlockedExchange64(&Ctx->LastActivationRetryTick, 0);
+        UkeKbdWriteParamDword(L"HostInitDone", 1U);
+        UkeKbdResetHealthProbeState(Ctx);
+    } else {
+        /* Retry required SPB transactions or a ROM reply while still in D0. */
+        InterlockedExchange(&Ctx->HostInitDone, 0);
+        UkeKbdWriteParamDword(L"HostInitDone", 0U);
+        InterlockedExchange(&Ctx->VersionQueried, 0);
+        InterlockedExchange(&Ctx->ActivationRetryPending,
+                            InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0));
+        InterlockedIncrement(&Ctx->ActivationAbortCount);
+        InterlockedExchange(&Ctx->DiagDirty, 1);
+        UkeKbdResetHealthProbeState(Ctx);
+    }
 }
 
 static VOID UkeKbdQueryFirmwareVersion(_In_ PUKE_KBD_CTX Ctx)
@@ -881,6 +1169,9 @@ static VOID UkeKbdTryBootloaderFirmwareUpload(_In_ PUKE_KBD_CTX Ctx)
         return;
     }
 
+    InterlockedExchange(&Ctx->FwUploadDoneFlag, 0);
+    InterlockedExchange(&Ctx->FwBootloaderDetected, 0);
+
     /* Probe Nanosic 803 ROM bootloader ID (0x5C, 0x04 -> expect 0xC8). */
     status = UkeKbdBootWriteCmd1(Ctx, UKE_KBD_BOOT_CMD_READ_ID);
     if (NT_SUCCESS(status)) {
@@ -892,6 +1183,7 @@ static VOID UkeKbdTryBootloaderFirmwareUpload(_In_ PUKE_KBD_CTX Ctx)
         UkeKbdWriteParamDword(L"FwUploadDone", 0U);
         return;
     }
+    InterlockedExchange(&Ctx->FwBootloaderDetected, 1);
 
     status = UkeKbdLoadFirmwareFile(kFwPath, &fwBuf, &fwLen);
     UkeKbdWriteParamDword(L"FwFileStatus", (ULONG)status);
@@ -976,7 +1268,121 @@ static VOID UkeKbdTryBootloaderFirmwareUpload(_In_ PUKE_KBD_CTX Ctx)
         UkeKbdSleepMs(120U);
         UkeKbdSampleGpioStatusPin(Ctx);
         UkeKbdWriteParamDword(L"FwUploadDone", 1U);
+        InterlockedExchange(&Ctx->FwUploadDoneFlag, 1);
+        /* The rebooted MCU runs application firmware: activation must re-run. */
+        InterlockedExchange(&Ctx->FwActivationPending, 1);
     }
+}
+
+/*
+ * One bootloader upload attempt. If the MCU answered as a bootloader but the
+ * upload did not complete, re-arm the pending flag so the 1 Hz pump can retry
+ * after the 30 s rate limit. If it is not in bootloader mode, clear the retry:
+ * a later 0x5C frame will arm it again.
+ */
+static BOOLEAN UkeKbdRunBootloaderUploadAttempt(_In_ PUKE_KBD_CTX Ctx)
+{
+    UkeKbdTryBootloaderFirmwareUpload(Ctx);
+    if (InterlockedCompareExchange(&Ctx->FwUploadDoneFlag, 0, 0) == 0 &&
+        InterlockedCompareExchange(&Ctx->FwBootloaderDetected, 0, 0) != 0) {
+        InterlockedExchange(&Ctx->BootloaderRetryPending, 1);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * Re-run the ROM-bootloader firmware upload at most once per 30 s. The pending
+ * flag is set by UkeKbdReadAndDispatchOnce when a 0x5C frame is seen; the actual
+ * upload stays on the passive-level ReadWorkItem path (same as the one-shot
+ * per-D0Entry attempt) and is serialized by FwRetryInProgress.
+ */
+static BOOLEAN UkeKbdMaybeRetryBootloaderUpload(_In_ PUKE_KBD_CTX Ctx)
+{
+    ULONGLONG now;
+    LONG64 last;
+    BOOLEAN noRetryNeeded;
+
+    if (InterlockedCompareExchange(&Ctx->BootloaderRetryPending, 0, 0) == 0) {
+        return TRUE;
+    }
+
+    now = KeQueryInterruptTime();
+    last = InterlockedCompareExchange64(&Ctx->LastFwRetryTick, 0, 0);
+    if (last != 0 && (now - (ULONGLONG)last) < UKE_KBD_FW_RETRY_INTERVAL_100NS) {
+        return FALSE;
+    }
+
+    if (InterlockedCompareExchange(&Ctx->FwRetryInProgress, 1, 0) != 0) {
+        return FALSE;
+    }
+
+    InterlockedExchange64(&Ctx->LastFwRetryTick, (LONG64)now);
+    InterlockedIncrement(&Ctx->FwRetryAttemptCount);
+    InterlockedExchange(&Ctx->BootloaderRetryPending, 0);
+    noRetryNeeded = UkeKbdRunBootloaderUploadAttempt(Ctx);
+    InterlockedExchange(&Ctx->FwRetryInProgress, 0);
+    return noRetryNeeded;
+}
+
+static VOID UkeKbdWorkItemEnter(_In_ PUKE_KBD_CTX Ctx)
+{
+    InterlockedIncrement(&Ctx->WorkItemsRunning);
+}
+
+static VOID UkeKbdWorkItemExit(_In_ PUKE_KBD_CTX Ctx)
+{
+    if (InterlockedDecrement(&Ctx->WorkItemsRunning) == 0) {
+        KeSetEvent(&Ctx->WorkItemsIdleEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static BOOLEAN UkeKbdAcquireReadLock(_In_ PUKE_KBD_CTX Ctx)
+{
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+
+    if (Ctx->ReadLock == NULL) {
+        return TRUE;
+    }
+
+    /* Relative 2 s timeout: a work item must never wait on ReadLock forever. */
+    timeout.QuadPart = -((LONGLONG)UKE_KBD_READ_LOCK_TIMEOUT_MS * 10000LL);
+    status = WdfWaitLockAcquire(Ctx->ReadLock, &timeout.QuadPart);
+    /* STATUS_TIMEOUT (0x102) is success-severity: compare against STATUS_SUCCESS. */
+    if (status != STATUS_SUCCESS) {
+        InterlockedIncrement(&Ctx->ReadLockTimeoutCount);
+        UkeKbdRecordDiagSubStep(UKE_KBD_DIAG_SUB_READLOCK_TIMEOUT, status);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * Bounded replacement for WdfWorkItemFlush (which has no timeout). The work
+ * items increment WorkItemsRunning before touching any device resource and
+ * decrement it on every exit path, signalling WorkItemsIdleEvent at zero.
+ * DeviceReady is cleared first, so a late work item returns immediately.
+ */
+static BOOLEAN UkeKbdWaitForWorkItems(_In_ PUKE_KBD_CTX Ctx)
+{
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+
+    KeResetEvent(&Ctx->WorkItemsIdleEvent);
+    if (InterlockedCompareExchange(&Ctx->WorkItemsRunning, 0, 0) == 0) {
+        return TRUE;
+    }
+
+    timeout.QuadPart = -((LONGLONG)UKE_KBD_WORKITEM_FLUSH_TIMEOUT_MS * 10000LL);
+    status = KeWaitForSingleObject(&Ctx->WorkItemsIdleEvent, Executive, KernelMode, FALSE, &timeout);
+    /* STATUS_TIMEOUT is success-severity; anything but STATUS_SUCCESS means timeout. */
+    if (status != STATUS_SUCCESS) {
+        UkeKbdWriteParamDword(L"WorkItemFlushTimeout", 1U);
+        UkeKbdRecordDiagSubStep(UKE_KBD_DIAG_SUB_FLUSH_TIMEOUT, status);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
@@ -985,17 +1391,71 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
     ULONG iter;
     BOOLEAN requeue = FALSE;
 
+    UkeKbdWorkItemEnter(ctx);
+
     if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
-        return;
+        goto Done;
     }
 
-    if (ctx->ReadLock != NULL) {
-        WdfWaitLockAcquire(ctx->ReadLock, NULL);
+    if (!UkeKbdAcquireReadLock(ctx)) {
+        /* Bounded 2 s wait expired: skip this iteration, do not block forever. */
+        goto Done;
     }
 
     if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
         InterlockedExchange(&ctx->FwUploadAttempted, 1) == 0) {
-        UkeKbdTryBootloaderFirmwareUpload(ctx);
+        InterlockedExchange64(&ctx->LastFwRetryTick, (LONG64)KeQueryInterruptTime());
+        InterlockedIncrement(&ctx->FwRetryAttemptCount);
+        (void)UkeKbdRunBootloaderUploadAttempt(ctx);
+    }
+
+    /* Watchdog/pogo-hotplug recovery is executed here at PASSIVE_LEVEL. */
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
+        InterlockedExchange(&ctx->NeedReactivate, 0) != 0) {
+        UkeKbdActivateKeyboardAndTouchpad(ctx);
+    }
+
+    /*
+     * A ROM reply or transient SPB failure interrupted initialization. The 1 Hz
+     * diag timer feeds this work item even while HostInitDone is clear, so the
+     * complete initialization sequence is retried here without waiting for an
+     * external IRQ. One attempt per 2 s, capped at UKE_KBD_ACTIVATION_RETRY_MAX.
+     */
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
+        InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) == 0 &&
+        InterlockedCompareExchange(&ctx->ActivationRetryPending, 0, 0) != 0) {
+        ULONGLONG nowRetry = KeQueryInterruptTime();
+        LONG64 lastRetry = InterlockedCompareExchange64(&ctx->LastActivationRetryTick, 0, 0);
+        LONG retryCount = InterlockedCompareExchange(&ctx->ActivationRetryCount, 0, 0);
+
+        if (retryCount >= UKE_KBD_ACTIVATION_RETRY_MAX) {
+            /* Give up; a fresh 0x5C observation or IRQ can arm it again. */
+            InterlockedExchange(&ctx->ActivationRetryPending, 0);
+        } else if (lastRetry == 0 ||
+                   (nowRetry - (ULONGLONG)lastRetry) >= UKE_KBD_ACTIVATION_RETRY_INTERVAL_100NS) {
+            InterlockedExchange64(&ctx->LastActivationRetryTick, (LONG64)nowRetry);
+            InterlockedIncrement(&ctx->ActivationRetryCount);
+            InterlockedExchange(&ctx->VersionQueried, 0);
+            UkeKbdQueryFirmwareVersion(ctx);
+            UkeKbdActivateKeyboardAndTouchpad(ctx);
+            if (InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) == 0 &&
+                InterlockedCompareExchange(&ctx->ActivationRetryCount, 0, 0) >= UKE_KBD_ACTIVATION_RETRY_MAX) {
+                /* Last allowed attempt failed: stop feeding the retry block. */
+                InterlockedExchange(&ctx->ActivationRetryPending, 0);
+            }
+        }
+    }
+
+    /*
+     * One lightweight 0xA1 status probe requested by the health watchdog. This
+     * is never a full activation; a healthy idle MCU answers it directly and
+     * the read below records the reply for the watchdog.
+     */
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
+        InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) != 0 &&
+        InterlockedExchange(&ctx->ProbePending, 0) != 0) {
+        UkeKbdRunHealthProbe(ctx);
+        (void)UkeKbdMaybeRetryBootloaderUpload(ctx);
     }
 
     for (iter = 0U; iter < 16U; ++iter) {
@@ -1007,9 +1467,22 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
             break;
         }
         status = UkeKbdReadAndDispatchOnce(ctx);
+        (void)UkeKbdMaybeRetryBootloaderUpload(ctx);
+        if (!NT_SUCCESS(status) &&
+            InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) == 0 &&
+            InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
+            /* The first post-D0 sample may time out before an IRQ is available. */
+            InterlockedExchange(&ctx->ActivationRetryPending, 1);
+        }
         if (NT_SUCCESS(status) &&
             InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
-            InterlockedCompareExchange(&ctx->VersionQueried, 1, 0) == 0) {
+            InterlockedCompareExchange(&ctx->VersionQueried, 0, 0) == 0) {
+            /*
+             * Do not consume VersionQueried up front. Activation sets it only
+             * when HostInitDone is reached and resets it on a bootloader abort,
+             * so the retry path re-runs the whole version-query + activation
+             * sequence instead of being locked out.
+             */
             UkeKbdQueryFirmwareVersion(ctx);
             UkeKbdActivateKeyboardAndTouchpad(ctx);
         }
@@ -1032,13 +1505,33 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         requeue = TRUE;
     }
 
+    /* Catches a bootloader frame seen inside activation/version reads. */
+    (void)UkeKbdMaybeRetryBootloaderUpload(ctx);
+
+    /*
+     * A completed firmware upload reboots the MCU into its application image.
+     * Re-run the initialization sequence immediately instead of waiting for an
+     * IRQ that the ROM bootloader never raises.
+     */
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
+        InterlockedExchange(&ctx->FwActivationPending, 0) != 0) {
+        InterlockedExchange(&ctx->ActivationRetryPending, 0);
+        InterlockedExchange(&ctx->ActivationRetryCount, 0);
+        InterlockedExchange64(&ctx->LastActivationRetryTick, 0);
+        InterlockedExchange(&ctx->VersionQueried, 0);
+        UkeKbdQueryFirmwareVersion(ctx);
+        UkeKbdActivateKeyboardAndTouchpad(ctx);
+    }
+
     if (ctx->ReadLock != NULL) {
         WdfWaitLockRelease(ctx->ReadLock);
     }
 
+Done:
     if (requeue && InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
         WdfWorkItemEnqueue(WorkItem);
     }
+    UkeKbdWorkItemExit(ctx);
 }
 
 static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
@@ -1126,8 +1619,10 @@ static VOID EvtLedWorkItem(_In_ WDFWORKITEM WorkItem)
     LONG blLevel;
     LONG screenDelta;
 
+    UkeKbdWorkItemEnter(ctx);
+
     if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
-        return;
+        goto Done;
     }
 
     screenDelta = InterlockedExchange(&ctx->PendingScreenBrightDelta, 0L);
@@ -1136,11 +1631,12 @@ static VOID EvtLedWorkItem(_In_ WDFWORKITEM WorkItem)
     }
 
     if (InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) == 0) {
-        return;
+        goto Done;
     }
 
-    if (ctx->ReadLock != NULL) {
-        WdfWaitLockAcquire(ctx->ReadLock, NULL);
+    if (!UkeKbdAcquireReadLock(ctx)) {
+        /* Bounded 2 s wait expired: leave LED/backlight pending for the retry timer. */
+        goto Done;
     }
 
     if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 && ctx->SpbTarget != NULL) {
@@ -1165,14 +1661,27 @@ static VOID EvtLedWorkItem(_In_ WDFWORKITEM WorkItem)
     if (ctx->ReadLock != NULL) {
         WdfWaitLockRelease(ctx->ReadLock);
     }
+
+Done:
+    UkeKbdWorkItemExit(ctx);
 }
 
 static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfWorkItemGetParentObject(WorkItem));
 
+    UkeKbdWorkItemEnter(ctx);
+
     if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
-        return;
+        goto Done;
+    }
+
+    /* Timer detected a stall or probe timeout; registry writes need PASSIVE_LEVEL. */
+    if (InterlockedExchange(&ctx->ProbeTimeoutPending, 0) != 0) {
+        UkeKbdRecordDiagSubStep(UKE_KBD_DIAG_SUB_PROBE_TIMEOUT, STATUS_IO_TIMEOUT);
+    }
+    if (InterlockedExchange(&ctx->HealthStallPending, 0) != 0) {
+        UkeKbdRecordDiagSubStep(UKE_KBD_DIAG_SUB_HEALTH_STALL, STATUS_IO_TIMEOUT);
     }
 
     UkeKbdWriteParamDword(L"IsrCount", (ULONG)InterlockedCompareExchange(&ctx->IsrCount, 0, 0));
@@ -1208,6 +1717,34 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
     UkeKbdWriteParamDword(L"LastLedRawDw", ctx->LastLedRawDw);
     UkeKbdWriteParamDword(L"LedAckCount", ctx->LedAckCount);
     UkeKbdWriteParamDword(L"PollTriggerCount", ctx->PollTriggerCount);
+    UkeKbdWriteParamDword(L"ReadLockTimeoutCount", (ULONG)InterlockedCompareExchange(&ctx->ReadLockTimeoutCount, 0, 0));
+    UkeKbdWriteParamDword(L"InvalidFrameCount", (ULONG)InterlockedCompareExchange(&ctx->InvalidFrameCount, 0, 0));
+    UkeKbdWriteParamDword(L"BootloaderSeen", (ULONG)InterlockedCompareExchange(&ctx->BootloaderSeen, 0, 0));
+    UkeKbdWriteParamDword(L"BootloaderFrameCount", (ULONG)InterlockedCompareExchange(&ctx->BootloaderFrameCount, 0, 0));
+    UkeKbdWriteParamDword(L"BootloaderConfirmed", (ULONG)InterlockedCompareExchange(&ctx->BootloaderConfirmed, 0, 0));
+    UkeKbdWriteParamDword(L"BootloaderFrameStreak", (ULONG)ctx->BootloaderFrameStreak);
+    UkeKbdWriteParamDword(L"HostInitAborts", (ULONG)InterlockedCompareExchange(&ctx->ActivationAbortCount, 0, 0));
+    UkeKbdWriteParamDword(L"ActivationRetryCount", (ULONG)InterlockedCompareExchange(&ctx->ActivationRetryCount, 0, 0));
+    UkeKbdWriteParamDword(L"FwRetryAttemptCount", (ULONG)InterlockedCompareExchange(&ctx->FwRetryAttemptCount, 0, 0));
+    UkeKbdWriteParamDword(L"WatchdogTriggerCount", (ULONG)InterlockedCompareExchange(&ctx->WatchdogTriggerCount, 0, 0));
+    UkeKbdWriteParamDword(L"ProbeCount", (ULONG)InterlockedCompareExchange(&ctx->ProbeCount, 0, 0));
+    UkeKbdWriteParamDword(L"ProbeFailCount", (ULONG)InterlockedCompareExchange(&ctx->ProbeFailCount, 0, 0));
+    UkeKbdWriteParamDword(L"ProbeFailStreak", (ULONG)InterlockedCompareExchange(&ctx->ProbeFailStreak, 0, 0));
+    UkeKbdWriteParamDword(L"ProbeNoInputCount", (ULONG)InterlockedCompareExchange(&ctx->ProbeNoInputCount, 0, 0));
+    UkeKbdWriteParamDword(L"HealthStallTicks", (ULONG)InterlockedCompareExchange(&ctx->HealthStallTicks, 0, 0));
+    UkeKbdWriteParamDword(L"InputStallTicks", (ULONG)InterlockedCompareExchange(&ctx->InputStallTicks, 0, 0));
+    {
+        LONG64 lastInputTick = InterlockedCompareExchange64(&ctx->LastInputTick, 0, 0);
+        /* ms since boot (KeQueryInterruptTime is 100 ns units since boot). */
+        UkeKbdWriteParamDword(
+            L"LastInputTick",
+            (lastInputTick > 0) ? (ULONG)((ULONGLONG)lastInputTick / 10000ULL) : 0U);
+    }
+    UkeKbdWriteParamDword(L"LastProbeWriteStatus", (ULONG)ctx->LastProbeWriteStatus);
+    UkeKbdWriteParamDword(L"LastProbeReadStatus", (ULONG)ctx->LastProbeReadStatus);
+
+Done:
+    UkeKbdWorkItemExit(ctx);
 }
 
 static EXT_CALLBACK UkeKbdHrPollTimerCb;
@@ -1328,12 +1865,139 @@ static VOID UkeKbdDumpGicdAndTlmmDiag(VOID)
     }
 }
 
+/*
+ * 1 Hz health watchdog. Detection only: timer callbacks run at DISPATCH_LEVEL,
+ * so the lightweight 0xA1 status probe is executed at PASSIVE_LEVEL by
+ * EvtReadWorkItem via ProbePending. A full re-activation is a last resort and
+ * runs at most once per 30 s after three consecutive probes that saw no VHF
+ * input report.
+ *
+ * Progress is ONLY a change in VhfReportCount. IsrCount, A01/A2 status replies
+ * and pogo-status changes are deliberately ignored: the field failure was an
+ * MCU that kept answering interrupts and status probes while its HID report
+ * stream had silently stopped. An idle keyboard is handled by the 30 s
+ * input-arm window instead of by probing forever. No MCU reset is performed.
+ */
+static VOID UkeKbdHealthWatchdog(_In_ PUKE_KBD_CTX Ctx)
+{
+    uke_u32 actions;
+    ULONG vhfCount;
+    ULONGLONG now;
+    LONG64 lastInput;
+    LONG64 sentTick;
+
+    now = KeQueryInterruptTime();
+
+    /*
+     * Health only makes sense with a completed host init and a connected pogo
+     * link. Anything else disarms the detector: no probe and no activation.
+     */
+    if (InterlockedCompareExchange(&Ctx->HostInitDone, 0, 0) == 0 ||
+        (Ctx->LastPogoRawStatus & 0x01U) == 0U) {
+        UkeKbdHealthInit(&Ctx->Health, Ctx->VhfReportCount);
+        InterlockedExchange(&Ctx->ProbePending, 0);
+        InterlockedExchange(&Ctx->ProbeOutstanding, 0);
+        InterlockedExchange(&Ctx->ProbeReplySeen, 0);
+        InterlockedExchange64(&Ctx->LastProbeSentTick, 0);
+        InterlockedExchange(&Ctx->HealthStallTicks, 0);
+        InterlockedExchange(&Ctx->InputStallTicks, 0);
+        InterlockedExchange(&Ctx->ProbeFailStreak, 0);
+        return;
+    }
+
+    vhfCount = Ctx->VhfReportCount;
+    lastInput = InterlockedCompareExchange64(&Ctx->LastInputTick, 0, 0);
+    sentTick = InterlockedCompareExchange64(&Ctx->LastProbeSentTick, 0, 0);
+
+    actions = UkeKbdHealthTick(
+        &Ctx->Health,
+        vhfCount,
+        (uke_u64)lastInput,
+        (uke_u64)sentTick,
+        (uke_u64)now);
+
+    InterlockedExchange(&Ctx->HealthStallTicks, (LONG)Ctx->Health.InputStallTicks);
+    InterlockedExchange(&Ctx->InputStallTicks, (LONG)Ctx->Health.InputStallTicks);
+    InterlockedExchange(&Ctx->ProbeFailStreak, (LONG)Ctx->Health.ProbeFailStreak);
+    InterlockedExchange(&Ctx->ProbeNoInputCount, (LONG)Ctx->Health.ProbeNoInputCount);
+    InterlockedExchange(&Ctx->ProbeOutstanding, Ctx->Health.ProbeOutstanding ? 1L : 0L);
+
+    if ((actions & UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT) != 0U) {
+        /* A sent probe produced no VHF input inside its 5 s window. */
+        InterlockedIncrement(&Ctx->ProbeFailCount);
+        InterlockedExchange(&Ctx->ProbeTimeoutPending, 1);
+        InterlockedExchange(&Ctx->DiagDirty, 1);
+    }
+
+    if ((actions & UKE_KBD_HEALTH_ACTION_REACTIVATE) != 0U) {
+        /* Three consecutive input-less probes: last-resort re-activation. */
+        InterlockedIncrement(&Ctx->WatchdogTriggerCount);
+        InterlockedExchange(&Ctx->HealthStallPending, 1);
+        InterlockedExchange(&Ctx->NeedReactivate, 1);
+        InterlockedExchange(&Ctx->DiagDirty, 1);
+        InterlockedExchange(&Ctx->IrqPending, 1);
+        if (Ctx->ReadWorkItem != NULL) {
+            WdfWorkItemEnqueue(Ctx->ReadWorkItem);
+        }
+    }
+
+    if ((actions & UKE_KBD_HEALTH_ACTION_SEND_PROBE) != 0U) {
+        /* One lightweight 0xA1 status query, executed by the read work item. */
+        InterlockedExchange64(&Ctx->LastProbeSentTick, 0);
+        InterlockedExchange(&Ctx->ProbeReplySeen, 0);
+        InterlockedExchange(&Ctx->ProbeOutstanding, 1);
+        InterlockedExchange(&Ctx->ProbePending, 1);
+        InterlockedExchange(&Ctx->IrqPending, 1);
+        InterlockedExchange(&Ctx->DiagDirty, 1);
+        if (Ctx->ReadWorkItem != NULL) {
+            WdfWorkItemEnqueue(Ctx->ReadWorkItem);
+        }
+    } else if (Ctx->Health.ProbeOutstanding == 0U) {
+        /*
+         * New input (or a disarm) cleared the stall after a probe was armed but
+         * before the work item ran: cancel the queued probe.
+         */
+        InterlockedExchange(&Ctx->ProbePending, 0);
+    }
+}
+
 static VOID EvtDiagTimer(_In_ WDFTIMER Timer)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfTimerGetParentObject(Timer));
 
-    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
-        InterlockedExchange(&ctx->DiagDirty, 0) != 0 &&
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+        return;
+    }
+
+    UkeKbdHealthWatchdog(ctx);
+
+    /*
+     * Keep the passive read work item fed even when the MCU sends no interrupts:
+     * a pending bootloader re-upload, or a bootloader-aborted activation that
+     * still has retries left. The work item enforces the 2 s / 10 attempt limit.
+     */
+    if (ctx->ReadWorkItem != NULL) {
+        BOOLEAN enqueue = FALSE;
+
+        if (InterlockedCompareExchange(&ctx->BootloaderRetryPending, 0, 0) != 0) {
+            enqueue = TRUE;
+        }
+        if (InterlockedCompareExchange(&ctx->ActivationRetryPending, 0, 0) != 0 &&
+            InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) == 0 &&
+            InterlockedCompareExchange(&ctx->ActivationRetryCount, 0, 0) < UKE_KBD_ACTIVATION_RETRY_MAX) {
+            ULONGLONG now = KeQueryInterruptTime();
+            LONG64 last = InterlockedCompareExchange64(&ctx->LastActivationRetryTick, 0, 0);
+            if (last == 0 ||
+                (now - (ULONGLONG)last) >= UKE_KBD_ACTIVATION_RETRY_INTERVAL_100NS) {
+                enqueue = TRUE;
+            }
+        }
+        if (enqueue) {
+            WdfWorkItemEnqueue(ctx->ReadWorkItem);
+        }
+    }
+
+    if (InterlockedExchange(&ctx->DiagDirty, 0) != 0 &&
         ctx->DiagWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->DiagWorkItem);
     }
@@ -1645,14 +2309,13 @@ static NTSTATUS EvtDeviceReleaseHardware(
         (void)ExDeleteTimer(ctx->HrPollTimer, TRUE, TRUE, &delParams);
         ctx->HrPollTimer = NULL;
     }
-    if (ctx->ReadWorkItem != NULL) {
-        WdfWorkItemFlush(ctx->ReadWorkItem);
-    }
-    if (ctx->LedWorkItem != NULL) {
-        WdfWorkItemFlush(ctx->LedWorkItem);
-    }
-    if (ctx->DiagWorkItem != NULL) {
-        WdfWorkItemFlush(ctx->DiagWorkItem);
+    /*
+     * Bounded wait instead of unbounded WdfWorkItemFlush. If a work item is
+     * still using the SPB/GPIO targets or the mapped TLMM page after 5 s, leave
+     * those resources allocated (leak) rather than tear them down under it.
+     */
+    if (!UkeKbdWaitForWorkItems(ctx)) {
+        return STATUS_SUCCESS;
     }
     if (ctx->SpbTarget != NULL) {
         WdfIoTargetClose(ctx->SpbTarget);
@@ -1688,6 +2351,25 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     InterlockedExchange(&ctx->VersionQueried, 0);
     InterlockedExchange(&ctx->HostInitDone, 0);
     InterlockedExchange(&ctx->NeedReactivate, 0);
+    InterlockedExchange(&ctx->BootloaderSeen, 0);
+    InterlockedExchange(&ctx->BootloaderRetryPending, 0);
+    InterlockedExchange(&ctx->BootloaderConfirmed, 0);
+    InterlockedExchange(&ctx->ActivationRetryPending, 0);
+    InterlockedExchange(&ctx->ActivationRetryCount, 0);
+    InterlockedExchange64(&ctx->LastActivationRetryTick, 0);
+    InterlockedExchange(&ctx->FwUploadDoneFlag, 0);
+    InterlockedExchange(&ctx->FwBootloaderDetected, 0);
+    InterlockedExchange(&ctx->FwActivationPending, 0);
+    UkeKbdClearBootloaderFrameStreak(&ctx->BootloaderFrameStreak, &ctx->LastBootloaderFrameTick);
+    InterlockedExchange(&ctx->HealthStallPending, 0);
+    InterlockedExchange(&ctx->ProbeTimeoutPending, 0);
+    UkeKbdResetHealthProbeState(ctx);
+    InterlockedExchange(&ctx->ProbeFailStreak, 0);
+    InterlockedExchange(&ctx->ProbeNoInputCount, 0);
+    InterlockedExchange(&ctx->HealthStallTicks, 0);
+    InterlockedExchange(&ctx->InputStallTicks, 0);
+    InterlockedExchange64(&ctx->LastInputTick, 0);
+    UkeKbdHealthInit(&ctx->Health, ctx->VhfReportCount);
     ctx->LowIrqTicks = 0U;
 
     status = UkeKbdEnsureTargetsOpen(Device, ctx);
@@ -1737,14 +2419,9 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     if (ctx->HrPollTimer != NULL) {
         (void)ExCancelTimer(ctx->HrPollTimer, NULL);
     }
-    if (ctx->ReadWorkItem != NULL) {
-        WdfWorkItemFlush(ctx->ReadWorkItem);
-    }
-    if (ctx->LedWorkItem != NULL) {
-        WdfWorkItemFlush(ctx->LedWorkItem);
-    }
-    if (ctx->DiagWorkItem != NULL) {
-        WdfWorkItemFlush(ctx->DiagWorkItem);
+    if (!UkeKbdWaitForWorkItems(ctx)) {
+        /* A work item may still own the SPB/GPIO targets; skip the sleep writes. */
+        return STATUS_SUCCESS;
     }
     if (ctx->SpbTarget != NULL && InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) != 0) {
         /* Set keyboard power low (0x25 = 0x00) cleanly before driving sleep_pin = 0. */
@@ -1832,6 +2509,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     ctx = UkeKbdGetCtx(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
+    KeInitializeEvent(&ctx->WorkItemsIdleEvent, NotificationEvent, TRUE);
     ctx->PendingLedState = -1L;
     ctx->PendingBacklightLevel = -1L;
     ctx->TpInputMode = (LONG)UKE_KBD_TP_INPUT_MODE_MOUSE;

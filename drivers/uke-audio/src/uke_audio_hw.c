@@ -175,6 +175,7 @@ VOID UkeAudioHwFlushTelemetry(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     UkeAudioWriteParamDword(Ctx, L"PlaySubmitFailures", Ctx->PlaySubmitFailures);
     UkeAudioWriteParamDword(Ctx, L"CapSubmitFailures", Ctx->CapSubmitFailures);
     UkeAudioWriteParamDword(Ctx, L"StreamReceiveTimeouts", Ctx->StreamReceiveTimeouts);
+    UkeAudioWriteParamDword(Ctx, L"PlayLateResponseCount", Ctx->PlayLateResponseCount);
     UkeAudioWriteParamDword(Ctx, L"CapBuffersRecvd", Ctx->CapBuffersRecvd);
     UkeAudioWriteParamDword(Ctx, L"CapDoneStatus", Ctx->CapDoneStatus);
     UkeAudioWriteParamDword(Ctx, L"CapReportedBytes", Ctx->CapReportedBytes);
@@ -235,6 +236,28 @@ VOID UkeAudioHwFlushTelemetry(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     UkeAudioWriteParamDword(Ctx, L"MicHCtrlSelEffective", Ctx->MicHCtrlSel);
     UkeAudioWriteParamDword(Ctx, L"MicHCtrlSelRequested", Ctx->MicHCtrlSelRequested);
     UkeAudioWriteParamDword(Ctx, L"MicHCtrlRejected", Ctx->MicHCtrlRejected);
+    UkeAudioWriteParamDword(Ctx, L"MicSnapEnEffective", Ctx->MicSnapEn);
+    UkeAudioWriteParamDword(Ctx, L"MicSnapEnRequested", Ctx->MicSnapEnRequested);
+    UkeAudioWriteParamDword(Ctx, L"MicSnapRejected", Ctx->MicSnapRejected);
+    UkeAudioWriteParamDword(Ctx, L"MicTxfeInitEffective", Ctx->MicTxfeInit);
+    UkeAudioWriteParamDword(Ctx, L"MicTxfeInitRequested", Ctx->MicTxfeInitRequested);
+    UkeAudioWriteParamDword(Ctx, L"MicTxfeInitRejected", Ctx->MicTxfeInitRejected);
+    UkeAudioWriteParamDword(Ctx, L"MicInputSelEffective", Ctx->MicInputSel);
+    UkeAudioWriteParamDword(Ctx, L"MicInputSelRequested", Ctx->MicInputSelRequested);
+    UkeAudioWriteParamDword(Ctx, L"MicInputSelRejected", Ctx->MicInputSelRejected);
+    UkeAudioWriteParamDword(Ctx, L"MicBias1OrderEffective", Ctx->MicBias1Order);
+    UkeAudioWriteParamDword(Ctx, L"MicBias1OrderRequested", Ctx->MicBias1OrderRequested);
+    UkeAudioWriteParamDword(Ctx, L"MicBias1OrderRejected", Ctx->MicBias1OrderRejected);
+    UkeAudioWriteParamDword(Ctx, L"MicBias1OrderApplied", Ctx->MicBias1OrderApplied);
+    UkeAudioWriteParamDword(Ctx, L"MicBias1OrderFailedReg", Ctx->MicBias1OrderResult.FailedReg);
+    UkeAudioWriteParamDword(Ctx, L"MicBias1RollbackPending", Ctx->MicBias1OrderResult.RollbackPending);
+    UkeAudioWriteParamDword(Ctx, L"MicBias1AlreadyPowered", Ctx->MicBias1OrderResult.AlreadyPowered);
+    UkeAudioWriteParamDword(Ctx, L"MicHpfBypassEffective", Ctx->MicHpfBypass);
+    UkeAudioWriteParamDword(Ctx, L"MicHpfBypassRequested", Ctx->MicHpfBypassRequested);
+    UkeAudioWriteParamDword(Ctx, L"MicHpfBypassRejected", Ctx->MicHpfBypassRejected);
+    UkeAudioWriteParamDword(Ctx, L"MicAdc3GainRequested", Ctx->MicAdc3GainRequested);
+    UkeAudioWriteParamDword(Ctx, L"MicSelectorReloadCount", Ctx->MicSelectorReloadCount);
+    UkeAudioWriteParamDword(Ctx, L"MicCodecReinitCount", Ctx->MicCodecReinitCount);
     UkeAudioWriteParamDword(Ctx, L"SwrMapMasterP3B0", Ctx->SwrMapMasterP3[0]);
     UkeAudioWriteParamDword(Ctx, L"SwrMapMasterP3B1", Ctx->SwrMapMasterP3[1]);
     UkeAudioWriteParamDword(Ctx, L"SwrMapMasterP4B0", Ctx->SwrMapMasterP4[0]);
@@ -249,14 +272,22 @@ VOID UkeAudioHwFlushTelemetry(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     UkeAudioWriteParamDword(Ctx, L"WcdBiasCtl3", Ctx->WcdBiasCtl3);
     UkeAudioWriteParamDword(Ctx, L"VaMuxBefore", Ctx->VaMuxBefore);
     UkeAudioWriteParamDword(Ctx, L"VaMuxAfter", Ctx->VaMuxAfter);
+    UkeAudioWriteParamDword(Ctx, L"VaMuxReg", Ctx->VaMuxReg);
     UkeAudioWriteParamDword(Ctx, L"VaMacroReg00", Ctx->VaMacroRegs[0]);
     UkeAudioWriteParamDword(Ctx, L"VaMacroReg04", Ctx->VaMacroRegs[1]);
     UkeAudioWriteParamDword(Ctx, L"VaMacroReg08", Ctx->VaMacroRegs[2]);
     UkeAudioWriteParamDword(Ctx, L"VaMacroReg80", Ctx->VaMacroRegs[3]);
+    UkeAudioWriteParamDword(Ctx, L"VaMacroRegD0", Ctx->VaSwrMicCtlRegs[0]);
+    UkeAudioWriteParamDword(Ctx, L"VaMacroRegD4", Ctx->VaSwrMicCtlRegs[1]);
+    UkeAudioWriteParamDword(Ctx, L"VaMacroRegD8", Ctx->VaSwrMicCtlRegs[2]);
     UkeAudioWriteParamDword(Ctx, L"TxMacroReg00", Ctx->TxMacroRegs[0]);
     UkeAudioWriteParamDword(Ctx, L"TxMacroReg04", Ctx->TxMacroRegs[1]);
     UkeAudioWriteParamDword(Ctx, L"TxMacroReg08", Ctx->TxMacroRegs[2]);
     UkeAudioWriteParamDword(Ctx, L"TxMacroReg90", Ctx->TxMacroRegs[3]);
+    UkeAudioWriteParamDword(Ctx, L"Tx5PathCfg0Live", Ctx->Tx5PathCfg0Live);
+    UkeAudioWriteParamDword(Ctx, L"WcdReg3481", Ctx->WcdReg3481);
+    UkeAudioWriteParamDword(Ctx, L"WcdReg34AB", Ctx->WcdReg34AB);
+    UkeAudioWriteParamDword(Ctx, L"WcdTxModeDbgReadback", Ctx->WcdTxModeDbgReadback);
     UkeAudioWriteParamDword(Ctx, L"SwrTxCompParams", Ctx->SwrTxCompParams);
     UkeAudioWriteParamDword(Ctx, L"SwrTxCompSts", Ctx->SwrTxCompSts);
     UkeAudioWriteParamDword(Ctx, L"SwrTxEe0Sts", Ctx->SwrTxEe0Sts);
@@ -295,6 +326,9 @@ VOID UkeAudioHwFlushTelemetry(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     UkeAudioWriteParamDword(Ctx, L"RenderReadPos", Ctx->Render.ReadPosBytes);
     UkeAudioWriteParamDword(Ctx, L"VolumePercent", (ULONG)Ctx->SpeakerVolumePct);
     UkeAudioWriteParamDword(Ctx, L"Muted", (ULONG)Ctx->SpeakerMuted);
+    UkeAudioWriteParamDword(Ctx, L"MicGainDb", (ULONG)InterlockedCompareExchange((volatile LONG *)&Ctx->MicGainDb, 0, 0));
+    UkeAudioWriteParamDword(Ctx, L"Tx5VolLive", Ctx->Tx5VolLive);
+    UkeAudioWriteParamDword(Ctx, L"SpeakerMaxVol", UKE_FS19XX_VOL_DEFAULT);
 }
 
 /* =========================================================================
@@ -1153,7 +1187,9 @@ static NTSTATUS UkeAudioEnsurePrmAndLpi(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOL
     }
 
     if (!Ctx->PrmVoted) {
-        UINT32 stVa = 0xFFFFU, stTx = 0xFFFFU;
+        UINT32 clkCount = 0U, ci;
+        const UKE_AUDIO_PRM_CLOCK *clks = UkeAudioGetPrmCoreClocks(&clkCount);
+        UINT32 stTx = 0xFFFFU;
         len = UkeArPrmVote(pkt, sizeof(pkt), UKE_AUDIO_GPR_PORT_PRM, ++Ctx->NextGprToken, UKE_AR_HW_MACRO, 1U);
         st = UkeAudioSendArCmd(Ctx, pkt, len, &ans);
         if (!NT_SUCCESS(st)) {
@@ -1164,18 +1200,22 @@ static NTSTATUS UkeAudioEnsurePrmAndLpi(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOL
         if (!NT_SUCCESS(st)) {
             return st;
         }
-        /* Request VA core MCLK (19.2 MHz) and TX core MCLK (19.2 MHz) and record PRM statuses */
-        RtlZeroMemory(&ans, sizeof(ans));
-        len = UkeArPrmClock(pkt, sizeof(pkt), UKE_AUDIO_GPR_PORT_PRM, ++Ctx->NextGprToken, UKE_AR_CLK_VA_CORE_MCLK, 19200000U);
-        st = UkeAudioSendArCmd(Ctx, pkt, len, &ans);
-        stVa = NT_SUCCESS(st) ? (ans.Status & 0xFFFFU) : (0x8000U | (st & 0x7FFFU));
+        /* OS4 lpass_cdc_clk_rsc_request_clock / lpass_cdc_va_macro_tx_va_mclk_enable:
+         * VA_CORE_CLK (0x307) and TX_CORE_CLK (0x30C) are mutually exclusive on the
+         * shared VA/TX clock mux. Vote ONLY TX_CORE_CLK (0x30C @ 19.2 MHz). */
+        for (ci = 0U; ci < clkCount; ++ci) {
+            UINT32 cSt;
+            RtlZeroMemory(&ans, sizeof(ans));
+            len = UkeArPrmClock(pkt, sizeof(pkt), UKE_AUDIO_GPR_PORT_PRM, ++Ctx->NextGprToken,
+                                clks[ci].ClockId, clks[ci].Hz);
+            st = UkeAudioSendArCmd(Ctx, pkt, len, &ans);
+            cSt = NT_SUCCESS(st) ? (ans.Status & 0xFFFFU) : (0x8000U | (st & 0x7FFFU));
+            if (clks[ci].ClockId == UKE_AR_CLK_TX_CORE_MCLK) {
+                stTx = cSt;
+            }
+        }
 
-        RtlZeroMemory(&ans, sizeof(ans));
-        len = UkeArPrmClock(pkt, sizeof(pkt), UKE_AUDIO_GPR_PORT_PRM, ++Ctx->NextGprToken, UKE_AR_CLK_TX_CORE_MCLK, 19200000U);
-        st = UkeAudioSendArCmd(Ctx, pkt, len, &ans);
-        stTx = NT_SUCCESS(st) ? (ans.Status & 0xFFFFU) : (0x8000U | (st & 0x7FFFU));
-
-        Ctx->MicPrmClkSts = (stVa & 0xFFFFU) | ((stTx & 0xFFFFU) << 16U);
+        Ctx->MicPrmClkSts = (stTx & 0xFFFFU) << 16U;
         Ctx->PrmVoted = TRUE;
     }
 
@@ -1541,6 +1581,7 @@ static NTSTATUS UkeAudioOpenPlaybackGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 
     Ctx->PlayGraphOpen = TRUE;
     Ctx->PlayInFlight  = 0U;
+    Ctx->PlayPending.Mask = 0U;
     Ctx->PlayGraphStarts++;
     Ctx->PlayHadClientData = FALSE;
     RtlZeroMemory(Ctx->PlayLastQuad, sizeof(Ctx->PlayLastQuad));
@@ -1574,6 +1615,7 @@ static NTSTATUS UkeAudioOpenPlaybackGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
                                 Ctx->PlayDspAddr + ((UINT64)i * UKE_AUDIO_DMA_CHUNK_BYTES),
                                 Ctx->PlayMemHandle, UKE_AUDIO_DMA_CHUNK_BYTES);
             if (NT_SUCCESS(UkeAudioSendRawGpr(Ctx, pkt, len))) {
+                UkeAudioSubmitSlot(&Ctx->PlayPending, i, Ctx->NextGprToken);
                 Ctx->PlayBuffersSent++;
                 Ctx->PlayInFlight++;
             }
@@ -1645,13 +1687,7 @@ static VOID UkeAudioClosePlaybackGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
  * (pure helper UkeAudioSelectMicMap), never in per-write constants.
  * ========================================================================= */
 
-#define UKE_AUDIO_MIC_SWR_FRAME       0x0FU /* 50 rows, 16 columns */
-#define UKE_AUDIO_MIC_SWR_FRAME_MASK  0x00FF07FFU
-#define UKE_AUDIO_MIC_SWR_FRAME_CFG   (UKE_AUDIO_MIC_SWR_FRAME | (1U << 8U) | (2U << 16U))
-/* .51 vendor 4.8 MHz shape: 50 rows x 2 columns, SSP 24 (vendor
- * swrm_switch_frame_shape else-branch: value 0x00170008, slave code 0x08). */
-#define UKE_AUDIO_MIC_SWR_FRAME_VENDOR      0x08U
-#define UKE_AUDIO_MIC_SWR_FRAME_CFG_VENDOR  0x00170008U
+/* Frame-shape constants live in uke_audio_proto.h (shared with selector resolver & host tests). */
 #define WCD939X_TX_CH4               0x3011U
 #define WCD939X_TX_CH4_HPF3_INIT      0x40U
 #define SWR_TX_EE1_INT_STATUS        0x5000U
@@ -1749,7 +1785,294 @@ static VOID SwrTxRegUpdate(_In_ PUKE_AUDIO_HW_CTX Ctx, _In_ UINT8 DevNum,
 {
     UINT8 oldValue;
     if (SwrTxRegRead(Ctx, DevNum, Reg, &oldValue)) {
-        (void)SwrTxRegWrite(Ctx, DevNum, Reg, (UINT8)((oldValue & ~Mask) | (Value & Mask)));
+        (void)SwrTxRegWrite(Ctx, DevNum, Reg, (UINT8)UkeAudioRmwValue(oldValue, Mask, Value));
+    }
+}
+
+static int UkeMicBiasRead(void *context, UINT16 reg, UINT8 *value)
+{
+    PUKE_AUDIO_HW_CTX ctx = (PUKE_AUDIO_HW_CTX)context;
+    return SwrTxRegRead(ctx, (UINT8)ctx->WcdTxDevNum, reg, value);
+}
+
+static int UkeMicBiasWrite(void *context, UINT16 reg, UINT8 value)
+{
+    PUKE_AUDIO_HW_CTX ctx = (PUKE_AUDIO_HW_CTX)context;
+    return SwrTxRegWrite(ctx, (UINT8)ctx->WcdTxDevNum, reg, value);
+}
+
+/* =========================================================================
+ * .53 read-only codec/SoundWire snapshot (registry MicSnapEn)
+ *
+ * The snapshot only reads.  P0/P1/P3 run at PASSIVE_LEVEL on the init/worker
+ * threads; P2 runs on a dedicated PASSIVE_LEVEL thread.  All four are
+ * serialized by the dedicated MicSnapMutex, never by HwMutex.
+ * ========================================================================= */
+
+#define UKE_AUDIO_SNAP_P2_DELAY_MS      1500U   /* 1-2 s after the first READ_DONE */
+
+static UINT32 UkeAudioSnapReadReg(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ const UKE_AUDIO_SNAP_REG *Reg)
+{
+    switch (Reg->Source) {
+    case UKE_AUDIO_SNAP_SRC_CODEC:
+        if (Ctx->SwrTxBase != NULL && Ctx->WcdTxDevNum != 0U) {
+            UINT8 v = 0U;
+            if (SwrTxRegRead(Ctx, (UINT8)Ctx->WcdTxDevNum, Reg->Reg, &v)) {
+                return UkeAudioSnapValue(1U, (UINT32)v);
+            }
+            /* SwrTxRegRead already counted this failure. */
+            return UKE_AUDIO_SNAP_READ_FAILED;
+        }
+        break;
+    case UKE_AUDIO_SNAP_SRC_MASTER:
+        if (Ctx->SwrTxBase != NULL) {
+            return UkeAudioSnapValue(1U, SwrTxRd(Ctx, Reg->Reg));
+        }
+        break;
+    case UKE_AUDIO_SNAP_SRC_TXMACRO:
+        if (Ctx->TxMacroBase != NULL) {
+            return UkeAudioSnapValue(1U,
+                READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + Reg->Reg)));
+        }
+        break;
+    case UKE_AUDIO_SNAP_SRC_VAMACRO:
+        if (Ctx->VaMacroBase != NULL) {
+            return UkeAudioSnapValue(1U,
+                READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + Reg->Reg)));
+        }
+        break;
+    case UKE_AUDIO_SNAP_SRC_VAMUX:
+        /* 0x06E28000 (va_mclk_mode_muxsel) is XPU/TZ-gated from APPS on SM7675; NEVER read it! */
+        return UKE_AUDIO_SNAP_READ_FAILED;
+    default:
+        break;
+    }
+    Ctx->SwrTxReadFailureCount++;
+    return UKE_AUDIO_SNAP_READ_FAILED;
+}
+
+static VOID UkeAudioFlushMicSnapshot(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ UINT32 Phase)
+{
+    const UKE_AUDIO_SNAP_REG *regs;
+    UKE_AUDIO_SNAP_PACK pack;
+    UINT32 values[UKE_AUDIO_SNAP_MAX_REGS];
+    UINT32 count = 0U, i;
+
+    if (Ctx->MicSnapEn == 0U) {
+        return;
+    }
+    regs = UkeAudioSnapPhaseRegs(Phase, &count);
+    if (regs == NULL || count == 0U || count > UKE_AUDIO_SNAP_MAX_REGS) {
+        return;
+    }
+    (void)KeWaitForSingleObject(&Ctx->MicSnapMutex, Executive, KernelMode, FALSE, NULL);
+    if (Phase == UKE_AUDIO_SNAP_PHASE_P2 &&
+        InterlockedCompareExchange(&Ctx->Capture.Running, 0, 0) == 0) {
+        /* P3 may have run while this P2 was waiting for the mutex; never
+         * overwrite a stopped-capture snapshot with P2 data. */
+        (void)KeReleaseMutex(&Ctx->MicSnapMutex, FALSE);
+        return;
+    }
+    if (Ctx->MicSnapEn != 0U) {
+        for (i = 0U; i < count; ++i) {
+            values[i] = UkeAudioSnapReadReg(Ctx, &regs[i]);
+        }
+        Ctx->SnapSeq++;
+        Ctx->SnapMs = (UINT32)UkeAudioNowMs();
+        Ctx->SnapCapBuffers = Ctx->CapBuffersRecvd;
+        Ctx->SnapCapRunning = (UINT32)InterlockedCompareExchange(&Ctx->Capture.Running, 0, 0);
+        (void)UkeAudioPackSnap(&pack, Phase, Ctx->SnapSeq, Ctx->SnapMs,
+                               Ctx->SnapCapBuffers, Ctx->SnapCapRunning, values, count);
+        for (i = 0U; i < pack.Count; ++i) {
+            UkeAudioWriteParamDword(Ctx, regs[i].Name, pack.Values[i]);
+        }
+        if (Phase == UKE_AUDIO_SNAP_PHASE_P2) {
+            UkeAudioWriteParamDword(Ctx, L"SnapP2CapBuffers", Ctx->SnapCapBuffers);
+            UkeAudioWriteParamDword(Ctx, L"SnapP2CapRunning", Ctx->SnapCapRunning);
+            UkeAudioWriteParamDword(Ctx, L"SnapP2Ms", Ctx->SnapMs);
+            UkeAudioWriteParamDword(Ctx, L"SnapP2Seq", Ctx->SnapSeq);
+        }
+        UkeAudioWriteParamDword(Ctx, L"SnapSeq", Ctx->SnapSeq);
+        UkeAudioWriteParamDword(Ctx, L"SnapMs", Ctx->SnapMs);
+        UkeAudioWriteParamDword(Ctx, L"SnapCapBuffers", Ctx->SnapCapBuffers);
+        UkeAudioWriteParamDword(Ctx, L"SnapCapRunning", Ctx->SnapCapRunning);
+    }
+    (void)KeReleaseMutex(&Ctx->MicSnapMutex, FALSE);
+}
+
+static VOID UkeAudioMicSnapThread(_In_ PVOID StartContext)
+{
+    PUKE_AUDIO_HW_CTX ctx = (PUKE_AUDIO_HW_CTX)StartContext;
+
+    while (InterlockedCompareExchange(&ctx->MicSnapStopping, 0, 0) == 0) {
+        LARGE_INTEGER wait;
+        ULONGLONG now;
+
+        wait.QuadPart = -1000000LL; /* 100 ms */
+        (void)KeWaitForSingleObject(&ctx->MicSnapWakeEvent, Executive, KernelMode, FALSE, &wait);
+        KeClearEvent(&ctx->MicSnapWakeEvent);
+        if (InterlockedCompareExchange(&ctx->MicSnapStopping, 0, 0) != 0) {
+            break;
+        }
+        if (ctx->MicSnapEn == 0U ||
+            InterlockedCompareExchange(&ctx->MicSnapArmed, 0, 0) == 0 ||
+            InterlockedCompareExchange(&ctx->MicSnapP2Done, 0, 0) != 0) {
+            continue;
+        }
+        now = UkeAudioNowMs();
+        if (now < ctx->MicSnapFirstDoneMs + (ULONGLONG)UKE_AUDIO_SNAP_P2_DELAY_MS) {
+            continue;
+        }
+        if (InterlockedCompareExchange(&ctx->Capture.Running, 0, 0) == 0 || !ctx->CapGraphOpen) {
+            InterlockedExchange(&ctx->MicSnapP2Done, 1);
+            continue;
+        }
+        if (InterlockedCompareExchange(&ctx->MicSnapP2Done, 1, 0) == 0) {
+            UkeAudioFlushMicSnapshot(ctx, UKE_AUDIO_SNAP_PHASE_P2);
+        }
+    }
+    KeSetEvent(&ctx->MicSnapStopEvent, IO_NO_INCREMENT, FALSE);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID UkeAudioEnsureMicSnapThread(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
+{
+    HANDLE hSnapThread = NULL;
+    NTSTATUS st;
+
+    if (Ctx->MicSnapEn == 0U || Ctx->MicSnapThread != NULL ||
+        InterlockedCompareExchange(&Ctx->MicSnapStopping, 0, 0) != 0) {
+        return;
+    }
+    st = PsCreateSystemThread(&hSnapThread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+                              UkeAudioMicSnapThread, Ctx);
+    if (NT_SUCCESS(st)) {
+        st = ObReferenceObjectByHandle(hSnapThread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
+                                       (PVOID *)&Ctx->MicSnapThread, NULL);
+        if (!NT_SUCCESS(st)) {
+            LARGE_INTEGER timeout;
+            Ctx->LastError = (UINT32)st;
+            InterlockedExchange(&Ctx->MicSnapStopping, 1);
+            KeSetEvent(&Ctx->MicSnapWakeEvent, IO_NO_INCREMENT, FALSE);
+            timeout.QuadPart = -50000000LL; /* 5 s */
+            (void)KeWaitForSingleObject(&Ctx->MicSnapStopEvent, Executive, KernelMode, FALSE,
+                                        &timeout);
+        }
+        ZwClose(hSnapThread);
+    } else {
+        Ctx->LastError = (UINT32)st;
+    }
+}
+
+static VOID UkeAudioReadRawMicSelectors(_In_ PUKE_AUDIO_HW_CTX Ctx, _Out_ UKE_AUDIO_MIC_SELECTORS_RAW *Raw)
+{
+    Raw->MicMapSel     = UkeAudioReadParamDword(Ctx, L"MicMapSel", UKE_AUDIO_MIC_MAP_DEFAULT);
+    Raw->MicBiasFix    = UkeAudioReadParamDword(Ctx, L"MicBiasFix", UKE_AUDIO_MIC_BIAS_FIX_DEFAULT);
+    Raw->MicFrameSel   = UkeAudioReadParamDword(Ctx, L"MicFrameSel", UKE_AUDIO_MIC_FRAME_DEFAULT);
+    Raw->MicHCtrlSel   = UkeAudioReadParamDword(Ctx, L"MicHCtrlSel", UKE_AUDIO_MIC_HCTRL_LEGACY);
+    Raw->MicSnapEn     = UkeAudioReadParamDword(Ctx, L"MicSnapEn", UKE_AUDIO_MIC_SNAP_DEFAULT);
+    Raw->MicTxfeInit   = UkeAudioReadParamDword(Ctx, L"MicTxfeInit", UKE_AUDIO_MIC_TXFE_INIT_DEFAULT);
+    Raw->MicInputSel   = UkeAudioReadParamDword(Ctx, L"MicInputSel", UKE_AUDIO_MIC_INPUT_DEFAULT);
+    Raw->MicAdc3Gain   = UkeAudioReadParamDword(Ctx, L"MicAdc3Gain", UKE_AUDIO_MIC_ADC3_GAIN_DEFAULT);
+    Raw->MicBias1Order = UkeAudioReadParamDword(Ctx, L"MicBias1Order", 0U);
+    Raw->MicHpfBypass  = UkeAudioReadParamDword(Ctx, L"MicHpfBypass", UKE_AUDIO_MIC_HPF_BYPASS_DEFAULT);
+}
+
+static VOID UkeAudioExportCurrentMicSelectors(_In_ const UKE_AUDIO_HW_CTX *Ctx, _Out_ UKE_AUDIO_MIC_SELECTORS *Out)
+{
+    Out->MicMapSelRequested     = Ctx->MicMapSelRequested;
+    Out->MicMapSel              = Ctx->MicMapSel;
+    Out->MicMapRejected         = Ctx->MicMapRejected;
+    Out->MicMap                 = Ctx->MicMap;
+    Out->MicBiasFixRequested    = Ctx->MicBiasFixRequested;
+    Out->MicBiasFix             = Ctx->MicBiasFix;
+    Out->MicBiasFixRejected     = Ctx->MicBiasFixRejected;
+    Out->MicFrameSelRequested   = Ctx->MicFrameSelRequested;
+    Out->MicFrameSel            = Ctx->MicFrameSel;
+    Out->MicFrameRejected       = Ctx->MicFrameRejected;
+    Out->MicSwrFrameEffective   = Ctx->MicSwrFrameEffective;
+    Out->MicHCtrlSelRequested   = Ctx->MicHCtrlSelRequested;
+    Out->MicHCtrlSel            = Ctx->MicHCtrlSel;
+    Out->MicHCtrlRejected       = Ctx->MicHCtrlRejected;
+    Out->MicSnapEnRequested     = Ctx->MicSnapEnRequested;
+    Out->MicSnapEn              = Ctx->MicSnapEn;
+    Out->MicSnapRejected        = Ctx->MicSnapRejected;
+    Out->MicTxfeInitRequested   = Ctx->MicTxfeInitRequested;
+    Out->MicTxfeInit            = Ctx->MicTxfeInit;
+    Out->MicTxfeInitRejected    = Ctx->MicTxfeInitRejected;
+    Out->MicInputSelRequested   = Ctx->MicInputSelRequested;
+    Out->MicInputSel            = Ctx->MicInputSel;
+    Out->MicInputSelRejected    = Ctx->MicInputSelRejected;
+    Out->MicAdc3GainRequested   = Ctx->MicAdc3GainRequested;
+    Out->MicBias1OrderRequested = Ctx->MicBias1OrderRequested;
+    Out->MicBias1Order          = Ctx->MicBias1Order;
+    Out->MicBias1OrderRejected  = Ctx->MicBias1OrderRejected;
+    Out->MicHpfBypassRequested  = Ctx->MicHpfBypassRequested;
+    Out->MicHpfBypass           = Ctx->MicHpfBypass;
+    Out->MicHpfBypassRejected   = Ctx->MicHpfBypassRejected;
+}
+
+static VOID UkeAudioApplyMicSelectors(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ const UKE_AUDIO_MIC_SELECTORS *Sel)
+{
+    Ctx->MicMapSelRequested     = Sel->MicMapSelRequested;
+    Ctx->MicMapSel              = Sel->MicMapSel;
+    Ctx->MicMapRejected         = Sel->MicMapRejected;
+    Ctx->MicMap                 = Sel->MicMap;
+    Ctx->MicBiasFixRequested    = Sel->MicBiasFixRequested;
+    Ctx->MicBiasFix             = Sel->MicBiasFix;
+    Ctx->MicBiasFixRejected     = Sel->MicBiasFixRejected;
+    Ctx->MicFrameSelRequested   = Sel->MicFrameSelRequested;
+    Ctx->MicFrameSel            = Sel->MicFrameSel;
+    Ctx->MicFrameRejected       = Sel->MicFrameRejected;
+    Ctx->MicSwrFrameEffective   = Sel->MicSwrFrameEffective;
+    Ctx->MicHCtrlSelRequested   = Sel->MicHCtrlSelRequested;
+    Ctx->MicHCtrlSel            = Sel->MicHCtrlSel;
+    Ctx->MicHCtrlRejected       = Sel->MicHCtrlRejected;
+    Ctx->MicTxfeInitRequested   = Sel->MicTxfeInitRequested;
+    Ctx->MicTxfeInit            = Sel->MicTxfeInit;
+    Ctx->MicTxfeInitRejected    = Sel->MicTxfeInitRejected;
+    Ctx->MicInputSelRequested   = Sel->MicInputSelRequested;
+    Ctx->MicInputSel            = Sel->MicInputSel;
+    Ctx->MicInputSelRejected    = Sel->MicInputSelRejected;
+    Ctx->MicAdc3GainRequested   = Sel->MicAdc3GainRequested;
+    Ctx->MicBias1OrderRequested = Sel->MicBias1OrderRequested;
+    Ctx->MicBias1Order          = Sel->MicBias1Order;
+    Ctx->MicBias1OrderRejected  = Sel->MicBias1OrderRejected;
+    Ctx->MicHpfBypassRequested  = Sel->MicHpfBypassRequested;
+    Ctx->MicHpfBypass           = Sel->MicHpfBypass;
+    Ctx->MicHpfBypassRejected   = Sel->MicHpfBypassRejected;
+
+    /* Lock order HwMutex -> MicSnapMutex matches UkeAudioFlushMicSnapshot. */
+    (void)KeWaitForSingleObject(&Ctx->MicSnapMutex, Executive, KernelMode, FALSE, NULL);
+    Ctx->MicSnapEnRequested = Sel->MicSnapEnRequested;
+    Ctx->MicSnapEn          = Sel->MicSnapEn;
+    Ctx->MicSnapRejected    = Sel->MicSnapRejected;
+    (void)KeReleaseMutex(&Ctx->MicSnapMutex, FALSE);
+}
+
+static VOID UkeAudioReloadMicSelectorsForCapture(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
+{
+    UKE_AUDIO_MIC_SELECTORS_RAW raw;
+    UKE_AUDIO_MIC_SELECTORS cur, next;
+    UINT32 needsReinit = 0U;
+
+    if (Ctx->CapGraphOpen) {
+        return;
+    }
+    UkeAudioReadRawMicSelectors(Ctx, &raw);
+    UkeAudioExportCurrentMicSelectors(Ctx, &cur);
+    if (!UkeAudioRefreshMicSelectors(Ctx->CapGraphOpen ? 1U : 0U, &cur, &raw, &next, &needsReinit)) {
+        return;
+    }
+    UkeAudioApplyMicSelectors(Ctx, &next);
+    Ctx->MicSelectorReloadCount++;
+    if (Ctx->MicCodecReady && needsReinit != 0U) {
+        Ctx->MicCodecReady = FALSE;
+        Ctx->MicBias1OrderApplied = 0U;
+        Ctx->MicCodecReinitCount++;
+    }
+    if (Ctx->MicSnapEn != 0U) {
+        UkeAudioEnsureMicSnapThread(Ctx);
     }
 }
 
@@ -1793,19 +2116,11 @@ static void UkeAudioPowerDelayUs(void *Opaque, UINT32 Microseconds)
     }
 }
 
-/* Vote WCD939x PMIC rails via RPMh VRM (bobb1 = 3.296V MICBIAS, ldob7 = 1.8V VDD_RX/TX/BUCK/PX) */
+/* Vote WCD939x PMIC rails via RPMh VRM (bobb1 = 3.296V MICBIAS AUTO, ldob7 = 1.8V VDD_RX/TX/BUCK/PX NPM) */
 static VOID UkeAudioVoteWcdRails(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 {
-    static const struct {
-        const char *Name;
-        UINT32      Mv;
-        UINT32      HasMode;
-        UINT32      Mode;
-        UINT32      Bit;
-    } kWcdRails[] = {
-        { "ldob7", 1800U, 1U, 4U, (1U << 0) },
-        { "bobb1", 3296U, 1U, 4U, (1U << 1) }
-    };
+    UINT32 railCount = 0U;
+    const UKE_AUDIO_WCD_RAIL *kWcdRails = UkeAudioGetWcdRails(&railCount);
     PHYSICAL_ADDRESS pa;
     PVOID cmdDbVa = NULL, rscVa = NULL;
     UKE_POWER_CTX pwr;
@@ -1826,7 +2141,7 @@ static VOID UkeAudioVoteWcdRails(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         UkePowerCtxInit(&pwr, cmdDbVa, UKE_AUDIO_CMDDB_SIZE, rscVa, UKE_AUDIO_RSC_SIZE,
                         NULL, 0U, NULL, 0U, &ops);
         pwr.PreferredTcsIdx = UKE_RSC_ACTIVE_TCS_SECOND;
-        for (i = 0U; i < ARRAYSIZE(kWcdRails); ++i) {
+        for (i = 0U; i < railCount; ++i) {
             UKE_CMDDB_ENTRY ent;
             if (UkeCmdDbLookup(cmdDbVa, UKE_AUDIO_CMDDB_SIZE, kWcdRails[i].Name, &ent) == UKE_CMDDB_ERR_NONE &&
                 ent.Found != 0U && ent.SlvId == UKE_CMDDB_SLV_VRM) {
@@ -1875,6 +2190,7 @@ static VOID UkeAudioInitMicCodec(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     }
     if (Ctx->VaMacroBase != NULL) {
         ULONG v;
+        UINT32 off;
         /* Stock qcom,fs-gen-sequence: 0x0000|=1, 0x0004=3->1, 0x0080|=2 (FS broadcast) */
         v = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + 0x0000U));
         WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + 0x0000U), v | 1U);
@@ -1893,30 +2209,34 @@ static VOID UkeAudioInitMicCodec(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + 0x0008U), (v & ~2U) | 1U);
         UkeAudioSleepMs(2U);
 
+        /* OS4 lpass_cdc_va_macro_init (0x15b4..0x15ec): switch CDC_VA_TOP_CSR_SWR_MIC_CTL0..2
+         * (+0x00D0/+0x00D4/+0x00D8) from reset default 0xEE -> 0xCC (DIV1) for SWR_MIC0..11 PDM clocks. */
+        for (off = UKE_AUDIO_VA_SWR_MIC_CTL0_OFF; off <= UKE_AUDIO_VA_SWR_MIC_CTL2_OFF; off += 4U) {
+            v = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + off));
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + off), UkeAudioVaSwrMicCtlValue(v));
+        }
+
         Ctx->VaMacroRegs[0] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + 0x0000U));
         Ctx->VaMacroRegs[1] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + 0x0004U));
         Ctx->VaMacroRegs[2] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + 0x0008U));
         Ctx->VaMacroRegs[3] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + 0x0080U));
+        Ctx->VaSwrMicCtlRegs[0] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + UKE_AUDIO_VA_SWR_MIC_CTL0_OFF));
+        Ctx->VaSwrMicCtlRegs[1] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + UKE_AUDIO_VA_SWR_MIC_CTL1_OFF));
+        Ctx->VaSwrMicCtlRegs[2] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + UKE_AUDIO_VA_SWR_MIC_CTL2_OFF));
     }
+    /* Do NOT read UKE_AUDIO_VA_MUX_PHYS (0x06E28000): XPU/TZ-gated from APPS on SM7675 (caused .61 SError). */
+    Ctx->VaMuxReg = 0xDEADBEEFU;
     if (Ctx->TxMacroBase != NULL) {
-        ULONG v;
-        v = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0000U));
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0000U), v | 1U);
-        v = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0004U));
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0004U), v | 1U);
-        v = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0090U));
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0090U), v | 1U);
-
-        v = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0008U));
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0008U), v | 2U);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0008U), v | 3U);
-        UkeAudioSleepMs(2U);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0008U), (v & ~2U) | 1U);
-        UkeAudioSleepMs(2U);
-
-        /* Apply factory TX0_PATH_SEC7 defaults and leave headset BCS disabled. */
-        v = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x042CU));
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x042CU), (v & ~0x7FU) | 0x0AU);
+        UKE_AUDIO_MMIO_RMW txWrites[3];
+        const UINT32 txWriteCount = UkeAudioBuildTxMacroInitWrites(txWrites);
+        /* OS4 lpass_cdc_tx_macro_mclk_enable (is-used-swr-gpio=0):
+         * write ONLY +0x0000 |= 1, +0x0004 |= 1, and factory TX0_PATH_SEC7 +0x042C;
+         * never write spurious +0x0008 or +0x0090. */
+        for (i = 0U; i < txWriteCount; ++i) {
+            ULONG v = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + txWrites[i].Offset));
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + txWrites[i].Offset),
+                                 UkeAudioRmwValue(v, txWrites[i].Mask, txWrites[i].Value));
+        }
 
         Ctx->TxMacroRegs[0] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0000U));
         Ctx->TxMacroRegs[1] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0004U));
@@ -1991,6 +2311,7 @@ static VOID UkeAudioInitMicCodec(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 
     if (devNum != 0U) {
         UINT8 id0 = 0U, id1 = 0U, id2 = 0U, id3 = 0U;
+        BOOLEAN idReadsOk;
         UINT32 curBank = SwrTxRd(Ctx, 0x104CU) & 1U;
         UINT32 nextBank = curBank ^ 1U;
         const UINT16 dpBase = (UINT16)UkeAudioMicSlaveBankBase(Ctx->MicMap.SlavePort, nextBank);
@@ -2015,20 +2336,58 @@ static VOID UkeAudioInitMicCodec(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         Ctx->SwrTxFirstIgnoredCommand = (SwrTxRd(Ctx, SWR_TX_EE1_INT_STATUS) & SWR_TX_CMD_IGNORED)
             ? 0xFFFFFFFFU : 0U;
 
-        (void)SwrTxRegRead(Ctx, devNum, 0x3401U, &id0);
-        (void)SwrTxRegRead(Ctx, devNum, 0x3402U, &id1);
-        (void)SwrTxRegRead(Ctx, devNum, 0x3403U, &id2);
-        (void)SwrTxRegRead(Ctx, devNum, 0x3404U, &id3);
+        idReadsOk = SwrTxRegRead(Ctx, devNum, 0x3401U, &id0);
+        if (!SwrTxRegRead(Ctx, devNum, 0x3402U, &id1)) idReadsOk = FALSE;
+        if (!SwrTxRegRead(Ctx, devNum, 0x3403U, &id2)) idReadsOk = FALSE;
+        if (!SwrTxRegRead(Ctx, devNum, 0x3404U, &id3)) idReadsOk = FALSE;
         Ctx->WcdChipId = ((UINT32)id3 << 24U) | ((UINT32)id2 << 16U) | ((UINT32)id1 << 8U) | (UINT32)id0;
+        if (Ctx->MicBias1Order != 0U && (!idReadsOk || Ctx->WcdChipId != 0x010E0100U)) {
+            /* This sequence was qualified against the codec ID on the AMIC1 test unit. */
+            Ctx->MicBias1OrderResult.FailedReg = 0x3401U;
+            UkeAudioHwFlushTelemetry(Ctx);
+            return;
+        }
+
+        /* .53 P0: devNum/chip ID known, post-GPIO12-reset/OTP defaults, and
+         * before the first codec write.  Read-only and skipped entirely when
+         * MicSnapEn=0. */
+        UkeAudioFlushMicSnapshot(Ctx, UKE_AUDIO_SNAP_PHASE_P0);
 
         /* WCD939x ADC3 on AMIC3, MICBIAS3 at the board's 2.75 V, TXD2 in ADC_LP. */
         SwrTxRegUpdate(Ctx, devNum, 0x3001U, 0xC0U, 0xC0U);
         UkeAudioSleepMs(10U);
         SwrTxRegUpdate(Ctx, devNum, 0x3001U, 0x40U, 0U);
-        SwrTxRegUpdate(Ctx, devNum, 0x3128U, 0x07U, 0x02U); /* CH3_AMIC3 is enum index 2 */
-        SwrTxRegUpdate(Ctx, devNum, 0x3408U, 0x18U, 0x18U); /* Analog TX and divider clock */
-        SwrTxRegUpdate(Ctx, devNum, 0x3417U, 0x01U, 0x01U); /* SCBIAS clock */
-        SwrTxRegUpdate(Ctx, devNum, 0x3409U, 0xF0U, 0xF0U); /* TX digital clocks for micbias */
+        {
+            /* .53 MicTxfeInit: vendor wcd939x_init_reg TXFE values, applied as
+             * read-modify-write after the 0x3001 bias/precharge sequence and
+             * before 0x3128/ADC enable.  Zero writes at the default (0). */
+            UKE_AUDIO_MICB_WRITE txfeWrites[4];
+            const UINT32 txfeWriteCount = UkeAudioBuildMicTxfeWrites(Ctx->MicTxfeInit, txfeWrites);
+            for (i = 0U; i < txfeWriteCount; ++i) {
+                SwrTxRegUpdate(Ctx, devNum, txfeWrites[i].Reg, txfeWrites[i].Mask, txfeWrites[i].Value);
+            }
+        }
+        if (Ctx->MicBias1Order != 0U) {
+            if (!UkeAudioEnableMicBias1(Ctx->MicBias1Order, Ctx, UkeMicBiasRead, UkeMicBiasWrite, &Ctx->MicBias1OrderResult)) {
+                UkeAudioHwFlushTelemetry(Ctx);
+                return;
+            }
+            Ctx->MicBias1OrderApplied = 1U;
+        } else {
+            UKE_AUDIO_MICB_WRITE inputWrites[4];
+            const UINT32 inputWriteCount = UkeAudioBuildMicInputWrites(Ctx->MicInputSel, inputWrites);
+            if (inputWriteCount != 0U) {
+                for (i = 0U; i < inputWriteCount; ++i) {
+                    SwrTxRegUpdate(Ctx, devNum, inputWrites[i].Reg, inputWrites[i].Mask,
+                                   inputWrites[i].Value);
+                }
+            } else {
+                SwrTxRegUpdate(Ctx, devNum, 0x3128U, 0x07U, 0x02U); /* CH3_AMIC3 */
+            }
+            SwrTxRegUpdate(Ctx, devNum, 0x3408U, 0x18U, 0x18U); /* Analog TX and divider clock */
+            SwrTxRegUpdate(Ctx, devNum, 0x3417U, 0x01U, 0x01U); /* SCBIAS clock */
+            SwrTxRegUpdate(Ctx, devNum, 0x3409U, 0xF0U, 0xF0U); /* TX digital clocks for micbias */
+        }
         {
             UKE_AUDIO_MICB_WRITE biasWrites[2];
             const UINT32 biasWriteCount = UkeAudioBuildMicBiasWrites(Ctx->MicBiasFix, biasWrites);
@@ -2036,11 +2395,28 @@ static VOID UkeAudioInitMicCodec(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
                 SwrTxRegUpdate(Ctx, devNum, biasWrites[i].Reg, biasWrites[i].Mask, biasWrites[i].Value);
             }
         }
-        SwrTxRegUpdate(Ctx, devNum, 0x3025U, 0xFFU, 0x63U);
+        if (Ctx->MicInputSel == UKE_AUDIO_MIC_INPUT_AMIC1) {
+            /* MICBIAS1 already enabled by the input write table: clear MICBIAS3
+             * so the two biases do not drive the same microphone. */
+            SwrTxRegUpdate(Ctx, devNum, 0x3025U, 0xFFU, 0x00U);
+        } else {
+            SwrTxRegUpdate(Ctx, devNum, 0x3025U, 0xFFU, 0x63U);
+        }
         SwrTxRegUpdate(Ctx, devNum, 0x3457U, 0x03U, 0x02U); /* 4.8 MHz request, notch enabled */
         SwrTxRegUpdate(Ctx, devNum, WCD939X_TX_CH4, WCD939X_TX_CH4_HPF3_INIT, WCD939X_TX_CH4_HPF3_INIT);
-        SwrTxRegUpdate(Ctx, devNum, 0x3411U, 0x0FU, 0x05U); /* TXD2 ADC_LP */
-        SwrTxRegUpdate(Ctx, devNum, 0x3010U, 0x80U, 0x80U); /* TX_CH3_ENABLE; preserve ADC gain and power level. */
+        {
+            /* OS4 wcd939x_enable_req (0x45c4..0x4618): write 0x3411=0x05 BEFORE
+             * raising 0x3409 bit 6 (TXD2_CLK_EN 0 -> 1). */
+            UKE_AUDIO_MICB_WRITE txd2Writes[3];
+            const UINT32 txd2Count = UkeAudioBuildTxd2EnableWrites(txd2Writes);
+            for (i = 0U; i < txd2Count; ++i) {
+                SwrTxRegUpdate(Ctx, devNum, txd2Writes[i].Reg, txd2Writes[i].Mask, txd2Writes[i].Value);
+            }
+        }
+        {
+            UKE_AUDIO_MICB_WRITE adc = UkeAudioAdc3EnableWrite(Ctx->MicAdc3GainRequested);
+            SwrTxRegUpdate(Ctx, devNum, adc.Reg, adc.Mask, adc.Value);
+        }
         (void)SwrTxRegWrite(Ctx, devNum, 0x3405U, 0x11U); /* 4.8 MHz, both banks */
 
         /* Pad 7 MASTER_ID_TX is integer-rate PDM. The fractional feature register is unused. */
@@ -2139,28 +2515,51 @@ static VOID UkeAudioInitMicCodec(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
             Ctx->WcdBiasCtl2 = v;
             v = 0U; (void)SwrTxRegRead(Ctx, devNum, UKE_AUDIO_MICB3_TEST_CTL_3, &v);
             Ctx->WcdBiasCtl3 = v;
+            {
+                UINT8 dbg3481 = 0U, sts34ab = 0U;
+                BOOLEAN ok81 = SwrTxRegRead(Ctx, devNum, 0x3481U, &dbg3481);
+                BOOLEAN okAb = SwrTxRegRead(Ctx, devNum, 0x34ABU, &sts34ab);
+                Ctx->WcdReg3481 = ok81 ? (UINT32)dbg3481 : 0xFFFFFFFFU;
+                Ctx->WcdReg34AB = okAb ? (UINT32)sts34ab : 0xFFFFFFFFU;
+                Ctx->WcdTxModeDbgReadback = (ok81 && okAb)
+                    ? ((1U << 16U) | ((UINT32)sts34ab << 8U) | (UINT32)dbg3481)
+                    : 0U;
+            }
         }
     }
 
     /* LPASS DEC5 reads SWR_MIC8; mute while the ADC and 75 Hz high-pass filter settle. */
     if (Ctx->TxMacroBase != NULL && devNum != 0U) {
+        UINT32 tx5Cfg0;
         WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x012CU), 0x01U);
         WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0128U), 0x09U);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0684U), 0x22U);
+        tx5Cfg0 = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0684U));
+        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0684U),
+                             UkeAudioTx5PathCfg0ValueEx(tx5Cfg0, Ctx->MicHpfBypass));
         WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0680U), 0x34U); /* CLK_EN, mute, 48 kHz */
         WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0698U), 0x02U);
         WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0698U), 0x01U);
         UkeAudioSleepMs(6U);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x068CU), 0x12U); /* Factory gain +18 dB */
+        {
+            UINT32 tx5Vol = UkeAudioMicTx5VolRegFromGainDb(
+                (INT32)InterlockedCompareExchange((volatile LONG *)&Ctx->MicGainDb, 0, 0));
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x068CU), tx5Vol);
+            Ctx->Tx5VolLive = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x068CU));
+        }
         UkeAudioSleepMs(100U);
         /* Release the codec HPF hold after the SWR route and muted decimator are running. */
         SwrTxRegUpdate(Ctx, devNum, WCD939X_TX_CH4, WCD939X_TX_CH4_HPF3_INIT, 0U);
         WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0680U), 0x24U);
+        Ctx->Tx5PathCfg0Live = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0684U));
         Ctx->SwrTxEe0Sts = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0680U)) |
                            (READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0128U)) << 8U) |
                            (READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x012CU)) << 16U) |
                            (READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x068CU)) << 24U);
     }
+
+    /* .53 P1: full audit at the end of codec init, after bank switch/audit
+     * and the final DEC5/HPF release.  Skipped when MicSnapEn=0. */
+    UkeAudioFlushMicSnapshot(Ctx, UKE_AUDIO_SNAP_PHASE_P1);
 
     Ctx->MicCodecReady = (devNum != 0U) ? TRUE : FALSE;
 }
@@ -2189,12 +2588,21 @@ static NTSTATUS UkeAudioOpenCaptureGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         return STATUS_SUCCESS;
     }
 
+    if (Ctx->MicBias1OrderResult.FailedReg != 0U)
+        return STATUS_IO_DEVICE_ERROR; /* No automatic replay after a failed hardware transaction. */
+
+    /* .59: safely refresh registry A/B selectors on fresh capture open (CapGraphOpen == 0)
+     * before programming SoundWire/codec, avoiding pnputil device-restart pending reboots. */
+    UkeAudioReloadMicSelectorsForCapture(Ctx);
+
     st = UkeAudioEnsurePrmAndLpi(Ctx, FALSE, TRUE);
     if (!NT_SUCCESS(st)) {
         return st;
     }
 
     UkeAudioInitMicCodec(Ctx);
+    if (Ctx->MicBias1Order != 0U && !Ctx->MicBias1OrderApplied)
+        return STATUS_DEVICE_NOT_READY;
 
     if (Ctx->CapDmaVa == NULL || Ctx->SmmuAudioOk == 0U || Ctx->CapDspAddr == 0ULL) {
         return STATUS_DEVICE_NOT_READY;
@@ -2250,14 +2658,26 @@ static NTSTATUS UkeAudioOpenCaptureGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 
     Ctx->WcdAdcLiveReadback = 0U;
     Ctx->WcdMicBiasTrimReadback = 0U;
+    Ctx->WcdTxModeDbgReadback = 0U;
+    Ctx->WcdReg3481 = 0xFFFFFFFFU;
+    Ctx->WcdReg34AB = 0xFFFFFFFFU;
     if (Ctx->WcdTxDevNum != 0U) {
-        UINT8 enable, clocks, bias, filterTrim, driverTrim;
+        UINT8 enable, clocks, bias, filterTrim, driverTrim, dbg3481 = 0U, sts34ab = 0U;
         const UINT8 devNum = (UINT8)Ctx->WcdTxDevNum;
         if (SwrTxRegRead(Ctx, devNum, 0x3010U, &enable) &&
             SwrTxRegRead(Ctx, devNum, 0x3409U, &clocks) &&
             SwrTxRegRead(Ctx, devNum, 0x3025U, &bias)) {
             Ctx->WcdAdcLiveReadback = (1U << 24U) | ((UINT32)bias << 16U) |
                                       ((UINT32)clocks << 8U) | enable;
+        }
+        {
+            BOOLEAN ok81 = SwrTxRegRead(Ctx, devNum, 0x3481U, &dbg3481);
+            BOOLEAN okAb = SwrTxRegRead(Ctx, devNum, 0x34ABU, &sts34ab);
+            Ctx->WcdReg3481 = ok81 ? (UINT32)dbg3481 : 0xFFFFFFFFU;
+            Ctx->WcdReg34AB = okAb ? (UINT32)sts34ab : 0xFFFFFFFFU;
+            if (ok81 && okAb) {
+                Ctx->WcdTxModeDbgReadback = (1U << 16U) | ((UINT32)sts34ab << 8U) | (UINT32)dbg3481;
+            }
         }
         {
             /* Default keeps the .42/.49 legacy pair (0x3072/0x3073) so the
@@ -2273,12 +2693,21 @@ static NTSTATUS UkeAudioOpenCaptureGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
             }
         }
     }
+    if (Ctx->VaMacroBase != NULL) {
+        Ctx->VaSwrMicCtlRegs[0] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + UKE_AUDIO_VA_SWR_MIC_CTL0_OFF));
+        Ctx->VaSwrMicCtlRegs[1] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + UKE_AUDIO_VA_SWR_MIC_CTL1_OFF));
+        Ctx->VaSwrMicCtlRegs[2] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->VaMacroBase + UKE_AUDIO_VA_SWR_MIC_CTL2_OFF));
+    }
+    /* Do NOT read UKE_AUDIO_VA_MUX_PHYS (0x06E28000): XPU/TZ-gated from APPS on SM7675 (caused .61 SError). */
+    Ctx->VaMuxReg = 0xDEADBEEFU;
     if (Ctx->TxMacroBase != NULL) {
         Ctx->TxDec5LiveReadback = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0680U));
+        Ctx->Tx5PathCfg0Live    = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->TxMacroBase + 0x0684U));
     }
 
     Ctx->CapGraphOpen = TRUE;
     Ctx->CapInFlight  = 0U;
+    Ctx->CapPending.Mask = 0U;
     Ctx->CapDmaProbePending = FALSE;
     Ctx->CapDmaProbeChangedWords = 0U;
     Ctx->CapDmaProbeUnchangedWords = 0U;
@@ -2301,6 +2730,12 @@ static VOID UkeAudioCloseCaptureGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     len = UkeArGraphCmd(pkt, sizeof(pkt), UKE_AUDIO_GPR_PORT_CAP, ++Ctx->NextGprToken,
                         UKE_AR_OP_GRAPH_STOP, UKE_AR_SG_MIC_DEVICE);
     (void)UkeAudioSendArCmd(Ctx, pkt, len, &ans);
+
+    /* .53 P3: full audit after GRAPH_STOP and before GRAPH_CLOSE/unmap.
+     * Cancel any pending P2 first so the two snapshots cannot overlap. */
+    InterlockedExchange(&Ctx->MicSnapP2Done, 1);
+    UkeAudioFlushMicSnapshot(Ctx, UKE_AUDIO_SNAP_PHASE_P3);
+
     len = UkeArGraphCmd(pkt, sizeof(pkt), UKE_AUDIO_GPR_PORT_CAP, ++Ctx->NextGprToken,
                         UKE_AR_OP_GRAPH_CLOSE, UKE_AR_SG_MIC_STREAM);
     (void)UkeAudioSendArCmd(Ctx, pkt, len, &ans);
@@ -2337,7 +2772,8 @@ static BOOLEAN UkeAudioPumpPlaybackChunk(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _Inout_ 
     UINT8 pkt[UKE_AR_MAX_PKT];
     UINT32 len;
 
-    if (!Ctx->PlayGraphOpen || Ctx->PlayDmaVa == NULL || Ctx->PlayMemHandle == 0U) {
+    if (!Ctx->PlayGraphOpen || Ctx->PlayDmaVa == NULL || Ctx->PlayMemHandle == 0U ||
+        (Ctx->PlayPending.Mask & (1U << slot)) != 0U) {
         return FALSE;
     }
 
@@ -2396,6 +2832,7 @@ static BOOLEAN UkeAudioPumpPlaybackChunk(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _Inout_ 
         Ctx->PlaySilentChunks++;
     }
     Ctx->PlayBuffersSent++;
+    UkeAudioSubmitSlot(&Ctx->PlayPending, slot, Ctx->NextGprToken);
     Ctx->PlayInFlight++;
     (*ChunkIdx)++;
 
@@ -2422,7 +2859,8 @@ static BOOLEAN UkeAudioSubmitCaptureChunk(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _Inout_
     UINT8 pkt[UKE_AR_MAX_PKT];
     UINT32 len;
 
-    if (!Ctx->CapGraphOpen || Ctx->CapDmaVa == NULL || Ctx->CapMemHandle == 0U) {
+    if (!Ctx->CapGraphOpen || Ctx->CapDmaVa == NULL || Ctx->CapMemHandle == 0U ||
+        (Ctx->CapPending.Mask & (1U << slot)) != 0U) {
         return FALSE;
     }
 
@@ -2441,6 +2879,7 @@ static BOOLEAN UkeAudioSubmitCaptureChunk(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _Inout_
         Ctx->CapSubmitFailures++;
         return FALSE;
     }
+    UkeAudioSubmitSlot(&Ctx->CapPending, slot, Ctx->NextGprToken);
     Ctx->CapInFlight++;
     (*CapChunkIdx)++;
     return TRUE;
@@ -2461,7 +2900,9 @@ static VOID UkeAudioHandleCapDone(
     PKEVENT notifyEv;
     BOOLEAN muted = (InterlockedCompareExchange(&Ctx->MicMuted, 0, 0) != 0);
 
-    if (!Ctx->CapGraphOpen || Ans->Handle != Ctx->CapMemHandle) {
+    if (!Ctx->CapGraphOpen ||
+        !UkeAudioCompleteSlot(&Ctx->CapPending, Ctx->CapDspAddr, UKE_AUDIO_DMA_CHUNK_BYTES,
+                              Ctx->CapMemHandle, Ans)) {
         Ctx->CapLateResponseCount++;
         return;
     }
@@ -2469,6 +2910,17 @@ static VOID UkeAudioHandleCapDone(
     Ctx->CapDoneStatus = Ans->Status;
     Ctx->CapReportedBytes = Ans->DataBytes;
     Ctx->CapDspTimestampLo = Ans->TimestampLow;
+
+    /* .53: arm the P2 snapshot on the first READ_DONE of a capture run while
+     * capture is running and the graph is open.  The dedicated snapshot
+     * thread performs the reads 1.5 s later. */
+    if (Ctx->MicSnapEn != 0U && Ctx->CapGraphOpen &&
+        InterlockedCompareExchange(&Ctx->Capture.Running, 0, 0) != 0 &&
+        InterlockedCompareExchange(&Ctx->MicSnapArmed, 0, 0) == 0) {
+        Ctx->MicSnapFirstDoneMs = UkeAudioNowMs();
+        InterlockedExchange(&Ctx->MicSnapArmed, 1);
+        KeSetEvent(&Ctx->MicSnapWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
     if (Ctx->CapInFlight > 0U) {
         Ctx->CapInFlight--;
     }
@@ -2571,6 +3023,12 @@ static VOID UkeAudioProcessRxAnswer(
 )
 {
     if (Ans->Opcode == UKE_AR_OP_WRITE_DONE) {
+        if (!Ctx->PlayGraphOpen ||
+            !UkeAudioCompleteSlot(&Ctx->PlayPending, Ctx->PlayDspAddr, UKE_AUDIO_DMA_CHUNK_BYTES,
+                                  Ctx->PlayMemHandle, Ans)) {
+            Ctx->PlayLateResponseCount++;
+            return;
+        }
         Ctx->PlayDoneCount++;
         if (Ctx->PlayInFlight > 0U) {
             Ctx->PlayInFlight--;
@@ -2656,6 +3114,14 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
         if (InterlockedExchange(&ctx->VolumeDirty, 0) != 0) {
             Fs19xxApplyLiveVolume(ctx);
         }
+        if (InterlockedExchange(&ctx->MicVolumeDirty, 0) != 0) {
+            if (ctx->TxMacroBase != NULL && ctx->MicCodecReady) {
+                UINT32 tx5Vol = UkeAudioMicTx5VolRegFromGainDb(
+                    (INT32)InterlockedCompareExchange((volatile LONG *)&ctx->MicGainDb, 0, 0));
+                WRITE_REGISTER_ULONG((volatile ULONG *)(ctx->TxMacroBase + 0x068CU), tx5Vol);
+                ctx->Tx5VolLive = READ_REGISTER_ULONG((volatile ULONG *)(ctx->TxMacroBase + 0x068CU));
+            }
+        }
 
         if (ctx->PlayGraphOpen || (wantCap && ctx->CapGraphOpen)) {
             /*
@@ -2668,13 +3134,7 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
                 UkeAudioProcessRxAnswer(ctx, &ans);
             } else {
                 ctx->StreamReceiveTimeouts++;
-                /* Safety valve only after full 80 ms silence on active stream */
-                if (ctx->PlayGraphOpen && ctx->PlayInFlight > 0U) {
-                    ctx->PlayInFlight--;
-                }
-                if (wantCap && ctx->CapGraphOpen && ctx->CapInFlight > 0U) {
-                    ctx->CapInFlight--;
-                }
+                /* The DSP still owns submitted buffers until the corresponding DONE. */
             }
 
         }
@@ -2717,10 +3177,14 @@ NTSTATUS UkeAudioHwInit(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_opt_ PUNICODE_STRING 
     KeInitializeMutex(&Ctx->HwMutex, 0);
     KeInitializeEvent(&Ctx->WorkerWakeEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Ctx->WorkerStopEvent, NotificationEvent, FALSE);
+    KeInitializeMutex(&Ctx->MicSnapMutex, 0);
+    KeInitializeEvent(&Ctx->MicSnapWakeEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Ctx->MicSnapStopEvent, NotificationEvent, FALSE);
 
-    Ctx->SpeakerVolumePct = 80;
+    Ctx->SpeakerVolumePct = 100;
     Ctx->SpeakerMuted     = 0;
-    Ctx->MicVolumePct     = 80;
+    Ctx->MicVolumePct     = 85;
+    Ctx->MicGainDb        = 0; /* 0 dB relative to OS4 factory TX_DEC5 +18 dB (0x12) */
     Ctx->MicMuted         = 0;
     Ctx->NextGprToken     = 100U;
 
@@ -2733,25 +3197,15 @@ NTSTATUS UkeAudioHwInit(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_opt_ PUNICODE_STRING 
         Ctx->SvcPath.MaximumLength = (USHORT)sizeof(Ctx->SvcPathBuf);
     }
 
-    /* .50 A/B selectors: read once at init from <Service>\Parameters.  Only
-     * the two derived maps exist; any other value is rejected and the default
-     * (.42/.49 legacy behavior) is applied, with the requested/effective
-     * values logged in the existing telemetry. */
-    Ctx->MicMapSelRequested  = UkeAudioReadParamDword(Ctx, L"MicMapSel", UKE_AUDIO_MIC_MAP_DEFAULT);
-    Ctx->MicBiasFixRequested = UkeAudioReadParamDword(Ctx, L"MicBiasFix", UKE_AUDIO_MIC_BIAS_FIX_DEFAULT);
-    Ctx->MicFrameSelRequested = UkeAudioReadParamDword(Ctx, L"MicFrameSel", UKE_AUDIO_MIC_FRAME_DEFAULT);
-    Ctx->MicHCtrlSelRequested = UkeAudioReadParamDword(Ctx, L"MicHCtrlSel", UKE_AUDIO_MIC_HCTRL_LEGACY);
-    Ctx->MicMapSel = UkeAudioSelectMicMap(Ctx->MicMapSelRequested, &Ctx->MicMap);
-    Ctx->MicMapRejected = (Ctx->MicMapSel != Ctx->MicMapSelRequested) ? 1U : 0U;
-    Ctx->MicBiasFix = UkeAudioSelectMicBiasFix(Ctx->MicBiasFixRequested);
-    Ctx->MicBiasFixRejected = (Ctx->MicBiasFix != Ctx->MicBiasFixRequested) ? 1U : 0U;
-    Ctx->MicFrameSel = UkeAudioSelectMicFrame(Ctx->MicFrameSelRequested);
-    Ctx->MicFrameRejected = (Ctx->MicFrameSel != Ctx->MicFrameSelRequested) ? 1U : 0U;
-    Ctx->MicHCtrlSel = UkeAudioSelectMicHCtrl(Ctx->MicHCtrlSelRequested);
-    Ctx->MicHCtrlRejected = (Ctx->MicHCtrlSel != Ctx->MicHCtrlSelRequested) ? 1U : 0U;
-    Ctx->MicSwrFrameEffective = (Ctx->MicFrameSel == UKE_AUDIO_MIC_FRAME_VENDOR)
-        ? UKE_AUDIO_MIC_SWR_FRAME_CFG_VENDOR
-        : UKE_AUDIO_MIC_SWR_FRAME_CFG;
+    /* .50/.59 A/B selectors: read from <Service>\Parameters at init and refreshed
+     * fail-closed on fresh capture graph open (CapGraphOpen == 0). */
+    {
+        UKE_AUDIO_MIC_SELECTORS_RAW rawSel;
+        UKE_AUDIO_MIC_SELECTORS resolvedSel;
+        UkeAudioReadRawMicSelectors(Ctx, &rawSel);
+        UkeAudioResolveMicSelectors(&rawSel, &resolvedSel);
+        UkeAudioApplyMicSelectors(Ctx, &resolvedSel);
+    }
 
     Ctx->HwInitStage = 1U;
 
@@ -2803,6 +3257,10 @@ NTSTATUS UkeAudioHwInit(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_opt_ PUNICODE_STRING 
         Ctx->LastError = (UINT32)st;
     }
 
+    /* .53/.59: dedicated PASSIVE_LEVEL snapshot thread, only when MicSnapEn=1.
+     * At the default (0) no thread is created until MicSnapEn is enabled. */
+    UkeAudioEnsureMicSnapThread(Ctx);
+
     UkeAudioHwFlushTelemetry(Ctx);
     return STATUS_SUCCESS;
 }
@@ -2818,6 +3276,13 @@ VOID UkeAudioHwCleanup(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         (void)KeWaitForSingleObject(Ctx->WorkerThread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(Ctx->WorkerThread);
         Ctx->WorkerThread = NULL;
+    }
+    InterlockedExchange(&Ctx->MicSnapStopping, 1);
+    KeSetEvent(&Ctx->MicSnapWakeEvent, IO_NO_INCREMENT, FALSE);
+    if (Ctx->MicSnapThread != NULL) {
+        (void)KeWaitForSingleObject(Ctx->MicSnapThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(Ctx->MicSnapThread);
+        Ctx->MicSnapThread = NULL;
     }
     if (Ctx->AdspFileObj != NULL) {
         ObDereferenceObject(Ctx->AdspFileObj);
@@ -2928,6 +3393,14 @@ NTSTATUS UkeAudioHwSetStreamRun(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOLEAN IsCa
     }
     if (Run && ring->Running == 0) {
         ring->StartQpc = KeQueryPerformanceCounter(&ring->QpcFreq);
+        if (IsCapture) {
+            /* .53: each capture run arms at most one P2 snapshot. */
+            InterlockedExchange(&Ctx->MicSnapArmed, 0);
+            InterlockedExchange(&Ctx->MicSnapP2Done, 0);
+        }
+    } else if (IsCapture && !Run) {
+        /* Cancel a P2 snapshot that has not fired yet. */
+        InterlockedExchange(&Ctx->MicSnapP2Done, 1);
     }
     ring->Running = Run ? 1 : 0;
     KeReleaseSpinLock(&Ctx->StateLock, irql);
@@ -3036,6 +3509,20 @@ VOID UkeAudioHwSetMicVolume(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ LONG Percent)
 LONG UkeAudioHwGetMicVolume(_In_ PUKE_AUDIO_HW_CTX Ctx)
 {
     return InterlockedCompareExchange((volatile LONG *)&Ctx->MicVolumePct, 0, 0);
+}
+
+VOID UkeAudioHwSetMicGainDb(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ LONG RelGainDb)
+{
+    if (RelGainDb < UKE_AUDIO_MIC_VOL_MIN_DB) RelGainDb = UKE_AUDIO_MIC_VOL_MIN_DB;
+    if (RelGainDb > UKE_AUDIO_MIC_VOL_MAX_DB) RelGainDb = UKE_AUDIO_MIC_VOL_MAX_DB;
+    InterlockedExchange(&Ctx->MicGainDb, RelGainDb);
+    InterlockedExchange(&Ctx->MicVolumeDirty, 1);
+    KeSetEvent(&Ctx->WorkerWakeEvent, IO_NO_INCREMENT, FALSE);
+}
+
+LONG UkeAudioHwGetMicGainDb(_In_ PUKE_AUDIO_HW_CTX Ctx)
+{
+    return InterlockedCompareExchange((volatile LONG *)&Ctx->MicGainDb, 0, 0);
 }
 
 VOID UkeAudioHwSetMicMute(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOLEAN Muted)

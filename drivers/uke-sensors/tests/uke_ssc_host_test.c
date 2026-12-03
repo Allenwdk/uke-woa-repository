@@ -214,6 +214,66 @@ int main(void)
         CHECK(UkeSscPickUnboundSuid(&sl, &front, 1U, &rear) && rear.Low == 1U && rear.High == 3U,
               "later distinct ALS ignores the previously bound SUID");
     }
+    /* 5b. Distinct front ("ambient_light") and rear ("ambient_light_back") ALS lookup & binding */
+    {
+        uint8_t pbFront[256], pbRear[256];
+        uint32_t lenFront = UkeSscEncodeLookupReq("ambient_light", pbFront, sizeof(pbFront));
+        uint32_t lenRear  = UkeSscEncodeLookupReq("ambient_light_back", pbRear, sizeof(pbRear));
+        static const uint8_t frontSuidEvt[] = {
+            0x0A, 0x0D, 'a','m','b','i','e','n','t','_','l','i','g','h','t',
+            0x12, 0x12,
+            0x09, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x11, 0xB1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        };
+        static const uint8_t rearSuidEvt[] = {
+            0x0A, 0x12, 'a','m','b','i','e','n','t','_','l','i','g','h','t','_','b','a','c','k',
+            0x12, 0x12,
+            0x09, 0xA2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x11, 0xB2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        };
+        UKE_SSC_SUID_LIST slFront, slRear;
+        struct {
+            const char  *DataType;
+            int          Bound;
+            UKE_SSC_SUID Suid;
+        } alsSlots[2] = {
+            { "ambient_light",      0, { 0ULL, 0ULL } },
+            { "ambient_light_back", 0, { 0ULL, 0ULL } }
+        };
+        UKE_SSC_SUID bound[2];
+        uint32_t boundCount = 0U, k;
+
+        CHECK(lenFront > 20U && lenRear == lenFront + 5U, "front vs rear ALS lookup pb lengths differ by _back (5 B)");
+        CHECK(UkeSscDecodeSuidEvent(frontSuidEvt, sizeof(frontSuidEvt), &slFront) == 1, "decode front ambient_light SUID evt");
+        CHECK(UkeSscDecodeSuidEvent(rearSuidEvt, sizeof(rearSuidEvt), &slRear) == 1, "decode rear ambient_light_back SUID evt");
+        CHECK(strcmp(slFront.DataType, "ambient_light") == 0 && slFront.Count == 1U, "front ALS datatype and count");
+        CHECK(strcmp(slRear.DataType, "ambient_light_back") == 0 && slRear.Count == 1U, "rear ALS datatype and count");
+
+        /* Rear event arriving first must bind ONLY rear slot, leaving front unbound */
+        for (k = 0U; k < 2U; ++k) {
+            if (!alsSlots[k].Bound && strcmp(alsSlots[k].DataType, slRear.DataType) == 0 &&
+                UkeSscPickUnboundSuid(&slRear, bound, boundCount, &alsSlots[k].Suid)) {
+                bound[boundCount++] = alsSlots[k].Suid;
+                alsSlots[k].Bound = 1;
+            }
+        }
+        CHECK(alsSlots[0].Bound == 0 && alsSlots[1].Bound == 1 &&
+              alsSlots[1].Suid.Low == 0xA2ULL && alsSlots[1].Suid.High == 0xB2ULL,
+              "ambient_light_back binds only rear ALS without touching front ALS");
+
+        /* Front event then binds ONLY front slot independently */
+        for (k = 0U; k < 2U; ++k) {
+            if (!alsSlots[k].Bound && strcmp(alsSlots[k].DataType, slFront.DataType) == 0 &&
+                UkeSscPickUnboundSuid(&slFront, bound, boundCount, &alsSlots[k].Suid)) {
+                bound[boundCount++] = alsSlots[k].Suid;
+                alsSlots[k].Bound = 1;
+            }
+        }
+        CHECK(alsSlots[0].Bound == 1 && alsSlots[0].Suid.Low == 0xA1ULL && alsSlots[0].Suid.High == 0xB1ULL,
+              "ambient_light binds front ALS independently of rear ALS");
+        CHECK(alsSlots[0].Suid.Low != alsSlots[1].Suid.Low || alsSlots[0].Suid.High != alsSlots[1].Suid.High,
+              "front and rear ALS hold distinct SUIDs");
+    }
 
     /* 6. Gyro rad/s -> deg/s */
     {

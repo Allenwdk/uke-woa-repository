@@ -35,6 +35,7 @@ typedef struct _UKE_FASTRPC_SMQ_RSP {
     UINT64 Ctx;
     INT32  Retval;
     UINT32 IsPdNotify;
+    UINT32 Flags;
 } UKE_FASTRPC_SMQ_RSP;
 
 typedef struct _UKE_FASTRPC_PACK_PLAN {
@@ -47,6 +48,23 @@ typedef struct _UKE_FASTRPC_PACK_PLAN {
 } UKE_FASTRPC_PACK_PLAN;
 
 UINT64 UkeFastRpcMakeCtx(UINT32 Seq, UINT32 CtxIdx, UINT32 PdType);
+
+#define UKE_FASTRPC_DMA_BYTES 0x40000U
+#define UKE_FASTRPC_SLOT_COUNT 8U
+typedef struct _UKE_FASTRPC_SLOT {
+    UINT64 Ctx;
+    UINT32 Offset;
+    UINT32 Bytes;
+    INT32 Retval;
+    UINT32 Done;
+    UINT32 Abandoned;
+} UKE_FASTRPC_SLOT;
+
+UINT32 UkeFastRpcPacketBytes(UINT32 Sc, const UINT32 BufLen[UKE_FASTRPC_MAX_BUFS]);
+int UkeFastRpcReserve(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
+                      UINT32 Bytes, UINT32 Seq, UINT32 PdType);
+int UkeFastRpcDeliver(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT], const UKE_FASTRPC_SMQ_RSP *Rsp);
+void UkeFastRpcRelease(UKE_FASTRPC_SLOT *Slot, int Submitted);
 
 int UkeFastRpcPackInvoke(
     UINT8 *DmaVa,

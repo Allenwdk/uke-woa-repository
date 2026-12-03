@@ -1307,16 +1307,12 @@ UINT32 UkePilBoot(
     metaVa = 0;
 
     if (err != UKE_PIL_OK) {
-        /* Best-effort PAS_SHUTDOWN cleanup on auth/reset failure */
-        (void)UkePilSmcCall(
-            ctx,
-            UKE_SCM_PIL_PAS_SHUTDOWN,
-            UkeSmcMakeParamId(1U, UKE_SCM_ARG_VAL, 0U, 0U, 0U),
-            (UINT64)UKE_PAS_ID_WPSS,
-            0ULL,
-            0ULL,
-            0
-        );
+        /*
+         * Auth/reset failed. Do NOT issue PAS_SHUTDOWN here: UkePilBoot() runs
+         * under the caller's device lock, and a second synchronous SMC on the
+         * failure path can stall inside EL3 with that lock held. The caller
+         * marks the PIL state not-booted and uses the QMP/VRM power-off path.
+         */
         return UkePilFail(ctx, 18U, UKE_PIL_ERR_SMC_AUTH_RESET);
     }
 
@@ -1398,11 +1394,143 @@ UINT32 UkePilBoot(
     return UKE_PIL_OK;
 }
 
-UINT32 UkePilShutdown(UKE_PIL_CTX *ctx)
+/*
+ * TRUE only when inbound SMP2P 0x269 was observed with the "slave-kernel"
+ * entry present. A poll that returned UKE_PIL_OK while the item is still being
+ * created (no magic/version) has ItemFound == 0 and MUST NOT be read as a 0
+ * stop-ack value.
+ */
+static int UkeSmp2pInStateVisible(const UKE_SMP2P_IN_STATE *State)
 {
+    return (State != 0 && State->ItemFound != 0U && State->SlaveKernelFound != 0U);
+}
+
+/*
+ * Phase 1 of WPSS shutdown: assert SMP2P outbound "master-kernel" stop and
+ * require a VISIBLE stop-ack 0->1 edge on WPSS "slave-kernel" bit 3 within
+ * StopTimeoutMs, then clear the outbound stop bit. Returns UKE_PIL_OK only
+ * when that edge was observed.
+ *
+ * Visibility contract (see uke_wpss_pil.h):
+ *  - If the inbound 0x269 item is not visible before the request, its
+ *    pre-state is UNKNOWN, not 0. UkePilStop() fails with
+ *    UKE_PIL_ERR_STOP_ACK_UNKNOWN and does not assert the stop request.
+ *  - A visible stop-ack bit already 1 before the request is STALE: it cannot
+ *    acknowledge this request. The stop request is still asserted and then
+ *    cleared, and the call fails with UKE_PIL_ERR_STOP_ACK_STALE without
+ *    waiting for a fall/rise transition (a pre-state of 0 is required).
+ *  - After the request, only a visible 1 counts; invisible samples are
+ *    ignored instead of being read as a low. No visible 1 within the timeout
+ *    yields UKE_PIL_ERR_STOP_TIMEOUT.
+ *
+ * Any failure here means the firmware/GLINK path is unresponsive or not
+ * trustworthy; the caller must NOT issue PAS_SHUTDOWN (an SMC into a dead
+ * subsystem can block the calling thread inside EL3 indefinitely) and must
+ * power the WPSS off through the QMP/VRM path instead.
+ */
+UINT32 UkePilStop(UKE_PIL_CTX *ctx)
+{
+    UKE_SMP2P_IN_STATE preState;
     UINT32 stopTimeoutMs;
+    UINT32 preErr;
+    UINT32 staleAck;
     UINT64 fallbackUs = 0ULL;
     UINT64 deadlineUs;
+
+    if (ctx == 0 || ctx->Ops.SmcInvoke == 0) {
+        return UkePilFail(ctx, 30U, UKE_PIL_ERR_INVALID_PARAM);
+    }
+
+    ctx->Diag.StopAckReceived = 0U;
+    ctx->Diag.StopAckStale    = 0U;
+
+    if (ctx->Smp2pOutOffset == 0U) {
+        /* No outbound SMP2P item means there is no way to request a stop. */
+        return UkePilFail(ctx, 32U, UKE_PIL_ERR_SMP2P_NOT_INIT);
+    }
+
+    /* Capture the pre-request stop-ack value BEFORE asserting the outbound
+     * stop. The item must be visible: "not found / still initializing" is an
+     * unknown pre-state, NOT an observed 0, and must never be converted into
+     * a 0->1 edge by the first 1 the firmware happens to publish later. */
+    UkePilZeroMem(&preState, (UINT32)sizeof(preState));
+    preErr = UkeSmp2pPollInbound(ctx, &preState);
+    if (preErr != UKE_PIL_OK || UkeSmp2pInStateVisible(&preState) == 0) {
+        /* Do not assert a stop we cannot observe the acknowledgement for. */
+        return UkePilFail(ctx, 35U, UKE_PIL_ERR_STOP_ACK_UNKNOWN);
+    }
+    staleAck = (preState.StopAck != 0U) ? 1U : 0U;
+    ctx->Diag.StopAckStale = staleAck;
+
+    /* Step 1: Assert outbound SMP2P 0x268 "master-kernel" bit 0 (stop) + kick IPCC (0x18, 2) */
+    (void)UkeSmp2pUpdateOutboundBits(
+        ctx,
+        UKE_SMP2P_OUT_IDX_MASTER_KERNEL,
+        UKE_SMP2P_OUT_BIT_STOP,
+        UKE_SMP2P_OUT_BIT_STOP
+    );
+
+    if (staleAck != 0U) {
+        /* A visible 1 before the request can never acknowledge this request:
+         * only a visible 0 before it can. Ask the firmware to stop anyway,
+         * then clear the request and fail without waiting for an edge. */
+        (void)UkeSmp2pUpdateOutboundBits(
+            ctx,
+            UKE_SMP2P_OUT_IDX_MASTER_KERNEL,
+            UKE_SMP2P_OUT_BIT_STOP,
+            0U
+        );
+        return UkePilFail(ctx, 34U, UKE_PIL_ERR_STOP_ACK_STALE);
+    }
+
+    /* Step 2: Require a visible 0->1 rising edge on inbound "slave-kernel"
+     * bit 3. The pre-request 0 was observed above, so any visible 1 now is
+     * the acknowledgement. Invisible samples are ignored: they are not lows. */
+    stopTimeoutMs = (ctx->StopTimeoutMs == 0U || ctx->StopTimeoutMs > UKE_PIL_STOP_TIMEOUT_MS)
+        ? UKE_PIL_STOP_TIMEOUT_MS
+        : ctx->StopTimeoutMs;
+    deadlineUs = UkePilNowUs(&ctx->Ops, fallbackUs) + ((UINT64)stopTimeoutMs * 1000ULL);
+
+    for (;;) {
+        UKE_SMP2P_IN_STATE inSt;
+        UINT32 pollErr;
+
+        UkePilZeroMem(&inSt, (UINT32)sizeof(inSt));
+        pollErr = UkeSmp2pPollInbound(ctx, &inSt);
+        if (pollErr == UKE_PIL_OK &&
+            UkeSmp2pInStateVisible(&inSt) != 0 &&
+            inSt.StopAck != 0U) {
+            ctx->Diag.StopAckReceived = 1U;
+            break;
+        }
+        if (UkePilNowUs(&ctx->Ops, fallbackUs) >= deadlineUs) {
+            break;
+        }
+        UkePilDelayStep(&ctx->Ops, UKE_PIL_POLL_STEP_US, &fallbackUs);
+    }
+
+    /* Step 3: Clear outbound "master-kernel" bit 0 + kick IPCC (0x18, 2) */
+    (void)UkeSmp2pUpdateOutboundBits(
+        ctx,
+        UKE_SMP2P_OUT_IDX_MASTER_KERNEL,
+        UKE_SMP2P_OUT_BIT_STOP,
+        0U
+    );
+
+    if (ctx->Diag.StopAckReceived == 0U) {
+        return UkePilFail(ctx, 32U, UKE_PIL_ERR_STOP_TIMEOUT);
+    }
+
+    return UKE_PIL_OK;
+}
+
+/*
+ * Phase 2 of WPSS shutdown: SMC64 PAS_SHUTDOWN(6). Only valid after
+ * UkePilStop() observed the stop-ack. Callers must invoke this WITHOUT
+ * holding the KMDF device lock so an EL3 stall cannot wedge PnP/WDI threads.
+ */
+UINT32 UkePilPasShutdown(UKE_PIL_CTX *ctx)
+{
     UKE_SMC_RESULT smcRes;
     UINT32 err;
 
@@ -1410,46 +1538,11 @@ UINT32 UkePilShutdown(UKE_PIL_CTX *ctx)
         return UkePilFail(ctx, 30U, UKE_PIL_ERR_INVALID_PARAM);
     }
 
-    ctx->Diag.StopAckReceived = 0U;
-
-    /* Step 1: Assert outbound SMP2P 0x268 "master-kernel" bit 0 (stop) + kick IPCC (0x18, 2) */
-    if (ctx->Smp2pOutOffset != 0U) {
-        (void)UkeSmp2pUpdateOutboundBits(
-            ctx,
-            UKE_SMP2P_OUT_IDX_MASTER_KERNEL,
-            UKE_SMP2P_OUT_BIT_STOP,
-            UKE_SMP2P_OUT_BIT_STOP
-        );
-
-        /* Step 2: Poll inbound SMP2P 0x269 "slave-kernel" bit 3 (stop-ack) up to 5000 ms */
-        stopTimeoutMs = (ctx->StopTimeoutMs == 0U || ctx->StopTimeoutMs > UKE_PIL_STOP_TIMEOUT_MS)
-            ? UKE_PIL_STOP_TIMEOUT_MS
-            : ctx->StopTimeoutMs;
-        deadlineUs = UkePilNowUs(&ctx->Ops, fallbackUs) + ((UINT64)stopTimeoutMs * 1000ULL);
-
-        for (;;) {
-            UKE_SMP2P_IN_STATE inSt;
-            (void)UkeSmp2pPollInbound(ctx, &inSt);
-            if (inSt.StopAck != 0U) {
-                ctx->Diag.StopAckReceived = 1U;
-                break;
-            }
-            if (UkePilNowUs(&ctx->Ops, fallbackUs) >= deadlineUs) {
-                break; /* Proceed to PAS_SHUTDOWN even if stop-ack timed out */
-            }
-            UkePilDelayStep(&ctx->Ops, UKE_PIL_POLL_STEP_US, &fallbackUs);
-        }
-
-        /* Step 3: Clear outbound "master-kernel" bit 0 + kick IPCC (0x18, 2) */
-        (void)UkeSmp2pUpdateOutboundBits(
-            ctx,
-            UKE_SMP2P_OUT_IDX_MASTER_KERNEL,
-            UKE_SMP2P_OUT_BIT_STOP,
-            0U
-        );
+    if (ctx->Diag.StopAckReceived == 0U) {
+        /* Refuse PAS_SHUTDOWN without a cooperative stop-ack (see UkePilStop). */
+        return UkePilFail(ctx, 33U, UKE_PIL_ERR_STOP_TIMEOUT);
     }
 
-    /* Step 4: SMC64 PAS_SHUTDOWN(6) */
     err = UkePilSmcCall(
         ctx,
         UKE_SCM_PIL_PAS_SHUTDOWN,
@@ -1465,4 +1558,13 @@ UINT32 UkePilShutdown(UKE_PIL_CTX *ctx)
 
     ctx->Diag.LastError = UKE_PIL_OK;
     return UKE_PIL_OK;
+}
+
+UINT32 UkePilShutdown(UKE_PIL_CTX *ctx)
+{
+    UINT32 err = UkePilStop(ctx);
+    if (err != UKE_PIL_OK) {
+        return err;
+    }
+    return UkePilPasShutdown(ctx);
 }

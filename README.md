@@ -22,7 +22,7 @@ Windows on ARM drivers for the Xiaomi Pad 7 (`uke`, Qualcomm SM7675, Adreno 732)
 
 | Path | Contents |
 |---|---|
-| `drivers/` | 21 MIT-licensed drivers |
+| `drivers/` | 23 MIT-licensed drivers |
 | `gpl/uke-touch-thp/` | GPL-3.0-or-later offline THP decoder |
 | `docs/` | Architecture, driver status, build, safety, references, firmware |
 | `tools/` | `sync_from_woa.py`, `verify_repo.py`, `apply_license.py` |
@@ -46,13 +46,15 @@ Windows on ARM drivers for the Xiaomi Pad 7 (`uke`, Qualcomm SM7675, Adreno 732)
 | `uke-tsens` | ACCEPTED | SM7675 TSENS v2 35-channel thermal sensor driver. |
 | `uke-wpss` | PARTIAL | QCA6750 Wi-Fi 6E WLAN driver (PIL, QMI, SMMU, WifiCx). |
 | `uke-bt` | PARTIAL | WCN6750 Bluetooth UART transport driver. |
-| `uke-kbd` | PARTIAL | Nanosic Pogo keyboard/touchpad VHF driver. |
+| `uke-kbd` | ACCEPTED | Nanosic Pogo keyboard/touchpad VHF driver. |
 | `uke-ir` | DEPLOYED | QUP0 SE1 SPI infrared blaster driver. |
-| `uke-sensors` | PARTIAL | ADSP SSC sensor hub driver (QMI, TFTP, FastRPC). |
+| `uke-sensors` | ACCEPTED | ADSP SSC sensor hub driver (QMI, TFTP, FastRPC). |
 | `uke-touch-hid` | ACCEPTED | Novatek NT36532 SPI touchscreen driver with a VHF HID report path. |
 | `uke-hall` | ACCEPTED | Dual hall sensor driver for lid and tablet-mode state, exposed as HID. |
-| `uke-audio` | PARTIAL | AudioReach playback/capture driver with four FS19xx amplifiers and WCD939x codec configuration. |
+| `uke-audio` | ACCEPTED | AudioReach playback/capture driver with four FS19xx amplifiers and WCD939x codec configuration. |
 | `uke-adsp` | PARTIAL | ADSP PIL/GLINK/GPR/QRTR core subsystem driver. |
+| `uke-pen` | ACCEPTED | Integrated stylus HID driver combining Novatek panel hand frames and BLE pressure via UkePenBridge. |
+| `uke-camera` | PARTIAL | SM7675 dual-camera KMDF control-plane driver for Rear OV13B10 (CCI0) and Front OV08D10 (QUP1 SE0 I2C + SMMU). |
 | `uke-touch-thp` | OFFLINE | Offline decoder for the 5432-byte Novatek THP frame format (60x40 matrix, geometry check, contact tracking). |
 
 

@@ -332,6 +332,26 @@ int UkeTouchValidateThpPacket(
     return 1;
 }
 
+uke_u8 UkeTouchFrameSubtype(
+    const uke_u8 *frame5432,
+    uke_u32 frameLen
+)
+{
+    if (frame5432 == 0 ||
+        frameLen < (UKE_TOUCH_THP_HDR_OFFSET + UKE_TOUCH_THP_SUBTYPE_OFFSET + 1U)) {
+        return 0U;
+    }
+    return frame5432[UKE_TOUCH_THP_HDR_OFFSET + UKE_TOUCH_THP_SUBTYPE_OFFSET];
+}
+
+int UkeTouchFrameIsTouch(
+    const uke_u8 *frame5432,
+    uke_u32 frameLen
+)
+{
+    return (UkeTouchFrameSubtype(frame5432, frameLen) == UKE_TOUCH_PEN_SUBTYPE_TOUCH) ? 1 : 0;
+}
+
 int UkeTouchCheckThpHeader(
     const uke_u8 *frame5432,
     uke_u32 frameLen,
@@ -1285,4 +1305,221 @@ void UkeTouchMergeLiftContacts(
     }
 
     *outEmitCount = outN;
+}
+
+/* ------------------------------------------------------------------------
+ * Format-independent pen capture producer
+ * ------------------------------------------------------------------------ */
+
+static void UkePenZeroBytes(void *buf, uke_u32 len)
+{
+    uke_u8 *p = (uke_u8 *)buf;
+    uke_u32 i;
+
+    if (p == 0) {
+        return;
+    }
+    for (i = 0U; i < len; ++i) {
+        p[i] = 0U;
+    }
+}
+
+void UkeTouchPenBuildInitPlan(
+    uke_u32 eventBufAddr,
+    uke_u32 penEnable,
+    uke_u32 penSwitchState,
+    UKE_TOUCH_PEN_INIT_PLAN *outPlan
+)
+{
+    UKE_TOUCH_PEN_INIT_STEP *step;
+
+    if (outPlan == 0) {
+        return;
+    }
+
+    /* PenSwitchState: 0/absent and every unrecognized value fall back to P81c. */
+    UkePenZeroBytes(outPlan, (uke_u32)sizeof(*outPlan));
+    outPlan->SwitchState = (penSwitchState == UKE_TOUCH_PEN_SWITCH_M80P)
+        ? UKE_TOUCH_PEN_SWITCH_M80P : UKE_TOUCH_PEN_SWITCH_P81C;
+
+    /* PenEnable == 0: no plan, therefore no SPI write can be issued. */
+    if (penEnable == 0U) {
+        outPlan->Count = 0U;
+        return;
+    }
+
+    outPlan->Count = UKE_TOUCH_PEN_INIT_STEPS;
+    step = &outPlan->Steps[0];
+    step->Addr = eventBufAddr | UKE_NVT_EVENT_HOST_CMD_OFF;
+    UkeTouchBuildSetPageCmd(step->Addr, step->PageCmd);
+    /* Raw CTP_SPI_WRITE {0x50|0x80, 0xBF, 0x04, 0x00, 0x01, 0x00} = stylus enable */
+    step->Wire[0] = (uke_u8)(UKE_NVT_EVENT_HOST_CMD_OFF | 0x80U);
+    step->Wire[1] = 0xBFU;
+    step->Wire[2] = 0x04U;
+    step->Wire[3] = 0x00U;
+    step->Wire[4] = 0x01U;
+    step->Wire[5] = 0x00U;
+    step->WireLen = 6U;
+    step->AckTx[0] = (uke_u8)UKE_NVT_EVENT_HOST_CMD_OFF;
+    step->AckTx[1] = 0xFFU;
+    step->AckTx[2] = 0U;
+    step->AckLen = 3U;
+    step->AckIndex = 2U;
+    step->MaxAttempts = UKE_TOUCH_PEN_STYLUS_RETRIES;
+    step->DelayMs = UKE_TOUCH_PEN_CMD_DELAY_MS;
+    step->RetryDelayMs = UKE_TOUCH_PEN_CMD_RETRY_DELAY_MS;
+
+    step = &outPlan->Steps[1];
+    step->Addr = eventBufAddr | UKE_NVT_EVENT_HOST_CMD_OFF;
+    UkeTouchBuildSetPageCmd(step->Addr, step->PageCmd);
+    /* Raw CTP_SPI_WRITE {0x50|0x80, 0x7B, state} = pen switch */
+    step->Wire[0] = (uke_u8)(UKE_NVT_EVENT_HOST_CMD_OFF | 0x80U);
+    step->Wire[1] = 0x7BU;
+    step->Wire[2] = (uke_u8)(outPlan->SwitchState & 0xFFU);
+    step->WireLen = 3U;
+    step->AckTx[0] = (uke_u8)UKE_NVT_EVENT_HOST_CMD_OFF;
+    step->AckTx[1] = 0xFFU;
+    step->AckTx[2] = 0U;
+    step->AckLen = 3U;
+    step->AckIndex = 2U;
+    step->MaxAttempts = UKE_TOUCH_PEN_SWITCH_RETRIES;
+    step->DelayMs = UKE_TOUCH_PEN_CMD_DELAY_MS;
+    step->RetryDelayMs = UKE_TOUCH_PEN_CMD_RETRY_DELAY_MS;
+}
+
+uke_u32 UkeTouchPenPublishFrame(
+    UKE_PEN_FRAME *outFrame,
+    uke_u32 *inoutSequence,
+    const uke_u8 *frame,
+    uke_u32 frameLen,
+    uke_u64 timestamp100ns
+)
+{
+    uke_u32 sequence = 1U;
+    uke_u32 flags = 0U;
+    uke_u32 i;
+
+    if (outFrame == 0) {
+        return 0U;
+    }
+
+    if (inoutSequence != 0) {
+        sequence = *inoutSequence + 1U;   /* 32-bit wrap is intentional */
+        *inoutSequence = sequence;
+    }
+
+    UkePenZeroBytes(outFrame, (uke_u32)sizeof(*outFrame));
+    outFrame->Size = (UINT32)sizeof(*outFrame);
+    outFrame->Version = UKE_TOUCH_PEN_ABI_VERSION;
+    outFrame->Sequence = sequence;
+    outFrame->Timestamp100ns = timestamp100ns;
+
+    if (frame != 0 && frameLen == UKE_TOUCH_PEN_RAW_FRAME_SIZE) {
+        uke_u8 subtype = UkeTouchFrameSubtype(frame, frameLen);
+
+        flags = UKE_PEN_FRAME_FLAG_VALID;
+        if (subtype == UKE_TOUCH_PEN_SUBTYPE_HAND) {
+            flags |= UKE_PEN_FRAME_FLAG_HAND;
+        } else if (subtype == UKE_TOUCH_PEN_SUBTYPE_POSTURE) {
+            flags |= UKE_PEN_FRAME_FLAG_POSTURE;
+        }
+        for (i = 0U; i < UKE_TOUCH_PEN_TAIL_LEN; ++i) {
+            if (frame[UKE_TOUCH_PEN_TAIL_OFFSET + i] != 0U) {
+                flags |= UKE_PEN_FRAME_FLAG_TAIL_NONZERO;
+                break;
+            }
+        }
+    }
+
+    outFrame->Flags = flags;
+    return flags;
+}
+
+void UkeTouchUpdateHandCapture(UKE_TOUCH_HAND_CAPTURE *slot, const UKE_PEN_FRAME *record,
+                               const uke_u8 *raw, uke_u64 interruptTime)
+{
+    uke_u32 i;
+    if (!slot) return;
+    if (!record || !(record->Flags & UKE_PEN_FRAME_FLAG_VALID) || !raw) {
+        slot->Frame.Flags = 0U;
+        slot->Frame.Sequence = 0U;
+        slot->InterruptTime100ns = 0ULL;
+        return;
+    }
+    if (!(record->Flags & UKE_PEN_FRAME_FLAG_HAND)) return;
+    slot->Frame = *record;
+    for (i = 0; i < UKE_TOUCH_PEN_RAW_FRAME_SIZE; ++i) slot->Raw[i] = raw[i];
+    slot->InterruptTime100ns = interruptTime;
+}
+
+int UkeTouchHandCaptureReady(const UKE_TOUCH_HAND_CAPTURE *slot, uke_u64 now)
+{
+    return slot != 0 &&
+           (slot->Frame.Flags & (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_HAND)) ==
+               (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_HAND) &&
+           now >= slot->InterruptTime100ns &&
+           now - slot->InterruptTime100ns <= UKE_TOUCH_HAND_MAX_AGE_100NS;
+}
+
+int UkeTouchPenCopyTail(
+    const uke_u8 *frame,
+    uke_u32 frameLen,
+    uke_u8 *outTail,
+    uke_u32 tailLen
+)
+{
+    uke_u32 i;
+    uke_u32 srcOff;
+
+    if (outTail == 0) {
+        return 0;
+    }
+    if (frame == 0 || tailLen > frameLen) {
+        UkePenZeroBytes(outTail, tailLen);
+        return 0;
+    }
+
+    srcOff = frameLen - tailLen;
+    for (i = 0U; i < tailLen; ++i) {
+        outTail[i] = frame[srcOff + i];
+    }
+    return 1;
+}
+
+UKE_TOUCH_PEN_IOCTL_RESULT UkeTouchPenValidateIoctl(
+    uke_u32 ioControlCode,
+    uke_u32 outputBufferLength,
+    int hasValidFrame
+)
+{
+    if (ioControlCode == (uke_u32)IOCTL_UKE_TOUCH_GET_PEN_INFO) {
+        return (outputBufferLength >= (uke_u32)sizeof(UKE_PEN_INFO))
+            ? UKE_TOUCH_PEN_IOCTL_OK : UKE_TOUCH_PEN_IOCTL_BUFFER_TOO_SMALL;
+    }
+    if (ioControlCode == (uke_u32)IOCTL_UKE_TOUCH_GET_PEN_FRAME) {
+        if (outputBufferLength < (uke_u32)sizeof(UKE_PEN_FRAME)) {
+            return UKE_TOUCH_PEN_IOCTL_BUFFER_TOO_SMALL;
+        }
+        return (hasValidFrame != 0)
+            ? UKE_TOUCH_PEN_IOCTL_OK : UKE_TOUCH_PEN_IOCTL_NOT_READY;
+    }
+    if (ioControlCode == (uke_u32)IOCTL_UKE_TOUCH_GET_HAND_CAPTURE) {
+        if (outputBufferLength < (uke_u32)sizeof(UKE_TOUCH_HAND_CAPTURE)) {
+            return UKE_TOUCH_PEN_IOCTL_BUFFER_TOO_SMALL;
+        }
+        return (hasValidFrame != 0)
+            ? UKE_TOUCH_PEN_IOCTL_OK : UKE_TOUCH_PEN_IOCTL_NOT_READY;
+    }
+    return UKE_TOUCH_PEN_IOCTL_INVALID_DEVICE_REQUEST;
+}
+
+uke_u32 UkeTouchPenFrameResponseLength(uke_u32 outputBufferLength)
+{
+    if (outputBufferLength >= (uke_u32)UKE_TOUCH_PEN_CAPTURE_SIZE) {
+        return (uke_u32)UKE_TOUCH_PEN_CAPTURE_SIZE;
+    }
+    if (outputBufferLength >= (uke_u32)UKE_TOUCH_PEN_FRAME_SIZE) {
+        return (uke_u32)UKE_TOUCH_PEN_FRAME_SIZE;
+    }
+    return 0U;
 }

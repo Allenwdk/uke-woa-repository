@@ -6,6 +6,7 @@
 typedef UINT8  uke_u8;
 typedef UINT16 uke_u16;
 typedef UINT32 uke_u32;
+typedef UINT64 uke_u64;
 typedef INT16  uke_i16;
 typedef INT32  uke_i32;
 typedef INT64  uke_i64;
@@ -14,10 +15,13 @@ typedef INT64  uke_i64;
 typedef uint8_t  uke_u8;
 typedef uint16_t uke_u16;
 typedef uint32_t uke_u32;
+typedef uint64_t uke_u64;
 typedef int16_t  uke_i16;
 typedef int32_t  uke_i32;
 typedef int64_t  uke_i64;
 #endif
+
+#include "uke_touch_pen_abi.h"
 
 /* NT36532 hardware & geometry constants verified from nt36532_touch.ko & dtbo_0 */
 #define UKE_TOUCH_X_MAX                 31999U
@@ -27,6 +31,7 @@ typedef int64_t  uke_i64;
 #define UKE_TOUCH_NODES                 (UKE_TOUCH_ROWS * UKE_TOUCH_COLS)
 #define UKE_TOUCH_THP_FRAME_SIZE        5432U
 #define UKE_TOUCH_THP_HDR_OFFSET        256U
+#define UKE_TOUCH_THP_SUBTYPE_OFFSET    0x38U   /* subtype byte: H + 0x38 = frame + 0x138 */
 #define UKE_TOUCH_MAX_CONTACTS          10U
 #define UKE_TOUCH_SPI_TURNAROUND        2U
 #define UKE_TOUCH_MAX_SPI_PAYLOAD       8190U
@@ -215,6 +220,20 @@ int UkeTouchCheckThpHeader(
     uke_u16 *outCounter,
     uke_u8 *outScanMode
 );
+/*
+ * THP frame subtype at H+0x38 = frame+0x138 (HAL RE, 2026-11-30).  Touch
+ * contact parsing is valid only for subtype 0x03; 0x1D is a stylus hand
+ * packet and 0x11 auxiliary posture.  Short/NULL frames return 0, which is
+ * not a touch subtype.
+ */
+uke_u8 UkeTouchFrameSubtype(
+    const uke_u8 *frame5432,
+    uke_u32 frameLen
+);
+int UkeTouchFrameIsTouch(
+    const uke_u8 *frame5432,
+    uke_u32 frameLen
+);
 uke_u32 UkeTouchCrc32Words(
     const uke_u8 *data,
     uke_u32 len,
@@ -262,3 +281,94 @@ void UkeTouchMergeLiftContacts(
     uke_u32 maxEmit,
     uke_u32 *outEmitCount
 );
+
+/* ------------------------------------------------------------------------
+ * Format-independent pen capture producer
+ *
+ * The raw THP frame (5432 bytes) and its 296-byte tail are published without
+ * interpreting any pen payload.  The kernel driver wraps these pure helpers
+ * with a WDFSPINLOCK; the host tests exercise the same code paths.
+ * ------------------------------------------------------------------------ */
+
+/* PenSwitchState registry values: P81c is the default, M80p the alternate. */
+#define UKE_TOUCH_PEN_SWITCH_P81C               3U
+#define UKE_TOUCH_PEN_SWITCH_M80P               1U
+
+/* Vendor stylus-enable / pen-switch retry policy. */
+#define UKE_TOUCH_PEN_STYLUS_RETRIES            5U
+#define UKE_TOUCH_PEN_SWITCH_RETRIES            10U
+#define UKE_TOUCH_PEN_CMD_DELAY_MS              20U
+#define UKE_TOUCH_PEN_CMD_RETRY_DELAY_MS        10U
+#define UKE_TOUCH_PEN_INIT_STEPS                2U
+
+/* One vendor command: page switch, raw CTP_SPI_WRITE, then a 2-byte ack read. */
+typedef struct _UKE_TOUCH_PEN_INIT_STEP {
+    uke_u32 Addr;               /* EventBufAddr | UKE_NVT_EVENT_HOST_CMD_OFF */
+    uke_u8  PageCmd[3];         /* {0xFF, addr >> 15, addr >> 7} */
+    uke_u8  Wire[6];            /* raw CTP_SPI_WRITE bytes, byte0 has bit7 set */
+    uke_u32 WireLen;
+    uke_u8  AckTx[3];           /* CTP_SPI_READ logical 50 FF plus one wire dummy */
+    uke_u32 AckLen;
+    uke_u32 AckIndex;           /* index of the ack data byte in the RX buffer */
+    uke_u32 MaxAttempts;
+    uke_u32 DelayMs;
+    uke_u32 RetryDelayMs;
+} UKE_TOUCH_PEN_INIT_STEP;
+
+typedef struct _UKE_TOUCH_PEN_INIT_PLAN {
+    uke_u32 Count;              /* 0 when PenEnable == 0: the driver issues no SPI writes */
+    uke_u32 SwitchState;        /* effective state: 1 = M80p, 3 = P81c */
+    UKE_TOUCH_PEN_INIT_STEP Steps[UKE_TOUCH_PEN_INIT_STEPS];
+} UKE_TOUCH_PEN_INIT_PLAN;
+
+void UkeTouchPenBuildInitPlan(
+    uke_u32 eventBufAddr,
+    uke_u32 penEnable,
+    uke_u32 penSwitchState,
+    UKE_TOUCH_PEN_INIT_PLAN *outPlan
+);
+
+/*
+ * Publish one capture record.  frame == 0 (or a length other than 5432)
+ * publishes an invalid record with Flags == 0.  Sequence always advances.
+ * A full frame sets VALID; the subtype byte at frame+0x138 adds HAND (0x1D)
+ * or POSTURE (0x11), and a non-zero 296-byte tail adds TAIL_NONZERO.
+ * Returns the Flags value written to outFrame.
+ */
+uke_u32 UkeTouchPenPublishFrame(
+    UKE_PEN_FRAME *outFrame,
+    uke_u32 *inoutSequence,
+    const uke_u8 *frame,
+    uke_u32 frameLen,
+    uke_u64 timestamp100ns
+);
+
+/* Copy the last tailLen bytes of an N-byte frame.  Returns 0 and zero-fills the tail if the frame is too short. */
+int UkeTouchPenCopyTail(
+    const uke_u8 *frame,
+    uke_u32 frameLen,
+    uke_u8 *outTail,
+    uke_u32 tailLen
+);
+
+typedef enum _UKE_TOUCH_PEN_IOCTL_RESULT {
+    UKE_TOUCH_PEN_IOCTL_OK = 0,
+    UKE_TOUCH_PEN_IOCTL_BUFFER_TOO_SMALL = 1,
+    UKE_TOUCH_PEN_IOCTL_NOT_READY = 2,
+    UKE_TOUCH_PEN_IOCTL_INVALID_DEVICE_REQUEST = 3
+} UKE_TOUCH_PEN_IOCTL_RESULT;
+
+UKE_TOUCH_PEN_IOCTL_RESULT UkeTouchPenValidateIoctl(
+    uke_u32 ioControlCode,
+    uke_u32 outputBufferLength,
+    int hasValidFrame
+);
+
+/* Bytes the driver writes for IOCTL_UKE_TOUCH_GET_PEN_FRAME: 0, 40, or 5472. */
+uke_u32 UkeTouchPenFrameResponseLength(uke_u32 outputBufferLength);
+
+/* Caller serializes access to the slot and its source. Invalid publications
+ * clear the slot; touch and posture publications preserve it. */
+void UkeTouchUpdateHandCapture(UKE_TOUCH_HAND_CAPTURE *slot, const UKE_PEN_FRAME *record,
+                               const uke_u8 *raw, uke_u64 interruptTime);
+int UkeTouchHandCaptureReady(const UKE_TOUCH_HAND_CAPTURE *slot, uke_u64 now);

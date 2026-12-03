@@ -6,11 +6,13 @@
 typedef UINT8  uke_u8;
 typedef UINT16 uke_u16;
 typedef UINT32 uke_u32;
+typedef UINT64 uke_u64;
 #else
 #include <stdint.h>
 typedef uint8_t  uke_u8;
 typedef uint16_t uke_u16;
 typedef uint32_t uke_u32;
+typedef uint64_t uke_u64;
 #endif
 
 #define UKE_KBD_I2C_READ_LEN        68U
@@ -67,6 +69,73 @@ typedef uint32_t uke_u32;
 #define UKE_KBD_BOOT_DATA_PAYLOAD   512U
 #define UKE_KBD_BOOT_DATA_I2C_LEN   513U
 
+/*
+ * A single 0x5C byte can be a bit-flipped 0x57 HID frame (0x57 ^ 0x5C = 0x0B),
+ * so one 0x5C read is not proof of a ROM bootloader. Two consecutive 0x5C
+ * frames within this window are required before the re-upload path is armed.
+ */
+#define UKE_KBD_BOOTLOADER_CONFIRM_WINDOW_100NS (2ULL * 10000000ULL)
+
+/*
+ * Input-report health watchdog. The ONLY progress signal is a change in the
+ * submitted VHF report count: ISR activity, A01/A2 status replies and pogo
+ * status changes are deliberately not health progress.
+ *
+ * - The stall detector is armed only while a VHF input report was observed
+ *   within UKE_KBD_HEALTH_INPUT_ARM_WINDOW_100NS (30 s). An idle keyboard
+ *   therefore never probes and never re-activates.
+ * - While armed, three consecutive 1 Hz samples without a new VHF report arm
+ *   one A01 status probe, at most one probe per 5 s.
+ * - A probe is failed only when no new VHF report arrives within 5 s of the
+ *   completed probe write. A status reply does not clear the stall.
+ * - Three consecutive failed probes request one full activation, rate-limited
+ *   to 30 s; the probe/stall counters then restart.
+ */
+#define UKE_KBD_HEALTH_INPUT_ARM_WINDOW_100NS        (30ULL * 10000000ULL)
+#define UKE_KBD_HEALTH_STALL_SECONDS                 3U
+#define UKE_KBD_HEALTH_PROBE_REPLY_WINDOW_100NS      (5ULL * 10000000ULL)
+#define UKE_KBD_HEALTH_PROBE_MIN_INTERVAL_100NS      (5ULL * 10000000ULL)
+#define UKE_KBD_HEALTH_PROBE_FAIL_LIMIT              3U
+#define UKE_KBD_REACTIVATE_MIN_INTERVAL_100NS        (30ULL * 10000000ULL)
+
+#define UKE_KBD_HEALTH_ACTION_NONE                   0x00000000U
+#define UKE_KBD_HEALTH_ACTION_SEND_PROBE             0x00000001U
+#define UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT          0x00000002U
+#define UKE_KBD_HEALTH_ACTION_REACTIVATE             0x00000004U
+
+typedef struct _UKE_KBD_HEALTH_STATE {
+    uke_u64 LastInputTick;       /* time of the last observed VHF input (100 ns) */
+    uke_u64 LastProbeTick;       /* time the last probe was armed (100 ns) */
+    uke_u64 LastReactivateTick;  /* time of the last watchdog activation (100 ns) */
+    uke_u32 LastVhfReportCount;  /* VhfReportCount at the previous 1 Hz sample */
+    uke_u32 InputStallTicks;     /* consecutive 1 Hz samples without VHF input */
+    uke_u32 ProbeFailStreak;     /* consecutive probes with no VHF input */
+    uke_u32 ProbeNoInputCount;   /* cumulative probes with no VHF input */
+    uke_u8  ProbeOutstanding;    /* a probe is armed and awaiting VHF input */
+} UKE_KBD_HEALTH_STATE;
+
+/*
+ * Reset the whole detector (D0 entry, host init not done, pogo disconnected).
+ * VhfReportCount seeds the sample baseline so pre-reset reports are not
+ * mistaken for new input.
+ */
+void UkeKbdHealthInit(UKE_KBD_HEALTH_STATE *State, uke_u32 VhfReportCount);
+
+/*
+ * One 1 Hz health sample. VhfReportCount is the driver's submitted-report
+ * counter; LastInputTick is the report path's recorded time of the newest
+ * VHF input (0 if none); ProbeSentTick is the completed-write time of the
+ * outstanding probe (0 while it has not reached the wire). Returns a mask of
+ * UKE_KBD_HEALTH_ACTION_* for the caller to execute at PASSIVE_LEVEL.
+ */
+uke_u32 UkeKbdHealthTick(
+    UKE_KBD_HEALTH_STATE *State,
+    uke_u32 VhfReportCount,
+    uke_u64 LastInputTick,
+    uke_u64 ProbeSentTick,
+    uke_u64 NowTick
+);
+
 #define UKE_KBD_WIRE_LEN_KBD        9U
 #define UKE_KBD_WIRE_LEN_MOUSE      8U
 #define UKE_KBD_WIRE_LEN_TP         21U
@@ -106,6 +175,16 @@ typedef struct _UKE_KBD_VENDOR_INFO {
 } UKE_KBD_VENDOR_INFO;
 
 int UkeKbdValidateFrameHeader(const uke_u8 *rawBuf, uke_u32 rawLen);
+int UkeKbdIsBootloaderFrame(const uke_u8 *rawBuf, uke_u32 rawLen);
+
+/*
+ * Consecutive-bootloader-frame tracker. Records one 0x5C observation at
+ * nowTick (100 ns units) and returns 1 when two consecutive observations fall
+ * inside UKE_KBD_BOOTLOADER_CONFIRM_WINDOW_100NS. Any non-0x5C frame must be
+ * reported through UkeKbdClearBootloaderFrameStreak so the chain restarts.
+ */
+int UkeKbdNoteBootloaderFrame(uke_u64 *ioLastTick, uke_u32 *ioStreak, uke_u64 nowTick);
+void UkeKbdClearBootloaderFrameStreak(uke_u32 *ioStreak, uke_u64 *ioLastTick);
 int UkeKbdParseI2cFrameNext(
     const uke_u8 *rawBuf,
     uke_u32 rawLen,

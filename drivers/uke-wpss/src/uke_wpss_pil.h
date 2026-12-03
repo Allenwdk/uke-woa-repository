@@ -104,6 +104,9 @@ extern "C" {
 #define UKE_PIL_ERR_WPSS_FATAL          19U
 #define UKE_PIL_ERR_WDOG_FIRED          20U
 #define UKE_PIL_ERR_IPCC_NOT_MAPPED     21U
+#define UKE_PIL_ERR_STOP_TIMEOUT        22U
+#define UKE_PIL_ERR_STOP_ACK_STALE      23U /* stop-ack was already 1 before the request; no 0->1 edge */
+#define UKE_PIL_ERR_STOP_ACK_UNKNOWN    24U /* inbound 0x269 not visible before the request; pre-state unknown */
 
 typedef struct _UKE_SMEM_PART_INFO {
     UINT32 PartOffset;
@@ -203,7 +206,8 @@ typedef struct _UKE_PIL_DIAG {
     UINT32         ReadyReceived;
     UINT32         HandoverReceived;
     UINT32         HandoverCallbackRan;
-    UINT32         StopAckReceived;
+    UINT32         StopAckReceived;   /* 1 only for a validated 0->1 rising edge */
+    UINT32         StopAckStale;      /* 1 if the ack bit was already set before the stop request */
     UINT32         CrashReasonLen;
     char           CrashReason[128];
 } UKE_PIL_DIAG;
@@ -339,6 +343,11 @@ UINT32 UkePilSmcCall(
  *   SMP2P 0x268 init -> alloc meta -> PAS_INIT_IMAGE -> PAS_MEM_SETUP ->
  *   map 0x9BB00000 -> zero & load b01..b10 (skip b11) -> DcCivacRange ->
  *   UNMAP 0x9BB00000 -> PAS_AUTH_AND_RESET -> free meta -> wait SMP2P ready/handover.
+ *
+ * On auth/reset failure UkePilBoot() issues NO further SMC (no PAS_SHUTDOWN
+ * cleanup): it runs under the caller's device lock, and the caller is
+ * responsible for marking the PIL state not-booted and using the QMP/VRM
+ * power-off path instead.
  */
 UINT32 UkePilBoot(
     UKE_PIL_CTX *ctx,
@@ -348,9 +357,29 @@ UINT32 UkePilBoot(
 
 /*
  * Graceful WPSS PIL Shutdown sequence (Spec 01 Sec 4.4 Clean Shutdown):
- *   SMP2P stop bit 0 -> wait stop-ack bit 3 (<=5000 ms) -> clear stop bit 0 ->
- *   PAS_SHUTDOWN(6).
+ *   sample inbound stop-ack -> assert SMP2P stop bit 0 -> require a visible
+ *   0->1 rising edge on inbound stop-ack bit 3 (<=5000 ms) -> clear stop bit 0
+ *   -> PAS_SHUTDOWN(6).
+ *
+ * UkePilStop() and UkePilPasShutdown() expose the two phases separately so
+ * the KMDF caller can release its device lock around the PAS_SHUTDOWN SMC.
+ * UkePilPasShutdown() refuses to run unless a validated rising-edge stop-ack
+ * was received: an unresponsive WPSS must be powered off via QMP/VRM instead,
+ * never left in a blocking EL3 SMC.
+ *
+ * Visibility rules (a pre-state of 0 is only assumed when it was OBSERVED):
+ *  - the inbound 0x269 item must be present (magic/version/slave-kernel entry)
+ *    for the pre-sample to count; if it is not visible UkePilStop() fails with
+ *    UKE_PIL_ERR_STOP_ACK_UNKNOWN and the caller must not issue PAS_SHUTDOWN;
+ *  - a visible stop-ack bit already 1 before the request is stale (latched by
+ *    a previous shutdown or published late) and is NOT an ack. Only a visible
+ *    0 before the request followed by a visible 1 after it is an edge; a stale
+ *    pre-state fails with UKE_PIL_ERR_STOP_ACK_STALE without waiting;
+ *  - samples taken while 0x269 is not visible after the request are ignored;
+ *    they are never mistaken for a low.
  */
+UINT32 UkePilStop(UKE_PIL_CTX *ctx);
+UINT32 UkePilPasShutdown(UKE_PIL_CTX *ctx);
 UINT32 UkePilShutdown(UKE_PIL_CTX *ctx);
 
 #if defined(_M_ARM64) && (defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD))

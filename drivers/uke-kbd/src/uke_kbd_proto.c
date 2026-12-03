@@ -140,6 +140,177 @@ int UkeKbdValidateFrameHeader(const uke_u8 *rawBuf, uke_u32 rawLen)
     return 1;
 }
 
+/*
+ * Nanosic 803 ROM bootloader replies use the 0x5C I2C command prefix and are not
+ * valid 0x57 HID frames. A read starting with 0x5C therefore looks like the MCU
+ * fell back to its bootloader (or rebooted into it), not like a merely corrupt
+ * HID frame. Callers must still confirm it with UkeKbdNoteBootloaderFrame before
+ * acting on it: a single 0x5C can be a bit-flipped 0x57 frame.
+ */
+int UkeKbdIsBootloaderFrame(const uke_u8 *rawBuf, uke_u32 rawLen)
+{
+    if (rawBuf == 0 || rawLen <= UKE_KBD_I2C_FRAME_HDR_LEN) {
+        return 0;
+    }
+    if (rawBuf[0] != UKE_KBD_BOOT_I2C_PREFIX) {
+        return 0;
+    }
+    return UkeKbdValidateFrameHeader(rawBuf, rawLen) ? 0 : 1;
+}
+
+int UkeKbdNoteBootloaderFrame(uke_u64 *ioLastTick, uke_u32 *ioStreak, uke_u64 nowTick)
+{
+    uke_u64 last;
+    uke_u32 streak;
+
+    if (ioLastTick == 0 || ioStreak == 0) {
+        return 0;
+    }
+
+    last = *ioLastTick;
+    if (last != 0ULL && nowTick >= last &&
+        (nowTick - last) <= UKE_KBD_BOOTLOADER_CONFIRM_WINDOW_100NS) {
+        streak = (*ioStreak < 0xFFFFFFFFU) ? (*ioStreak + 1U) : *ioStreak;
+    } else {
+        streak = 1U;
+    }
+
+    *ioLastTick = nowTick;
+    *ioStreak = streak;
+    return (streak >= 2U) ? 1 : 0;
+}
+
+void UkeKbdClearBootloaderFrameStreak(uke_u32 *ioStreak, uke_u64 *ioLastTick)
+{
+    if (ioStreak != 0) {
+        *ioStreak = 0U;
+    }
+    if (ioLastTick != 0) {
+        *ioLastTick = 0ULL;
+    }
+}
+
+void UkeKbdHealthInit(UKE_KBD_HEALTH_STATE *State, uke_u32 VhfReportCount)
+{
+    if (State == 0) {
+        return;
+    }
+    State->LastInputTick = 0ULL;
+    State->LastProbeTick = 0ULL;
+    State->LastReactivateTick = 0ULL;
+    State->LastVhfReportCount = VhfReportCount;
+    State->InputStallTicks = 0U;
+    State->ProbeFailStreak = 0U;
+    State->ProbeNoInputCount = 0U;
+    State->ProbeOutstanding = 0U;
+}
+
+/*
+ * Input-only health state machine. Every 1 Hz sample feeds exactly one of:
+ *   1. new VHF report      -> record LastInputTick, clear stall/probe state
+ *   2. no input for >30 s  -> disarm (idle or dead-before-input keyboard)
+ *   3. armed, no input     -> probe after 3 s; fail a sent probe after 5 s
+ *                             without VHF input; reactivate after 3 failures
+ * ISR counts, A01/A2 status replies and pogo-status changes are intentionally
+ * absent from this API: they are not health progress.
+ */
+uke_u32 UkeKbdHealthTick(
+    UKE_KBD_HEALTH_STATE *State,
+    uke_u32 VhfReportCount,
+    uke_u64 LastInputTick,
+    uke_u64 ProbeSentTick,
+    uke_u64 NowTick
+)
+{
+    uke_u32 actions = UKE_KBD_HEALTH_ACTION_NONE;
+
+    if (State == 0) {
+        return actions;
+    }
+
+    /* 1. A new submitted VHF report is the only progress signal. */
+    if (VhfReportCount != State->LastVhfReportCount) {
+        State->LastVhfReportCount = VhfReportCount;
+        State->LastInputTick = (LastInputTick != 0ULL && LastInputTick <= NowTick)
+            ? LastInputTick
+            : NowTick;
+        State->InputStallTicks = 0U;
+        State->ProbeFailStreak = 0U;
+        State->ProbeOutstanding = 0U;
+        return actions;
+    }
+
+    /* 2. Arm only after recent input: >30 s quiet disarms an idle keyboard. */
+    if (State->LastInputTick == 0ULL || NowTick < State->LastInputTick ||
+        (NowTick - State->LastInputTick) > UKE_KBD_HEALTH_INPUT_ARM_WINDOW_100NS) {
+        State->InputStallTicks = 0U;
+        State->ProbeFailStreak = 0U;
+        State->ProbeOutstanding = 0U;
+        State->LastProbeTick = 0ULL;
+        return actions;
+    }
+
+    if (State->InputStallTicks < 0xFFFFFFFFU) {
+        State->InputStallTicks++;
+    }
+
+    /* 3. Probe accounting is VHF-input only; a status reply never succeeds. */
+    if (State->ProbeOutstanding != 0U) {
+        if (ProbeSentTick == 0ULL) {
+            /*
+             * The probe never reached the wire (ReadLock timeout or a failed
+             * write). A probe that was not sent is not a failed probe: expire
+             * it quietly once the window measured from the arm time elapses.
+             */
+            if (State->LastProbeTick != 0ULL && NowTick >= State->LastProbeTick &&
+                (NowTick - State->LastProbeTick) < UKE_KBD_HEALTH_PROBE_REPLY_WINDOW_100NS) {
+                return actions;
+            }
+            State->ProbeOutstanding = 0U;
+        } else if (NowTick < ProbeSentTick ||
+                   (NowTick - ProbeSentTick) < UKE_KBD_HEALTH_PROBE_REPLY_WINDOW_100NS) {
+            /* Sent: wait out the 5 s input window. */
+            return actions;
+        } else {
+            State->ProbeOutstanding = 0U;
+            if (State->ProbeFailStreak < 0xFFFFFFFFU) {
+                State->ProbeFailStreak++;
+            }
+            if (State->ProbeNoInputCount < 0xFFFFFFFFU) {
+                State->ProbeNoInputCount++;
+            }
+            actions |= UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT;
+
+            if (State->ProbeFailStreak >= UKE_KBD_HEALTH_PROBE_FAIL_LIMIT) {
+                /* Three probes in a row with no VHF input: last-resort activation. */
+                State->ProbeFailStreak = 0U;
+                State->InputStallTicks = 0U;
+                if (State->LastReactivateTick == 0ULL || NowTick < State->LastReactivateTick ||
+                    (NowTick - State->LastReactivateTick) >= UKE_KBD_REACTIVATE_MIN_INTERVAL_100NS) {
+                    State->LastReactivateTick = NowTick;
+                    actions |= UKE_KBD_HEALTH_ACTION_REACTIVATE;
+                }
+                return actions;
+            }
+        }
+    }
+
+    /* 4. Probe after three consecutive seconds without input, max one per 5 s. */
+    if (State->InputStallTicks < UKE_KBD_HEALTH_STALL_SECONDS) {
+        return actions;
+    }
+    if (State->LastProbeTick != 0ULL && NowTick >= State->LastProbeTick &&
+        (NowTick - State->LastProbeTick) < UKE_KBD_HEALTH_PROBE_MIN_INTERVAL_100NS) {
+        return actions;
+    }
+
+    State->LastProbeTick = NowTick;
+    State->ProbeOutstanding = 1U;
+    actions |= UKE_KBD_HEALTH_ACTION_SEND_PROBE;
+    return actions;
+}
+
+
 int UkeKbdParseI2cFrameNext(
     const uke_u8 *rawBuf,
     uke_u32 rawLen,

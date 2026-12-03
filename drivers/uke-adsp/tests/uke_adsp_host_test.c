@@ -347,10 +347,11 @@ static void TestFastRpcSmq(void)
     bufLen[3] = 32U; bufOff[3] = 48U;
 
     CHECK(ctx == ((7ULL << 16U) | (1ULL << 8U) | 2ULL), "FastRPC ctx encodes seq|idx|SENSORS_PD(2)");
-    CHECK(UkeFastRpcPackInvoke(dma, baseIova, sizeof(dma), 1, 1, ctx, UKE_FASTRPC_STATIC_HANDLE_LISTENER, sc,
+    CHECK(UkeFastRpcPackInvoke(dma, baseIova, sizeof(dma), 1, 2348, ctx, UKE_FASTRPC_STATIC_HANDLE_LISTENER, sc,
                                bufLen, bufOff, ioData, sizeof(ioData), msgWire, &plan) == 1, "FastRPC pack succeeds");
     CHECK(plan.InBufs == 2U && plan.OutBufs == 2U && plan.PktSize == 4096U, "FastRPC plan 2in/2out 4KiB page");
     CHECK(Rd32(msgWire, 0U) == 1U && Rd32(msgWire, 16U) == 3U && Rd32(msgWire, 20U) == sc, "FastRPC msg header fields");
+    CHECK(Rd32(msgWire, 4U) == 2348U, "SMQ keeps the issuing thread separate from the attached client ID");
     CHECK(Rd32(msgWire, 24U) == 0x10000000U && Rd32(msgWire, 28U) == 4U && Rd32(msgWire, 32U) == 4096U, "FastRPC msg IOVA+size");
     CHECK(Rd32(dma, plan.DmaOff[0]) == 0x11223344U, "FastRPC inbuf[0] copied at 128B aligned offset");
     CHECK(memcmp(dma + plan.DmaOff[1], "HELLO", 5U) == 0, "FastRPC inbuf[1] copied");
@@ -377,12 +378,62 @@ static void TestFastRpcSmq(void)
     }
 }
 
+static void TestFastRpcConcurrentListener(void)
+{
+    UKE_FASTRPC_SLOT slots[UKE_FASTRPC_SLOT_COUNT] = {0};
+    UINT32 listenerLens[UKE_FASTRPC_MAX_BUFS] = {16U, 10000U, 16U, 4096U};
+    UINT32 bytes = UkeFastRpcPacketBytes(UKE_FASTRPC_SCALARS(4U, 2U, 2U), listenerLens);
+    UKE_FASTRPC_SMQ_RSP rsp = {0};
+    int listener = UkeFastRpcReserve(slots, bytes, 11U, UKE_FASTRPC_PD_SENSORS);
+    int peer = UkeFastRpcReserve(slots, UKE_FASTRPC_PAGE_SIZE, 12U, UKE_FASTRPC_PD_ROOT);
+    CHECK(bytes == 16384U && listener >= 0 && peer >= 0 && listener != peer,
+          "Pending sensors next2 leaves a peer invoke slot available");
+    if (listener < 0 || peer < 0) return;
+    CHECK(slots[peer].Offset >= slots[listener].Offset + bytes, "Peer uses disjoint DMA pages");
+    rsp.Ctx = slots[peer].Ctx;
+    rsp.Retval = 77;
+    {
+        UINT8 wire[24] = {0};
+        Wr32(wire, 0U, (UINT32)rsp.Ctx);
+        Wr32(wire, 4U, (UINT32)(rsp.Ctx >> 32U));
+        Wr32(wire, 8U, 77U);
+        Wr32(wire, 12U, 1U);
+        Wr32(wire, 20U, 2U);
+        CHECK(UkeFastRpcParseRsp(wire, sizeof(wire), &rsp) && UkeFastRpcDeliver(slots, &rsp) == peer &&
+              !slots[peer].Done, "Early response preserves DSP ownership");
+        Wr32(wire, 12U, 3U);
+        CHECK(UkeFastRpcParseRsp(wire, sizeof(wire), &rsp) && rsp.Flags == 3U,
+              "v2 COMPLETE_SIGNAL decoded");
+    }
+    CHECK(UkeFastRpcDeliver(slots, &rsp) == peer && slots[peer].Retval == 77 && !slots[listener].Done,
+          "Peer reply completes while listener has no reply");
+    UkeFastRpcRelease(&slots[peer], 1);
+    UkeFastRpcRelease(&slots[listener], 1);
+    CHECK(slots[listener].Abandoned && slots[listener].Ctx != 0ULL,
+          "Cancel does not reuse DSP-owned listener buffer");
+    peer = UkeFastRpcReserve(slots, UKE_FASTRPC_PAGE_SIZE, 13U, UKE_FASTRPC_PD_ROOT);
+    if (peer < 0) { CHECK(0, "Peer can run after another caller cancels"); return; }
+    CHECK(slots[peer].Offset >= bytes && UkeFastRpcDeliver(slots, &rsp) == -1,
+          "Late duplicate from previous peer cannot complete replacement");
+    rsp.Ctx = slots[listener].Ctx;
+    CHECK(UkeFastRpcDeliver(slots, &rsp) == listener && !slots[listener].Ctx && !slots[peer].Done,
+          "Late response releases only the abandoned listener");
+    UkeFastRpcRelease(&slots[peer], 0);
+    CHECK(UkeFastRpcReserve(slots, UKE_FASTRPC_DMA_BYTES, 14U, UKE_FASTRPC_PD_ROOT) >= 0 &&
+          UkeFastRpcReserve(slots, UKE_FASTRPC_PAGE_SIZE, 15U, UKE_FASTRPC_PD_ROOT) < 0,
+          "Full-size single-call ABI works and rejects overlapping allocations");
+    listenerLens[0] = 0xFFFFFFFFU;
+    CHECK(!UkeFastRpcPacketBytes(UKE_FASTRPC_SCALARS(4U, 2U, 2U), listenerLens),
+          "Oversized packet cannot wrap the DMA range check");
+}
+
 int main(void)
 {
     TestRealMdtFiles();
     TestSmp2pAndGlink();
     TestGprAndQrtrServloc();
     TestFastRpcSmq();
+    TestFastRpcConcurrentListener();
     if (gFail == 0) {
         printf("UKE_ADSP_HOST_TEST=PASS (%d assertions passed)\n", gPass);
         return 0;

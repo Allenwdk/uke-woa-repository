@@ -339,6 +339,9 @@ int UkeWmiParseMgmtFrame80211(
     UINT32 hasWpa3Sae = 0U;
     UINT32 hasEap = 0U;
     UINT32 dsFreqMhz = 0U;
+    UINT32 htOpFreqMhz = 0U;
+    UINT32 primaryFreqMhz = 0U;
+    UINT32 isOffChannelLeak = 0U;
     UINT32 off;
     UINT8 sec;
     UINT32 idx;
@@ -385,9 +388,15 @@ int UkeWmiParseMgmtFrame80211(
             }
             ssidLen = copyLen;
             ssid[copyLen] = '\0';
-        } else if (ieId == 3U && ieLen >= 1U) {
-            /* DS Parameter Set: 2.4 GHz channel number */
-            dsFreqMhz = UkeWmiChanNumToFreqMhz((UINT32)ieData[0]);
+        } else if (ieId == 3U && ieLen == 1U) {
+            /* DS Parameter Set: 2.4 GHz primary channel (ch 1..14) */
+            UINT32 ch = (UINT32)ieData[0];
+            if (ch >= 1U && ch <= 14U) {
+                dsFreqMhz = UkeWmiChanNumToFreqMhz(ch);
+            }
+        } else if (ieId == 61U && ieLen >= 1U) {
+            /* HT Operation IE: byte 0 = authoritative primary channel (5 GHz & 2.4 GHz) */
+            htOpFreqMhz = UkeWmiChanNumToFreqMhz((UINT32)ieData[0]);
         } else if (ieId == 48U && ieLen >= 8U) {
             /* RSN IE (IEEE 802.11-2020 9.4.2.24) */
             UINT16 pairCnt = UkeWmiReadLe16(ieData + 6U);
@@ -424,8 +433,26 @@ int UkeWmiParseMgmtFrame80211(
         off += 2U + (UINT32)ieLen;
     }
 
-    if (chanFreqMhz == 0U) {
-        chanFreqMhz = dsFreqMhz;
+    /* Resolve authoritative primary channel from DS (2.4 GHz) or HT Operation (5 GHz / 2.4 GHz) */
+    if (chanFreqMhz >= 4900U) {
+        if (htOpFreqMhz >= 4900U) {
+            primaryFreqMhz = htOpFreqMhz;
+        }
+    } else if (chanFreqMhz > 0U) {
+        if (dsFreqMhz > 0U && dsFreqMhz <= 2999U) {
+            primaryFreqMhz = dsFreqMhz;
+        } else if (htOpFreqMhz > 0U && htOpFreqMhz <= 2999U) {
+            primaryFreqMhz = htOpFreqMhz;
+        }
+    } else {
+        primaryFreqMhz = (dsFreqMhz != 0U) ? dsFreqMhz : htOpFreqMhz;
+    }
+
+    if (primaryFreqMhz != 0U) {
+        if (chanFreqMhz != 0U && chanFreqMhz != primaryFreqMhz) {
+            isOffChannelLeak = 1U;
+        }
+        chanFreqMhz = primaryFreqMhz;
     }
 
     if (hasRsn != 0U) {
@@ -479,7 +506,7 @@ int UkeWmiParseMgmtFrame80211(
         UKE_WMI_SCAN_AP *ap = &ctx->Aps[matchIdx];
         ap->BeaconCount++;
         ap->FrameFlags |= frameFlag;
-        if (rssiDbm > ap->RssiDbm) {
+        if (isOffChannelLeak == 0U && rssiDbm > ap->RssiDbm) {
             ap->RssiDbm = rssiDbm;
         }
         if (chanFreqMhz != 0U) {
@@ -783,7 +810,7 @@ static void UkeWmiHandleMgmtRxEvent(
         ctx->MgmtRxDropCount++;
         return;
     }
-    if (rssi == 0) {
+    if (rssi >= 0) {
         rssi = snr - 96;
     }
     if (chanFreq == 0U) {
@@ -811,12 +838,21 @@ static void UkeWmiHandleMgmtRxEvent(
             UkeWmiMemEq(frame + 16U, ctx->ConnectTargetBssid, 6U) != 0 &&
             UkeWmiMemEq(frame + 4U, ctx->MacAddr, 6U) != 0) {
             if (subtype == 0x0BU && bufLen >= 30U) {
-                /* 802.11 Authentication response: algo(2), seq(2), status(2); require seq == 2 */
-                UINT16 authSeq = UkeWmiReadLe16(frame + 26U);
-                if (authSeq == 2U) {
-                    ctx->MgmtRxAuthAlgo     = UkeWmiReadLe16(frame + 24U);
+                /* 802.11 Authentication response: algo(2), seq(2), status(2) + optional SAE payload */
+                UINT16 authAlgo = UkeWmiReadLe16(frame + 24U);
+                UINT16 authSeq  = UkeWmiReadLe16(frame + 26U);
+                UINT16 wantAlgo = ctx->MgmtRxAuthExpectedAlgo;
+                UINT16 wantSeq  = (ctx->MgmtRxAuthExpectedSeq != 0U) ? ctx->MgmtRxAuthExpectedSeq : 2U;
+                if ((wantAlgo == UKE_WMI_AUTH_ALGO_ANY || authAlgo == wantAlgo) && authSeq == wantSeq) {
+                    UINT32 authBodyLen = bufLen - 24U;
+                    if (authBodyLen > UKE_WMI_SAE_MAX_AUTH_BODY) {
+                        authBodyLen = UKE_WMI_SAE_MAX_AUTH_BODY;
+                    }
+                    ctx->MgmtRxAuthAlgo     = authAlgo;
                     ctx->MgmtRxAuthSeq      = authSeq;
                     ctx->MgmtRxAuthStatus   = UkeWmiReadLe16(frame + 28U);
+                    ctx->MgmtRxAuthBodyLen  = (UINT16)authBodyLen;
+                    UkeWmiCopyMem(ctx->MgmtRxAuthBody, frame + 24U, authBodyLen);
                     ctx->MgmtRxAuthReceived = 1U;
                 }
             } else if ((subtype == 0x01U || subtype == 0x03U) && bufLen >= 30U) {
@@ -996,6 +1032,24 @@ static void UkeWmiDispatchWmiEvent(
         UkeWmiHandleVdevStoppedEvent(ctx, body, bodyLen);
     } else if (eventId == UKE_WMI_VDEV_INSTALL_KEY_COMP_EVTID) {
         UkeWmiHandleInstallKeyCompEvent(ctx, body, bodyLen);
+    } else if (eventId == UKE_WMI_PEER_STA_KICKOUT_EVENTID) {
+        ctx->PeerKickoutEventCount++;
+        if (ctx->Ops.OnLinkLost != 0) {
+            ctx->Ops.OnLinkLost(ctx->Ops.UserCtx, 0U, UKE_WMI_PEER_STA_KICKOUT_EVENTID);
+        }
+    } else if (eventId == UKE_WMI_ROAM_EVENTID) {
+        UINT32 rpos = 0U;
+        UKE_WMI_TLV_VIEW rtlv;
+        if (UkeWmiNextTlv(body, bodyLen, &rpos, &rtlv) && rtlv.Len >= 8U) {
+            UINT32 rvdev   = UkeWmiReadLe32(rtlv.Start + 4U);
+            UINT32 rreason = UkeWmiReadLe32(rtlv.Start + 8U);
+            if (rreason == UKE_WMI_ROAM_REASON_BMISS) {
+                ctx->RoamBmissEventCount++;
+                if (ctx->Ops.OnLinkLost != 0) {
+                    ctx->Ops.OnLinkLost(ctx->Ops.UserCtx, rvdev, rreason);
+                }
+            }
+        }
     } else if (eventId == UKE_WMI_PEER_DELETE_RESP_EVTID) {
         ctx->PeerDeleteRespReceived = 1U;
         ctx->PeerDeleteRespCount++;
@@ -2593,6 +2647,11 @@ UINT32 UkeWmiInit(
  * Gate F3 Active / Passive Wi-Fi Scan (Spec 04 Sec.3.4 - 3.7)
  * ========================================================================= */
 
+static int UkeWmiScanQuiescing(const UKE_WMI_CTX *ctx)
+{
+    return ctx->Ops.ScanQuiescing != 0 && ctx->Ops.ScanQuiescing(ctx->Ops.UserCtx) != 0U;
+}
+
 UINT32 UkeWmiRunScan(
     UKE_WMI_CTX *ctx,
     const UINT32 *chanList,
@@ -2617,6 +2676,9 @@ UINT32 UkeWmiRunScan(
         return UKE_WMI_ERR_NOT_READY;
     }
 
+    if (UkeWmiScanQuiescing(ctx)) {
+        return UKE_WMI_ERR_SCAN_QUIESCED;
+    }
     customList = (chanList != 0 && chanCount != 0U) ? 1U : 0U;
     if (chanList == 0 || chanCount == 0U) {
         chanList  = g_UkeWmiDefaultScanChannels;
@@ -2715,10 +2777,10 @@ UINT32 UkeWmiRunScan(
     UkeWmiWriteLe32(buf + 20U,  UKE_WMI_SCAN_NOTIFY_ALL_BASE);    /* 0x000001FF */
     UkeWmiWriteLe32(buf + 24U,  65U);                             /* dwell_time_active (5G) */
 #if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
-    UkeWmiWriteLe32(buf + 28U,  120U);                            /* dwell_time_passive (> 102.4 ms beacon on DFS ch52..64) */
+    UkeWmiWriteLe32(buf + 28U,  130U);                            /* dwell_time_passive (stock RoamScan_PassiveCH_DwellTime=130 ms > 102.4 ms DFS BI) */
     UkeWmiWriteLe32(buf + 32U,  50U);                             /* stock min_rest_time */
     UkeWmiWriteLe32(buf + 36U,  500U);                            /* stock max_rest_time */
-    UkeWmiWriteLe32(buf + 40U,  (passiveOnly != 0U) ? 0U : 20U);  /* repeat_probe_time */
+    UkeWmiWriteLe32(buf + 40U,  (passiveOnly != 0U) ? 0U : 20U);  /* repeat_probe_time (stock gScanProbeRepeatTime=20 ms) */
     UkeWmiWriteLe32(buf + 44U,  0U);                              /* probe_spacing_time */
     UkeWmiWriteLe32(buf + 48U,  25U);                             /* stock idle_time */
     UkeWmiWriteLe32(buf + 52U,  30000U);                          /* max_scan_time */
@@ -2752,7 +2814,7 @@ UINT32 UkeWmiRunScan(
     UkeWmiWriteLe32(buf + 140U, (passiveOnly != 0U) ? UKE_WMI_SCAN_CTRL_EXT_PASSIVE : 0U);
 #endif
 #if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
-    UkeWmiWriteLe32(buf + 144U, 65U);                             /* 65ms 2G dwell */
+    UkeWmiWriteLe32(buf + 144U, 80U);                             /* stock active_max_channel_time_2g=80 ms */
 #else
     UkeWmiWriteLe32(buf + 144U, 80U);                             /* dwell_time_active_2g */
 #endif
@@ -2795,6 +2857,9 @@ UINT32 UkeWmiRunScan(
     pos += 4U;
 
     ctx->LastStep = UKE_WMI_STEP_START_SCAN;
+    if (UkeWmiScanQuiescing(ctx)) {
+        return UKE_WMI_ERR_SCAN_QUIESCED;
+    }
     if (UkeWmiWdogFired(ctx) != 0) {
         return UKE_WMI_ERR_WDOG_FIRED;
     }
@@ -2813,6 +2878,13 @@ UINT32 UkeWmiRunScan(
 
     for (iter = 0U; iter < maxIter; ++iter) {
         UINT32 burst;
+        if (UkeWmiScanQuiescing(ctx)) {
+            /* Release the command worker and the control lock. The F2B owner
+             * stops the outstanding firmware scan using this same scan ID. */
+            UINT64 now = UkeWmiNowUs(ctx);
+            ctx->ScanDurationMs = now >= startUs ? (UINT32)((now - startUs) / 1000ULL) : 0U;
+            return UKE_WMI_ERR_SCAN_QUIESCED;
+        }
         for (burst = 0U; burst < 64U; ++burst) {
             if (UkeWmiPumpRxOnce(ctx) != UKE_CE_OK) {
                 break;
@@ -4028,25 +4100,196 @@ static UINT32 UkeWmiSendMgmtFrameViaOps(
     return UkeWmiSendMgmtTx(ctx, vdevId, chanFreqMhz, frame, frameLen, dmaIova, descId);
 }
 
-UINT32 UkeWmiConnectSta(
+int UkeWmiBuildSaeCommitPayload(
+    UINT8 isH2e,
+    UINT16 finiteCyclicGroup,
+    const UINT8 *scalar,
+    UINT32 scalarLen,
+    const UINT8 *element,
+    UINT32 elementLen,
+    const UINT8 *antiCloggingToken,
+    UINT32 antiCloggingTokenLen,
+    const UINT8 *rejectedGroups,
+    UINT32 rejectedGroupsLen,
+    UINT8 *outBuf,
+    UINT32 outCap,
+    UINT32 *outLen
+)
+{
+    UINT32 pos = 0U;
+    UINT32 tokAlreadyWrapped = 0U;
+    UINT32 rejAlreadyWrapped = 0U;
+    UINT32 tokWireLen = 0U;
+    UINT32 rejWireLen = 0U;
+    UINT32 needed;
+
+    if (outLen != 0) {
+        *outLen = 0U;
+    }
+    if (outBuf == 0) {
+        return 0;
+    }
+    if ((scalarLen > 0U && scalar == 0) ||
+        (elementLen > 0U && element == 0) ||
+        (antiCloggingTokenLen > 0U && antiCloggingToken == 0) ||
+        (rejectedGroupsLen > 0U && rejectedGroups == 0)) {
+        return 0;
+    }
+
+    if (antiCloggingTokenLen > 0U) {
+        if (isH2e != 0U) {
+            if (antiCloggingTokenLen >= 3U &&
+                antiCloggingToken[0] == 0xFFU &&
+                ((UINT32)antiCloggingToken[1] + 2U) == antiCloggingTokenLen &&
+                antiCloggingToken[2] == 93U) {
+                tokAlreadyWrapped = 1U;
+                tokWireLen = antiCloggingTokenLen;
+            } else {
+                if (antiCloggingTokenLen > 254U) {
+                    return 0;
+                }
+                tokWireLen = 3U + antiCloggingTokenLen;
+            }
+        } else {
+            tokWireLen = antiCloggingTokenLen;
+        }
+    }
+
+    if (rejectedGroupsLen > 0U) {
+        if (rejectedGroupsLen >= 3U &&
+            rejectedGroups[0] == 0xFFU &&
+            ((UINT32)rejectedGroups[1] + 2U) == rejectedGroupsLen &&
+            rejectedGroups[2] == 92U) {
+            rejAlreadyWrapped = 1U;
+            rejWireLen = rejectedGroupsLen;
+        } else {
+            if (rejectedGroupsLen > 254U) {
+                return 0;
+            }
+            rejWireLen = 3U + rejectedGroupsLen;
+        }
+    }
+
+    needed = 2U + scalarLen + elementLen + tokWireLen + rejWireLen;
+    if (needed > outCap) {
+        return 0;
+    }
+
+    UkeWmiWriteLe16(outBuf + pos, finiteCyclicGroup);
+    pos += 2U;
+
+    /* HnP places raw Anti-Clogging Token BEFORE Scalar & Element (IEEE 802.11 Table 9-36) */
+    if (isH2e == 0U && antiCloggingTokenLen > 0U) {
+        UkeWmiCopyMem(outBuf + pos, antiCloggingToken, antiCloggingTokenLen);
+        pos += antiCloggingTokenLen;
+    }
+
+    if (scalarLen > 0U) {
+        UkeWmiCopyMem(outBuf + pos, scalar, scalarLen);
+        pos += scalarLen;
+    }
+    if (elementLen > 0U) {
+        UkeWmiCopyMem(outBuf + pos, element, elementLen);
+        pos += elementLen;
+    }
+
+    /* H2E places Anti-Clogging Token Container Ext IE (255/93) AFTER Scalar & Element */
+    if (isH2e != 0U && antiCloggingTokenLen > 0U) {
+        if (tokAlreadyWrapped != 0U) {
+            UkeWmiCopyMem(outBuf + pos, antiCloggingToken, antiCloggingTokenLen);
+            pos += antiCloggingTokenLen;
+        } else {
+            outBuf[pos++] = 0xFFU;
+            outBuf[pos++] = (UINT8)(1U + antiCloggingTokenLen);
+            outBuf[pos++] = 93U; /* Anti-Clogging Token Container Ext ID */
+            UkeWmiCopyMem(outBuf + pos, antiCloggingToken, antiCloggingTokenLen);
+            pos += antiCloggingTokenLen;
+        }
+    }
+
+    /* Rejected Groups Ext IE (255/92) */
+    if (rejectedGroupsLen > 0U) {
+        if (rejAlreadyWrapped != 0U) {
+            UkeWmiCopyMem(outBuf + pos, rejectedGroups, rejectedGroupsLen);
+            pos += rejectedGroupsLen;
+        } else {
+            outBuf[pos++] = 0xFFU;
+            outBuf[pos++] = (UINT8)(1U + rejectedGroupsLen);
+            outBuf[pos++] = 92U; /* Rejected Groups Ext ID */
+            UkeWmiCopyMem(outBuf + pos, rejectedGroups, rejectedGroupsLen);
+            pos += rejectedGroupsLen;
+        }
+    }
+
+    if (outLen != 0) {
+        *outLen = pos;
+    }
+    return 1;
+}
+
+int UkeWmiBuildSaeConfirmPayload(
+    UINT16 sendConfirm,
+    const UINT8 *confirm,
+    UINT32 confirmLen,
+    UINT8 *outBuf,
+    UINT32 outCap,
+    UINT32 *outLen
+)
+{
+    if (outLen != 0) {
+        *outLen = 0U;
+    }
+    if (outBuf == 0 || (confirmLen > 0U && confirm == 0) || (2U + confirmLen) > outCap) {
+        return 0;
+    }
+    UkeWmiWriteLe16(outBuf + 0U, sendConfirm);
+    if (confirmLen > 0U) {
+        UkeWmiCopyMem(outBuf + 2U, confirm, confirmLen);
+    }
+    if (outLen != 0) {
+        *outLen = 2U + confirmLen;
+    }
+    return 1;
+}
+
+void UkeWmiStaCleanupFailedConnect(
+    UKE_WMI_CTX *ctx,
+    UINT32 vdevId,
+    const UINT8 bssid[6],
+    UINT32 vdevStarted
+)
+{
+    if (ctx == 0) {
+        return;
+    }
+    ctx->ConnectCaptureActive = 0U;
+    if (UkeWmiWdogFired(ctx) == 0) {
+        if (vdevStarted != 0U) {
+            (void)UkeWmiSendVdevStop(ctx, vdevId);
+            (void)UkeWmiWaitVdevStopped(ctx, 1000U);
+        }
+        if (bssid != 0) {
+            (void)UkeWmiSendPeerDelete(ctx, vdevId, bssid);
+        }
+    }
+}
+
+UINT32 UkeWmiStaPrepareChannel(
     UKE_WMI_CTX *ctx,
     const UKE_WMI_STA_CONNECT_PARAMS *p,
+    UINT32 *outStartPhyMode,
+    UINT32 *outStartCenter1,
     UKE_WMI_STA_CONNECT_RESULT *outResult
 )
 {
-    static const UINT8 kLegRates2g[12] = { 2U, 4U, 11U, 22U, 12U, 18U, 24U, 36U, 48U, 72U, 96U, 108U };
-    static const UINT8 kLegRates5g[8]  = { 12U, 18U, 24U, 36U, 48U, 72U, 96U, 108U };
-    static const UINT8 kHtMcsRates[16] = { 0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U };
     UKE_WMI_VDEV_START_PARAMS startP;
-    UKE_WMI_PEER_ASSOC_PARAMS assocP;
     UINT32 is5g;
     UINT32 timeoutMs;
-    UINT32 frameLen;
+    UINT32 reqPhy;
+    UINT32 reqCenter1;
+    UINT32 isDfs;
     UINT32 rc;
 
-    if (outResult != 0) {
-        UkeWmiZeroMem(outResult, (UINT32)sizeof(*outResult));
-    }
     if (ctx == 0 || p == 0 || p->ChanFreqMhz == 0U) {
         return UKE_WMI_ERR_INVALID_ARG;
     }
@@ -4062,92 +4305,185 @@ UINT32 UkeWmiConnectSta(
     if (outResult != 0) { outResult->ConnectStep = 1U; }
     rc = UkeWmiSendPeerCreate(ctx, p->VdevId, p->Bssid, UKE_WMI_PEER_TYPE_DEFAULT);
     if (rc != UKE_WMI_OK) {
-        goto fail;
+        if (outResult != 0) { outResult->WmiError = rc; }
+        return rc;
     }
     UkeWmiDrainForMs(ctx, 20U);
 
     /* 2. Start STA VDEV on target AP channel & wait for WMI_VDEV_START_RESP_EVENTID */
     if (outResult != 0) { outResult->ConnectStep = 2U; }
-    {
-        UINT32 reqPhy = (p->ApPhyMode != 0U) ? p->ApPhyMode
-                      : ((is5g != 0U) ? UKE_WMI_PHYMODE_11NA_HT20 : UKE_WMI_PHYMODE_11NG_HT20);
-        UINT32 reqCenter1 = (p->CenterFreq1Mhz != 0U) ? p->CenterFreq1Mhz : p->ChanFreqMhz;
-        UINT32 isDfs = ((p->ChanFreqMhz >= 5260U && p->ChanFreqMhz <= 5320U) ||
-                        (p->ChanFreqMhz >= 5500U && p->ChanFreqMhz <= 5720U)) ? 1U : 0U;
+    reqPhy     = (p->ApPhyMode != 0U) ? p->ApPhyMode
+               : ((is5g != 0U) ? UKE_WMI_PHYMODE_11NA_HT20 : UKE_WMI_PHYMODE_11NG_HT20);
+    reqCenter1 = (p->CenterFreq1Mhz != 0U) ? p->CenterFreq1Mhz : p->ChanFreqMhz;
+    isDfs      = ((p->ChanFreqMhz >= 5260U && p->ChanFreqMhz <= 5320U) ||
+                  (p->ChanFreqMhz >= 5500U && p->ChanFreqMhz <= 5720U)) ? 1U : 0U;
 
-        UkeWmiZeroMem(&startP, (UINT32)sizeof(startP));
-        startP.VdevId         = p->VdevId;
-        startP.IsRestart      = 0U;
-        startP.ChanFreqMhz    = p->ChanFreqMhz;
-        startP.CenterFreq1Mhz = reqCenter1;
-        startP.PhyMode        = reqPhy;
-        startP.BeaconInterval = (p->BeaconInterval != 0U) ? (UINT32)p->BeaconInterval : 100U;
-        startP.DtimPeriod     = 1U;
-        startP.Flags          = (p->IsMfp != 0U) ? 0x02U : 0U; /* bit 2 (0x04) is CAC_REQUIRED, NOT LDPC! bit 3 (0x08) set in UkeWmiSendVdevStart */
-        startP.IsDfs          = isDfs;
-        startP.HeOps          = (p->ApHasHe != 0U) ? p->ApHeOps : 0U;
-        startP.MaxPowerDbm    = (is5g != 0U) ? 23U : 20U;
-        startP.SsidLen        = (p->SsidLen > 32U) ? 32U : p->SsidLen;
-        if (startP.SsidLen > 0U) {
-            UkeWmiCopyMem(startP.Ssid, p->Ssid, (UINT32)startP.SsidLen);
-        }
-        rc = UkeWmiSendVdevStart(ctx, &startP);
-        if (rc != UKE_WMI_OK) {
-            goto fail_peer;
-        }
-        if (outResult != 0) { outResult->ConnectStep = 3U; }
-        rc = UkeWmiWaitVdevStartResp(ctx, timeoutMs);
-        if (rc == UKE_WMI_ERR_VDEV_START_STATUS &&
-            reqPhy != UKE_WMI_PHYMODE_11NA_HT20 && reqPhy != UKE_WMI_PHYMODE_11NG_HT20) {
-            /* Graceful automatic fallback to HT20 if firmware rejected wide BW / HE VDEV_START */
-            startP.CenterFreq1Mhz = p->ChanFreqMhz;
-            startP.PhyMode        = (is5g != 0U) ? UKE_WMI_PHYMODE_11NA_HT20 : UKE_WMI_PHYMODE_11NG_HT20;
-            startP.HeOps          = 0U;
-            rc = UkeWmiSendVdevStart(ctx, &startP);
-            if (rc != UKE_WMI_OK) {
-                goto fail_peer;
-            }
-            rc = UkeWmiWaitVdevStartResp(ctx, timeoutMs);
-        }
-        if (rc != UKE_WMI_OK) {
-            goto fail_peer;
-        }
+    UkeWmiZeroMem(&startP, (UINT32)sizeof(startP));
+    startP.VdevId         = p->VdevId;
+    startP.IsRestart      = 0U;
+    startP.ChanFreqMhz    = p->ChanFreqMhz;
+    startP.CenterFreq1Mhz = reqCenter1;
+    startP.PhyMode        = reqPhy;
+    startP.BeaconInterval = (p->BeaconInterval != 0U) ? (UINT32)p->BeaconInterval : 100U;
+    startP.DtimPeriod     = 1U;
+    startP.Flags          = (p->IsMfp != 0U) ? 0x02U : 0U;
+    startP.IsDfs          = isDfs;
+    startP.HeOps          = (p->ApHasHe != 0U) ? p->ApHeOps : 0U;
+    startP.MaxPowerDbm    = (is5g != 0U) ? 23U : 20U;
+    startP.SsidLen        = (p->SsidLen > 32U) ? 32U : p->SsidLen;
+    if (startP.SsidLen > 0U) {
+        UkeWmiCopyMem(startP.Ssid, p->Ssid, (UINT32)startP.SsidLen);
     }
 
-    /* Prepare Auth/Assoc RX capture for target BSSID */
+    rc = UkeWmiSendVdevStart(ctx, &startP);
+    if (rc != UKE_WMI_OK) {
+        UkeWmiStaCleanupFailedConnect(ctx, p->VdevId, p->Bssid, 0U);
+        if (outResult != 0) { outResult->WmiError = rc; }
+        return rc;
+    }
+    if (outResult != 0) { outResult->ConnectStep = 3U; }
+    rc = UkeWmiWaitVdevStartResp(ctx, timeoutMs);
+    if (rc == UKE_WMI_ERR_VDEV_START_STATUS &&
+        reqPhy != UKE_WMI_PHYMODE_11NA_HT20 && reqPhy != UKE_WMI_PHYMODE_11NG_HT20) {
+        startP.CenterFreq1Mhz = p->ChanFreqMhz;
+        startP.PhyMode        = (is5g != 0U) ? UKE_WMI_PHYMODE_11NA_HT20 : UKE_WMI_PHYMODE_11NG_HT20;
+        startP.HeOps          = 0U;
+        rc = UkeWmiSendVdevStart(ctx, &startP);
+        if (rc != UKE_WMI_OK) {
+            UkeWmiStaCleanupFailedConnect(ctx, p->VdevId, p->Bssid, 0U);
+            if (outResult != 0) { outResult->WmiError = rc; }
+            return rc;
+        }
+        rc = UkeWmiWaitVdevStartResp(ctx, timeoutMs);
+    }
+    if (rc != UKE_WMI_OK) {
+        UkeWmiStaCleanupFailedConnect(ctx, p->VdevId, p->Bssid, 0U);
+        if (outResult != 0) { outResult->WmiError = rc; }
+        return rc;
+    }
+
+    if (outStartPhyMode != 0) { *outStartPhyMode = startP.PhyMode; }
+    if (outStartCenter1 != 0) { *outStartCenter1 = startP.CenterFreq1Mhz; }
+
+    /* Arm Auth/Assoc RX capture for target BSSID */
     UkeWmiCopyMem(ctx->ConnectTargetBssid, p->Bssid, 6U);
     ctx->MgmtRxAuthReceived      = 0U;
     ctx->MgmtRxAuthStatus        = 0xFFFFU;
+    ctx->MgmtRxAuthBodyLen       = 0U;
+    ctx->MgmtRxAuthExpectedAlgo  = UKE_WMI_AUTH_ALGO_ANY;
+    ctx->MgmtRxAuthExpectedSeq   = 0U;
     ctx->MgmtRxAssocRespReceived = 0U;
     ctx->MgmtRxAssocRespStatus   = 0xFFFFU;
     ctx->MgmtRxAssocRespAid      = 0U;
     ctx->MgmtRxAssocRespIeLen    = 0U;
     ctx->ConnectCaptureActive    = 1U;
+    return UKE_WMI_OK;
+}
 
-    /* 3. 802.11 Open System Authentication (algo=0, seq=1 -> expect seq=2, status=0) */
-    if (outResult != 0) { outResult->ConnectStep = 4U; }
+UINT32 UkeWmiStaExchangeAuthFrame(
+    UKE_WMI_CTX *ctx,
+    UINT32 vdevId,
+    UINT32 chanFreqMhz,
+    const UINT8 bssid[6],
+    UINT16 authAlgo,
+    UINT16 txAuthSeq,
+    UINT16 statusCode,
+    const UINT8 *authPayload,
+    UINT32 authPayloadLen,
+    UINT16 expectedRxSeq,
+    UINT32 timeoutMs,
+    UKE_WMI_RX_AUTH_FRAME *outRxAuth
+)
+{
+    UINT32 frameLen;
+    UINT32 rc;
+
+    if (outRxAuth != 0) {
+        UkeWmiZeroMem(outRxAuth, (UINT32)sizeof(*outRxAuth));
+    }
+    if (ctx == 0 || bssid == 0 || chanFreqMhz == 0U) {
+        return UKE_WMI_ERR_INVALID_ARG;
+    }
+    if (ctx->WmiReadyReceived == 0U) {
+        return UKE_WMI_ERR_NOT_READY;
+    }
+    if (timeoutMs == 0U) {
+        timeoutMs = 3000U;
+    }
+
+    UkeWmiEnsureValidMac(ctx);
+    UkeWmiCopyMem(ctx->ConnectTargetBssid, bssid, 6U);
+    ctx->MgmtRxAuthExpectedAlgo = authAlgo;
+    ctx->MgmtRxAuthExpectedSeq  = expectedRxSeq;
+    ctx->MgmtRxAuthReceived     = 0U;
+    ctx->MgmtRxAuthStatus       = 0xFFFFU;
+    ctx->MgmtRxAuthBodyLen      = 0U;
+    ctx->ConnectCaptureActive   = 1U;
+
     ctx->MgmtSeqNum = (UINT16)((ctx->MgmtSeqNum + 1U) & 0x0FFFU);
     frameLen = UkeWmiBuild80211AuthReq(
         ctx->MgmtFrameScratch, (UINT32)sizeof(ctx->MgmtFrameScratch),
-        p->Bssid, ctx->MacAddr, ctx->MgmtSeqNum,
-        0U, 1U, 0U, 0, 0U
+        bssid, ctx->MacAddr, ctx->MgmtSeqNum,
+        authAlgo, txAuthSeq, statusCode, authPayload, authPayloadLen
     );
-    rc = UkeWmiSendMgmtFrameViaOps(ctx, p->VdevId, p->ChanFreqMhz, ctx->MgmtFrameScratch, frameLen);
-    if (rc != UKE_WMI_OK) {
-        goto fail_started;
+    if (frameLen < 30U) {
+        ctx->ConnectCaptureActive = 0U;
+        return UKE_WMI_ERR_PKT_TOO_LARGE;
     }
-    if (outResult != 0) { outResult->ConnectStep = 5U; }
+
+    rc = UkeWmiSendMgmtFrameViaOps(ctx, vdevId, chanFreqMhz, ctx->MgmtFrameScratch, frameLen);
+    if (rc != UKE_WMI_OK) {
+        ctx->ConnectCaptureActive = 0U;
+        return rc;
+    }
+
     rc = UkeWmiWaitForFlag(ctx, &ctx->MgmtRxAuthReceived, timeoutMs, UKE_WMI_ERR_AUTH_TIMEOUT);
+    ctx->ConnectCaptureActive = 0U;
     if (rc != UKE_WMI_OK) {
-        goto fail_started;
+        return rc;
     }
-    if (outResult != 0) {
-        outResult->AuthStatus = ctx->MgmtRxAuthStatus;
+
+    if (outRxAuth != 0) {
+        outRxAuth->AuthAlgo   = ctx->MgmtRxAuthAlgo;
+        outRxAuth->AuthSeq    = ctx->MgmtRxAuthSeq;
+        outRxAuth->StatusCode = ctx->MgmtRxAuthStatus;
+        outRxAuth->BodyLen    = ctx->MgmtRxAuthBodyLen;
+        if (ctx->MgmtRxAuthBodyLen > 0U && ctx->MgmtRxAuthBodyLen <= UKE_WMI_SAE_MAX_AUTH_BODY) {
+            UkeWmiCopyMem(outRxAuth->Body, ctx->MgmtRxAuthBody, (UINT32)ctx->MgmtRxAuthBodyLen);
+        }
     }
-    if (ctx->MgmtRxAuthStatus != 0U) {
-        rc = UKE_WMI_ERR_AUTH_REJECTED;
-        goto fail_started;
+    return UKE_WMI_OK;
+}
+
+UINT32 UkeWmiStaAssocAndUp(
+    UKE_WMI_CTX *ctx,
+    const UKE_WMI_STA_CONNECT_PARAMS *p,
+    UINT32 startPhyMode,
+    UINT32 startCenter1,
+    UKE_WMI_STA_CONNECT_RESULT *outResult
+)
+{
+    static const UINT8 kLegRates2g[12] = { 2U, 4U, 11U, 22U, 12U, 18U, 24U, 36U, 48U, 72U, 96U, 108U };
+    static const UINT8 kLegRates5g[8]  = { 12U, 18U, 24U, 36U, 48U, 72U, 96U, 108U };
+    static const UINT8 kHtMcsRates[16] = { 0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U };
+    UKE_WMI_PEER_ASSOC_PARAMS assocP;
+    UINT32 is5g;
+    UINT32 timeoutMs;
+    UINT32 frameLen;
+    UINT32 rc;
+
+    if (ctx == 0 || p == 0 || p->ChanFreqMhz == 0U) {
+        return UKE_WMI_ERR_INVALID_ARG;
     }
+    UkeWmiEnsureValidMac(ctx);
+    is5g      = (p->ChanFreqMhz >= 4900U) ? 1U : 0U;
+    timeoutMs = (p->TimeoutMs != 0U) ? p->TimeoutMs : 5000U;
+
+    ctx->MgmtRxAssocRespReceived = 0U;
+    ctx->MgmtRxAssocRespStatus   = 0xFFFFU;
+    ctx->MgmtRxAssocRespAid      = 0U;
+    ctx->MgmtRxAssocRespIeLen    = 0U;
+    ctx->ConnectCaptureActive    = 1U;
 
     /* 4. 802.11 Association Request -> wait for Association Response */
     if (outResult != 0) { outResult->ConnectStep = 6U; }
@@ -4155,8 +4491,8 @@ UINT32 UkeWmiConnectSta(
     {
         UINT16 cap = (p->CapInfo != 0U) ? p->CapInfo : (UINT16)(0x0421U | ((p->IsProtected != 0U) ? 0x0010U : 0U));
         UINT32 useReqVht = (is5g != 0U && (p->ApHasVht != 0U || p->ApHasHe != 0U) &&
-                            startP.PhyMode >= UKE_WMI_PHYMODE_11AC_VHT20) ? 1U : 0U;
-        UINT32 useReqHe  = (p->ApHasHe != 0U && startP.PhyMode >= UKE_WMI_PHYMODE_11AX_HE20) ? 1U : 0U;
+                            startPhyMode >= UKE_WMI_PHYMODE_11AC_VHT20) ? 1U : 0U;
+        UINT32 useReqHe  = (p->ApHasHe != 0U && startPhyMode >= UKE_WMI_PHYMODE_11AX_HE20) ? 1U : 0U;
 
         frameLen = UkeWmiBuild80211AssocReqEx(
             ctx->MgmtFrameScratch, (UINT32)sizeof(ctx->MgmtFrameScratch),
@@ -4218,7 +4554,7 @@ UINT32 UkeWmiConnectSta(
         UINT32 negHePhy1  = p->ApHePhyInfo[1];
         UINT32 negHePhy2  = p->ApHePhyInfo[2];
         UINT32 negHeOps   = p->ApHeOps;
-        UINT32 negPhy     = startP.PhyMode;
+        UINT32 negPhy     = startPhyMode;
         UINT32 bwMhz      = (p->ApBwMhz != 0U) ? (UINT32)p->ApBwMhz : 20U;
 
         if (ctx->MgmtRxAssocRespIeLen > 0U) {
@@ -4238,12 +4574,10 @@ UINT32 UkeWmiConnectSta(
                 negHeOps = UkeWmiReadLe32(ieVal);
             }
         } else {
-            /* Unit tests with empty mock AssocResp IEs honour caller-requested ApHasVht/ApHasHe */
             respHasVht = (is5g != 0U && p->ApHasVht != 0U) ? 1U : 0U;
             respHasHe  = p->ApHasHe;
         }
 
-        /* Downgrade peer phymode cleanly if AP AssocResp did not confirm HE or VHT */
         if (negPhy >= UKE_WMI_PHYMODE_11AX_HE20 && respHasHe == 0U) {
             if (is5g != 0U && respHasVht != 0U) {
                 negPhy = (bwMhz >= 80U) ? UKE_WMI_PHYMODE_11AC_VHT80
@@ -4279,7 +4613,7 @@ UINT32 UkeWmiConnectSta(
             assocP.VhtValid       = 1U;
             assocP.VhtCaps        = negVhtCaps & 0x3391F9F6U;
             assocP.VhtRxMaxRate   = 780U;
-            assocP.VhtRxMcsSet    = 0x0000FFFAU; /* 2x2 VHT MCS 0-9 */
+            assocP.VhtRxMcsSet    = 0x0000FFFAU;
             assocP.VhtTxMaxRate   = 780U;
             assocP.VhtTxMcsSet    = 0x0000FFFAU;
             assocP.VhtTxMaxMcsNss = 0U;
@@ -4294,7 +4628,7 @@ UINT32 UkeWmiConnectSta(
             assocP.HeCapPhyInfo[2] = negHePhy2;
             assocP.HeOps           = negHeOps;
             assocP.HeMcsCount      = 1U;
-            assocP.HeRxMcsMap      = 0x0000FFFAU; /* 2x2 HE MCS 0-11 */
+            assocP.HeRxMcsMap      = 0x0000FFFAU;
             assocP.HeTxMcsMap      = 0x0000FFFAU;
         }
         assocP.PeerCaps       = (UINT32)ctx->MgmtRxAssocRespCapInfo;
@@ -4317,7 +4651,7 @@ UINT32 UkeWmiConnectSta(
 
         if (outResult != 0) {
             outResult->NegotiatedPhyMode       = negPhy;
-            outResult->NegotiatedCenterFreq1Mhz = startP.CenterFreq1Mhz;
+            outResult->NegotiatedCenterFreq1Mhz = startCenter1;
             outResult->NegotiatedLinkSpeedKbps = UkeWmiPhyModeToLinkSpeedKbps(negPhy);
         }
 
@@ -4348,20 +4682,214 @@ UINT32 UkeWmiConnectSta(
     return UKE_WMI_OK;
 
 fail_started:
-    ctx->ConnectCaptureActive = 0U;
-    if (UkeWmiWdogFired(ctx) == 0) {
-        (void)UkeWmiSendVdevStop(ctx, p->VdevId);
-        (void)UkeWmiWaitVdevStopped(ctx, 1000U);
-    }
-fail_peer:
-    if (UkeWmiWdogFired(ctx) == 0) {
-        (void)UkeWmiSendPeerDelete(ctx, p->VdevId, p->Bssid);
-    }
-fail:
+    UkeWmiStaCleanupFailedConnect(ctx, p->VdevId, p->Bssid, 1U);
     if (outResult != 0) {
         outResult->WmiError = rc;
     }
     return rc;
+}
+
+UINT32 UkeWmiConnectSta(
+    UKE_WMI_CTX *ctx,
+    const UKE_WMI_STA_CONNECT_PARAMS *p,
+    UKE_WMI_STA_CONNECT_RESULT *outResult
+)
+{
+    UINT32 startPhy = 0U;
+    UINT32 startCenter1 = 0U;
+    UINT32 timeoutMs;
+    UINT32 rc;
+
+    if (outResult != 0) {
+        UkeWmiZeroMem(outResult, (UINT32)sizeof(*outResult));
+    }
+    if (ctx == 0 || p == 0 || p->ChanFreqMhz == 0U) {
+        return UKE_WMI_ERR_INVALID_ARG;
+    }
+    timeoutMs = (p->TimeoutMs != 0U) ? p->TimeoutMs : 5000U;
+
+    rc = UkeWmiStaPrepareChannel(ctx, p, &startPhy, &startCenter1, outResult);
+    if (rc != UKE_WMI_OK) {
+        return rc;
+    }
+
+    /* 3. 802.11 Open System Authentication (algo=0, seq=1 -> expect seq=2, status=0) */
+    if (outResult != 0) { outResult->ConnectStep = 4U; }
+    rc = UkeWmiStaExchangeAuthFrame(
+        ctx, p->VdevId, p->ChanFreqMhz, p->Bssid,
+        UKE_WMI_AUTH_ALGO_OPEN, 1U, UKE_WMI_AUTH_STATUS_SUCCESS,
+        0, 0U, 2U, timeoutMs, 0
+    );
+    if (outResult != 0) {
+        outResult->ConnectStep = 5U;
+        outResult->AuthStatus  = ctx->MgmtRxAuthStatus;
+    }
+    if (rc != UKE_WMI_OK) {
+        UkeWmiStaCleanupFailedConnect(ctx, p->VdevId, p->Bssid, 1U);
+        if (outResult != 0) { outResult->WmiError = rc; }
+        return rc;
+    }
+    if (ctx->MgmtRxAuthStatus != 0U) {
+        rc = UKE_WMI_ERR_AUTH_REJECTED;
+        UkeWmiStaCleanupFailedConnect(ctx, p->VdevId, p->Bssid, 1U);
+        if (outResult != 0) { outResult->WmiError = rc; }
+        return rc;
+    }
+
+    return UkeWmiStaAssocAndUp(ctx, p, startPhy, startCenter1, outResult);
+}
+
+UINT32 UkeWmiStaChannelSwitch(
+    UKE_WMI_CTX *ctx,
+    const UKE_WMI_STA_CSA_PARAMS *p,
+    UKE_WMI_STA_CSA_RESULT *outResult
+)
+{
+    UKE_WMI_VDEV_START_PARAMS restartP;
+    UINT32 is5g;
+    UINT32 isDfs;
+    UINT32 hasHe;
+    UINT32 hasVht;
+    UINT32 curBw;
+    UINT32 reqBw;
+    UINT32 targetPhy;
+    UINT32 targetCenter1;
+    UINT32 chWidth;
+    UINT32 timeoutMs;
+    UINT32 rc;
+
+    if (outResult != 0) {
+        UkeWmiZeroMem(outResult, (UINT32)sizeof(*outResult));
+    }
+    if (ctx == 0 || p == 0 || p->NewChanFreqMhz == 0U) {
+        return UKE_WMI_ERR_INVALID_ARG;
+    }
+    if (ctx->WmiReadyReceived == 0U || ctx->VdevCreated == 0U) {
+        return UKE_WMI_ERR_NOT_READY;
+    }
+    if (UkeWmiWdogFired(ctx) != 0) {
+        return UKE_WMI_ERR_WDOG_FIRED;
+    }
+
+    is5g = (p->NewChanFreqMhz >= 4900U) ? 1U : 0U;
+    isDfs = ((p->NewChanFreqMhz >= 5260U && p->NewChanFreqMhz <= 5320U) ||
+             (p->NewChanFreqMhz >= 5500U && p->NewChanFreqMhz <= 5720U)) ? 1U : 0U;
+    timeoutMs = (p->TimeoutMs != 0U) ? p->TimeoutMs : 3000U;
+
+    hasHe = (p->CurrentPhyMode >= UKE_WMI_PHYMODE_11AX_HE20) ? 1U : 0U;
+    hasVht = (p->CurrentPhyMode >= UKE_WMI_PHYMODE_11AC_VHT20 &&
+              p->CurrentPhyMode <= UKE_WMI_PHYMODE_11AC_VHT160) ? 1U : 0U;
+
+    if (p->CurrentPhyMode == UKE_WMI_PHYMODE_11AX_HE80 ||
+        p->CurrentPhyMode == UKE_WMI_PHYMODE_11AC_VHT80 ||
+        p->CurrentPhyMode == UKE_WMI_PHYMODE_11AX_HE160 ||
+        p->CurrentPhyMode == UKE_WMI_PHYMODE_11AC_VHT160) {
+        curBw = 80U;
+    } else if (p->CurrentPhyMode == UKE_WMI_PHYMODE_11AX_HE40 ||
+               p->CurrentPhyMode == UKE_WMI_PHYMODE_11AX_HE40_2G ||
+               p->CurrentPhyMode == UKE_WMI_PHYMODE_11AC_VHT40 ||
+               p->CurrentPhyMode == UKE_WMI_PHYMODE_11NA_HT40 ||
+               p->CurrentPhyMode == UKE_WMI_PHYMODE_11NG_HT40) {
+        curBw = 40U;
+    } else {
+        curBw = 20U;
+    }
+
+    reqBw = (p->NewBwMhz != 0U) ? p->NewBwMhz : curBw;
+    targetCenter1 = p->NewChanFreqMhz;
+    chWidth = 0U;
+
+    if (is5g != 0U) {
+        UINT32 c80 = UkeWmi5gCenter80ForFreq(p->NewChanFreqMhz);
+        if (reqBw >= 80U && c80 != 0U && (hasHe != 0U || hasVht != 0U)) {
+            targetCenter1 = (p->NewCenter1Mhz != 0U) ? p->NewCenter1Mhz : c80;
+            targetPhy = (hasHe != 0U) ? UKE_WMI_PHYMODE_11AX_HE80 : UKE_WMI_PHYMODE_11AC_VHT80;
+            chWidth = 2U; /* 80 MHz */
+        } else if (reqBw >= 40U && p->NewCenter1Mhz != 0U && p->NewCenter1Mhz != p->NewChanFreqMhz) {
+            targetCenter1 = p->NewCenter1Mhz;
+            targetPhy = (hasHe != 0U) ? UKE_WMI_PHYMODE_11AX_HE40
+                      : (hasVht != 0U) ? UKE_WMI_PHYMODE_11AC_VHT40
+                                       : UKE_WMI_PHYMODE_11NA_HT40;
+            chWidth = 1U; /* 40 MHz */
+        } else {
+            targetCenter1 = p->NewChanFreqMhz;
+            targetPhy = (hasHe != 0U) ? UKE_WMI_PHYMODE_11AX_HE20
+                      : (hasVht != 0U) ? UKE_WMI_PHYMODE_11AC_VHT20
+                                       : UKE_WMI_PHYMODE_11NA_HT20;
+            chWidth = 0U; /* 20 MHz */
+        }
+    } else {
+        targetCenter1 = p->NewChanFreqMhz;
+        targetPhy = (hasHe != 0U) ? UKE_WMI_PHYMODE_11AX_HE20_2G : UKE_WMI_PHYMODE_11NG_HT20;
+        chWidth = 0U;
+    }
+
+    /* 1. Issue WMI_VDEV_RESTART_REQUEST_CMDID (0x5004, IsRestart=1, exact 164 B TLV layout) */
+    UkeWmiZeroMem(&restartP, (UINT32)sizeof(restartP));
+    restartP.VdevId         = p->VdevId;
+    restartP.IsRestart      = 1U;
+    restartP.ChanFreqMhz    = p->NewChanFreqMhz;
+    restartP.CenterFreq1Mhz = targetCenter1;
+    restartP.PhyMode        = targetPhy;
+    restartP.BeaconInterval = (p->BeaconInterval != 0U) ? p->BeaconInterval : 100U;
+    restartP.DtimPeriod     = 1U;
+    restartP.Flags          = (p->IsMfp != 0U) ? 0x02U : 0U;
+    restartP.IsDfs          = isDfs;
+    restartP.HeOps          = (hasHe != 0U) ? p->HeOps : 0U;
+    restartP.MaxPowerDbm    = (is5g != 0U) ? 23U : 20U;
+    restartP.SsidLen        = (p->SsidLen > 32U) ? 32U : p->SsidLen;
+    if (restartP.SsidLen > 0U) {
+        UkeWmiCopyMem(restartP.Ssid, p->Ssid, (UINT32)restartP.SsidLen);
+    }
+
+    rc = UkeWmiSendVdevStart(ctx, &restartP);
+    if (rc != UKE_WMI_OK) {
+        if (outResult != 0) { outResult->WmiError = rc; }
+        return rc;
+    }
+    rc = UkeWmiWaitVdevStartResp(ctx, timeoutMs);
+    if (rc == UKE_WMI_ERR_VDEV_START_STATUS && chWidth > 0U) {
+        /* Fallback to 20 MHz on target channel if wide BW restart rejected by FW */
+        targetCenter1           = p->NewChanFreqMhz;
+        targetPhy               = (is5g != 0U)
+            ? ((hasHe != 0U) ? UKE_WMI_PHYMODE_11AX_HE20 : UKE_WMI_PHYMODE_11NA_HT20)
+            : ((hasHe != 0U) ? UKE_WMI_PHYMODE_11AX_HE20_2G : UKE_WMI_PHYMODE_11NG_HT20);
+        chWidth                 = 0U;
+        restartP.CenterFreq1Mhz = targetCenter1;
+        restartP.PhyMode        = targetPhy;
+        rc = UkeWmiSendVdevStart(ctx, &restartP);
+        if (rc == UKE_WMI_OK) {
+            rc = UkeWmiWaitVdevStartResp(ctx, timeoutMs);
+        }
+    }
+    if (rc != UKE_WMI_OK) {
+        if (outResult != 0) { outResult->WmiError = rc; }
+        return rc;
+    }
+
+    /* 2. Update AP peer PHYMODE & CHWIDTH without touching installed PTK/GTK/IGTK keys */
+    (void)UkeWmiSendPeerSetParam(ctx, p->VdevId, p->Bssid, UKE_WMI_PEER_PARAM_PHYMODE, targetPhy);
+    (void)UkeWmiSendPeerSetParam(ctx, p->VdevId, p->Bssid, UKE_WMI_PEER_PARAM_CHWIDTH, chWidth);
+
+    /* 3. Bring VDEV back UP on the new channel with the existing AssocId & BSSID */
+    rc = UkeWmiSendVdevUp(ctx, p->VdevId, p->AssocId, p->Bssid);
+    if (rc != UKE_WMI_OK) {
+        if (outResult != 0) { outResult->WmiError = rc; }
+        return rc;
+    }
+
+    UkeWmiDrainForMs(ctx, 20U);
+    ctx->ConnectedChanFreqMhz = p->NewChanFreqMhz;
+    ctx->CsaSwitchCount++;
+
+    if (outResult != 0) {
+        outResult->WmiError         = UKE_WMI_OK;
+        outResult->NewChanFreqMhz   = p->NewChanFreqMhz;
+        outResult->NewCenter1Mhz    = targetCenter1;
+        outResult->NewPhyMode       = targetPhy;
+        outResult->NewLinkSpeedKbps = UkeWmiPhyModeToLinkSpeedKbps(targetPhy);
+    }
+    return UKE_WMI_OK;
 }
 
 UINT32 UkeWmiDisconnectSta(

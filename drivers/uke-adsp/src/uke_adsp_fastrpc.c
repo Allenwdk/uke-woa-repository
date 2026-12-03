@@ -57,6 +57,98 @@ UINT64 UkeFastRpcMakeCtx(UINT32 Seq, UINT32 CtxIdx, UINT32 PdType)
     return (s << 16U) | (c << 8U) | ((UINT64)(PdType & 0xFFU));
 }
 
+static UINT32 FrLayout(UINT32 Sc, const UINT32 BufLen[UKE_FASTRPC_MAX_BUFS],
+                       UKE_FASTRPC_PACK_PLAN *plan)
+{
+    UINT32 n = UKE_FASTRPC_SC_INBUFS(Sc) + UKE_FASTRPC_SC_OUTBUFS(Sc);
+    UINT32 cursor, i;
+    if (n > UKE_FASTRPC_MAX_BUFS || (Sc & 0xFFU) != 0U) {
+        return 0U;
+    }
+    if (plan != 0) {
+        FrZero(plan, (UINT32)sizeof(*plan));
+        plan->InBufs = UKE_FASTRPC_SC_INBUFS(Sc);
+        plan->OutBufs = UKE_FASTRPC_SC_OUTBUFS(Sc);
+        plan->TotalBufs = n;
+    }
+    cursor = FrAlignUp(n * 40U + UKE_FASTRPC_MAX_FDLIST * 8U + UKE_FASTRPC_MAX_CRCLIST * 4U + 4U,
+                       UKE_FASTRPC_ALIGN);
+    for (i = 0U; BufLen != 0 && i < n; ++i) {
+        if (BufLen[i] != 0U) {
+            cursor = FrAlignUp(cursor, UKE_FASTRPC_ALIGN);
+            if (BufLen[i] > UKE_FASTRPC_DMA_BYTES - cursor) {
+                return 0U;
+            }
+            if (plan != 0) {
+                plan->DmaOff[i] = cursor;
+                plan->DmaLen[i] = BufLen[i];
+            }
+            cursor += BufLen[i];
+        }
+    }
+    cursor = FrAlignUp(cursor, UKE_FASTRPC_PAGE_SIZE);
+    if (plan != 0) plan->PktSize = cursor;
+    return cursor;
+}
+
+UINT32 UkeFastRpcPacketBytes(UINT32 Sc, const UINT32 BufLen[UKE_FASTRPC_MAX_BUFS])
+{
+    return FrLayout(Sc, BufLen, 0);
+}
+
+/* Slot allocation, response delivery and release share the receive spin lock. */
+int UkeFastRpcReserve(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
+                      UINT32 Bytes, UINT32 Seq, UINT32 PdType)
+{
+    UINT32 i, offset = 0U, freeSlot;
+    if (Bytes == 0U || Bytes > UKE_FASTRPC_DMA_BYTES || Bytes % UKE_FASTRPC_PAGE_SIZE != 0U) return -1;
+    for (freeSlot = 0; freeSlot < UKE_FASTRPC_SLOT_COUNT && Slots[freeSlot].Ctx != 0ULL; ++freeSlot) {}
+    if (freeSlot == UKE_FASTRPC_SLOT_COUNT) return -1;
+    while (offset <= UKE_FASTRPC_DMA_BYTES - Bytes) {
+        for (i = 0U; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
+            const UKE_FASTRPC_SLOT *s = &Slots[i];
+            if (s->Ctx != 0ULL && offset < s->Offset + s->Bytes && s->Offset < offset + Bytes) {
+                offset = s->Offset + s->Bytes;
+                break;
+            }
+        }
+        if (i == UKE_FASTRPC_SLOT_COUNT) {
+            UKE_FASTRPC_SLOT *s = &Slots[freeSlot];
+            FrZero(s, (UINT32)sizeof(*s));
+            s->Ctx = UkeFastRpcMakeCtx(Seq, freeSlot + 1U, PdType);
+            s->Offset = offset;
+            s->Bytes = Bytes;
+            return (int)freeSlot;
+        }
+    }
+    return -1;
+}
+
+int UkeFastRpcDeliver(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT], const UKE_FASTRPC_SMQ_RSP *Rsp)
+{
+    UINT32 i;
+    if (Rsp->IsPdNotify || Rsp->Ctx == 0ULL) return -1;
+    for (i = 0U; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
+        UKE_FASTRPC_SLOT *s = &Slots[i];
+        if (s->Ctx == Rsp->Ctx) {
+            if (Rsp->Flags != 0U && Rsp->Flags != 3U) return (int)i;
+            if (s->Done) return (int)i;
+            s->Retval = Rsp->Retval;
+            s->Done = 1U;
+            if (s->Abandoned) s->Ctx = 0ULL;
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+void UkeFastRpcRelease(UKE_FASTRPC_SLOT *Slot, int Submitted)
+{
+    /* A timeout doesn't revoke DSP access to an already submitted DMA range. */
+    if (!Submitted || Slot->Done) Slot->Ctx = 0ULL;
+    else Slot->Abandoned = 1U;
+}
+
 /*
  * Pack a Qualcomm FastRPC SMQ invocation into a 4 KiB-aligned DMA buffer.
  * Exact wire layout verified against Linux drivers/misc/fastrpc.c and Pad 7 frpc-adsprpc.ko:
@@ -88,9 +180,6 @@ int UkeFastRpcPackInvoke(
     UINT32 inBufs  = UKE_FASTRPC_SC_INBUFS(Sc);
     UINT32 outBufs = UKE_FASTRPC_SC_OUTBUFS(Sc);
     UINT32 total   = inBufs + outBufs;
-    UINT32 handles = (Sc & 0xFFU);
-    UINT32 metaLen;
-    UINT32 cursor;
     UINT32 pktSize;
     UINT32 rpraOff;
     UINT32 listOff;
@@ -101,47 +190,16 @@ int UkeFastRpcPackInvoke(
         (DmaBaseIova & (UKE_FASTRPC_PAGE_SIZE - 1ULL)) != 0ULL) {
         return 0;
     }
-    if (handles != 0U || total > UKE_FASTRPC_MAX_BUFS) {
-        return 0;
-    }
-
-    FrZero(OutPlan, (UINT32)sizeof(*OutPlan));
-    OutPlan->InBufs    = inBufs;
-    OutPlan->OutBufs   = outBufs;
-    OutPlan->TotalBufs = total;
-
-    /* Compute metadata size and inline buffer offsets */
-    metaLen = (total * (16U + 8U + 16U)) +
-              (UKE_FASTRPC_MAX_FDLIST * 8U) +
-              (UKE_FASTRPC_MAX_CRCLIST * 4U) +
-              4U;
-    cursor = FrAlignUp(metaLen, UKE_FASTRPC_ALIGN);
-
-    for (i = 0U; i < total; ++i) {
-        UINT32 len = (BufLen != 0) ? BufLen[i] : 0U;
-        OutPlan->DmaLen[i] = len;
-        if (len == 0U) {
-            OutPlan->DmaOff[i] = 0U;
-            continue;
-        }
-        if (i < inBufs) {
-            if (InData == 0 || BufOff == 0 || BufOff[i] > InDataLen || len > (InDataLen - BufOff[i])) {
-                return 0;
-            }
-        }
-        cursor = FrAlignUp(cursor, UKE_FASTRPC_ALIGN);
-        if (cursor > DmaCapacity || len > (DmaCapacity - cursor)) {
-            return 0;
-        }
-        OutPlan->DmaOff[i] = cursor;
-        cursor += len;
-    }
-
-    pktSize = FrAlignUp(cursor, UKE_FASTRPC_PAGE_SIZE);
+    pktSize = FrLayout(Sc, BufLen, OutPlan);
     if (pktSize == 0U || pktSize > DmaCapacity) {
         return 0;
     }
-    OutPlan->PktSize = pktSize;
+    for (i = 0U; i < inBufs; ++i) {
+        UINT32 len = OutPlan->DmaLen[i];
+        if (len && (InData == 0 || BufOff == 0 || BufOff[i] > InDataLen || len > InDataLen - BufOff[i])) {
+            return 0;
+        }
+    }
 
     FrZero(DmaVa, pktSize);
 
@@ -228,5 +286,10 @@ int UkeFastRpcParseRsp(
     OutRsp->Ctx        = FrRd64(Wire + 0U);
     OutRsp->Retval     = (INT32)FrRd32(Wire + 8U);
     OutRsp->IsPdNotify = (OutRsp->Ctx == UKE_FASTRPC_PD_NOTIFY_CTX) ? 1U : 0U;
+    OutRsp->Flags = 0U;
+    if (!OutRsp->IsPdNotify && WireLen != 12U && WireLen != 16U) {
+        if (WireLen != 24U || FrRd32(Wire + 20U) != 2U) return 0;
+        OutRsp->Flags = FrRd32(Wire + 12U);
+    }
     return 1;
 }

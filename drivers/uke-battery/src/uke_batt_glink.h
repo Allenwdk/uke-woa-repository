@@ -9,14 +9,17 @@ typedef UINT32 uke_u32;
 typedef UINT64 uke_u64;
 typedef INT32  uke_i32;
 typedef INT64  uke_i64;
+typedef WCHAR  uke_wchar;
 #else
 #include <stdint.h>
+#include <wchar.h>
 typedef uint8_t  uke_u8;
 typedef uint16_t uke_u16;
 typedef uint32_t uke_u32;
 typedef uint64_t uke_u64;
 typedef int32_t  uke_i32;
 typedef int64_t  uke_i64;
+typedef wchar_t  uke_wchar;
 #endif
 
 #ifdef __cplusplus
@@ -89,6 +92,27 @@ extern "C" {
 #define UKE_PMIC_XM_PROP_FG1_FASTCHARGE     0xBBU   /* FFC high-voltage fast-charge active */
 #define UKE_PMIC_XM_PROP_FG1_RSOC           0xC2U   /* raw fuel-gauge RSOC (0.01%) */
 
+/* Pen dock/identity XM_GET (0x50) properties verified from Pad 7 qti_battery_charger.ko
+ * and live pen-pmic-attached.json capture. */
+#define UKE_PMIC_XM_PROP_PEN_MAC_LO         0x5FU   /* bits 31..0 of 48-bit pen BLE address */
+#define UKE_PMIC_XM_PROP_PEN_MAC_HI         0x60U   /* bits 47..32 of 48-bit pen BLE address */
+#define UKE_PMIC_XM_PROP_PEN_SOC            0x63U   /* 0..100 % */
+#define UKE_PMIC_XM_PROP_PEN_HALL3          0x64U   /* 0/1 (attached = 0) */
+#define UKE_PMIC_XM_PROP_PEN_HALL4          0x65U   /* 0/1 (attached = 1) */
+
+#define UKE_PEN_VALID_MAC_LO                0x01U
+#define UKE_PEN_VALID_MAC_HI                0x02U
+#define UKE_PEN_VALID_SOC                   0x04U
+#define UKE_PEN_VALID_HALL3                 0x08U
+#define UKE_PEN_VALID_HALL4                 0x10U
+#define UKE_PEN_VALID_MAC                   (UKE_PEN_VALID_MAC_LO | UKE_PEN_VALID_MAC_HI)
+#define UKE_PEN_VALID_ALL                   0x1FU
+
+/* Atomic v1 volatile dock snapshot contract (PEN-DOCK-2026-12-02.md / UkePenAutoPair 1.2.3). */
+#define UKE_PEN_DOCK_PUBLISHER_VERSION      1U
+#define UKE_PEN_DOCK_SNAPSHOT_BYTES         48U
+#define UKE_PEN_DOCK_MAX_AGE_100NS          100000000ULL /* 10 seconds in 100 ns interrupt time */
+
 /* USB real type fast-charge protocol codes */
 #define UKE_USB_REAL_TYPE_UNKNOWN           0U
 #define UKE_USB_REAL_TYPE_SDP               1U
@@ -155,7 +179,34 @@ typedef struct _UKE_PMIC_BATT_DATA {
     uke_u32 ChargePumpMainCurrentRaw;
     uke_u32 ChargePumpSlaveCurrentRaw;
     uke_u32 ChargePumpBusVoltageRaw;
+    /* Read-only pen charger/identification telemetry (XM_GET 0x5F/0x60/0x63/0x64/0x65). */
+    uke_u32 PenMacLo;
+    uke_u32 PenMacHi;
+    uke_u32 PenSoc;
+    uke_u32 PenHall3;
+    uke_u32 PenHall4;
+    uke_u32 PenValidMask;
 } UKE_PMIC_BATT_DATA;
+
+/* Exact 48-byte REG_BINARY written atomically to Parameters\PenDockLive\PenDockSnapshot. */
+typedef struct _UKE_PEN_DOCK_SNAPSHOT {
+    uke_u32 Version;
+    uke_u32 Size;
+    uke_u32 ValidMask;
+    uke_u32 MacLo;
+    uke_u32 MacHi;
+    uke_u32 Soc;
+    uke_u32 Hall3;
+    uke_u32 Hall4;
+    uke_u64 Sequence;
+    uke_u64 InterruptTime100ns;
+} UKE_PEN_DOCK_SNAPSHOT;
+
+#ifdef UKE_KERNEL_BUILD
+C_ASSERT(sizeof(UKE_PEN_DOCK_SNAPSHOT) == UKE_PEN_DOCK_SNAPSHOT_BYTES);
+C_ASSERT(FIELD_OFFSET(UKE_PEN_DOCK_SNAPSHOT, Sequence) == 32U);
+C_ASSERT(FIELD_OFFSET(UKE_PEN_DOCK_SNAPSHOT, InterruptTime100ns) == 40U);
+#endif
 
 uke_u32 UkePmicBuildGetPropReq(uke_u32 opcode, uke_u32 propId, uke_u8 outBuf[UKE_PMIC_REQ_BYTES]);
 uke_u32 UkePmicBuildSetPropReq(uke_u32 opcode, uke_u32 propId, uke_u32 value, uke_u8 outBuf[UKE_PMIC_REQ_BYTES]);
@@ -179,6 +230,18 @@ uke_u32 UkePmicSelectThermalLevel(uke_i32 tempCentiC, uke_u32 tempValid);
 uke_u32 UkePmicGetAdapterInputMw(const UKE_PMIC_BATT_DATA *data);
 uke_u32 UkePmicIsFastChargeActive(const UKE_PMIC_BATT_DATA *data);
 uke_u32 UkePmicCentiCToTenthsKelvin(uke_i32 centiC);
+int UkePmicCombinePenMac(uke_u32 macLo, uke_u32 macHi16, uke_u64 *outMac);
+int UkePmicIsValidPenMac(uke_u64 mac);
+int UkePmicFormatPenMac(uke_u64 mac, uke_wchar out[18]);
+int UkePmicGetPenMac(const UKE_PMIC_BATT_DATA *data, uke_u64 *outMac);
+void UkePmicBuildPenDockSnapshot(
+    const UKE_PMIC_BATT_DATA *data,
+    uke_u64 *inoutSequence,
+    uke_u64 interruptTime100ns,
+    UKE_PEN_DOCK_SNAPSHOT *out
+);
+void UkePmicClearPenDockSnapshot(UKE_PEN_DOCK_SNAPSHOT *out);
+int UkePmicValidatePenDockSnapshot(const UKE_PEN_DOCK_SNAPSHOT *snap, uke_u64 now100ns);
 
 #ifdef __cplusplus
 }

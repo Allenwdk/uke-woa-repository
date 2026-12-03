@@ -232,13 +232,26 @@ extern "C" {
 #define UKE_WMI_VDEV_START_RESP_EVENTID     0x5001U
 #define UKE_WMI_VDEV_STOPPED_EVENTID        0x5002U
 #define UKE_WMI_VDEV_INSTALL_KEY_COMP_EVTID 0x5003U
+#define UKE_WMI_PEER_STA_KICKOUT_EVENTID    0x6001U
 #define UKE_WMI_PEER_DELETE_RESP_EVTID      0x6003U
 #define UKE_WMI_MGMT_RX_EVENTID             0x7001U
 #define UKE_WMI_MGMT_TX_COMPLETION_EVENTID  0x7006U
+#define UKE_WMI_ROAM_EVENTID                0xB001U
+#define UKE_WMI_ROAM_REASON_BMISS           1U
 #define UKE_WMI_DIAG_EVENTID                0x00016005U
 #define UKE_WMI_DEBUG_MESG_EVENTID          0x0001D001U
 #define UKE_WMI_GRP_REGULATORY_MASK         0xFFFFF000U
 #define UKE_WMI_GRP_REGULATORY_BASE         0x0003A000U
+
+/* 802.11 Authentication constants (Open System & WPA3-SAE) */
+#define UKE_WMI_AUTH_ALGO_OPEN              0U
+#define UKE_WMI_AUTH_ALGO_SAE               3U
+#define UKE_WMI_AUTH_ALGO_ANY               0xFFFFU
+#define UKE_WMI_AUTH_STATUS_SUCCESS         0U
+#define UKE_WMI_AUTH_STATUS_ANTI_CLOG_REQ   76U
+#define UKE_WMI_AUTH_STATUS_UNSUP_GROUP     77U
+#define UKE_WMI_AUTH_STATUS_SAE_H2E         126U
+#define UKE_WMI_SAE_MAX_AUTH_BODY           512U
 
 /* Wire Service IDs (verified in is_service_enabled_tlv & wmi_tlv_attach) */
 #define UKE_WMI_WIRE_SVC_EXT_MSG            77U         /* 0x4D: bm32[19] & 0x02 */
@@ -359,6 +372,7 @@ extern "C" {
 #define UKE_WMI_ERR_AUTH_REJECTED           25U
 #define UKE_WMI_ERR_ASSOC_TIMEOUT           26U
 #define UKE_WMI_ERR_ASSOC_REJECTED          27U
+#define UKE_WMI_ERR_SCAN_QUIESCED           28U
 
 typedef UKE_WPSS_WIFI_AP_INFO UKE_WMI_SCAN_AP;
 
@@ -409,6 +423,11 @@ typedef void   (*UKE_WMI_ON_HTT_T2H_FN)(
     const UINT8 *httBody,
     UINT32 httLen
 );
+typedef void   (*UKE_WMI_ON_LINK_LOST_FN)(
+    void *userCtx,
+    UINT32 vdevId,
+    UINT32 reason
+);
 
 /*
  * Allocate 4 KiB-aligned contiguous DMA chunk, zero + PoC flush it, map into
@@ -437,6 +456,8 @@ typedef struct _UKE_WMI_OPS {
     UKE_WMI_ALLOC_MGMT_TX_DMA_FN AllocMgmtTxDma;      /* Optional DMA slot allocator for WMI_MGMT_TX_SEND */
     UKE_WMI_FREE_MGMT_TX_DMA_FN  FreeMgmtTxDma;       /* Optional DMA slot releaser on WMI_MGMT_TX_COMPLETION */
     UKE_WMI_ON_HTT_T2H_FN        OnHttT2h;            /* Optional callback for CE1 HTT T2H payloads */
+    UINT32                     (*ScanQuiescing)(void *userCtx);
+    UKE_WMI_ON_LINK_LOST_FN      OnLinkLost;          /* Optional callback for FW BMISS / PEER_STA_KICKOUT */
 } UKE_WMI_OPS;
 
 typedef struct _UKE_WMI_CTX {
@@ -581,7 +602,10 @@ typedef struct _UKE_WMI_CTX {
     UINT16                     MgmtRxAuthAlgo;
     UINT16                     MgmtRxAuthSeq;
     UINT16                     MgmtRxAuthStatus;
-    UINT16                     ReservedSta2;
+    UINT16                     MgmtRxAuthExpectedAlgo;
+    UINT16                     MgmtRxAuthExpectedSeq;
+    UINT16                     MgmtRxAuthBodyLen;
+    UINT8                      MgmtRxAuthBody[UKE_WMI_SAE_MAX_AUTH_BODY];
     UINT32                     MgmtRxAssocRespReceived;
     UINT16                     MgmtRxAssocRespCapInfo;
     UINT16                     MgmtRxAssocRespStatus;
@@ -591,12 +615,15 @@ typedef struct _UKE_WMI_CTX {
     UINT32                     MgmtRxDeauthCount;
     UINT16                     MgmtRxDeauthReason;
     UINT16                     ReservedSta3;
+    UINT32                     RoamBmissEventCount;
+    UINT32                     PeerKickoutEventCount;
     UINT32                     KeyInstallCompCount;
     UINT32                     LastKeyCompIdx;
     UINT32                     LastKeyCompFlags;
     UINT32                     LastKeyCompStatus;
     UINT32                     PeerDeleteRespReceived;
     UINT32                     PeerDeleteRespCount;
+    UINT32                     CsaSwitchCount;
 
     /* Heap-resident TX/RX/Cmd buffers (ZERO large arrays on kernel stack!) */
     UINT8                      TxBuf[UKE_WMI_MAX_PKT_BYTES];
@@ -963,11 +990,114 @@ UINT32 UkeWmiBuild80211AssocReqEx(
     UINT32 extraIeLen
 );
 
-/* High-level STA connect & disconnect orchestrators */
+typedef struct _UKE_WMI_RX_AUTH_FRAME {
+    UINT16 AuthAlgo;
+    UINT16 AuthSeq;
+    UINT16 StatusCode;
+    UINT16 BodyLen;                           /* bytes starting at frame+24 (excludes 24B MAC hdr) */
+    UINT8  Body[UKE_WMI_SAE_MAX_AUTH_BODY];
+} UKE_WMI_RX_AUTH_FRAME;
+
+/* SAE Commit / Confirm payload builders (bytes after 6-byte Auth fixed header) */
+int UkeWmiBuildSaeCommitPayload(
+    UINT8 isH2e,
+    UINT16 finiteCyclicGroup,
+    const UINT8 *scalar,
+    UINT32 scalarLen,
+    const UINT8 *element,
+    UINT32 elementLen,
+    const UINT8 *antiCloggingToken,
+    UINT32 antiCloggingTokenLen,
+    const UINT8 *rejectedGroups,
+    UINT32 rejectedGroupsLen,
+    UINT8 *outBuf,
+    UINT32 outCap,
+    UINT32 *outLen
+);
+
+int UkeWmiBuildSaeConfirmPayload(
+    UINT16 sendConfirm,
+    const UINT8 *confirm,
+    UINT32 confirmLen,
+    UINT8 *outBuf,
+    UINT32 outCap,
+    UINT32 *outLen
+);
+
+/* Composable STA connect stages (used directly by SAE & wrapped by UkeWmiConnectSta) */
+UINT32 UkeWmiStaPrepareChannel(
+    UKE_WMI_CTX *ctx,
+    const UKE_WMI_STA_CONNECT_PARAMS *params,
+    UINT32 *outStartPhyMode,
+    UINT32 *outStartCenter1,
+    UKE_WMI_STA_CONNECT_RESULT *outResult
+);
+
+UINT32 UkeWmiStaExchangeAuthFrame(
+    UKE_WMI_CTX *ctx,
+    UINT32 vdevId,
+    UINT32 chanFreqMhz,
+    const UINT8 bssid[6],
+    UINT16 authAlgo,
+    UINT16 txAuthSeq,
+    UINT16 statusCode,
+    const UINT8 *authPayload,
+    UINT32 authPayloadLen,
+    UINT16 expectedRxSeq,
+    UINT32 timeoutMs,
+    UKE_WMI_RX_AUTH_FRAME *outRxAuth
+);
+
+UINT32 UkeWmiStaAssocAndUp(
+    UKE_WMI_CTX *ctx,
+    const UKE_WMI_STA_CONNECT_PARAMS *params,
+    UINT32 startPhyMode,
+    UINT32 startCenter1,
+    UKE_WMI_STA_CONNECT_RESULT *outResult
+);
+
+void UkeWmiStaCleanupFailedConnect(
+    UKE_WMI_CTX *ctx,
+    UINT32 vdevId,
+    const UINT8 bssid[6],
+    UINT32 vdevStarted
+);
+
+typedef struct _UKE_WMI_STA_CSA_PARAMS {
+    UINT32 VdevId;
+    UINT8  Bssid[6];
+    UINT16 AssocId;
+    UINT32 NewChanFreqMhz;
+    UINT32 NewCenter1Mhz;   /* 0 = auto-compute from CurrentPhyMode & NewChanFreqMhz */
+    UINT32 NewBwMhz;        /* 0 = auto, or 20/40/80 */
+    UINT32 CurrentPhyMode;  /* Current negotiated UKE_WMI_PHYMODE_* */
+    UINT32 BeaconInterval;
+    UINT32 HeOps;
+    UINT8  IsMfp;
+    UINT8  SsidLen;
+    UINT8  Ssid[32];
+    UINT32 TimeoutMs;
+} UKE_WMI_STA_CSA_PARAMS;
+
+typedef struct _UKE_WMI_STA_CSA_RESULT {
+    UINT32 WmiError;
+    UINT32 NewChanFreqMhz;
+    UINT32 NewCenter1Mhz;
+    UINT32 NewPhyMode;
+    UINT32 NewLinkSpeedKbps;
+} UKE_WMI_STA_CSA_RESULT;
+
+/* High-level STA connect, CSA channel switch & disconnect orchestrators */
 UINT32 UkeWmiConnectSta(
     UKE_WMI_CTX *ctx,
     const UKE_WMI_STA_CONNECT_PARAMS *params,
     UKE_WMI_STA_CONNECT_RESULT *outResult
+);
+
+UINT32 UkeWmiStaChannelSwitch(
+    UKE_WMI_CTX *ctx,
+    const UKE_WMI_STA_CSA_PARAMS *params,
+    UKE_WMI_STA_CSA_RESULT *outResult
 );
 
 UINT32 UkeWmiDisconnectSta(
