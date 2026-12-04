@@ -31,7 +31,7 @@ static void TestCmdDbParsing(void)
     UkeWriteLe16(db + 0x08 + 4, 0x0200U);
     UkeWriteLe16(db + 0x08 + 6, 1U);
     memcpy(db + UKE_ARB_CMDDB_HDR_SIZE + 0x00, "smpb2", 5);
-    UkeWriteLe32(db + UKE_ARB_CMDDB_HDR_SIZE + 0x0C, 0x30100U);
+    UkeWriteLe32(db + UKE_ARB_CMDDB_HDR_SIZE + 0x10, 0x30100U);
 
     /* Slave 1: ARC (3), hdrOffset=0x18, dataOffset=0x220, cnt=1 ("xo.lvl" @ 0x31000, 3 levels) */
     UkeWriteLe16(db + 0x18 + 0, UKE_ARB_CMDDB_SLV_ARC);
@@ -39,9 +39,9 @@ static void TestCmdDbParsing(void)
     UkeWriteLe16(db + 0x18 + 4, 0x0220U);
     UkeWriteLe16(db + 0x18 + 6, 1U);
     memcpy(db + UKE_ARB_CMDDB_HDR_SIZE + 0x18, "xo.lvl", 6);
-    UkeWriteLe32(db + UKE_ARB_CMDDB_HDR_SIZE + 0x18 + 0x0C, 0x31000U);
-    UkeWriteLe16(db + UKE_ARB_CMDDB_HDR_SIZE + 0x18 + 0x10, 0x0000U);
-    UkeWriteLe16(db + UKE_ARB_CMDDB_HDR_SIZE + 0x18 + 0x12, 6U);
+    UkeWriteLe32(db + UKE_ARB_CMDDB_HDR_SIZE + 0x18 + 0x10, 0x31000U);
+    UkeWriteLe16(db + UKE_ARB_CMDDB_HDR_SIZE + 0x18 + 0x14, 6U);
+    UkeWriteLe16(db + UKE_ARB_CMDDB_HDR_SIZE + 0x18 + 0x16, 0x0000U);
     UkeWriteLe16(db + UKE_ARB_CMDDB_HDR_SIZE + 0x220 + 0, 0x0000U);
     UkeWriteLe16(db + UKE_ARB_CMDDB_HDR_SIZE + 0x220 + 2, 0x0040U);
     UkeWriteLe16(db + UKE_ARB_CMDDB_HDR_SIZE + 0x220 + 4, 0x0080U);
@@ -52,7 +52,7 @@ static void TestCmdDbParsing(void)
     UkeWriteLe16(db + 0x28 + 4, 0x0240U);
     UkeWriteLe16(db + 0x28 + 6, 1U);
     memcpy(db + UKE_ARB_CMDDB_HDR_SIZE + 0x30, "MM0", 3);
-    UkeWriteLe32(db + UKE_ARB_CMDDB_HDR_SIZE + 0x30 + 0x0C, 0x32000U);
+    UkeWriteLe32(db + UKE_ARB_CMDDB_HDR_SIZE + 0x30 + 0x10, 0x32000U);
 
     CHECK(UkeArbCmdDbLookupRaw(db, sizeof(db), "smpb2", &ent) == UKE_STATUS_OK &&
           ent.Addr == 0x30100U && ent.SlvId == UKE_ARB_CMDDB_SLV_VRM, "CmdDb lookup smpb2");

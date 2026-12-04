@@ -85,9 +85,10 @@ UKE_STATUS UkeArbCmdDbLookupRaw(
                 }
             }
             if (match != UKE_FALSE) {
-                uke_u32 addr = ReadVol32(cmdDbBase, entOff + 0x0CU);
-                uke_u16 auxOff = ReadVol16(cmdDbBase, entOff + 0x10U);
-                uke_u16 auxLen = ReadVol16(cmdDbBase, entOff + 0x12U);
+                /* Exact Qualcomm CmdDb v1 entry_header (24 B): id[8], prio[2], addr(+0x10), len(+0x14), off(+0x16) */
+                uke_u32 addr = ReadVol32(cmdDbBase, entOff + 0x10U);
+                uke_u16 auxLen = ReadVol16(cmdDbBase, entOff + 0x14U);
+                uke_u16 auxOff = ReadVol16(cmdDbBase, entOff + 0x16U);
                 uke_u32 dataBase = UKE_ARB_CMDDB_HDR_SIZE + (uke_u32)dataOffset + (uke_u32)auxOff;
                 uke_u32 copyLen = (auxLen > 64U) ? 64U : (uke_u32)auxLen;
 

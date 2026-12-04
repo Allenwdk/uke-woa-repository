@@ -1449,8 +1449,8 @@
     {
       "path": "drivers/uke-soc-arb/src/uke_soc_arb_hw.c",
       "source": "generated",
-      "bytes": 14769,
-      "sha256": "ee6f0cca97dc326f20a609b430c5c2dee86fe46dbae4dc87b49753fcd9bda082"
+      "bytes": 14888,
+      "sha256": "aa63d417efd701257a745da6bb52ca9022ff23be771da842fe78415e8936961e"
     },
     {
       "path": "drivers/uke-soc-arb/src/uke_soc_arb_hw.h",
@@ -1462,7 +1462,7 @@
       "path": "drivers/uke-soc-arb/test/uke_soc_arb_host_test.c",
       "source": "generated",
       "bytes": 7023,
-      "sha256": "b670f7359dc32baa06ff09c556ab8072ba9ef79140d293fac56b2dac9eee5cc8"
+      "sha256": "fc37a6eb323d5c7fd7d6aa190ddc6de96f31966479e52171a586496e4f712dcd"
     },
     {
       "path": "drivers/uke-spmi/build.py",
