@@ -2,14 +2,8 @@
   "generated_at": "2026-12-04T13:02:37",
   "woa_root": "E:\\!PROJECT_MIPAD7_WINARM\\WoA",
   "repo_root": "E:\\!PROJECT_MIPAD7_WINARM\\opensource\\uke-woa-repository",
-  "file_count": 324,
+  "file_count": 323,
   "files": [
-    {
-      "path": ".git",
-      "source": "generated",
-      "bytes": 92,
-      "sha256": "2a95afe19b95e39ac7c21dbdf116b093996adb8a315a70ec138f77efc792c1a0"
-    },
     {
       "path": ".gitattributes",
       "source": "scaffold:.gitattributes",
@@ -115,8 +109,8 @@
     {
       "path": "drivers/uke-adsp/build.py",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-adsp\\build.py",
-      "bytes": 8152,
-      "sha256": "bbc8ad14110366359b5242ec89c4901abc90486d7c99145fada419effef1b3fe"
+      "bytes": 8364,
+      "sha256": "8d4f1179d409905ec969cd2f699fb3a734b098d60146abb4a7cc2b399390b8f1"
     },
     {
       "path": "drivers/uke-adsp/README.md",
@@ -187,8 +181,8 @@
     {
       "path": "drivers/uke-audio/src/uke_audio_hw.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-audio\\src\\uke_audio_hw.c",
-      "bytes": 156064,
-      "sha256": "61fdaaf16e0f59a6e4c2adb93aa663e44d3e7fef5a0474ac9a3cb9707439ac40"
+      "bytes": 156072,
+      "sha256": "76147dd09d702b4a6caa288bb11ca2383f89e37b1ede66fc58c58d5d36ffa7e2"
     },
     {
       "path": "drivers/uke-audio/src/uke_audio_hw.h",
@@ -199,14 +193,14 @@
     {
       "path": "drivers/uke-audio/src/uke_audio_portcls.cpp",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-audio\\src\\uke_audio_portcls.cpp",
-      "bytes": 34363,
-      "sha256": "469469a1256e59c89b404380d2f2af44e74e5d2ff60bcf3442eb8591f884b79d"
+      "bytes": 34262,
+      "sha256": "0e1847c0b37f0b17c9cae92184835b8671e572580f31e4b32daad842c99e5b9c"
     },
     {
       "path": "drivers/uke-audio/src/uke_audio_proto.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-audio\\src\\uke_audio_proto.c",
-      "bytes": 65872,
-      "sha256": "30f40081f4f8c85944c679d2cdaf8d0b0020d2fc1e21fd173fd9c3f015d45d47"
+      "bytes": 65934,
+      "sha256": "a2700a02ca930441f6ce80ed7d25fd567487cc3fe52472b928be097532a53e1c"
     },
     {
       "path": "drivers/uke-audio/src/uke_audio_proto.h",
@@ -931,8 +925,8 @@
     {
       "path": "drivers/uke-kbd/src/uke_kbd.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-kbd\\src\\uke_kbd.c",
-      "bytes": 99546,
-      "sha256": "35568f353a1fe74cab66762876191d36a5cbb9eb64fc1a37f49eede28f57fa37"
+      "bytes": 99568,
+      "sha256": "58153cb9284b49660f7888a1ca2bfaf83ff7ad0be28638bad36dbb7e6f5ecb9f"
     },
     {
       "path": "drivers/uke-kbd/src/uke_kbd_proto.c",
@@ -967,8 +961,8 @@
     {
       "path": "drivers/uke-pen/bridge/uke_bridge_core.h",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-pen\\bridge\\uke_bridge_core.h",
-      "bytes": 9638,
-      "sha256": "f596cffb3591d6364010116fdf26bae5e9b263a37605f0d02c082bc0df0fa622"
+      "bytes": 9617,
+      "sha256": "7fc49c4f88d80a28ea76dd21f8740ff88b0bd2bff5bf62ded1ef28f04c111970"
     },
     {
       "path": "drivers/uke-pen/bridge/uke_bridge_host_test.c",
@@ -1195,8 +1189,8 @@
     {
       "path": "drivers/uke-qup-uart/src/uke_qup_uart.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-qup-uart\\src\\uke_qup_uart.c",
-      "bytes": 76640,
-      "sha256": "49d65086159c4f2eb0497958cb7d9b380e13ab564619081a2d17e1fb5f8ab8e4"
+      "bytes": 76637,
+      "sha256": "e357e74fc672670a26c08316d912320a531373792146cc4a1bb582724187f80f"
     },
     {
       "path": "drivers/uke-qup-uart/src/uke_qup_uart_hw.c",
@@ -1225,8 +1219,8 @@
     {
       "path": "drivers/uke-sensors/build.py",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-sensors\\build.py",
-      "bytes": 5971,
-      "sha256": "2857cd47c6d671ee1504b3b43b5f9ab5a29ac30ce2f636cd1edc9785c872cf89"
+      "bytes": 6126,
+      "sha256": "de18fd734b7f97097eef9f3e86cbc6d81c805dc4d6d5377d25499c6bc712deea"
     },
     {
       "path": "drivers/uke-sensors/README.md",
@@ -1585,8 +1579,8 @@
     {
       "path": "drivers/uke-wpss/build.py",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-wpss\\build.py",
-      "bytes": 30377,
-      "sha256": "8f8a9f8f0df698487b171f50d9a4a0a6db2f6d4a2067d7bee5136beddd3ba2d3"
+      "bytes": 31067,
+      "sha256": "1cb0aac4f54f7072cad885d91f13493bb62bb579e3ddd7959931540dcf99abe6"
     },
     {
       "path": "drivers/uke-wpss/inf/uke_wpss.inf",
@@ -1687,8 +1681,8 @@
     {
       "path": "drivers/uke-wpss/src/uke_wpss_qmi.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-wpss\\src\\uke_wpss_qmi.c",
-      "bytes": 84279,
-      "sha256": "3b134ed30ee5846770502e8518dfa4c5da4aa40ff2e1425c7d275c9726e5a878"
+      "bytes": 84287,
+      "sha256": "767b8b39d313f7305aae88c4b1849a4102ae5e76edd6984b96a03409f4a51d49"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_qmi.h",
@@ -1729,8 +1723,8 @@
     {
       "path": "drivers/uke-wpss/src/uke_wpss_wificx.cpp",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-wpss\\src\\uke_wpss_wificx.cpp",
-      "bytes": 191306,
-      "sha256": "579ce3aa10703352d06412caae7810c550ad8c34033daf0c1ef703190e90ddde"
+      "bytes": 192014,
+      "sha256": "4f6de5448e2f5bee0962f35c9338ba85c6a364ce922519e172abe60b3e705ea6"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_wmi.c",

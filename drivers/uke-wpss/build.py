@@ -351,7 +351,7 @@ def check_lock_status_semantics() -> None:
 
     if re.search(r"NT_SUCCESS\s*\(\s*lockStatus\s*\)", drv):
         raise RuntimeError("NT_SUCCESS(lockStatus) found: STATUS_TIMEOUT would pass as success")
-    if re.search(r"!?\s*NT_SUCCESS\s*\(\s*UkeWpssWifiLock\s*\(", cx):
+    if re.search(r"NT_SUCCESS\s*\(\s*UkeWpssWifiLock\s*\(", cx):
         raise RuntimeError("NT_SUCCESS(UkeWpssWifiLock(...)) found: STATUS_TIMEOUT would pass as success")
 
     for m in re.finditer(r"lockStatus\s*=\s*WdfWaitLockAcquire\s*\(", drv):
@@ -415,7 +415,7 @@ def check_release_failsafe_semantics() -> None:
         raise RuntimeError("UkeWifiOnReleaseHardware must order quiesce -> stop poll -> shutdown")
     if "WdfWorkItemFlush" in release:
         raise RuntimeError("Unbounded WdfWorkItemFlush reintroduced in UkeWifiOnReleaseHardware")
-    if re.search(r"if\s*\(\s*status\s*!=\s*STATUS_SUCCESS\s*\)\s*\{\s*[^}]*return\s+STATUS_DEVICE_BUSY",
+    if re.search(r"if\s*\(\s*status\s*!=\s*STATUS_SUCCESS\s*\)\s*\{[^}]*return\s+STATUS_DEVICE_BUSY",
                  release, re.S) is None:
         raise RuntimeError("UkeWifiOnReleaseHardware does not fail on a non-success poll stop")
     if "ReleaseFailed" not in release:

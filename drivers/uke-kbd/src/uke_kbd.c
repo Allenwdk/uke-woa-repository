@@ -1793,7 +1793,7 @@ static VOID UkeKbdHrPollTimerCb(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
         }
     } else {
         ctx->StuckIrqTicks = 0U;
-        if ((READ_REGISTER_ULONG(&ctx->TlmmPin116[0x04U / 4U]) & 1U) != 0U) {
+        if ((READ_REGISTER_ULONG(&ctx->TlmmPin116[1U]) & 1U) != 0U) { /* TLMM_GPIO_IN_OUT (0x04) */
             ctx->LowIrqTicks = 0U;
         } else if (++ctx->LowIrqTicks >= 8U) {
             /* A low line cannot produce a rising edge. Try draining once per 32 ms. */

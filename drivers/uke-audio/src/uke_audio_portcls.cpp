@@ -8,12 +8,6 @@
 
 #include "uke_audio_hw.h"
 
-/* Kernel C++ operator new using non-paged pool; operator delete provided by stdunk.lib */
-void * __cdecl operator new(size_t Size)
-{
-    return ExAllocatePool2(POOL_FLAG_NON_PAGED, Size, UKE_AUDIO_POOL_TAG);
-}
-
 static UKE_AUDIO_HW_CTX g_UkeAudioHw;
 static BOOLEAN          g_UkeAudioHwInited = FALSE;
 static WCHAR            g_UkeAudioRegBuf[260];
@@ -534,7 +528,7 @@ STDMETHODIMP_(NTSTATUS) CUkeWaveRtMiniport::NewStream(
 )
 {
     UNREFERENCED_PARAMETER(Pin);
-    CUkeWaveRtStream *s = new CUkeWaveRtStream(nullptr);
+    CUkeWaveRtStream *s = new (NonPagedPoolNx, UKE_AUDIO_POOL_TAG) CUkeWaveRtStream(nullptr);
     if (s == nullptr) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -966,7 +960,7 @@ static NTSTATUS UkeAudioStartDevice(
     if (!NT_SUCCESS(st)) {
         goto Cleanup;
     }
-    waveMini = new CUkeWaveRtMiniport(nullptr);
+    waveMini = new (NonPagedPoolNx, UKE_AUDIO_POOL_TAG) CUkeWaveRtMiniport(nullptr);
     if (waveMini == nullptr) {
         st = STATUS_INSUFFICIENT_RESOURCES;
         goto Cleanup;
@@ -986,7 +980,7 @@ static NTSTATUS UkeAudioStartDevice(
     if (!NT_SUCCESS(st)) {
         goto Cleanup;
     }
-    topoMini = new CUkeTopologyMiniport(nullptr);
+    topoMini = new (NonPagedPoolNx, UKE_AUDIO_POOL_TAG) CUkeTopologyMiniport(nullptr);
     if (topoMini == nullptr) {
         st = STATUS_INSUFFICIENT_RESOURCES;
         goto Cleanup;

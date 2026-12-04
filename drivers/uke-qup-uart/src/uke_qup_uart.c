@@ -18,7 +18,7 @@
 #define UKE_UART_REG_MAX_CHARS     260U
 #define UKE_UART_CMD_POLL_US       2000U
 
-#include <pshpack1.h>
+#pragma pack(push, 1)
 typedef struct _UKE_ACPI_UART_SERIAL_BUS_DESC {
     PNP_SERIAL_BUS_DESCRIPTOR Header;
     ULONG  DefaultBaudRate;
@@ -26,7 +26,7 @@ typedef struct _UKE_ACPI_UART_SERIAL_BUS_DESC {
     USHORT TxBufferSize;
     UCHAR  Parity;
 } UKE_ACPI_UART_SERIAL_BUS_DESC, *PUKE_ACPI_UART_SERIAL_BUS_DESC;
-#include <poppack.h>
+#pragma pack(pop)
 
 static WCHAR g_UkeUartSvcPathBuf[UKE_UART_REG_MAX_CHARS + 1U];
 static UNICODE_STRING g_UkeUartSvcPath = { 0, 0, NULL };

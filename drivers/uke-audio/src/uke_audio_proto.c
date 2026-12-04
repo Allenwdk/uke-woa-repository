@@ -1265,7 +1265,7 @@ typedef struct _AR_WR {
 
 static void Wr8(AR_WR *w, UINT32 v)
 {
-    if (w->Pos + 1U > w->Cap) { w->Bad = 1U; return; }
+    if (w->Bad != 0U || w->Buf == 0 || w->Pos + 1U > w->Cap) { w->Bad = 1U; return; }
     w->Buf[w->Pos++] = (UINT8)(v & 0xFFU);
 }
 static void Wr16(AR_WR *w, UINT32 v) { Wr8(w, v); Wr8(w, v >> 8U); }
@@ -1274,7 +1274,7 @@ static void PadTo(AR_WR *w, UINT32 end) { while (!w->Bad && w->Pos < end) { Wr8(
 static UINT32 Align8(UINT32 v) { return (v + 7U) & ~7U; }
 static void Patch32(AR_WR *w, UINT32 at, UINT32 v)
 {
-    if (at + 4U <= w->Pos) {
+    if (w->Bad == 0U && w->Buf != 0 && at + 4U <= w->Pos) {
         w->Buf[at + 0U] = (UINT8)(v & 0xFFU);
         w->Buf[at + 1U] = (UINT8)((v >> 8U) & 0xFFU);
         w->Buf[at + 2U] = (UINT8)((v >> 16U) & 0xFFU);

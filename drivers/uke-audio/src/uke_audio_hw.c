@@ -1504,7 +1504,7 @@ static VOID UkeAudioTeardownSmmu(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 static NTSTATUS UkeAudioOpenPlaybackGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 {
     UINT8 pkt[UKE_AR_MAX_PKT];
-    UKE_AR_ANSWER ans;
+    UKE_AR_ANSWER ans = { 0 };
     UINT32 len;
     NTSTATUS st;
 

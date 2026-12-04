@@ -623,7 +623,7 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
 
     for (processed = 0U; processed < 64U; ++processed) {
         UINT32 avail = UkeGlinkRxAvail(glink);
-        UINT8 hdr[8];
+        UINT8 hdr[8] = { 0 };
         UINT16 cmd;
         UINT16 param1;
         UINT32 param2;

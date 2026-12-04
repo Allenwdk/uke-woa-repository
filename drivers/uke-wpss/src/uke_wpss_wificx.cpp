@@ -39,6 +39,18 @@
  * C++ Kernel Pool Allocators Required by WificxTLVGenParse.lib
  * ========================================================================= */
 
+void * __cdecl operator new(size_t Size)
+{
+    SIZE_T allocSize = (Size == 0U) ? 1U : Size;
+    return ExAllocatePool2(POOL_FLAG_NON_PAGED, allocSize, UKE_WIFI_TLV_TAG);
+}
+
+void * __cdecl operator new[](size_t Size)
+{
+    SIZE_T allocSize = (Size == 0U) ? 1U : Size;
+    return ExAllocatePool2(POOL_FLAG_NON_PAGED, allocSize, UKE_WIFI_TLV_TAG);
+}
+
 void * __cdecl operator new(size_t Size, ULONG_PTR AllocationContext) throw()
 {
     UNREFERENCED_PARAMETER(AllocationContext);
@@ -60,8 +72,24 @@ void __cdecl operator delete(void *Ptr) throw()
     }
 }
 
+void __cdecl operator delete(void *Ptr, size_t Size) throw()
+{
+    UNREFERENCED_PARAMETER(Size);
+    if (Ptr != NULL) {
+        ExFreePoolWithTag(Ptr, UKE_WIFI_TLV_TAG);
+    }
+}
+
 void __cdecl operator delete[](void *Ptr) throw()
 {
+    if (Ptr != NULL) {
+        ExFreePoolWithTag(Ptr, UKE_WIFI_TLV_TAG);
+    }
+}
+
+void __cdecl operator delete[](void *Ptr, size_t Size) throw()
+{
+    UNREFERENCED_PARAMETER(Size);
     if (Ptr != NULL) {
         ExFreePoolWithTag(Ptr, UKE_WIFI_TLV_TAG);
     }

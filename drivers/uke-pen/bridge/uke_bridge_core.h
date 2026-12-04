@@ -154,7 +154,7 @@ static __inline DWORD UkeBridgeComputeWaitMs(
         targetMs = endMs;
     }
     if (targetMs <= nowMs) {
-        return eventPending ? 10U : 10U;
+        return 10U;
     }
     delta = targetMs - nowMs;
     if (delta > (ULONGLONG)capMs) {
