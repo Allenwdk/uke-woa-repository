@@ -13,6 +13,7 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
+      id-token: write
 
     steps:
       - name: Checkout repository
@@ -46,8 +47,11 @@ jobs:
           }
           Get-Item "bw-output\compile_commands.json" | Select-Object Name, Length
 
+      - name: Authenticate with SonarQube Cloud (OIDC)
+        uses: SonarSource/sonarqube-auth-action@v1
+        id: sonarqube-auth
+
       - name: SonarCloud Scan
         uses: SonarSource/sonarqube-scan-action@v5
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
