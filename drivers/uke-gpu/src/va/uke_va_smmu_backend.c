@@ -14,6 +14,7 @@
  * This file is only compiled for the kernel (excluded from host unit tests).
  */
 #include "uke_va.h"
+#include "../smmu/uke_smmu_backend_if.h"
 
 #ifndef UKE_VA_HOST_TEST
 

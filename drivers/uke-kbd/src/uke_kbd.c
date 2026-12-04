@@ -1494,13 +1494,10 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
             InterlockedExchange(&ctx->NeedReactivate, 0) != 0) {
             UkeKbdActivateKeyboardAndTouchpad(ctx);
         }
-        /* Drain back-to-back 125 Hz Nanosic packets immediately without waiting for next timer tick. */
-        if (ctx->PollFallbackActive && ctx->TlmmPin116 != NULL &&
-            (READ_REGISTER_ULONG(&ctx->TlmmPin116[0x0CU / 4U]) & 1U) != 0U) {
-            WRITE_REGISTER_ULONG(&ctx->TlmmPin116[0x0CU / 4U], 0U);
-            ctx->PollTriggerCount++;
-            InterlockedExchange(&ctx->IrqPending, 1);
-        }
+        /*
+         * H9: TLMM GPIO 116 INTR_CFG/INTR_STATUS are owned exclusively by
+         * uke-gpio.sys. Never write TLMM registers from uke-kbd.sys.
+         */
     }
 
     if (iter == 16U &&
@@ -1779,99 +1776,45 @@ static VOID UkeKbdHrPollTimerCb(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
         return;
     }
 
-    /* Strictly poll TLMM GPIO 116 rising-edge latch INTR_STATUS (GPIO 116 idles HIGH on Nanosic 8030). */
+    /*
+     * H9: Read-only passive health fallback on TLMM GPIO 116. uke-gpio.sys is
+     * the sole writer of TLMM INTR_CFG/INTR_STATUS; uke-kbd.sys maps pin 116
+     * PAGE_READONLY and only schedules a throttled read work item if no GPIO
+     * ISR has arrived while the pin shows pending/low state.
+     */
     sts = READ_REGISTER_ULONG(&ctx->TlmmPin116[0x0CU / 4U]);
     if ((sts & 1U) != 0U) {
         ctx->LowIrqTicks = 0U;
         ctx->StuckIrqTicks++;
-        if (ctx->StuckIrqTicks >= 2U || ctx->PollFallbackActive) {
-            if (!ctx->PollFallbackActive) {
-                ULONG cfg = READ_REGISTER_ULONG(&ctx->TlmmPin116[0x08U / 4U]);
-                if ((cfg & 0x10U) == 0U) {
-                    WRITE_REGISTER_ULONG(&ctx->TlmmPin116[0x08U / 4U], cfg | 0x10U);
-                }
-                ctx->PollFallbackActive = TRUE;
-            }
-            WRITE_REGISTER_ULONG(&ctx->TlmmPin116[0x0CU / 4U], 0U);
-            ctx->PollTriggerCount++;
-            InterlockedExchange(&ctx->IrqPending, 1);
+        if (ctx->StuckIrqTicks >= 8U) {
+            ctx->StuckIrqTicks = 0U;
+            ctx->PollFallbackActive = TRUE;
             if (ctx->ReadWorkItem != NULL) {
-                WdfWorkItemEnqueue(ctx->ReadWorkItem);
+                if (InterlockedCompareExchange(&ctx->IrqPending, 1, 0) == 0) {
+                    ctx->PollTriggerCount++;
+                    WdfWorkItemEnqueue(ctx->ReadWorkItem);
+                }
             }
         }
     } else {
         ctx->StuckIrqTicks = 0U;
         if ((READ_REGISTER_ULONG(&ctx->TlmmPin116[1U]) & 1U) != 0U) { /* TLMM_GPIO_IN_OUT (0x04) */
             ctx->LowIrqTicks = 0U;
-        } else if (++ctx->LowIrqTicks >= 8U) {
-            /* A low line cannot produce a rising edge. Try draining once per 32 ms. */
-            ctx->LowIrqTicks = 0U;
-            if (ctx->ReadWorkItem != NULL && InterlockedCompareExchange(&ctx->IrqPending, 1, 0) == 0) {
-                ctx->PollTriggerCount++;
-                WdfWorkItemEnqueue(ctx->ReadWorkItem);
+        } else {
+            ctx->LowIrqTicks++;
+            if (ctx->LowIrqTicks >= 8U) {
+                /* A low line cannot produce a rising edge. Try draining once per 32 ms. */
+                ctx->LowIrqTicks = 0U;
+                if (ctx->ReadWorkItem != NULL) {
+                    if (InterlockedCompareExchange(&ctx->IrqPending, 1, 0) == 0) {
+                        ctx->PollTriggerCount++;
+                        WdfWorkItemEnqueue(ctx->ReadWorkItem);
+                    }
+                }
             }
         }
     }
     ExReleaseRundownProtection(&ctx->ActivityRundown);
-}
-
-static VOID UkeKbdDumpGicdAndTlmmDiag(VOID)
-{
-    PHYSICAL_ADDRESS pa;
-    volatile ULONG *gic;
-    volatile ULONG *tlmm;
-    ULONG pin;
-    ULONG stuckCnt = 0U;
-    ULONG firstStuck = 0xFFFFFFFFU;
-
-    pa.QuadPart = 0x17100000LL;
-    gic = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x8000U, PAGE_READONLY | PAGE_NOCACHE);
-    if (gic != NULL) {
-        UkeKbdWriteParamDword(L"GicdCtlr", READ_REGISTER_ULONG(&gic[0x0000U / 4U]));
-        UkeKbdWriteParamDword(L"GicdEn240", READ_REGISTER_ULONG(&gic[0x011CU / 4U]));
-        UkeKbdWriteParamDword(L"GicdPend240", READ_REGISTER_ULONG(&gic[0x021CU / 4U]));
-        UkeKbdWriteParamDword(L"GicdAct240", READ_REGISTER_ULONG(&gic[0x031CU / 4U]));
-        UkeKbdWriteParamDword(L"GicdPrio240", READ_REGISTER_ULONG(&gic[0x04F0U / 4U]));
-        UkeKbdWriteParamDword(L"GicdRoute240Lo", READ_REGISTER_ULONG(&gic[0x6780U / 4U]));
-        UkeKbdWriteParamDword(L"GicdRoute800Lo", READ_REGISTER_ULONG(&gic[0x7900U / 4U]));
-        UkeKbdWriteParamDword(L"GicdPrio388", READ_REGISTER_ULONG(&gic[0x0584U / 4U]));
-        UkeKbdWriteParamDword(L"GicdPrio800", READ_REGISTER_ULONG(&gic[0x0720U / 4U]));
-        MmUnmapIoSpace((PVOID)gic, 0x8000U);
-    }
-
-    pa.QuadPart = 0x0F100000LL;
-    tlmm = (volatile ULONG *)MmMapIoSpaceEx(pa, 179U * 0x1000U, PAGE_READONLY | PAGE_NOCACHE);
-    if (tlmm != NULL) {
-        for (pin = 0U; pin < 179U; ++pin) {
-            ULONG base;
-            ULONG cfg, sts, io;
-            if ((pin >= 8U && pin <= 11U) || (pin >= 56U && pin <= 60U)) {
-                continue;
-            }
-            base = (pin * 0x1000U) / 4U;
-            io = READ_REGISTER_ULONG(&tlmm[base + 1U]);
-            cfg = READ_REGISTER_ULONG(&tlmm[base + 2U]);
-            sts = READ_REGISTER_ULONG(&tlmm[base + 3U]);
-            if (pin == 54U) {
-                UkeKbdWriteParamDword(L"Pin54Io", io);
-                UkeKbdWriteParamDword(L"Pin54Cfg", cfg);
-                UkeKbdWriteParamDword(L"Pin54Sts", sts);
-            } else if (pin == 116U) {
-                UkeKbdWriteParamDword(L"Pin116Io", io);
-                UkeKbdWriteParamDword(L"Pin116Cfg", cfg);
-                UkeKbdWriteParamDword(L"Pin116Sts", sts);
-            }
-            if ((cfg & 1U) != 0U && ((cfg >> 8U) & 7U) == 3U && (sts & 1U) != 0U) {
-                stuckCnt++;
-                if (firstStuck == 0xFFFFFFFFU) {
-                    firstStuck = pin;
-                }
-            }
-        }
-        UkeKbdWriteParamDword(L"TlmmStuckKpssCnt", stuckCnt);
-        UkeKbdWriteParamDword(L"TlmmFirstStuckPin", firstStuck);
-        MmUnmapIoSpace((PVOID)tlmm, 179U * 0x1000U);
-    }
 }
 
 /*
@@ -2286,8 +2229,8 @@ static NTSTATUS EvtDevicePrepareHardware(
 
     if (ctx->TlmmPin116 == NULL) {
         PHYSICAL_ADDRESS pa;
-        pa.QuadPart = 0x0F174000LL; /* SM7675 TLMM GPIO 116 (Nanosic IRQ) */
-        ctx->TlmmPin116 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
+        pa.QuadPart = 0x0F174000LL; /* SM7675 TLMM GPIO 116 (Nanosic IRQ, read-only passive view) */
+        ctx->TlmmPin116 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READONLY | PAGE_NOCACHE);
     }
 
     status = UkeKbdEnsureTargetsOpen(Device, ctx);
@@ -2477,7 +2420,6 @@ static NTSTATUS EvtDeviceSelfManagedIoInit(_In_ WDFDEVICE Device)
 
     UkeKbdWriteParamDword(L"FailStep", 0);
     UkeKbdWriteParamDword(L"LastError", 0);
-    UkeKbdDumpGicdAndTlmmDiag();
     UkeKbdRecordStep(UKE_KBD_STEP_SELF_MANAGED_OK);
     /* Probe I2C3 @ 0x4C once after wake/interrupt setup to verify Nanosic ACK & drain any latched boot packet. */
     if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {

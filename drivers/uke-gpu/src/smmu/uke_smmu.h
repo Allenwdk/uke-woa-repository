@@ -14,6 +14,7 @@
 #define UKE_SMMU_H
 
 #include "uke_smmu_platform.h"
+#include "uke_smmu_backend_if.h"
 #include "uke_smmu_pte.h"
 
 #define UKE_SMMU_PAGE_SIZE      ((uke_u64)4096)
@@ -45,18 +46,6 @@ typedef enum _UKE_SMMU_UNMAP_STAGE {
     UKE_SMMU_STAGE_TLB_SYNC,
     UKE_SMMU_STAGE_COMMIT
 } UKE_SMMU_UNMAP_STAGE;
-
-typedef struct _UKE_SMMU_DOMAIN UKE_SMMU_DOMAIN;
-
-typedef struct _UKE_SMMU_BACKEND {
-    uke_status (*WritePte)(UKE_SMMU_DOMAIN *Domain, uke_u64 Iova, uke_u64 Pa,
-                           uke_u64 Pte, void *Ctx);
-    uke_status (*ClearPte)(UKE_SMMU_DOMAIN *Domain, uke_u64 Iova, void *Ctx);
-    uke_status (*TlbInvalidate)(UKE_SMMU_DOMAIN *Domain, uke_u64 Iova,
-                                uke_u64 Length, void *Ctx);
-    uke_status (*TlbSync)(UKE_SMMU_DOMAIN *Domain, void *Ctx);
-    void *Ctx;
-} UKE_SMMU_BACKEND;
 
 typedef struct _UKE_SMMU_ENTRY {
     uke_u64 Iova;
@@ -116,11 +105,6 @@ uke_status UkeSmmuExtUnmapCommit(UKE_SMMU_DOMAIN *Domain, uke_u64 Iova, uke_u64 
 /* convenience orchestrator (still reports the failing stage; stages remain callable) */
 uke_status UkeSmmuExtUnmap(UKE_SMMU_DOMAIN *Domain, uke_u64 Iova, uke_u64 Length,
                         UKE_SMMU_UNMAP_STAGE *OutStage);
-
-#ifndef UKE_SMMU_HOST_TEST
-/* Hardware backend (kernel only; implemented in uke_smmu_hw_backend.c). */
-extern const UKE_SMMU_BACKEND UkeSmmuHwBackend;
-#endif
 
 /* helpers */
 const char *UkeSmmuExtStateName(UKE_SMMU_MAP_STATE State);

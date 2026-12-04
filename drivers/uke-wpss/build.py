@@ -496,6 +496,8 @@ def main() -> None:
         "uke_wpss_hw.c",
         "uke_wpss_power.c",
         "uke_wpss_pil.c",
+        "uke_wpss_glink.c",
+        "uke_wpss_qrtr.c",
         "uke_wpss_qmi.c",
         "uke_wpss_smmu.c",
         "uke_wpss_ce.c",

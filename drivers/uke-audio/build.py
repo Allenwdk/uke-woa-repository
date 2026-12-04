@@ -68,7 +68,9 @@ def main() -> None:
             "/nologo", "/TC", "/std:c11", "/W4", "/WX", "/O2", "/D_CRT_SECURE_NO_WARNINGS",
             "/I" + str(ROOT / "src"),
             str(ROOT / "tests/uke_audio_host_test.c"),
-            str(ROOT / "src/uke_audio_proto.c"),
+            str(ROOT / "src/uke_audio_fs19xx_proto.c"),
+            str(ROOT / "src/uke_audio_mic_proto.c"),
+            str(ROOT / "src/uke_audio_ar_proto.c"),
             "/Fe" + str(test_exe),
         ],
         OUT_X64, env_x64, OUT_X64 / "build.log",
@@ -114,7 +116,9 @@ def main() -> None:
 
     objs = [str(smc_obj)]
     for c_src in [
-        ROOT / "src/uke_audio_proto.c",
+        ROOT / "src/uke_audio_fs19xx_proto.c",
+        ROOT / "src/uke_audio_mic_proto.c",
+        ROOT / "src/uke_audio_ar_proto.c",
         ROOT / "src/uke_audio_hw.c",
         I2C_SRC / "uke_qup_i2c_hw.c",
         WPSS_SRC / "uke_wpss_hw.c",
