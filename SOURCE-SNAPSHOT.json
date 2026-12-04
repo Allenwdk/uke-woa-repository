@@ -2,7 +2,7 @@
   "generated_at": "2026-12-04T13:02:37",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
-  "file_count": 348,
+  "file_count": 354,
   "files": [
     {
       "path": ".gitattributes",
@@ -133,8 +133,8 @@
     {
       "path": "drivers/common/include/uke/soc_arb_if.h",
       "source": "generated",
-      "bytes": 7590,
-      "sha256": "350fd12a5d7600213a342c06d984f6bcb70de511d1fd67e9e1b3b78ca1006948"
+      "bytes": 7587,
+      "sha256": "47fcf430313723a726e1f1ecddaa267a9f2308eb6acf6e4964a253596b63c55a"
     },
     {
       "path": "drivers/common/include/uke/spmi_bus_if.h",
@@ -211,8 +211,8 @@
     {
       "path": "drivers/common/tier1_proto/uke_smmu_alloc.c",
       "source": "generated",
-      "bytes": 14097,
-      "sha256": "984f6094e8b1e4db484368b0a37bb6ad9874cb0d5bf8e9d9d1bd7aa618e9eda4"
+      "bytes": 14102,
+      "sha256": "0bc428ed76f6f33cff13bb4ab5490185794b7ca948770bb310412c2d22bef16c"
     },
     {
       "path": "drivers/common/tier1_proto/uke_smmu_alloc.h",
@@ -1423,6 +1423,42 @@
       "sha256": "e9631ad07c4af576711dc6ca01d5ec41f8487932c2c601ef21f038b0ed435816"
     },
     {
+      "path": "drivers/uke-soc-arb/build.py",
+      "source": "generated",
+      "bytes": 6430,
+      "sha256": "3944b8ba116c9a45939d1a568236bc5db7f3451dcc263fd10f1a520c329bd2e7"
+    },
+    {
+      "path": "drivers/uke-soc-arb/inf/uke_soc_arb.inf",
+      "source": "generated",
+      "bytes": 1612,
+      "sha256": "13facb667174713f8536b306d43b081e88d32383607851f819723d5e48a00ef5"
+    },
+    {
+      "path": "drivers/uke-soc-arb/src/uke_soc_arb.c",
+      "source": "generated",
+      "bytes": 28914,
+      "sha256": "289593ded989456d6307e8178363ffcfefa5341d9eb4347b25de5740e5947c74"
+    },
+    {
+      "path": "drivers/uke-soc-arb/src/uke_soc_arb_hw.c",
+      "source": "generated",
+      "bytes": 13687,
+      "sha256": "7769a0a8278214345909c388f62cffdf2d3cf3cc9ed38d3c639f16984709c8f8"
+    },
+    {
+      "path": "drivers/uke-soc-arb/src/uke_soc_arb_hw.h",
+      "source": "generated",
+      "bytes": 4020,
+      "sha256": "a92cf1f44bb1041af2cb04b2158c309d4aba4c17e963498cf18caa73706f574e"
+    },
+    {
+      "path": "drivers/uke-soc-arb/test/uke_soc_arb_host_test.c",
+      "source": "generated",
+      "bytes": 6236,
+      "sha256": "495872f50efe05c4eb35f701c33794c6229f592dd1ed763b61e4d0450cded87a"
+    },
+    {
       "path": "drivers/uke-spmi/build.py",
       "source": "woa:drivers/uke-spmi/build.py",
       "bytes": 9223,
@@ -2068,8 +2104,8 @@
     {
       "path": "tools/manifest/drivers.json",
       "source": "scaffold:tools/manifest/drivers.json",
-      "bytes": 21272,
-      "sha256": "228a4fec084283d55f0bb12862be81018433cb494e64699f6d64353ac5679974"
+      "bytes": 22355,
+      "sha256": "72c7efdb7b38d47564285bef016e13085acf9b6c2f8f422eda0480767ac59ae7"
     },
     {
       "path": "tools/manifest/references.json",
@@ -2092,8 +2128,8 @@
     {
       "path": "tools/verify_repo.py",
       "source": "scaffold:tools/verify_repo.py",
-      "bytes": 9260,
-      "sha256": "66a8a01532346eabc6a2e032ee3437be41fed2747d2ccd8a3b3c0ef87f4443c1"
+      "bytes": 9291,
+      "sha256": "103482c9811a4913fecdc95e35a0cc762545628cb86f90798c75afca23b868e6"
     }
   ]
 }

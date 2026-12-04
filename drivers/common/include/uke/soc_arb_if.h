@@ -111,7 +111,7 @@ typedef NTSTATUS (*PFN_UKE_ARB_UNREGISTER_CLIENT)(
     _In_ BOOLEAN DmaConfirmedStopped
 );
 
-/* --- RPMh (VRM / ARC / BCM / raw CmdDb lookup) — PASSIVE_LEVEL --- */
+/* --- RPMh (VRM / ARC / BCM / raw CmdDb lookup) -- PASSIVE_LEVEL --- */
 typedef NTSTATUS (*PFN_UKE_ARB_VOTE_VRM)(
     _In_ PVOID Context,
     _In_ UKE_ARB_CLIENT_HANDLE Client,
@@ -140,7 +140,7 @@ typedef NTSTATUS (*PFN_UKE_ARB_CMDDB_LOOKUP)(
     _Out_ PUINT32 OutSlvId
 );
 
-/* --- apps_smmu (0x15000000) — PASSIVE_LEVEL --- */
+/* --- apps_smmu (0x15000000) -- PASSIVE_LEVEL --- */
 typedef NTSTATUS (*PFN_UKE_ARB_SMMU_ACQUIRE)(
     _In_ PVOID Context,
     _In_ UKE_ARB_CLIENT_HANDLE Client,
@@ -162,7 +162,7 @@ typedef NTSTATUS (*PFN_UKE_ARB_SMMU_TLBI_SYNC)(
     _In_ UKE_ARB_SMMU_HANDLE SmmuHandle
 );
 
-/* --- GCC APCS Branch/PLL Votes — <= DISPATCH_LEVEL --- */
+/* --- GCC APCS Branch/PLL Votes -- <= DISPATCH_LEVEL --- */
 typedef NTSTATUS (*PFN_UKE_ARB_CLK_VOTE)(
     _In_ PVOID Context,
     _In_ UKE_ARB_CLIENT_HANDLE Client,

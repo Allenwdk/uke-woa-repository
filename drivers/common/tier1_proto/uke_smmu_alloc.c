@@ -269,9 +269,9 @@ UKE_STATUS UkeSmmuAcquire(
             return UKE_STATUS_NO_RESOURCES;
         }
 
-        /* Program CBAR/CBA2R, then S2CR BEFORE SMR (mandatory H3 ordering). */
-        alloc->Ops.WriteGr1(alloc->Ops.Ctx, UKE_SMMU_GR1_CBAR(cbIdx), req->CbarAttr);
+        /* Program CBA2R before CBAR (EL2 S1+S2 rule), then S2CR BEFORE SMR (H3). */
         alloc->Ops.WriteGr1(alloc->Ops.Ctx, UKE_SMMU_GR1_CBA2R(cbIdx), 1U); /* VA64 */
+        alloc->Ops.WriteGr1(alloc->Ops.Ctx, UKE_SMMU_GR1_CBAR(cbIdx), req->CbarAttr);
         SmmuBarrier(alloc);
 
         alloc->Ops.WriteGr0(

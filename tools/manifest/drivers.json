@@ -516,6 +516,28 @@
       ]
     },
     {
+      "name": "uke-soc-arb",
+      "source": "uke-soc-arb",
+      "dest": "drivers/uke-soc-arb",
+      "license": "MIT",
+      "status": "BUILT",
+      "role": "SM7675 shared SoC resource arbiter",
+      "devices": [
+        "ACPI\\UKEARB00",
+        "ROOT\\UKE_SOC_ARB"
+      ],
+      "verified": "Host tests pass (12 assertions + 78 Tier-0/1 common assertions); ARM64 KMDF 1.33 /GS build + InfVerif + Inf2Cat pass; zero reverse dependencies.",
+      "limits": "Arbitrates shared RPMh/VRM/ARC/BCM, apps_smmu, GCC APCS votes, AOSS QMP, and TCSR3 only; uke-ufs remains strictly standalone (ADR-003).",
+      "summary": "SM7675 SoC Resource Arbiter providing typed RPMh aggregation, 7-invariant SMMU allocation with DMA quarantine, refcounted GCC clock votes, QMP, and TCSR3 serialization.",
+      "summary_zh": "SM7675 共享 SoC 资源仲裁驱动（类型化 RPMh 聚合、7 不变量 SMMU 分配与 DMA 隔离、引用计数 GCC 时钟投票、QMP 与 TCSR3 串行化）。",
+      "include": [
+        "src",
+        "test",
+        "inf",
+        "build.py"
+      ]
+    },
+    {
       "name": "uke-touch-thp",
       "source": "uke-touch-thp",
       "dest": "gpl/uke-touch-thp",
