@@ -762,6 +762,97 @@ uke_u32 UkeCamHwCaptureFrontRaw10(
     UKE_CAM_STAGE1_RESULT *res
 );
 
+/* ---- Stage 2: Continuous Ping-Pong Streaming Session (Rear OV13B10 + Front OV08D10) ---- */
+typedef struct _UKE_CAM_STREAM_SESSION {
+    uke_u32         Active;
+    uke_u32         IsFront;
+    uke_u8          Sid7;
+    uke_u8          Reserved0[3];
+    uke_u32         FrameBytes;
+    uke_u64         BufPa[2];
+    uke_u32         ActiveBufIdx;
+    uke_u32         FramesCaptured;
+    uke_u32         LastStep;
+    uke_u32         LastHwError;
+
+    /* Bring-up / unwind bookkeeping (exact mirror of proven Stage 1 unwind) */
+    uke_u32         RailDedicatedMask;
+    uke_u32         ClkEnMask;
+    uke_u32         FClkMask;
+    uke_u32         S1ClkMask;
+    uke_u32         PinMask;
+    uke_u32         GccAhbWasOn;
+    uke_u32         GdscWasOn;
+    uke_u32         Mclk4WasOn;
+    uke_u32         GccHfAxiWasOn;
+    uke_u32         GccSfAxiWasOn;
+    uke_u32         GccQmipRtWasOn;
+    uke_u32         GccQmipNrtWasOn;
+    uke_u32         Pll0WeEnabled;
+    uke_u32         CestaActive;
+    uke_u32         CestaNd0Voted;
+    uke_u32         CestaVcd7Voted;
+    uke_u32         IcpClksOn;
+    uke_u32         QchOpenedOk;
+    uke_u32         PhyActive;
+    uke_u32         CsidActive;
+    uke_u32         SensorStreaming;
+    uke_u32         QupClksUp;
+
+    /* QUP1 clock & SMMU state */
+    uke_u32         QupVoteBefore;
+    uke_u32         QupWeVotedBits;
+    uke_u32         QupVoted;
+    uke_u32         QupUseDma;
+    volatile uke_u8 *QupDmaVa;
+    uke_u64         QupDmaPa;
+
+    uke_u32         IfeSmmuConfigured;
+    uke_u32         IfeSmmuOwned;
+    uke_u32         IfeSmmuSlot;
+    uke_u32         IfeSmmuBank;
+    uke_u32         IfeSmmuPageSize;
+
+    uke_u32         QupSmmuConfigured;
+    uke_u32         QupSmmuOwned;
+    uke_u32         QupSmmuSlot;
+    uke_u32         QupSmmuBank;
+    uke_u32         QupSmmuPageSize;
+} UKE_CAM_STREAM_SESSION;
+
+/* Start continuous Rear (isFront=0) or Front (isFront=1) RAW10 ping-pong streaming */
+uke_u32 UkeCamHwStreamStart(
+    UKE_CAM_HW_CTX *ctx,
+    uke_u32 isFront,
+    uke_u64 dmaPa0,
+    uke_u64 dmaPa1,
+    uke_u32 dmaBytes,
+    UKE_CAM_STREAM_SESSION *sess
+);
+
+/* Wait for next completed frame, immediately re-arming WM0 to the ping-pong partner buffer */
+uke_u32 UkeCamHwStreamWaitFrame(
+    UKE_CAM_HW_CTX *ctx,
+    UKE_CAM_STREAM_SESSION *sess,
+    uke_u32 timeoutMs,
+    const volatile uke_u32 *stopFlag,
+    uke_u32 *outCompletedBufIdx
+);
+
+/* Update active sensor exposure lines & analog gain (OV13B10 group-hold / OV08D10 Page 1) */
+uke_u32 UkeCamHwStreamSetExpGain(
+    UKE_CAM_HW_CTX *ctx,
+    UKE_CAM_STREAM_SESSION *sess,
+    uke_u32 expLines,
+    uke_u32 gainReg
+);
+
+/* Stop streaming and run guaranteed reverse unwind (idempotent) */
+uke_u32 UkeCamHwStreamStop(
+    UKE_CAM_HW_CTX *ctx,
+    UKE_CAM_STREAM_SESSION *sess
+);
+
 #ifdef __cplusplus
 }
 #endif
