@@ -224,7 +224,11 @@ static void UkeGlinkRxPeek(
     UINT32 pos;
     UINT32 first;
 
-    if (count == 0U || glink->RxFifoSize == 0U) {
+    if (count == 0U) {
+        return;
+    }
+    UkeQmiZeroMem(dst, count);
+    if (glink->RxFifoSize == 0U) {
         return;
     }
 
@@ -630,7 +634,7 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
                 return UKE_QMI_OK;
             }
             for (idx = 0U; idx < count; ++idx) {
-                UINT8 pair[8];
+                UINT8 pair[8] = {0};
                 UINT32 sz;
                 UINT32 riid;
                 UkeGlinkRxPeek(glink, pair, 8U + (idx * 8U), 8U);

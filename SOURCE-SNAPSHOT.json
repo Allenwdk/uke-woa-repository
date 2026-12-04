@@ -344,14 +344,14 @@
     {
       "path": "drivers/uke-audio/src/uke_audio_ar_proto.c",
       "source": "generated",
-      "bytes": 19871,
-      "sha256": "6ea16f7b82e8daeedcaad7de35229829836d60968696f42edc3ef55ac9071ef2"
+      "bytes": 19345,
+      "sha256": "bddd305c1e8e17aec2de7b31f142f38e482746c683daa08d14898a96d53ae39d"
     },
     {
       "path": "drivers/uke-audio/src/uke_audio_fs19xx_proto.c",
       "source": "generated",
-      "bytes": 20934,
-      "sha256": "40352474fbd34c944c9e844f2c9c0f115e069b2528c577ac977534e8b3127e77"
+      "bytes": 20382,
+      "sha256": "82e97a31d47efd1d414ff0e0ed49c6a94172538fdd2adadae8c39585c9e556aa"
     },
     {
       "path": "drivers/uke-audio/src/uke_audio_hw.c",
@@ -368,8 +368,8 @@
     {
       "path": "drivers/uke-audio/src/uke_audio_mic_proto.c",
       "source": "generated",
-      "bytes": 27159,
-      "sha256": "51f099545505dc2aec3be5b199803d1a7216c6c953c22e991c23dd25494449f2"
+      "bytes": 26488,
+      "sha256": "3488ce4aa4e01f797573144f7a1b8010ef15768ab31a17210c867da4077f7fed"
     },
     {
       "path": "drivers/uke-audio/src/uke_audio_portcls.cpp",
@@ -566,32 +566,32 @@
     {
       "path": "drivers/uke-camera/src/uke_camera_hw_csi.c",
       "source": "generated",
-      "bytes": 66755,
-      "sha256": "452df996404e12a9ec115dd04aa489561a1a44c81a022c401ae6a235665bce4c"
+      "bytes": 65270,
+      "sha256": "5315ecafaa0d6e096b7de5e74bcc7406dfc5af9f7433f083aed87d4e7abe89ce"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_hw_front.c",
       "source": "generated",
-      "bytes": 31900,
-      "sha256": "f40a1d900422bce792cb5587853bcb831ea17139acf8af1d129ba9f31d02653c"
+      "bytes": 31052,
+      "sha256": "74c4906fc4749f7dfd366130aab6bb4dcc855b7c1ece1a9683dd4a26020c532b"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_hw_internal.h",
       "source": "generated",
-      "bytes": 5018,
-      "sha256": "fc8402ca16013bdde26a01187ff3181cdb1f0f6be8197f2eb226558d8ce48191"
+      "bytes": 4833,
+      "sha256": "22f4f6c6a66efb31424e6bec1be0e2f1c0f1160cbc0d37096e4ed23f28700009"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_hw_pwr.c",
       "source": "generated",
-      "bytes": 46639,
-      "sha256": "8a850e49916a22d5f27233493bf9943221f409fd2733f11d60677265150a5134"
+      "bytes": 45320,
+      "sha256": "96a3648f82d9155a6ac77cd115cd4897fc4297b303d68d193345413b8e6606d4"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_hw_rear.c",
       "source": "generated",
-      "bytes": 19344,
-      "sha256": "0b2d31af831cb5cb1e98b572fbdb8ec9e185297c65934cca6bdec6ea4571ef18"
+      "bytes": 18808,
+      "sha256": "263c3bbfc0aed7cdf52a6737c81a57cb8b96396e48f47692f7ed6b8f6c50f8c3"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_isp.c",
@@ -1869,8 +1869,8 @@
     {
       "path": "drivers/uke-wpss/src/uke_wpss_glink.c",
       "source": "generated",
-      "bytes": 29125,
-      "sha256": "85c5161f7c01d0a5cf2ed52ab5c66f88b753ebc9ad7df6b6e765a1bb420a431f"
+      "bytes": 28281,
+      "sha256": "3d4726c546ee93c7dac3f3f533924047d6615f3be39adc54a40430be3298fa80"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_host_test.c",
@@ -1929,8 +1929,8 @@
     {
       "path": "drivers/uke-wpss/src/uke_wpss_qmi.c",
       "source": "woa:drivers/uke-wpss/src/uke_wpss_qmi.c",
-      "bytes": 41782,
-      "sha256": "f456e31152e85a24d8c1e6a8a56071975b5e3ae8725134415888a6cb69e8bad8"
+      "bytes": 40435,
+      "sha256": "b256cf9c2d77339c87fd18be84ef8accd19a59279ab7ce2730e60adeb705d754"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_qmi.h",
@@ -1941,14 +1941,14 @@
     {
       "path": "drivers/uke-wpss/src/uke_wpss_qmi_internal.h",
       "source": "generated",
-      "bytes": 2707,
-      "sha256": "70ac2589eca3dd4165576cfc0ca1e2eed2a6431d7c63a359727da4a7b94a3888"
+      "bytes": 2600,
+      "sha256": "e171875b4ceefe80ef8e2cb8080e95eedb07b8dd8debe1a466d34e5245ec9cb3"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_qrtr.c",
       "source": "generated",
-      "bytes": 14097,
-      "sha256": "36e4001f740309f56460c53e8a34f34da927854c3d696ccd0bd1982b59f819a8"
+      "bytes": 13652,
+      "sha256": "de39cfea31dcd92b455a7a100a9c243acaba1b9fc1d437edbc649b8544cbfd93"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_smc.asm",
