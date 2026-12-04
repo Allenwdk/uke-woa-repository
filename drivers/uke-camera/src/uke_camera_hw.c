@@ -2736,9 +2736,13 @@ static uke_u32 UkeCamVoteSharedRailOn(UKE_CAM_HW_CTX *ctx, const char *cmdDbName
     return UkeCamRscSendAmcBatch(ctx, cmds, 3U);
 }
 
-static void UkeCamCsiphy1Program2Ph(UKE_CAM_HW_CTX *ctx, uke_u32 settleCnt)
+static void UkeCamCsiphyProgram2Ph(
+    UKE_CAM_HW_CTX *ctx,
+    volatile uke_u8 *phy,
+    uke_u32 laneEnable,
+    uke_u32 settleCnt
+)
 {
-    volatile uke_u8 *phy = ctx->Mmio.Csiphy1Base;
     uke_u64 dummyUs = 0ULL;
     uke_u32 i;
     static const struct { uke_u16 Off; uke_u8 Val; uke_u8 DelayUs; } kCommon[4] = {
@@ -2766,8 +2770,8 @@ static void UkeCamCsiphy1Program2Ph(UKE_CAM_HW_CTX *ctx, uke_u32 settleCnt)
     UkeCamBarrier();
     UkeCamDelay(ctx, 10U, &dummyUs);
 
-    /* 2. Lane enable: 4-lane D-PHY (lanes 0..3 + CLK = 0xD5) */
-    UkeCamWr32(phy, 0x1014U, UKE_CSIPHY_LANE_EN_4LN_DPHY);
+    /* 2. Lane enable: 4-lane D-PHY (0xD5) or 2-lane D-PHY (0x85) */
+    UkeCamWr32(phy, 0x1014U, laneEnable);
     UkeCamBarrier();
 
     /* 3. Common registers */
@@ -2784,13 +2788,13 @@ static void UkeCamCsiphy1Program2Ph(UKE_CAM_HW_CTX *ctx, uke_u32 settleCnt)
         const UKE_CSIPHY_REG_ENTRY *e = &g_UkeCsiphy2phV221Regs[i];
         uke_u32 v = e->Val;
         if (e->ParamType == UKE_CSIPHY_PARAM_LANE_ENABLE) {
-            v = UKE_CSIPHY_LANE_EN_4LN_DPHY;
+            v = laneEnable;
         } else if (e->ParamType == UKE_CSIPHY_PARAM_SETTLE_LO) {
             v = settleCnt & 0xFFU;
         } else if (e->ParamType == UKE_CSIPHY_PARAM_SETTLE_HI) {
             v = (settleCnt >> 8U) & 0xFFU;
         } else if (e->ParamType == UKE_CSIPHY_PARAM_SKEW_CAL) {
-            v = 0x00U; /* 563.2 Mbps/lane < 1.5 Gbps: no deskew calibration */
+            v = 0x00U; /* < 1.5 Gbps/lane: no deskew calibration */
         }
         UkeCamWr32(phy, e->Off, v);
         UkeCamBarrier();
@@ -3356,7 +3360,7 @@ uke_u32 UkeCamHwCaptureRearRaw10(
     }
 
     /* Step 11: Program CSIPHY1 (0x0ACE6000) 4-lane D-PHY v2.2.1 */
-    UkeCamCsiphy1Program2Ph(ctx, settleCnt);
+    UkeCamCsiphyProgram2Ph(ctx, ctx->Mmio.Csiphy1Base, UKE_CSIPHY_LANE_EN_4LN_DPHY, settleCnt);
     phyActive = 1U;
 
     /* Step 12: Reset & program CSID-Lite0 + IFE-Lite0 Bus-WR WM0 (0x0ACCB000) */
@@ -3654,6 +3658,807 @@ unwind:
             continue;
         }
         if (UkeCamHwVoteVrmRail(ctx, idx, 0U) != UKE_CAM_HW_OK) {
+            unwOk = 0U;
+        }
+    }
+    (void)railEnMask;
+    res->UnwindOk = unwOk;
+    return err;
+}
+
+/* =========================================================================
+ * Stage 1: Front OV08D10 Mode 0 (3264x2448 RAW10, 2-lane D-PHY)
+ *          QUP1_SE0 GENI I2C -> CSIPHY4 (0x0ACEC000) -> CSID-Lite0
+ *          -> IFE-Lite0 Bus-WR WM0 -> DDR Single-Frame Capture
+ * ========================================================================= */
+
+static uke_u32 UkeCamGeniWriteReg8(
+    UKE_CAM_HW_CTX *ctx,
+    volatile uke_u8 *seBase,
+    uke_u32 useDma,
+    volatile uke_u8 *qupDmaVa,
+    uke_u64 qupDmaPa,
+    uke_u8 sid7,
+    uke_u8 reg8,
+    uke_u8 val8
+)
+{
+    uke_u8 buf[2];
+    uke_u32 mStat = 0U, dStat = 0U;
+    int gotNack = 0;
+    buf[0] = reg8;
+    buf[1] = val8;
+    return UkeCamGeniI2cSegment(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7,
+                                0, 0, buf, 2U, &mStat, &dStat, &gotNack);
+}
+
+static uke_u32 UkeCamGeniReadReg8(
+    UKE_CAM_HW_CTX *ctx,
+    volatile uke_u8 *seBase,
+    uke_u32 useDma,
+    volatile uke_u8 *qupDmaVa,
+    uke_u64 qupDmaPa,
+    uke_u8 sid7,
+    uke_u8 reg8,
+    uke_u8 *outBuf,
+    uke_u32 len,
+    int *outGotNack
+)
+{
+    uke_u8 regCmd[1];
+    uke_u32 mStat = 0U, dStat = 0U;
+    int gotNack = 0;
+    uke_u32 err;
+
+    regCmd[0] = reg8;
+    err = UkeCamGeniI2cSegment(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7,
+                               0, 1, regCmd, 1U, &mStat, &dStat, &gotNack);
+    if (err == UKE_CAM_HW_OK) {
+        err = UkeCamGeniI2cSegment(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7,
+                                   1, 0, outBuf, len, &mStat, &dStat, &gotNack);
+    }
+    if (outGotNack != 0) {
+        *outGotNack = gotNack;
+    }
+    return err;
+}
+
+uke_u32 UkeCamHwCaptureFrontRaw10(
+    UKE_CAM_HW_CTX *ctx,
+    uke_u32 flags,
+    uke_u32 settleCntOverride,
+    uke_u32 timeoutMs,
+    volatile uke_u8 *dmaVa,
+    uke_u64 dmaPa,
+    uke_u32 dmaBytes,
+    UKE_CAM_STAGE1_RESULT *res
+)
+{
+    static const uke_u8 kFrontSids[3] = {
+        UKE_CAM_OV08D10_SID_PRIMARY,
+        UKE_CAM_OV08D10_SID_ALT1,
+        UKE_CAM_OV08D10_SID_ALT2
+    };
+    static const UKE_CAM_REG8_WRITE kStreamOn[8] = {
+        {0xFDU,0x00U,0U}, {0x20U,0x0FU,0U}, {0xE7U,0x03U,0U}, {0xE7U,0x00U,0U},
+        {0xFDU,0x01U,0U}, {0x01U,0x03U,0U}, {0xFDU,0x00U,0U}, {0xA0U,0x01U,0U},
+    };
+    static const UKE_CAM_REG8_WRITE kStreamOff[3] = {
+        {0xFDU,0x00U,0U}, {0x20U,0x0BU,0U}, {0xA0U,0x00U,0U},
+    };
+    const uke_u32 frameBytes = 4080U * 2448U; /* 9,987,840 B = 0x00986700 */
+    uke_u32 err = UKE_CAM_HW_OK;
+    uke_u32 railEnMask = 0U;
+    uke_u32 railDedicatedMask = 0U; /* ONLY R1 ldob20 (NEVER ldoc3/smpb2/bobb1/ldob2/ldob4!) */
+    uke_u32 clkEnMask = 0U;
+    uke_u32 fClkMask = 0U;
+    uke_u32 s1ClkMask = 0U;
+    uke_u32 pinMask = 0U;
+    uke_u32 gccAhbWasOn = 0U;
+    uke_u32 gdscWasOn = 0U;
+    uke_u32 mclk4WasOn = 0U;
+    uke_u32 gccHfAxiWasOn = 0U;
+    uke_u32 gccSfAxiWasOn = 0U;
+    uke_u32 gccQmipRtWasOn = 0U;
+    uke_u32 gccQmipNrtWasOn = 0U;
+    uke_u32 pll0WeEnabled = 0U;
+    uke_u32 cestaActive = 0U;
+    uke_u32 cestaNd0Voted = 0U;
+    uke_u32 cestaVcd7Voted = 0U;
+    uke_u32 icpClksOn = 0U;
+    uke_u32 qchOpenedOk = 0U;
+    uke_u32 qchClosedOk = 0U;
+    uke_u32 gdscCollapsedOk = 0U;
+    uke_u32 unwOk = 1U;
+    uke_u32 i;
+    uke_u64 dummyUs = 0ULL;
+    uke_u32 settleCnt = (settleCntOverride != 0U) ? settleCntOverride : UKE_CSIPHY_FRONT_SETTLE_200;
+    uke_u32 maxPollMs = (timeoutMs != 0U && timeoutMs <= 5000U) ? timeoutMs : 500U;
+    UKE_CAM_QUP1_CLK_STATE qupClkState;
+    UKE_CAM_SMMU_BYPASS qupSmmu;
+    UKE_CAM_SMMU_BYPASS ifeSmmu;
+    volatile uke_u8 *qupDmaVa = 0;
+    uke_u64 qupDmaPa = 0ULL;
+    volatile uke_u8 *seBase = 0;
+    uke_u32 useDma = 0U;
+    uke_u8 sid7 = UKE_CAM_OV08D10_SID_PRIMARY;
+    uke_u32 sensorStreaming = 0U;
+    uke_u32 phyActive = 0U;
+    uke_u32 csidActive = 0U;
+    uke_u32 qupClksUp = 0U;
+
+    UkeCamZeroMem(&qupClkState, (uke_u32)sizeof(qupClkState));
+    UkeCamZeroMem(&qupSmmu, (uke_u32)sizeof(qupSmmu));
+    UkeCamZeroMem(&ifeSmmu, (uke_u32)sizeof(ifeSmmu));
+    qupSmmu.Slot = UKE_CAM_SMMU_INVALID_IDX;
+    qupSmmu.Bank = UKE_CAM_SMMU_INVALID_IDX;
+    ifeSmmu.Slot = UKE_CAM_SMMU_INVALID_IDX;
+    ifeSmmu.Bank = UKE_CAM_SMMU_INVALID_IDX;
+
+    if (ctx == 0 || res == 0 || dmaVa == 0 || dmaPa == 0ULL || dmaBytes < frameBytes) {
+        return UKE_CAM_HW_ERR_INVALID_PARAM;
+    }
+    UkeCamZeroMem(res, (uke_u32)sizeof(*res));
+    res->FlagsUsed = flags;
+    res->SmmuSlot  = UKE_CAM_SMMU_INVALID_IDX;
+    res->SmmuBank  = UKE_CAM_SMMU_INVALID_IDX;
+
+    if (ctx->Mmio.CmdDbBase == 0 || ctx->Mmio.RscBase == 0 ||
+        ctx->Mmio.GccCamPageBase == 0 || ctx->Mmio.CamCcBase == 0 ||
+        ctx->Mmio.TlmmBase == 0 || ctx->Mmio.GccQup1S0PageBase == 0 ||
+        ctx->Mmio.GccQup1WrapPageBase == 0 || ctx->Mmio.GccVotePageBase == 0 ||
+        ctx->Mmio.Qup1Se0Base == 0 || ctx->Mmio.SmmuBase == 0 ||
+        ctx->Mmio.Csiphy4Base == 0 || ctx->Mmio.IfeLite0Base == 0 ||
+        ctx->Mmio.Csiphy4Size < UKE_CAM_CSIPHY4_SIZE ||
+        ctx->Mmio.IfeLite0Size < UKE_CAM_IFE_LITE0_SIZE) {
+        res->HwError  = UKE_CAM_HW_ERR_NOT_MAPPED;
+        res->LastStep = 1U;
+        return res->HwError;
+    }
+
+    /* Step 1: Resolve Front CmdDb */
+    if (ctx->FrontCmdDbResolved == 0U) {
+        err = UkeCamHwResolveFrontCmdDb(ctx);
+        if (err != UKE_CAM_HW_OK) {
+            res->HwError  = err;
+            res->LastStep = 10U;
+            return err;
+        }
+    }
+
+    /* Step 2: Drive GPIO3 (RESET) & GPIO160 (AVDD) LOW before powering rails */
+    err = UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_RESET_FRONT, 0U,
+                                UKE_CAM_TLMM_PULL_NONE, UKE_CAM_TLMM_DRV_2MA, 1U, 1U, 0U);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 20U; goto unwind; }
+    pinMask |= UKE_CAM_FPIN_BIT_RST;
+
+    err = UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_AVDD_FRONT, 0U,
+                                UKE_CAM_TLMM_PULL_NONE, UKE_CAM_TLMM_DRV_2MA, 1U, 1U, 0U);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 21U; goto unwind; }
+    pinMask |= UKE_CAM_FPIN_BIT_AVDD;
+
+    /* Step 3: Vote 4 Front VRM rails + shared CSIPHY rails ldob2 (880 mV) & ldob4 (1200 mV) */
+    for (i = 0U; i < UKE_CAM_FRONT_RAIL_COUNT; ++i) {
+        err = UkeCamHwVoteFrontVrmRail(ctx, i, 1U);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 30U + i; goto unwind; }
+        railEnMask |= (1U << i);
+        if (g_UkeCamFrontVrmRails[i].Dedicated != 0U) {
+            railDedicatedMask |= (1U << i);
+        }
+    }
+    err = UkeCamVoteSharedRailOn(ctx, "ldob2", 880U, UKE_PMIC5_LDO_MODE_NPM);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 35U; goto unwind; }
+    err = UkeCamVoteSharedRailOn(ctx, "ldob4", 1200U, UKE_PMIC5_LDO_MODE_NPM);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 36U; goto unwind; }
+    UkeCamDelay(ctx, UKE_CAM_DELAY_RAILS_US, &dummyUs);
+
+    /* Step 4: Enable GPIO160 VANA + MMCX/MXC NOM floor + MMNOC/DDR BCMs */
+    err = UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_AVDD_FRONT, 0U,
+                                UKE_CAM_TLMM_PULL_NONE, UKE_CAM_TLMM_DRV_2MA, 1U, 1U, 1U);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 37U; goto unwind; }
+    UkeCamDelay(ctx, UKE_CAM_DELAY_VANA_RAMP_US, &dummyUs);
+
+    err = UkeCamHwPinMmCxFloor(ctx);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 38U; goto unwind; }
+
+    /* Step 5: Base CAMCC clocks + MCLK4 (19.2 MHz) + GCC QUPv3_1 SE0 clocks */
+    err = UkeCamCbcrEnable(ctx, ctx->Mmio.GccCamPageBase, UKE_GCC_CAMERA_AHB_CBCR_OFF, 0, &gccAhbWasOn);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 40U; goto unwind; }
+    clkEnMask |= UKE_CAM_CLK_BIT_GCC_AHB;
+
+    {
+        uke_u32 preGdsc = UkeCamRd32(ctx->Mmio.CamCcBase, UKE_CAMCC_TITAN_TOP_GDSCR);
+        uke_u32 preCfg  = UkeCamRd32(ctx->Mmio.CamCcBase, UKE_CAMCC_TITAN_TOP_CFG_GDSCR);
+        gdscWasOn = ((preGdsc & UKE_CAMCC_GDSC_SW_COLLAPSE) == 0U &&
+                     UkeCamTitanGdscIsOn(preGdsc, preCfg)) ? 1U : 0U;
+    }
+    {
+        uke_u32 gdscSnap = 0U;
+        err = UkeCamTitanGdscEnable(ctx, &gdscSnap);
+        if (err != UKE_CAM_HW_OK) {
+            res->HwError     = err;
+            res->LastStep    = 41U;
+            res->CsidHwVer   = UkeCamRd32(ctx->Mmio.CamCcBase, UKE_CAMCC_TITAN_TOP_GDSCR);
+            res->VfeTopHwVer = UkeCamRd32(ctx->Mmio.CamCcBase, UKE_CAMCC_TITAN_TOP_CFG_GDSCR);
+            goto unwind;
+        }
+    }
+    clkEnMask |= UKE_CAM_CLK_BIT_TITAN_GDSC;
+
+    err = UkeCamPll0Enable(ctx, &pll0WeEnabled);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 42U; goto unwind; }
+    clkEnMask |= UKE_CAM_CLK_BIT_PLL0;
+
+    err = UkeCamRcgConfigure(ctx, UKE_CAMCC_SLOW_AHB_CMD_RCGR, UKE_CAMCC_RCG_CFG_XO_19P2, 0);
+    if (err == UKE_CAM_HW_OK) err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_CPAS_AHB_CBCR, 0, 0);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 43U; goto unwind; }
+    clkEnMask |= UKE_CAM_CLK_BIT_CPAS_AHB;
+
+    err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_CORE_AHB_CBCR, 1, 0);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 44U; goto unwind; }
+    clkEnMask |= UKE_CAM_CLK_BIT_CORE_AHB;
+
+    err = UkeCamRcgConfigure(ctx, UKE_CAMCC_FAST_AHB_CMD_RCGR, UKE_CAMCC_RCG_CFG_PLL0_200M, 0);
+    if (err == UKE_CAM_HW_OK) err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_CPAS_FAST_AHB_CBCR, 0, 0);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 45U; goto unwind; }
+    clkEnMask |= UKE_CAM_CLK_BIT_CPAS_FAST_AHB;
+
+    err = UkeCamRcgConfigure(ctx, UKE_CAMCC_MCLK4_CMD_RCGR, UKE_CAMCC_RCG_CFG_XO_19P2, 1);
+    if (err == UKE_CAM_HW_OK) err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_MCLK4_CBCR, 0, &mclk4WasOn);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 47U; goto unwind; }
+    fClkMask |= UKE_CAM_FCLK_BIT_MCLK4;
+
+    err = UkeCamQup1ClocksEnable(ctx, &qupClkState, &fClkMask);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 48U; goto unwind; }
+    qupClksUp = 1U;
+
+    /* Step 6: Stage 1 streaming clocks (GCC AXI + CAM_CESTA ND0/VCD7 + CSI4PHYTIMER 400M + IFE-Lite0 + Q-Channel) */
+    err = UkeCamCbcrEnable(ctx, ctx->Mmio.GccCamPageBase, UKE_GCC_QMIP_NRT_AHB_CBCR_OFF, 1, &gccQmipNrtWasOn);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 70U; goto unwind; }
+    s1ClkMask |= (1U << 0U);
+
+    err = UkeCamCbcrEnable(ctx, ctx->Mmio.GccCamPageBase, UKE_GCC_QMIP_RT_AHB_CBCR_OFF, 1, &gccQmipRtWasOn);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 71U; goto unwind; }
+    s1ClkMask |= (1U << 1U);
+
+    err = UkeCamCbcrEnable(ctx, ctx->Mmio.GccCamPageBase, UKE_GCC_CAMERA_HF_AXI_OFF, 1, &gccHfAxiWasOn);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 72U; goto unwind; }
+    s1ClkMask |= (1U << 2U);
+
+    err = UkeCamCbcrEnable(ctx, ctx->Mmio.GccCamPageBase, UKE_GCC_CAMERA_SF_AXI_OFF, 1, &gccSfAxiWasOn);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 73U; goto unwind; }
+    s1ClkMask |= (1U << 3U);
+
+    if (ctx->Mmio.CamCestaBase != 0 && ctx->Mmio.CamCestaSize >= UKE_CAM_CESTA_SIZE &&
+        UkeCamRd32(ctx->Mmio.CamCestaBase, UKE_CESTA_ENABLE_REG) != 0U) {
+        cestaActive = 1U;
+    }
+
+    if (cestaActive != 0U) {
+        err = UkeCamCestaVoteNd0(ctx, UKE_CESTA_CRMB_200M);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 74U; goto unwind; }
+        cestaNd0Voted = 1U;
+        s1ClkMask |= (1U << 4U) | (1U << 5U);
+    } else {
+        err = UkeCamRcgConfigure(ctx, UKE_CAMCC_CAMNOC_RT_CMD_RCGR, UKE_CAMCC_RCG_CFG_PLL0_200M, 0);
+        if (err == UKE_CAM_HW_OK) err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_CAMNOC_RT_CBCR, 1, 0);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 74U; goto unwind; }
+        s1ClkMask |= (1U << 4U);
+
+        err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_CAMNOC_NRT_CBCR, 1, 0);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 75U; goto unwind; }
+        s1ClkMask |= (1U << 5U);
+    }
+
+    err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_CAMNOC_DCD_XO_CBCR, 1, 0);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 76U; goto unwind; }
+    s1ClkMask |= (1U << 6U);
+
+    err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_CAMNOC_XO_CBCR, 0, 0);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 77U; goto unwind; }
+    s1ClkMask |= (1U << 7U);
+
+    if (cestaActive != 0U) {
+        /* CRMC VCD 7 also HW-gates cam_cc_csiphy4_clk + cam_cc_ife_lite_cphy_rx_clk */
+        err = UkeCamCestaVoteVcd7(ctx, 1U);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 78U; goto unwind; }
+        cestaVcd7Voted = 1U;
+        s1ClkMask |= (1U << 8U) | (1U << 10U) | (1U << 13U);
+    } else {
+        err = UkeCamRcgConfigure(ctx, UKE_CAMCC_CPHY_RX_CMD_RCGR, UKE_CAMCC_RCG_CFG_PLL0_400M, 0);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 78U; goto unwind; }
+        s1ClkMask |= (1U << 8U);
+    }
+
+    /* cam_cc_csi4phytimer_clk_src (0x15164) @ 400 MHz (0x0105 -> 200 MHz PHY tick) */
+    err = UkeCamRcgConfigure(ctx, UKE_CAMCC_CSI4PHYTIMER_RCGR, UKE_CAMCC_RCG_CFG_PLL0_400M, 0);
+    if (err == UKE_CAM_HW_OK) err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_CSI4PHYTIMER_CBCR, 0, 0);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 79U; goto unwind; }
+    s1ClkMask |= (1U << 9U);
+
+    if (cestaActive == 0U) {
+        err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_CSIPHY4_CBCR, 1, 0);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 80U; goto unwind; }
+        s1ClkMask |= (1U << 10U);
+    }
+
+    err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_IFE_LITE_AHB_CBCR, 0, 0);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 81U; goto unwind; }
+    s1ClkMask |= (1U << 11U);
+
+    err = UkeCamRcgConfigure(ctx, UKE_CAMCC_IFE_LITE_CSID_RCGR, UKE_CAMCC_RCG_CFG_PLL0_400M, 0);
+    if (err == UKE_CAM_HW_OK) err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_IFE_LITE_CSID_CBCR, 0, 0);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 82U; goto unwind; }
+    s1ClkMask |= (1U << 12U);
+
+    if (cestaActive == 0U) {
+        err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_IFE_LITE_CPHY_CBCR, 1, 0);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 83U; goto unwind; }
+        s1ClkMask |= (1U << 13U);
+    }
+
+    err = UkeCamRcgConfigure(ctx, UKE_CAMCC_IFE_LITE_CMD_RCGR, UKE_CAMCC_RCG_CFG_PLL0_400M, 0);
+    if (err == UKE_CAM_HW_OK) err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_IFE_LITE_CBCR, 0, 0);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 84U; goto unwind; }
+    s1ClkMask |= (1U << 14U);
+
+    err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_CPAS_IFE_LITE_CBCR, 0, 0);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 85U; goto unwind; }
+    s1ClkMask |= (1U << 15U);
+
+    if (UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_QDSS_DEBUG_XO_CBCR, 1, 0) == UKE_CAM_HW_OK) {
+        s1ClkMask |= (1U << 19U);
+    }
+    err = UkeCamRcgConfigure(ctx, UKE_CAMCC_ICP_CMD_RCGR, UKE_CAMCC_RCG_CFG_PLL0_ODD_400M, 0);
+    if (err == UKE_CAM_HW_OK) err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_ICP_CBCR, 0, 0);
+    if (err == UKE_CAM_HW_OK) err = UkeCamCbcrEnable(ctx, ctx->Mmio.CamCcBase, UKE_CAMCC_ICP_AHB_CBCR, 0, 0);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 87U; goto unwind; }
+    icpClksOn = 1U;
+    s1ClkMask |= (1U << 16U);
+
+    err = UkeCamCpasQChannelOpen(ctx);
+    if (ctx->Mmio.CpasTopBase != 0 && ctx->Mmio.CpasTopSize >= UKE_CAM_CPAS_TOP_SIZE) {
+        res->QchStatus = UkeCamRd32(ctx->Mmio.CpasTopBase, UKE_CPAS_TOP_QCHANNEL_STATUS);
+    }
+    res->CamnocRtCbcr  = UkeCamRd32(ctx->Mmio.CamCcBase, UKE_CAMCC_CAMNOC_RT_CBCR);
+    res->CamnocNrtCbcr = UkeCamRd32(ctx->Mmio.CamCcBase, UKE_CAMCC_CAMNOC_NRT_CBCR);
+    res->GccHfAxiCbcr  = UkeCamRd32(ctx->Mmio.GccCamPageBase, UKE_GCC_CAMERA_HF_AXI_OFF);
+    res->GccSfAxiCbcr  = UkeCamRd32(ctx->Mmio.GccCamPageBase, UKE_GCC_CAMERA_SF_AXI_OFF);
+    if (ctx->Mmio.CamCestaBase != 0 && ctx->Mmio.CamCestaSize >= UKE_CAM_CESTA_SIZE) {
+        res->CestaNd0Sts = UkeCamRd32(ctx->Mmio.CamCestaBase, UKE_CESTA_CRMB_STS0);
+    }
+    UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_ICP_CBCR);
+    if (err == UKE_CAM_HW_OK) {
+        qchOpenedOk = 1U;
+        s1ClkMask |= (1U << 18U);
+    }
+    err = UKE_CAM_HW_OK;
+    if (cestaActive != 0U) {
+        s1ClkMask |= (1U << 17U);
+    }
+
+    /* Step 7: Open persistent QUP1_SE0 GENI I2C session + SMMU bypasses (QUP1 0x423 + IFE 0x0800/0x0020) */
+    seBase = ctx->Mmio.Qup1Se0Base;
+    {
+        uke_u32 fwRev = UkeCamRd32(seBase, UKE_GENI_FW_REVISION_RO);
+        uke_u32 dmaIf = UkeCamRd32(seBase, UKE_GENI_DMA_IF_EN_RO);
+        if (fwRev == 0U || fwRev == 0xFFFFFFFFU || ((fwRev >> 8U) & 0xFFU) != UKE_GENI_PROTO_I2C) {
+            err = UKE_CAM_HW_ERR_GENI_BAD_PROTO;
+            res->HwError  = err;
+            res->LastStep = 61U;
+            goto unwind;
+        }
+        useDma = ((dmaIf & 1U) != 0U) ? 1U : 0U;
+    }
+    if (useDma != 0U) {
+        err = UkeCamSmmuConfigureBypass(ctx, UKE_CAM_QUP1_SMMU_SID, &qupSmmu);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 62U; goto unwind; }
+        if (ctx->Ops.AllocDmaPage == 0 ||
+            !ctx->Ops.AllocDmaPage(ctx->Ops.UserCtx, UKE_CAM_GENI_DMA_PAGE_BYTES, &qupDmaVa, &qupDmaPa) ||
+            qupDmaVa == 0 || qupDmaPa == 0ULL || qupDmaPa > 0xFFFFFFFFULL) {
+            err = UKE_CAM_HW_ERR_DMA_ALLOC;
+            res->HwError  = err;
+            res->LastStep = 63U;
+            goto unwind;
+        }
+    }
+    UkeCamGeniSeInit(seBase, useDma);
+
+    err = UkeCamSmmuConfigureBypassEx(ctx, UKE_CAM_IFE_SMMU_SID, UKE_CAM_IFE_SMMU_SID_MASK, &ifeSmmu);
+    res->SmmuSlot = ifeSmmu.Slot;
+    res->SmmuBank = ifeSmmu.Bank;
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 86U; goto unwind; }
+
+    /* Step 8: Sentinel fill DMA frame buffer (0xA5A5A5A5) */
+    {
+        volatile uke_u32 *w = (volatile uke_u32 *)dmaVa;
+        uke_u32 nWords = frameBytes / 4U;
+        for (i = 0U; i < nWords; ++i) {
+            w[i] = 0xA5A5A5A5U;
+        }
+        UkeCamDsbSy();
+    }
+
+    /* Step 9: Configure MCLK4 (GPIO68), QUP1_SE0 SDA/SCL (GPIO0/1), deassert RESET (GPIO3) */
+    err = UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_MCLK4, 1U,
+                                UKE_CAM_TLMM_PULL_NONE, UKE_CAM_TLMM_DRV_2MA, 1U, 0U, 0U);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 50U; goto unwind; }
+    pinMask |= UKE_CAM_FPIN_BIT_MCLK4;
+
+    err = UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_QUP1_SE0_SDA, 1U,
+                                UKE_CAM_TLMM_PULL_NONE, UKE_CAM_TLMM_DRV_2MA, 0U, 0U, 0U);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 51U; goto unwind; }
+    pinMask |= UKE_CAM_FPIN_BIT_SDA;
+
+    err = UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_QUP1_SE0_SCL, 1U,
+                                UKE_CAM_TLMM_PULL_NONE, UKE_CAM_TLMM_DRV_2MA, 0U, 0U, 0U);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 52U; goto unwind; }
+    pinMask |= UKE_CAM_FPIN_BIT_SCL;
+
+    UkeCamDelay(ctx, UKE_CAM_DELAY_MCLK_SETTLE_US, &dummyUs);
+
+    err = UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_RESET_FRONT, 0U,
+                                UKE_CAM_TLMM_PULL_NONE, UKE_CAM_TLMM_DRV_2MA, 1U, 1U, 1U);
+    if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 53U; goto unwind; }
+    UkeCamDelay(ctx, UKE_CAM_DELAY_RST_SETTLE_US, &dummyUs);
+
+    /* Step 10a: Verify OV08D10 Chip ID (0x560847) over persistent QUP1_SE0 session */
+    {
+        uke_u32 attempt;
+        int idOk = 0;
+        for (attempt = 0U; attempt < 3U; ++attempt) {
+            uke_u8 rx[4] = { 0U, 0U, 0U, 0U };
+            int gotNack = 0;
+            sid7 = kFrontSids[attempt];
+            err = UkeCamGeniWriteReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7, 0xFDU, 0x00U);
+            if (err == UKE_CAM_HW_OK) {
+                err = UkeCamGeniReadReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7, 0x00U, rx, 4U, &gotNack);
+            }
+            if (err == UKE_CAM_HW_OK) {
+                res->SidUsed = sid7;
+                res->SensId  = ((uke_u32)rx[0] << 16U) | ((uke_u32)rx[1] << 8U) | (uke_u32)rx[2];
+                if (UkeCamCheckChipId(&g_UkeCamFront, rx, 3U)) {
+                    idOk = 1;
+                    break;
+                }
+                err = UKE_CAM_HW_ERR_ID_MISMATCH;
+                break;
+            }
+            if (!gotNack && err != UKE_CAM_HW_ERR_GENI_NACK) {
+                break;
+            }
+        }
+        if (!idOk) {
+            res->HwError  = (err != UKE_CAM_HW_OK) ? err : UKE_CAM_HW_ERR_ID_MISMATCH;
+            res->LastStep = 60U;
+            goto unwind;
+        }
+    }
+
+    /* Step 10b: Write Pad 7 OV08D10 Mode 0 (149 regs, 3264x2448 @ 30fps RAW10) + pattern/gain */
+    for (i = 0U; i < UKE_OV08D10_MODE0_REG_COUNT; ++i) {
+        err = UkeCamGeniWriteReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7,
+                                  g_UkeOv08d10Mode0Regs[i].Reg, g_UkeOv08d10Mode0Regs[i].Val);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 90U; goto unwind; }
+        res->RegsWritten++;
+        if (g_UkeOv08d10Mode0Regs[i].DelayMs > 0U) {
+            UkeCamDelay(ctx, (uke_u32)g_UkeOv08d10Mode0Regs[i].DelayMs * 1000U, &dummyUs);
+        }
+    }
+    if ((flags & 1U) != 0U) {
+        /* OV08D10 Page 1 reg 0x12 BIT0 = Color Bar ON + shadow latch 0x01=0x01 */
+        err = UkeCamGeniWriteReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7, 0xFDU, 0x01U);
+        if (err == UKE_CAM_HW_OK) err = UkeCamGeniWriteReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7, 0x12U, 0x01U);
+        if (err == UKE_CAM_HW_OK) err = UkeCamGeniWriteReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7, 0x01U, 0x01U);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 93U; goto unwind; }
+        res->RegsWritten += 3U;
+    } else {
+        /* Live scene: test pattern OFF, 4.5x analog gain (0x48), shadow latch 0x01=0x01 */
+        err = UkeCamGeniWriteReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7, 0xFDU, 0x01U);
+        if (err == UKE_CAM_HW_OK) err = UkeCamGeniWriteReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7, 0x12U, 0x00U);
+        if (err == UKE_CAM_HW_OK) err = UkeCamGeniWriteReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7, 0x24U, 0x48U);
+        if (err == UKE_CAM_HW_OK) err = UkeCamGeniWriteReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7, 0x01U, 0x01U);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 93U; goto unwind; }
+        res->RegsWritten += 4U;
+    }
+
+    /* Step 11: Program CSIPHY4 (0x0ACEC000) 2-lane D-PHY v2.2.1 (LANE_EN=0x85) */
+    UkeCamCsiphyProgram2Ph(ctx, ctx->Mmio.Csiphy4Base, UKE_CSIPHY_LANE_EN_2LN_DPHY, settleCnt);
+    phyActive = 1U;
+
+    /* Step 12: Reset & program CSID-Lite0 + IFE-Lite0 Bus-WR WM0 (3264x2448, stride=4080, phy_sel=5) */
+    {
+        volatile uke_u8 *ife = ctx->Mmio.IfeLite0Base;
+        uke_u32 waited = 0U;
+        uke_u32 topIrq = 0U;
+
+        res->CsidHwVer   = UkeCamRd32(ife, UKE_CSID_HW_VERSION);
+        res->VfeTopHwVer = UkeCamRd32(ife, UKE_VFELITE_TOP_HW_VER);
+        res->VfeBusHwVer = UkeCamRd32(ife, UKE_VFELITE_BUS_HW_VER);
+
+        UkeCamWr32(ife, UKE_CSID_TOP_IRQ_MASK, 0x00000001U);
+        UkeCamWr32(ife, UKE_CSID_RESET_CFG, 0x00000011U);
+        UkeCamWr32(ife, UKE_CSID_RESET_CMD, 0x00000002U);
+        UkeCamBarrier();
+        for (waited = 0U; waited < 500U; ++waited) {
+            topIrq = UkeCamRd32(ife, UKE_CSID_TOP_IRQ_STATUS);
+            if ((topIrq & 0x00000001U) != 0U) {
+                break;
+            }
+            UkeCamDelay(ctx, 100U, &dummyUs);
+        }
+        if ((topIrq & 0x00000001U) == 0U) {
+            res->HwError  = UKE_CAM_HW_ERR_CSID_RESET_TO;
+            res->LastStep = 100U;
+            goto unwind;
+        }
+        UkeCamWr32(ife, UKE_CSID_TOP_IRQ_CLEAR, 0xFFFFFFFFU);
+        UkeCamWr32(ife, UKE_CSID_RX_IRQ_CLEAR, 0xFFFFFFFFU);
+        UkeCamWr32(ife, UKE_CSID_RDI0_IRQ_CLEAR, 0xFFFFFFFFU);
+        UkeCamWr32(ife, UKE_CSID_BUFDONE_IRQ_CLEAR, 0xFFFFFFFFU);
+        UkeCamWr32(ife, UKE_CSID_IRQ_CMD, 0x00000001U);
+        UkeCamBarrier();
+
+        /* RDI0 + Bus-WR WM0 BEFORE CSI2_RX_CFG0/1 */
+        UkeCamWr32(ife, UKE_CSID_RDI0_CFG0, 0x002B2240U);
+        UkeCamWr32(ife, UKE_CSID_RDI0_CFG1, 0x00008008U);
+        UkeCamWr32(ife, UKE_CSID_RDI0_CFG0, 0x802B2240U);
+        UkeCamWr32(ife, UKE_CSID_RDI0_ERR_REC_CFG0, 0x00000009U);
+        UkeCamWr32(ife, UKE_CSID_RDI0_FMT_MEAS_CFG0, 0x0000000FU);
+
+        UkeCamWr32(ife, UKE_CSID_RX_IRQ_MASK, 0x07FFFFFFU);
+        UkeCamWr32(ife, UKE_CSID_RDI0_IRQ_MASK, 0x3FFFFFFFU);
+        UkeCamWr32(ife, UKE_CSID_BUFDONE_IRQ_MASK, 0x0000001FU);
+
+        UkeCamWr32(ife, UKE_VFELITE_TOP_DEBUG_CFG, 0x00000003U);
+        UkeCamWr32(ife, UKE_VFELITE_BUS_OVF_CLEAR, 0xFFFFFFFFU);
+        UkeCamWr32(ife, UKE_VFELITE_BUS_IRQ_CLEAR0, 0xFFFFFFFFU);
+        UkeCamWr32(ife, UKE_VFELITE_BUS_IRQ_CMD, 0x00000001U);
+        UkeCamWr32(ife, UKE_VFELITE_BUS_IRQ_MASK0, 0xFFFFFFFFU);
+
+        UkeCamWr32(ife, UKE_VFELITE_WM0_IMAGE_ADDR, (uke_u32)(dmaPa >> 8U));
+        UkeCamWr32(ife, UKE_VFELITE_WM0_ADDR_CFG, (uke_u32)(dmaPa & 0xFFU));
+        UkeCamWr32(ife, UKE_VFELITE_WM0_FRAME_INCR, frameBytes >> 8U); /* 0x9867 */
+        if ((flags & 2U) != 0U) {
+            UkeCamWr32(ife, UKE_VFELITE_WM0_IMAGE_CFG0, 0x0000FFFFU);
+            UkeCamWr32(ife, UKE_VFELITE_WM0_IMAGE_CFG1, 0x00000000U);
+            UkeCamWr32(ife, UKE_VFELITE_WM0_IMAGE_CFG2, 0x0000FFFFU);
+        } else {
+            /* 3264x2448 packed RAW10: stride=4080, width16=255 (0xFF) -> 0x099000FF */
+            UkeCamWr32(ife, UKE_VFELITE_WM0_IMAGE_CFG0, (2448U << 16U) | 255U);
+            UkeCamWr32(ife, UKE_VFELITE_WM0_IMAGE_CFG1, 0x00000000U);
+            UkeCamWr32(ife, UKE_VFELITE_WM0_IMAGE_CFG2, 4080U);
+        }
+        UkeCamWr32(ife, UKE_VFELITE_WM0_PACKER_CFG, 0x00000000U);
+        UkeCamWr32(ife, UKE_VFELITE_WM0_MMU_PREF_CFG, 0x00000001U);
+        UkeCamWr32(ife, UKE_VFELITE_WM0_MMU_PREF_MAX, 0xFFFFFFFFU);
+        UkeCamWr32(ife, UKE_VFELITE_WM0_DBG_STAT_CFG, 0x00000B00U);
+        UkeCamWr32(ife, UKE_VFELITE_WM0_CFG, ((flags & 2U) != 0U) ? 0x00010001U : 0x00000001U);
+
+        UkeCamWr32(ife, UKE_CSID_RDI0_CTRL, 0x00000001U);
+        UkeCamWr32(ife, UKE_CSID_RUP_AUP_CMD, 0x00100010U);
+        UkeCamBarrier();
+
+        /* CSI2 RX: phy_sel = 4 + 1 = 5 (CSIPHY4), D-PHY=0, lane_cfg=0x0010, 2 lanes (1) -> 0x00500101 */
+        UkeCamWr32(ife, UKE_CSID_CSI2_RX_CFG0, 0x00500101U);
+        UkeCamWr32(ife, UKE_CSID_CSI2_RX_CFG1, 0x00000041U);
+        UkeCamBarrier();
+        csidActive = 1U;
+    }
+
+    /* Step 13: OV08D10 StreamOn (8 regs) + Page 0 reg 0xA0 readback */
+    for (i = 0U; i < 8U; ++i) {
+        err = UkeCamGeniWriteReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7,
+                                  kStreamOn[i].Reg, kStreamOn[i].Val);
+        if (err != UKE_CAM_HW_OK) { res->HwError = err; res->LastStep = 105U; goto unwind; }
+        res->RegsWritten++;
+    }
+    sensorStreaming = 1U;
+    {
+        uke_u8 rb = 0U;
+        if (UkeCamGeniReadReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7, 0xA0U, &rb, 1U, 0) == UKE_CAM_HW_OK) {
+            res->StreamOnReadback = rb;
+        }
+    }
+
+    /* Step 14: Poll 2 frames (--colorbar) or 3 frames (--real) for BUFDONE */
+    {
+        volatile uke_u8 *ife = ctx->Mmio.IfeLite0Base;
+        uke_u32 elapsed = 0U;
+        uke_u32 gotDone = 0U;
+        uke_u32 targetFrames = ((flags & 1U) != 0U) ? 2U : 3U;
+        uke_u32 framesDone = 0U;
+        for (elapsed = 0U; elapsed < maxPollMs; elapsed += 2U) {
+            uke_u32 busSt = UkeCamRd32(ife, UKE_VFELITE_BUS_IRQ_STATUS0);
+            uke_u32 rdiSt = UkeCamRd32(ife, UKE_CSID_RDI0_IRQ_STATUS);
+            uke_u32 bufSt = UkeCamRd32(ife, UKE_CSID_BUFDONE_IRQ_STATUS);
+            int frameHit = 0;
+            if ((busSt & 0x00000002U) != 0U || (bufSt & 0x00000002U) != 0U) {
+                frameHit = 1;
+            } else if ((rdiSt & 0x00000008U) != 0U) {
+                UkeCamDelay(ctx, 10000U, &dummyUs);
+                frameHit = 1;
+            }
+            if (frameHit) {
+                framesDone++;
+                if (framesDone >= targetFrames) {
+                    gotDone = 1U;
+                    break;
+                }
+                UkeCamWr32(ife, UKE_CSID_RDI0_IRQ_CLEAR, 0xFFFFFFFFU);
+                UkeCamWr32(ife, UKE_CSID_BUFDONE_IRQ_CLEAR, 0xFFFFFFFFU);
+                UkeCamWr32(ife, UKE_CSID_IRQ_CMD, 0x00000001U);
+                UkeCamWr32(ife, UKE_VFELITE_BUS_IRQ_CLEAR0, 0xFFFFFFFFU);
+                UkeCamWr32(ife, UKE_VFELITE_BUS_IRQ_CMD, 0x00000001U);
+                UkeCamWr32(ife, UKE_VFELITE_WM0_IMAGE_ADDR, (uke_u32)(dmaPa >> 8U));
+                UkeCamWr32(ife, UKE_VFELITE_WM0_ADDR_CFG, (uke_u32)(dmaPa & 0xFFU));
+                UkeCamWr32(ife, UKE_CSID_RUP_AUP_CMD, 0x00100010U);
+                UkeCamBarrier();
+            }
+            UkeCamDelay(ctx, 2000U, &dummyUs);
+        }
+        res->PollElapsedMs  = elapsed;
+        res->RxIrqStat      = UkeCamRd32(ife, UKE_CSID_RX_IRQ_STATUS);
+        res->Rdi0IrqStat    = UkeCamRd32(ife, UKE_CSID_RDI0_IRQ_STATUS);
+        res->BufDoneIrqStat = UkeCamRd32(ife, UKE_CSID_BUFDONE_IRQ_STATUS);
+        res->BusIrqStat     = UkeCamRd32(ife, UKE_VFELITE_BUS_IRQ_STATUS0);
+        res->TotalPkts      = UkeCamRd32(ife, UKE_CSID_TOTAL_PKTS_RCVD);
+        res->StatsEcc       = UkeCamRd32(ife, UKE_CSID_STATS_ECC);
+        res->TotalCrcErr    = UkeCamRd32(ife, UKE_CSID_TOTAL_CRC_ERR);
+        res->FormatMeasure0 = UkeCamRd32(ife, UKE_CSID_RDI0_FMT_MEAS0);
+        res->ByteCntrPing   = UkeCamRd32(ife, UKE_CSID_RDI0_DBG_BYTE_PING);
+        res->WmAddrStat0    = UkeCamRd32(ife, UKE_VFELITE_WM0_ADDR_STAT0);
+        res->BusViolation   = UkeCamRd32(ife, UKE_VFELITE_BUS_CCIF_VIOL);
+        res->BusOverflow    = UkeCamRd32(ife, UKE_VFELITE_BUS_OVF_STATUS);
+        res->BusImgSizeViol = UkeCamRd32(ife, UKE_VFELITE_BUS_IMGSIZE_VIOL);
+
+        UkeCamDsbSy();
+        {
+            uke_u32 nonSent = 0U;
+            for (i = 0U; i < frameBytes; ++i) {
+                if (dmaVa[i] != 0xA5U) {
+                    nonSent++;
+                }
+            }
+            res->NonSentinelBytes = nonSent;
+            for (i = 0U; i < 4U; ++i) {
+                res->FirstWords[i] = ((const volatile uke_u32 *)dmaVa)[i];
+            }
+        }
+        if (!gotDone && res->NonSentinelBytes == 0U) {
+            err = UKE_CAM_HW_ERR_CAPTURE_TO;
+            res->HwError  = err;
+            res->LastStep = 110U;
+        }
+    }
+
+unwind:
+    res->Stage1ClkMask = s1ClkMask;
+
+    /* Unwind 1: OV08D10 StreamOff (3 regs) -> CSID-Lite0 SW reset -> CSIPHY4 reset */
+    if (sensorStreaming != 0U && seBase != 0) {
+        for (i = 0U; i < 3U; ++i) {
+            (void)UkeCamGeniWriteReg8(ctx, seBase, useDma, qupDmaVa, qupDmaPa, sid7,
+                                      kStreamOff[i].Reg, kStreamOff[i].Val);
+        }
+        UkeCamDelay(ctx, 5000U, &dummyUs);
+    }
+    if (csidActive != 0U && ctx->Mmio.IfeLite0Base != 0) {
+        volatile uke_u8 *ife = ctx->Mmio.IfeLite0Base;
+        uke_u32 rWait;
+        UkeCamWr32(ife, UKE_CSID_RDI0_CFG0, 0x00000000U);
+        UkeCamWr32(ife, UKE_CSID_RDI0_CTRL, 0x00000000U);
+        UkeCamWr32(ife, UKE_VFELITE_WM0_CFG, 0x00000000U);
+        UkeCamWr32(ife, UKE_CSID_TOP_IRQ_CLEAR, 0xFFFFFFFFU);
+        UkeCamWr32(ife, UKE_CSID_IRQ_CMD, 0x00000001U);
+        UkeCamWr32(ife, UKE_CSID_TOP_IRQ_MASK, 0x00000001U);
+        UkeCamWr32(ife, UKE_CSID_RESET_CFG, 0x00000011U);
+        UkeCamWr32(ife, UKE_CSID_RESET_CMD, 0x00000002U);
+        UkeCamBarrier();
+        for (rWait = 0U; rWait < 200U; ++rWait) {
+            if ((UkeCamRd32(ife, UKE_CSID_TOP_IRQ_STATUS) & 0x00000001U) != 0U) {
+                break;
+            }
+            UkeCamDelay(ctx, 100U, &dummyUs);
+        }
+        UkeCamWr32(ife, UKE_CSID_TOP_IRQ_CLEAR, 0xFFFFFFFFU);
+        UkeCamWr32(ife, UKE_CSID_IRQ_CMD, 0x00000001U);
+        UkeCamBarrier();
+    }
+    if (phyActive != 0U && ctx->Mmio.Csiphy4Base != 0) {
+        UkeCamWr32(ctx->Mmio.Csiphy4Base, 0x1000U, 0x01U);
+        UkeCamWr32(ctx->Mmio.Csiphy4Base, 0x1014U, 0x00U);
+        UkeCamBarrier();
+    }
+
+    /* Unwind 2: Quiesce CPAS Q-Channel BEFORE releasing SMMU bypasses */
+    if (icpClksOn != 0U) {
+        qchClosedOk = (uke_u32)UkeCamCpasQChannelClose(ctx);
+        UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_ICP_AHB_CBCR);
+    }
+
+    /* Unwind 3: Release IFE & QUP1 SMMU bypass slots + QUP DMA page */
+    UkeCamSmmuReleaseBypass(ctx, &ifeSmmu);
+    UkeCamSmmuReleaseBypass(ctx, &qupSmmu);
+    if (qupDmaVa != 0 && ctx->Ops.FreeDmaPage != 0) {
+        ctx->Ops.FreeDmaPage(ctx->Ops.UserCtx, qupDmaVa, UKE_CAM_GENI_DMA_PAGE_BYTES);
+    }
+
+    /* Unwind 4: Front pins in reverse */
+    if ((pinMask & UKE_CAM_FPIN_BIT_RST) != 0U) {
+        if (UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_RESET_FRONT, 0U,
+                                  UKE_CAM_TLMM_PULL_DOWN, UKE_CAM_TLMM_DRV_2MA, 1U, 1U, 0U) != UKE_CAM_HW_OK) unwOk = 0U;
+    }
+    if ((pinMask & UKE_CAM_FPIN_BIT_AVDD) != 0U) {
+        if (UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_AVDD_FRONT, 0U,
+                                  UKE_CAM_TLMM_PULL_DOWN, UKE_CAM_TLMM_DRV_2MA, 1U, 1U, 0U) != UKE_CAM_HW_OK) unwOk = 0U;
+    }
+    if ((pinMask & UKE_CAM_FPIN_BIT_SCL) != 0U) {
+        if (UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_QUP1_SE0_SCL, 0U,
+                                  UKE_CAM_TLMM_PULL_DOWN, UKE_CAM_TLMM_DRV_2MA, 0U, 0U, 0U) != UKE_CAM_HW_OK) unwOk = 0U;
+    }
+    if ((pinMask & UKE_CAM_FPIN_BIT_SDA) != 0U) {
+        if (UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_QUP1_SE0_SDA, 0U,
+                                  UKE_CAM_TLMM_PULL_DOWN, UKE_CAM_TLMM_DRV_2MA, 0U, 0U, 0U) != UKE_CAM_HW_OK) unwOk = 0U;
+    }
+    if ((pinMask & UKE_CAM_FPIN_BIT_MCLK4) != 0U) {
+        if (UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_MCLK4, 1U,
+                                  UKE_CAM_TLMM_PULL_DOWN, UKE_CAM_TLMM_DRV_2MA, 0U, 0U, 0U) != UKE_CAM_HW_OK) unwOk = 0U;
+    }
+
+    /* Unwind 5: Stage 1 + QUP1 clocks in reverse */
+    if ((s1ClkMask & (1U << 19U)) != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_QDSS_DEBUG_XO_CBCR);
+    if ((s1ClkMask & (1U << 15U)) != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_CPAS_IFE_LITE_CBCR);
+    if ((s1ClkMask & (1U << 14U)) != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_IFE_LITE_CBCR);
+    if (cestaActive == 0U && (s1ClkMask & (1U << 13U)) != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_IFE_LITE_CPHY_CBCR);
+    if ((s1ClkMask & (1U << 12U)) != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_IFE_LITE_CSID_CBCR);
+    if ((s1ClkMask & (1U << 11U)) != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_IFE_LITE_AHB_CBCR);
+    if (cestaActive == 0U && (s1ClkMask & (1U << 10U)) != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_CSIPHY4_CBCR);
+    if ((s1ClkMask & (1U << 9U))  != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_CSI4PHYTIMER_CBCR);
+    if (cestaVcd7Voted != 0U) {
+        if (UkeCamCestaVoteVcd7(ctx, 0U) != UKE_CAM_HW_OK) unwOk = 0U;
+    }
+    if ((s1ClkMask & (1U << 7U))  != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_CAMNOC_XO_CBCR);
+    if ((s1ClkMask & (1U << 6U))  != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_CAMNOC_DCD_XO_CBCR);
+    if (cestaNd0Voted != 0U) {
+        if (UkeCamCestaVoteNd0(ctx, UKE_CESTA_CRMB_OFF) != UKE_CAM_HW_OK) unwOk = 0U;
+    } else {
+        if ((s1ClkMask & (1U << 5U))  != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_CAMNOC_NRT_CBCR);
+        if ((s1ClkMask & (1U << 4U))  != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_CAMNOC_RT_CBCR);
+    }
+    if ((s1ClkMask & (1U << 3U))  != 0U && gccSfAxiWasOn == 0U) UkeCamCbcrDisable(ctx->Mmio.GccCamPageBase, UKE_GCC_CAMERA_SF_AXI_OFF);
+    if ((s1ClkMask & (1U << 2U))  != 0U && gccHfAxiWasOn == 0U) UkeCamCbcrDisable(ctx->Mmio.GccCamPageBase, UKE_GCC_CAMERA_HF_AXI_OFF);
+    if ((s1ClkMask & (1U << 1U))  != 0U && gccQmipRtWasOn == 0U) UkeCamCbcrDisable(ctx->Mmio.GccCamPageBase, UKE_GCC_QMIP_RT_AHB_CBCR_OFF);
+    if ((s1ClkMask & (1U << 0U))  != 0U && gccQmipNrtWasOn == 0U) UkeCamCbcrDisable(ctx->Mmio.GccCamPageBase, UKE_GCC_QMIP_NRT_AHB_CBCR_OFF);
+    if (qupClksUp != 0U) {
+        UkeCamQup1ClocksUnwind(ctx, &qupClkState, 0);
+    }
+
+    /* Unwind 6: Base clocks -> keep titan_top_gdsc + gcc_camera_ahb ON when CESTA active */
+    if ((fClkMask & UKE_CAM_FCLK_BIT_MCLK4) != 0U && mclk4WasOn == 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_MCLK4_CBCR);
+    if ((clkEnMask & UKE_CAM_CLK_BIT_CPAS_FAST_AHB) != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_CPAS_FAST_AHB_CBCR);
+    if ((clkEnMask & UKE_CAM_CLK_BIT_CORE_AHB) != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_CORE_AHB_CBCR);
+    if ((clkEnMask & UKE_CAM_CLK_BIT_CPAS_AHB) != 0U) UkeCamCbcrDisable(ctx->Mmio.CamCcBase, UKE_CAMCC_CPAS_AHB_CBCR);
+    if ((clkEnMask & UKE_CAM_CLK_BIT_TITAN_GDSC) != 0U && gdscWasOn == 0U &&
+        cestaActive == 0U && qchOpenedOk != 0U && qchClosedOk != 0U) {
+        gdscCollapsedOk = (uke_u32)UkeCamTitanGdscDisable(ctx);
+        if (gdscCollapsedOk == 0U) {
+            unwOk = 0U;
+        }
+    }
+    if ((clkEnMask & UKE_CAM_CLK_BIT_PLL0) != 0U && pll0WeEnabled != 0U && cestaActive == 0U) UkeCamPll0Disable(ctx);
+    if ((clkEnMask & UKE_CAM_CLK_BIT_GCC_AHB) != 0U && gccAhbWasOn == 0U &&
+        ((clkEnMask & UKE_CAM_CLK_BIT_TITAN_GDSC) == 0U || gdscCollapsedOk != 0U)) {
+        UkeCamCbcrDisable(ctx->Mmio.GccCamPageBase, UKE_GCC_CAMERA_AHB_CBCR_OFF);
+    }
+
+    /* Unwind 7: Dedicated Front VRM rail ONLY (ldob20 ONLY; NEVER ldoc3/smpb2/bobb1/ldob2/ldob4/mmcx/mxc!) */
+    for (i = UKE_CAM_FRONT_RAIL_COUNT; i > 0U; --i) {
+        uke_u32 idx = i - 1U;
+        if ((railDedicatedMask & (1U << idx)) == 0U) {
+            continue;
+        }
+        if (UkeCamHwVoteFrontVrmRail(ctx, idx, 0U) != UKE_CAM_HW_OK) {
             unwOk = 0U;
         }
     }

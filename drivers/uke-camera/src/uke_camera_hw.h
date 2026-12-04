@@ -83,6 +83,10 @@ extern "C" {
 #define UKE_CAM_CSIPHY1_BASE          0x0ACE6000ULL
 #endif
 #define UKE_CAM_CSIPHY1_SIZE          0x00002000U
+#ifndef UKE_CAM_CSIPHY4_BASE
+#define UKE_CAM_CSIPHY4_BASE          0x0ACEC000ULL
+#endif
+#define UKE_CAM_CSIPHY4_SIZE          0x00002000U
 #define UKE_CAM_IFE_LITE0_BASE        0x0ACCB000ULL
 #define UKE_CAM_IFE_LITE0_SIZE        0x00002800U
 #define UKE_CAM_CPAS_TOP_BASE         0x0AC13000ULL
@@ -149,10 +153,15 @@ extern "C" {
 #define UKE_CAMCC_CSI1PHYTIMER_RCGR   0x15104U    /* mnd=0, 400 MHz (camcc-cliffs.ko -> 200 MHz PHY tick, 0x19=125 ns) */
 #define UKE_CAMCC_CSI1PHYTIMER_CBCR   0x1511CU
 #define UKE_CAMCC_CSIPHY1_CBCR        0x15120U    /* CRM VCD 7 HW-gated */
+#define UKE_CAMCC_CSI4PHYTIMER_RCGR   0x15164U    /* mnd=0, 400 MHz (Front CSIPHY4 timer) */
+#define UKE_CAMCC_CSI4PHYTIMER_CBCR   0x1517CU
+#define UKE_CAMCC_CSIPHY4_CBCR        0x15180U    /* CRM VCD 7 HW-gated */
 
-/* Stage 1 CSIPHY1 + CSID-Lite0 + IFE-Lite0 Bus-WR register offsets */
+/* Stage 1 CSIPHY1/4 + CSID-Lite0 + IFE-Lite0 Bus-WR register offsets */
 #define UKE_CSIPHY_LANE_EN_4LN_DPHY   0xD5U       /* BIT0|2|4|6|7 (lanes 0..3 + CLK) */
+#define UKE_CSIPHY_LANE_EN_2LN_DPHY   0x85U       /* BIT0|2|7 (lanes 0..1 + CLK, Front OV08D10) */
 #define UKE_CSIPHY_DEFAULT_SETTLE_200 0x19U       /* 125 ns @ 200 MHz timer clock */
+#define UKE_CSIPHY_FRONT_SETTLE_200   0x14U       /* 100 ns @ 200 MHz timer clock (stock .bin) */
 
 #define UKE_CSID_HW_VERSION           0x0000U
 #define UKE_CSID_RESET_CFG            0x000CU
@@ -556,9 +565,11 @@ typedef struct _UKE_CAM_HW_MMIO {
     uke_u32                Qup1Se0Size;
     volatile uke_u8       *SmmuBase;            /* 0x15000000, span >= 0x100000 */
     uke_u32                SmmuSize;
-    /* Stage 1 Rear MIPI streaming MMIO regions (CSIPHY1 + CSID-Lite0/IFE-Lite0 + CPAS_TOP + CAM_CESTA) */
+    /* Stage 1 Rear/Front MIPI streaming MMIO regions (CSIPHY1/4 + CSID-Lite0/IFE-Lite0 + CPAS_TOP + CAM_CESTA) */
     volatile uke_u8       *Csiphy1Base;         /* 0x0ACE6000, span >= 0x2000 */
     uke_u32                Csiphy1Size;
+    volatile uke_u8       *Csiphy4Base;         /* 0x0ACEC000, span >= 0x2000 */
+    uke_u32                Csiphy4Size;
     volatile uke_u8       *IfeLite0Base;        /* 0x0ACCB000, span >= 0x2800 */
     uke_u32                IfeLite0Size;
     volatile uke_u8       *CpasTopBase;         /* 0x0AC13000, span >= 0x1000 */
@@ -729,6 +740,18 @@ typedef struct _UKE_CAM_STAGE1_RESULT {
 
 /* Stage 1: Atomic Rear OV13B10 Mode 2 (2104x1184 RAW10) single-frame DMA capture -> clean unwind */
 uke_u32 UkeCamHwCaptureRearRaw10(
+    UKE_CAM_HW_CTX *ctx,
+    uke_u32 flags,
+    uke_u32 settleCntOverride,
+    uke_u32 timeoutMs,
+    volatile uke_u8 *dmaVa,
+    uke_u64 dmaPa,
+    uke_u32 dmaBytes,
+    UKE_CAM_STAGE1_RESULT *res
+);
+
+/* Stage 1: Atomic Front OV08D10 Mode 0 (3264x2448 RAW10) single-frame DMA capture -> clean unwind */
+uke_u32 UkeCamHwCaptureFrontRaw10(
     UKE_CAM_HW_CTX *ctx,
     uke_u32 flags,
     uke_u32 settleCntOverride,

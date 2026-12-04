@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04T11:44:43",
+  "generated_at": "2026-12-04T12:10:28",
   "woa_root": "E:\\!PROJECT_MIPAD7_WINARM\\WoA",
   "repo_root": "E:\\!PROJECT_MIPAD7_WINARM\\opensource\\uke-woa-repository",
   "file_count": 264,
@@ -49,8 +49,8 @@
     {
       "path": "docs/driver-status.md",
       "source": "generated:driver-status",
-      "bytes": 6301,
-      "sha256": "83e956989530739318759a8311bc2378f2a2be152fc315606c0159a276513d51"
+      "bytes": 6241,
+      "sha256": "9cd3f4defb4dfdc68b7bd75a584014ae46d61edf809e96697621ae2ff5b0ae79"
     },
     {
       "path": "docs/firmware.md",
@@ -85,8 +85,8 @@
     {
       "path": "docs/zh-CN/driver-status.md",
       "source": "generated:driver-status-zh",
-      "bytes": 6876,
-      "sha256": "9c4f7b757b4470364ae101e0615dc7bc25c4b55ff833b758d83200ac401e5d40"
+      "bytes": 6831,
+      "sha256": "37761dc060e6a655c5e610e60a7dd49ebea5dc0bee8abba3851f9c234f253f94"
     },
     {
       "path": "docs/zh-CN/firmware.md",
@@ -361,38 +361,38 @@
     {
       "path": "drivers/uke-camera/build.py",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\build.py",
-      "bytes": 10091,
-      "sha256": "d358758a826bf3ff2a80fa73fee5f9e63ee17629e066f5bf1d471940089e050d"
+      "bytes": 10083,
+      "sha256": "c8c96a6d5e3e99f9f114e07d5f88bd25c2d105ff7ad18ac4eb81696c79a891b4"
     },
     {
       "path": "drivers/uke-camera/README.md",
       "source": "generated:README",
-      "bytes": 1543,
-      "sha256": "7c9310767ab5c62965a18c6942dc91deccccdb1327e6384be313b3d6bf88d86a"
+      "bytes": 1545,
+      "sha256": "20bf7eba5e5faf8adb7e6e87c3b9050ced5e5824e7e80f20597bf58f2a28f8a9"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\uke_camera.c",
-      "bytes": 49221,
-      "sha256": "b69e4d455f699fa9ab11f0536437a8b3c937e026d5d7a43e9e0760d3b5259172"
+      "bytes": 50527,
+      "sha256": "23a7971bbe86eca7a34deeeab01cbad503fedf7d7a58ef520b66baa24abb59e0"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_abi.h",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\uke_camera_abi.h",
-      "bytes": 9524,
-      "sha256": "d530346d428992d65d5dfa0a828ee81c186d7827110b2d94ae675657183837ed"
+      "bytes": 9920,
+      "sha256": "3d143c2e6b6bfaf83e7be47b4e3f05328db8b53c0d0d4c1f2604175bfb5a248c"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_hw.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\uke_camera_hw.c",
-      "bytes": 139355,
-      "sha256": "6e75e73e7ebe5b83a44b7bbe5099f4039801bc1514bda5d69d070bba99b2aac6"
+      "bytes": 177865,
+      "sha256": "c6fa4f4dde150ee1f5063575178537214306c1a18e90df5f97f0014b08a0793a"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_hw.h",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\uke_camera_hw.h",
-      "bytes": 35135,
-      "sha256": "23be45f168b7b0fa515ade5bd258684fe00ec07c90c62dd45aa7cd71a3704658"
+      "bytes": 36155,
+      "sha256": "1dfff17738fa314c9f84212949cc5a2d6133c9e866cc133644aad9b08c9d8f22"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_model.c",
@@ -409,14 +409,14 @@
     {
       "path": "drivers/uke-camera/src/uke_camera_stage1_tables.h",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\uke_camera_stage1_tables.h",
-      "bytes": 12429,
-      "sha256": "6d8228641aed32060bd68c08ef338843c2c799835f0f12a674511fdedb1ee965"
+      "bytes": 15547,
+      "sha256": "c93f55ca5cb9931282bc1ddb0af699daeaa73e7208c17609cdee4b324bde2b01"
     },
     {
       "path": "drivers/uke-camera/src/UkeCameraProbe.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\UkeCameraProbe.c",
-      "bytes": 11673,
-      "sha256": "5a0da99f3d998b1ff2848bc1ca140dc2de3d12b6a044bafbb420a05e150ed6e8"
+      "bytes": 11905,
+      "sha256": "05f6bc51496d841c3c83f18c80954b60341acf2233d0ecf20af26c0e1787f8a0"
     },
     {
       "path": "drivers/uke-camera/tests/uke_camera_host_test.c",
@@ -428,7 +428,7 @@
       "path": "drivers/uke-camera/uke_camera.inf",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\uke_camera.inf",
       "bytes": 2050,
-      "sha256": "55aacb4ddc826249d46416d95a5203a101261fc281db96ab3e196b2917b19a10"
+      "sha256": "cc54044a6d46936d51d407588633d117527fedf4db7fb9c48f681a63bf2635bb"
     },
     {
       "path": "drivers/uke-gpio/build.py",
@@ -1051,8 +1051,8 @@
     {
       "path": "drivers/uke-touch-hid/src/uke_touch_proto.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-touch-hid\\src\\uke_touch_proto.c",
-      "bytes": 50823,
-      "sha256": "4c4920ab42a15bbcf57cb2b61a584c095a59769dda7bf14884aa004c00975326"
+      "bytes": 50907,
+      "sha256": "717cbe864d652fee77824f893d59590dabadf9dfd4949fa7ce1005cfb592a603"
     },
     {
       "path": "drivers/uke-touch-hid/src/uke_touch_proto.h",
@@ -1519,14 +1519,14 @@
     {
       "path": "README.md",
       "source": "scaffold:README.md",
-      "bytes": 12502,
-      "sha256": "6bbb96a4a5f3d2a64cfc09deb04434201d3bebcdbb384213ce7617a3e2e5540f"
+      "bytes": 12518,
+      "sha256": "519595597be2b2562498c7798d10256a6c415673134ed9460c248112398cad1e"
     },
     {
       "path": "README.zh-CN.md",
       "source": "scaffold:README.zh-CN.md",
-      "bytes": 12424,
-      "sha256": "db0425e42ab2cb9e802b5330e75ba5b934d50890f5460a08370e1e1976912e6c"
+      "bytes": 12439,
+      "sha256": "07912c61fc8da510d59940a0906bf47e6feb2e069a5878d1d81747249401ff69"
     },
     {
       "path": "SECURITY.md",
@@ -1567,8 +1567,8 @@
     {
       "path": "tools/manifest/drivers.json",
       "source": "scaffold:tools/manifest/drivers.json",
-      "bytes": 20979,
-      "sha256": "8c5d3ac29549435770a8c52de4d37c68c87f79e4417b37ccf75442368598d8d8"
+      "bytes": 20981,
+      "sha256": "03f6ae3e0c2d74731d200ec43fdef8f5a07c92cbecd20735f19c2db5226513ff"
     },
     {
       "path": "tools/manifest/references.json",
