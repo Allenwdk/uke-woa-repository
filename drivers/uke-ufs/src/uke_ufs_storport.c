@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "uke_ufs.h"
 
-DRIVER_INITIALIZE DriverEntry;
+ULONG DriverEntry(_In_ PVOID DriverObject, _In_ PVOID RegistryPath);
 HW_FIND_ADAPTER UkeUfsFindAdapter;
 HW_INITIALIZE UkeUfsHwInitialize;
 HW_PASSIVE_INITIALIZE_ROUTINE UkeUfsPassiveInitialize;
@@ -45,7 +45,8 @@ static BOOLEAN UkeUfsAllocatePool(
     _In_ PUKE_UFS_EXTENSION Ext,
     _In_ PPORT_CONFIGURATION_INFORMATION ConfigInfo
 ) {
-    PVOID raw = StorPortGetUncachedExtension(Ext, ConfigInfo, UFS_UNCACHED_POOL_BYTES);
+    ULONG poolBytes = Ext->PoolBytes;
+    PVOID raw = StorPortGetUncachedExtension(Ext, ConfigInfo, poolBytes);
     STOR_PHYSICAL_ADDRESS phys;
     ULONG physLen = 0;
     ULONG_PTR rawVirt;
@@ -54,7 +55,7 @@ static BOOLEAN UkeUfsAllocatePool(
         return FALSE;
     }
     phys = StorPortGetPhysicalAddress(Ext, NULL, raw, &physLen);
-    if (phys.QuadPart == 0 || physLen < UFS_UNCACHED_POOL_BYTES) {
+    if (phys.QuadPart == 0 || physLen < poolBytes) {
         return FALSE;
     }
     rawVirt = (ULONG_PTR)raw;
@@ -62,7 +63,7 @@ static BOOLEAN UkeUfsAllocatePool(
     Ext->RawUncachedBase = raw;
     Ext->PoolVirt = (PUCHAR)(rawVirt + alignDelta);
     Ext->PoolPhys.QuadPart = phys.QuadPart + (LONGLONG)alignDelta;
-    RtlZeroMemory(Ext->PoolVirt, UFS_UNCACHED_POOL_BYTES - (ULONG)alignDelta);
+    UkeUfsMemZero(Ext->PoolVirt, poolBytes - (ULONG)alignDelta);
 
     Ext->Utrl = (UKE_UFSHCI_UTRD*)Ext->PoolVirt;
     Ext->Utmrl = (UKE_UFSHCI_UTMRD*)(Ext->PoolVirt + 1024u);
@@ -83,7 +84,7 @@ static VOID UkeUfsCompleteWithSense(
     UCHAR* sense = (UCHAR*)SrbGetSenseInfoBuffer(Srb);
     UCHAR senseLen = SrbGetSenseInfoBufferLength(Srb);
     if (sense != NULL && senseLen >= 14u) {
-        RtlZeroMemory(sense, senseLen);
+        UkeUfsMemZero(sense, senseLen);
         sense[0] = 0x70u;
         sense[2] = SenseKey;
         sense[7] = 10u;
@@ -127,7 +128,7 @@ static VOID UkeUfsCompleteSlot(
         ULONG srbFlags = SrbGetSrbFlags(srb);
         PVOID dataBuf = SrbGetDataBuffer(srb);
         if ((srbFlags & SRB_FLAGS_DATA_IN) != 0u && dataBuf != NULL && srbExt->BounceBytes > 0u) {
-            RtlCopyMemory(dataBuf, Ext->Ucds[Slot].TailPad, srbExt->BounceBytes);
+            StorPortCopyMemory(dataBuf, Ext->Ucds[Slot].TailPad, srbExt->BounceBytes);
         }
     }
 
@@ -164,7 +165,7 @@ static VOID UkeUfsCompleteSlot(
         srbStatus = SRB_STATUS_ERROR;
         if (senseBuf != NULL && senseMax > 0u && res.SenseLength > 0u) {
             ULONG copy = (res.SenseLength < senseMax) ? res.SenseLength : senseMax;
-            RtlCopyMemory(senseBuf, res.SenseData, copy);
+            StorPortCopyMemory(senseBuf, res.SenseData, copy);
             srbStatus |= SRB_STATUS_AUTOSENSE_VALID;
         }
     } else if (res.ScsiStatus == 0x08u) { /* BUSY */
@@ -177,7 +178,7 @@ static VOID UkeUfsCompleteSlot(
 
 static ULONG UkeUfsAllocSlot(_In_ PUKE_UFS_EXTENSION Ext) {
     ULONG slot;
-    for (slot = 0u; slot < UFS_MAX_SCSI_SLOTS; ++slot) {
+    for (slot = 0u; slot < Ext->MaxScsiSlots; ++slot) {
         if ((Ext->ActiveSlotMask & (1u << slot)) == 0u && Ext->SlotSrbs[slot] == NULL) {
             return slot;
         }
@@ -195,31 +196,77 @@ ULONG UkeUfsFindAdapter(
     PBOOLEAN Again
 ) {
     PUKE_UFS_EXTENSION ext = (PUKE_UFS_EXTENSION)DeviceExtension;
+    UCHAR argDumpMode;
     UNREFERENCED_PARAMETER(HwContext);
     UNREFERENCED_PARAMETER(BusInformation);
-    UNREFERENCED_PARAMETER(ArgumentString);
     *Again = FALSE;
 
-    RtlZeroMemory(ext, sizeof(*ext));
-    UkeUfsReadConfig(ext);
+    UkeUfsMemZero(ext, sizeof(*ext));
+
+    /*
+     * Detect crash-dump / hibernation / mark-memory / resume mode via BOTH
+     * ConfigInfo->DumpMode and HwStorFindAdapter ArgumentString ("dump=1", "hiber=1", etc.).
+     */
+    argDumpMode = UkeUfsParseDumpArgumentString((const char*)ArgumentString);
+    if (ConfigInfo->DumpMode != 0u) {
+        ext->DumpMode = ConfigInfo->DumpMode;
+    } else {
+        ext->DumpMode = argDumpMode;
+    }
+
+    if (ext->DumpMode != 0u) {
+        /* Dump/Hiber mode: NEVER access registry; cap pool <= 32 KiB and use single slot 0. */
+        ext->MaxScsiSlots = UFS_DUMP_MAX_SCSI_SLOTS;
+        ext->InternalSlot = UFS_DUMP_INTERNAL_SLOT;
+        ext->PoolBytes = UFS_DUMP_UNCACHED_POOL_BYTES;
+        ext->MaxTransferLength = UFS_DUMP_MAX_XFER_BYTES;
+
+        UkeUfsInitDefaultConfig(ext, TRUE);
+        if (ConfigInfo->MiniportDumpData != NULL) {
+            const UKE_UFS_DUMP_PRIVATE_DATA* priv = (const UKE_UFS_DUMP_PRIVATE_DATA*)ConfigInfo->MiniportDumpData;
+            if (priv->Magic == UKE_UFS_DUMP_DATA_MAGIC &&
+                priv->Version == UKE_UFS_DUMP_DATA_VERSION &&
+                priv->Size == sizeof(UKE_UFS_DUMP_PRIVATE_DATA)) {
+                ext->Config = priv->Config;
+                UkeUfsSanitizeConfig(ext);
+            }
+        }
+    } else {
+        ext->MaxScsiSlots = UFS_MAX_SCSI_SLOTS;
+        ext->InternalSlot = UFS_MAX_INTERNAL_SLOT;
+        ext->PoolBytes = UFS_UNCACHED_POOL_BYTES;
+        ext->MaxTransferLength = UFS_MAX_XFER_BYTES;
+        UkeUfsReadConfig(ext);
+
+        ext->DumpData.Magic = UKE_UFS_DUMP_DATA_MAGIC;
+        ext->DumpData.Version = UKE_UFS_DUMP_DATA_VERSION;
+        ext->DumpData.Size = sizeof(UKE_UFS_DUMP_PRIVATE_DATA);
+        ext->DumpData.Config = ext->Config;
+    }
 
     if (!UkeUfsMapRange(ext, ConfigInfo)) {
         return SP_RETURN_NOT_FOUND;
     }
 
-    ConfigInfo->MaximumTransferLength = UFS_MAX_XFER_BYTES;
-    ConfigInfo->NumberOfPhysicalBreaks = UFS_MAX_PRDT_ENTRIES - 1u;
+    ConfigInfo->MaximumTransferLength = ext->MaxTransferLength;
+    ConfigInfo->NumberOfPhysicalBreaks =
+        (ext->DumpMode != 0u) ? UFS_DUMP_MAX_PRDT_BREAKS : (UFS_MAX_PRDT_ENTRIES - 1u);
     ConfigInfo->AlignmentMask = 3u; /* DWORD alignment for UFSHCI PRDT */
     ConfigInfo->NumberOfBuses = 1u;
     ConfigInfo->InitiatorBusId[0] = 0xFFu;
     ConfigInfo->MaximumNumberOfTargets = 1u;
     ConfigInfo->MaximumNumberOfLogicalUnits = 8u;
+    ConfigInfo->MaxNumberOfIO = ext->MaxScsiSlots;
+    ConfigInfo->MaxIOsPerLun = ext->MaxScsiSlots;
+    ConfigInfo->InitialLunQueueDepth = (USHORT)ext->MaxScsiSlots;
     ConfigInfo->ScatterGather = TRUE;
     ConfigInfo->Master = TRUE;
     ConfigInfo->CachesData = FALSE;
     ConfigInfo->WmiDataProvider = FALSE;
+    ConfigInfo->MultipleRequestPerLu = (ext->DumpMode == 0u) ? TRUE : FALSE;
+    ConfigInfo->TaggedQueuing = (ext->DumpMode == 0u) ? TRUE : FALSE;
     ConfigInfo->MapBuffers = STOR_MAP_NON_READ_WRITE_BUFFERS;
-    ConfigInfo->Dma64BitAddresses = SCSI_DMA64_MINIPORT_SUPPORTED;
+    ConfigInfo->Dma64BitAddresses = SCSI_DMA64_MINIPORT_FULL64BIT_SUPPORTED;
     ConfigInfo->SynchronizationModel = StorSynchronizeHalfDuplex;
 
     if (!UkeUfsAllocatePool(ext, ConfigInfo)) {
@@ -234,8 +281,16 @@ ULONG UkeUfsFindAdapter(
 _Use_decl_annotations_
 BOOLEAN UkeUfsHwInitialize(PVOID DeviceExtension) {
     PUKE_UFS_EXTENSION ext = (PUKE_UFS_EXTENSION)DeviceExtension;
+    /*
+     * Microsoft boot-drive restriction: in dump/hiber mode the boot device MUST be
+     * completely accessible before HwStorInitialize returns (do not defer to PassiveInit).
+     */
+    if (ext->DumpMode != 0u) {
+        ext->AdapterReady = UkeUfsInitController(ext, FALSE);
+        return ext->AdapterReady;
+    }
     if (!StorPortEnablePassiveInitialization(ext, UkeUfsPassiveInitialize)) {
-        ext->AdapterReady = UkeUfsInitController(ext, (BOOLEAN)(KeGetCurrentIrql() == PASSIVE_LEVEL));
+        ext->AdapterReady = UkeUfsInitController(ext, FALSE);
         return ext->AdapterReady;
     }
     return TRUE;
@@ -275,13 +330,38 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
     const UCHAR* cdb;
     UCHAR cdbLen;
 
+    if (func == SRB_FUNCTION_DUMP_POINTERS) {
+        PMINIPORT_DUMP_POINTERS dp = (PMINIPORT_DUMP_POINTERS)SrbGetDataBuffer(req);
+        ULONG dpLen = SrbGetDataTransferLength(req);
+        if (dp != NULL && dpLen >= sizeof(MINIPORT_DUMP_POINTERS)) {
+            dp->MiniportPrivateDumpData = &ext->DumpData;
+            dp->CommonBufferSize = UFS_DUMP_UNCACHED_POOL_BYTES;
+            SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
+        } else {
+            SrbSetSrbStatus(req, SRB_STATUS_INVALID_REQUEST);
+        }
+        StorPortNotification(RequestComplete, ext, req);
+        return TRUE;
+    }
+    if (func == SRB_FUNCTION_FREE_DUMP_POINTERS) {
+        SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
+        StorPortNotification(RequestComplete, ext, req);
+        return TRUE;
+    }
     if (func == SRB_FUNCTION_FLUSH || func == SRB_FUNCTION_SHUTDOWN) {
+        if (ext->AdapterReady && ext->Config.ReadOnlyMode == 0u) {
+            UCHAR flushLun = (lun < 8u) ? lun : 0u;
+            (VOID)UkeUfsSyncCacheLun(ext, flushLun);
+        }
         SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
         StorPortNotification(RequestComplete, ext, req);
         return TRUE;
     }
     if (func == SRB_FUNCTION_RESET_BUS || func == SRB_FUNCTION_RESET_DEVICE) {
-        UkeUfsResetBus(ext, pathId);
+        /* Microsoft boot-drive restriction: disregard bus reset requests in dump mode. */
+        if (ext->DumpMode == 0u) {
+            UkeUfsResetBus(ext, pathId);
+        }
         SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
         StorPortNotification(RequestComplete, ext, req);
         return TRUE;
@@ -331,7 +411,7 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
     }
 
     slot = UkeUfsAllocSlot(ext);
-    if (slot >= UFS_MAX_SCSI_SLOTS) {
+    if (slot >= ext->MaxScsiSlots) {
         SrbSetSrbStatus(req, SRB_STATUS_BUSY);
         StorPortNotification(RequestComplete, ext, req);
         return TRUE;
@@ -339,7 +419,7 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
 
     srbFlags = SrbGetSrbFlags(req);
     xferLen = SrbGetDataTransferLength(req);
-    if (xferLen > UFS_MAX_XFER_BYTES) {
+    if (xferLen > ext->MaxTransferLength) {
         SrbSetSrbStatus(req, SRB_STATUS_INVALID_REQUEST);
         StorPortNotification(RequestComplete, ext, req);
         return TRUE;
@@ -369,22 +449,24 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
 
     if (dd != UFS_TRD_DD_NONE && xferLen > 0u) {
         PSTOR_SCATTER_GATHER_LIST sgl = StorPortGetScatterGatherList(ext, (PSCSI_REQUEST_BLOCK)req);
-        UKE_UFS_SG_FRAGMENT frags[UFS_MAX_PRDT_ENTRIES];
+        uint16_t maxPrdt = (ext->DumpMode != 0u) ? (uint16_t)UFS_DUMP_MAX_PRDT_ENTRIES : (uint16_t)UFS_MAX_PRDT_ENTRIES;
         BOOLEAN unaligned = FALSE;
         ULONG k;
 
-        if (sgl != NULL && sgl->NumberOfElements > 0u && sgl->NumberOfElements <= UFS_MAX_PRDT_ENTRIES) {
+        if (sgl != NULL && sgl->NumberOfElements > 0u && sgl->NumberOfElements <= maxPrdt) {
             for (k = 0u; k < sgl->NumberOfElements; ++k) {
-                frags[k].PhysAddr = (uint64_t)sgl->List[k].PhysicalAddress.QuadPart;
-                frags[k].Length = sgl->List[k].Length;
-                if ((frags[k].PhysAddr & 3ull) != 0ull || (frags[k].Length & 3u) != 0u) {
+                uint64_t pa = (uint64_t)sgl->List[k].PhysicalAddress.QuadPart;
+                uint32_t segLen = sgl->List[k].Length;
+                if ((pa & 3ull) != 0ull || (segLen & 3u) != 0u) {
                     unaligned = TRUE;
+                    prdtCount = 0u;
+                    break;
                 }
-            }
-            if (!unaligned) {
-                prdtCount = UkeUfsEncodePrdtFromFragments(
-                    ucd->Prdt, UFS_MAX_PRDT_ENTRIES, frags, sgl->NumberOfElements, NULL
-                );
+                prdtCount = UkeUfsAppendPrdtSegment(ucd->Prdt, maxPrdt, prdtCount, pa, segLen);
+                if (prdtCount == 0u) {
+                    unaligned = TRUE;
+                    break;
+                }
             }
         } else {
             unaligned = TRUE;
@@ -393,14 +475,15 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
         if (unaligned) {
             PVOID dataBuf = SrbGetDataBuffer(req);
             if (dataBuf != NULL && xferLen <= sizeof(ucd->TailPad)) {
-                UKE_UFS_SG_FRAGMENT bounceFrag;
-                RtlZeroMemory(ucd->TailPad, sizeof(ucd->TailPad));
+                UkeUfsMemZero(ucd->TailPad, sizeof(ucd->TailPad));
                 if (dd == UFS_TRD_DD_WRITE) {
-                    RtlCopyMemory(ucd->TailPad, dataBuf, xferLen);
+                    StorPortCopyMemory(ucd->TailPad, dataBuf, xferLen);
                 }
-                bounceFrag.PhysAddr = ucdPhys + offsetof(UKE_UFS_UCD_SLOT, TailPad);
-                bounceFrag.Length = xferLen;
-                prdtCount = UkeUfsEncodePrdtFromFragments(ucd->Prdt, UFS_MAX_PRDT_ENTRIES, &bounceFrag, 1u, NULL);
+                prdtCount = UkeUfsAppendPrdtSegment(
+                    ucd->Prdt, maxPrdt, 0u,
+                    ucdPhys + offsetof(UKE_UFS_UCD_SLOT, TailPad),
+                    xferLen
+                );
                 if (srbExt != NULL && prdtCount > 0u) {
                     srbExt->UsedBounce = TRUE;
                     srbExt->BounceBytes = xferLen;
@@ -430,7 +513,7 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
 
     ext->SlotSrbs[slot] = req;
     ext->ActiveSlotMask |= (1u << slot);
-    KeMemoryBarrier();
+    UkeUfsMemBarrier();
     UkeUfsRegWrite(ext, UFS_REG_UTRLDBR, 1u << slot);
     return TRUE;
 }
@@ -439,29 +522,40 @@ _Use_decl_annotations_
 BOOLEAN UkeUfsInterrupt(PVOID DeviceExtension) {
     PUKE_UFS_EXTENSION ext = (PUKE_UFS_EXTENSION)DeviceExtension;
     ULONG isVal = UkeUfsRegRead(ext, UFS_REG_IS);
-    ULONG active;
-    ULONG dbr;
-    ULONG completed;
+    ULONG active = ext->ActiveSlotMask;
+    ULONG dbr = UkeUfsRegRead(ext, UFS_REG_UTRLDBR);
+    ULONG completed = active & ~dbr;
     ULONG slot;
 
-    if ((isVal & UFS_IE_RUNTIME_MASK) == 0u) {
+    if ((isVal & UFS_IE_RUNTIME_MASK) == 0u && completed == 0u) {
         return FALSE;
     }
-    UkeUfsRegWrite(ext, UFS_REG_IS, isVal & UFS_IE_RUNTIME_MASK);
+    if ((isVal & UFS_IE_RUNTIME_MASK) != 0u) {
+        UkeUfsRegWrite(ext, UFS_REG_IS, isVal & UFS_IE_RUNTIME_MASK);
+    }
 
-    active = ext->ActiveSlotMask;
-    dbr = UkeUfsRegRead(ext, UFS_REG_UTRLDBR);
-    completed = active & ~dbr;
-    KeMemoryBarrier();
-
-    for (slot = 0u; slot < UFS_MAX_SCSI_SLOTS; ++slot) {
+    UkeUfsMemBarrier();
+    for (slot = 0u; slot < ext->MaxScsiSlots; ++slot) {
         if ((completed & (1u << slot)) != 0u) {
             UkeUfsCompleteSlot(ext, slot);
         }
     }
 
     if ((isVal & UFS_IS_FATAL_ERRORS) != 0u) {
-        StorPortNotification(ResetDetected, ext, 0);
+        if (ext->DumpMode != 0u) {
+            /* In dump mode, complete any stuck active slot with error instead of triggering bus reset. */
+            for (slot = 0u; slot < ext->MaxScsiSlots; ++slot) {
+                PVOID srb = ext->SlotSrbs[slot];
+                if (srb != NULL) {
+                    ext->SlotSrbs[slot] = NULL;
+                    ext->ActiveSlotMask &= ~(1u << slot);
+                    SrbSetSrbStatus(srb, SRB_STATUS_ERROR);
+                    StorPortNotification(RequestComplete, ext, srb);
+                }
+            }
+        } else {
+            StorPortNotification(ResetDetected, ext, 0);
+        }
     }
     return TRUE;
 }
@@ -472,9 +566,14 @@ BOOLEAN UkeUfsResetBus(PVOID DeviceExtension, ULONG PathId) {
     ULONG slot;
     UNREFERENCED_PARAMETER(PathId);
 
+    /* Microsoft boot-drive restriction: disregard bus reset requests in dump/hiber mode. */
+    if (ext->DumpMode != 0u) {
+        return TRUE;
+    }
+
     ext->InReset = TRUE;
     UkeUfsRegWrite(ext, UFS_REG_UTRLCLR, 0u);
-    for (slot = 0u; slot < UFS_MAX_SCSI_SLOTS; ++slot) {
+    for (slot = 0u; slot < ext->MaxScsiSlots; ++slot) {
         PVOID srb = ext->SlotSrbs[slot];
         if (srb != NULL) {
             ext->SlotSrbs[slot] = NULL;
@@ -483,7 +582,7 @@ BOOLEAN UkeUfsResetBus(PVOID DeviceExtension, ULONG PathId) {
             StorPortNotification(RequestComplete, ext, srb);
         }
     }
-    ext->AdapterReady = UkeUfsInitController(ext, (BOOLEAN)(KeGetCurrentIrql() == PASSIVE_LEVEL));
+    ext->AdapterReady = UkeUfsInitController(ext, FALSE);
     ext->InReset = FALSE;
     return ext->AdapterReady;
 }
@@ -500,25 +599,25 @@ SCSI_ADAPTER_CONTROL_STATUS UkeUfsAdapterControl(
     switch (ControlType) {
     case ScsiQuerySupportedControlTypes:
         ctlList = (PSCSI_SUPPORTED_CONTROL_TYPE_LIST)Parameters;
-        if (ctlList->MaxControlType >= ScsiStopAdapter) {
+        if (ctlList->MaxControlType > ScsiStopAdapter) {
             ctlList->SupportedTypeList[ScsiStopAdapter] = TRUE;
         }
-        if (ctlList->MaxControlType >= ScsiRestartAdapter) {
+        if (ctlList->MaxControlType > ScsiRestartAdapter) {
             ctlList->SupportedTypeList[ScsiRestartAdapter] = TRUE;
         }
         return ScsiAdapterControlSuccess;
 
     case ScsiStopAdapter:
-        UkeUfsRegWrite(ext, UFS_REG_IE, 0u);
-        ext->AdapterReady = FALSE;
+        /* Keep MmioBase mapped across ScsiStopAdapter so ScsiRestartAdapter succeeds on S3/S4 resume. */
         if (ext->MmioBase != NULL) {
-            StorPortFreeDeviceBase(ext, ext->MmioBase);
-            ext->MmioBase = NULL;
+            UkeUfsRegWrite(ext, UFS_REG_IE, 0u);
         }
+        ext->AdapterReady = FALSE;
         return ScsiAdapterControlSuccess;
 
     case ScsiRestartAdapter:
-        ext->AdapterReady = (ext->MmioBase != NULL) ? UkeUfsInitController(ext, TRUE) : FALSE;
+        /* ScsiRestartAdapter runs at DIRQL: NEVER pass AtPassive=TRUE. */
+        ext->AdapterReady = (ext->MmioBase != NULL) ? UkeUfsInitController(ext, FALSE) : FALSE;
         return ext->AdapterReady ? ScsiAdapterControlSuccess : ScsiAdapterControlUnsuccessful;
 
     default:
@@ -526,10 +625,9 @@ SCSI_ADAPTER_CONTROL_STATUS UkeUfsAdapterControl(
     }
 }
 
-_Use_decl_annotations_
-NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
+ULONG DriverEntry(_In_ PVOID DriverObject, _In_ PVOID RegistryPath) {
     HW_INITIALIZATION_DATA init;
-    RtlZeroMemory(&init, sizeof(init));
+    UkeUfsMemZero(&init, sizeof(init));
 
     init.HwInitializationDataSize = sizeof(HW_INITIALIZATION_DATA);
     init.AdapterInterfaceType = (INTERFACE_TYPE)17; /* ACPIBus */
@@ -554,9 +652,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     init.AutoRequestSense = TRUE;
     init.MultipleRequestPerLu = TRUE;
     init.FeatureSupport = STOR_FEATURE_ADAPTER_NOT_REQUIRE_IO_PORT |
-                          STOR_FEATURE_FULL_PNP_DEVICE_CAPABILITIES;
+                          STOR_FEATURE_DUMP_RESUME_CAPABLE |
+                          STOR_FEATURE_DUMP_16_BYTE_ALIGNMENT;
     init.SrbTypeFlags = SRB_TYPE_FLAG_SCSI_REQUEST_BLOCK |
                         SRB_TYPE_FLAG_STORAGE_REQUEST_BLOCK;
 
-    return (NTSTATUS)StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
+    return StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
 }

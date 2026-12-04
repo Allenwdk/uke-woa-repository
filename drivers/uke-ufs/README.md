@@ -7,7 +7,7 @@
 
 ## Verification
 
-Host tests pass; PnP status 0 in the golden baseline.
+v1.0.0.2: Microsoft boot-drive & dump-mode compliant (dump=1/hiber=1, <=12 KiB dump pool, pure storport.sys imports, zero registry in dump mode); live-verified HS-G4 Rate-B 2-Lane boot with dump_uke_ufs.sys loaded in the crashdump stack.
 
 ## Limits
 

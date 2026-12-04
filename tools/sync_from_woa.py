@@ -348,7 +348,7 @@ def scaffold_files(scaffold: Path) -> list[Path]:
         p = scaffold / name
         if p.is_file():
             result.append(p)
-    for sub in ("docs", "docs/zh-CN", "LICENSES", "tools", "manifest"):
+    for sub in (".github", "docs", "docs/zh-CN", "LICENSES", "tools", "manifest"):
         root = scaffold / sub
         if root.is_dir():
             for dirpath, dirnames, filenames in os.walk(root):

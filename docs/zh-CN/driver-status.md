@@ -8,7 +8,7 @@
 
 | 驱动 | 状态 | 说明 | 设备 ID | 验证 |
 |---|---|---|---|---|
-| `uke-ufs` | ACCEPTED | SM7675 UFS 主机控制器 miniport，Windows 启动存储路径。 | `ACPI\UKE0001`<br>`ACPI\QCOM24A5` | Host tests pass; PnP status 0 in the golden baseline. |
+| `uke-ufs` | ACCEPTED | SM7675 UFS 主机控制器 miniport，Windows 启动存储路径。 | `ACPI\UKE0001`<br>`ACPI\QCOM24A5` | v1.0.0.2: Microsoft boot-drive & dump-mode compliant (dump=1/hiber=1, <=12 KiB dump pool, pure storport.sys imports, zero registry in dump mode); live-verified HS-G4 Rate-B 2-Lane boot with dump_uke_ufs.sys loaded in the crashdump stack. |
 | `uke-gpio` | ACCEPTED | SM7675 TLMM GPIO 控制器驱动。 | `ACPI\UKEG0001` | Host tests pass; PnP status 0 in the golden baseline. |
 | `uke-qup-i2c` | ACCEPTED | QUPv3 GENI I2C 主机控制器驱动。 | `ACPI\UKEI0000`<br>`ACPI\UKEI0003`<br>`ACPI\UKEI0009`<br>`ACPI\UKEI000A` | Host tests pass; bus instances enumerate with PnP status 0 in the golden baseline. |
 | `uke-qup-spi` | ACCEPTED | QUPv3 GENI SPI 主机控制器驱动。 | `ACPI\UKES0004` | Host tests pass; PnP status 0 in the golden baseline. |

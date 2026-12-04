@@ -126,7 +126,7 @@ int main(void) {
         assert(UkeUfsIsWriteCommand(0x12u) == 0);
         assert(UkeUfsIsWriteCommand(0xA0u) == 0);
 
-        /* 6. LBA allowlist write guard (device sda35 window 17213184..30709503) */
+        /* 6. LBA allowlist write guard (e8c12a12 sda35 window 17213184..30709503) */
         {
             const uint64_t s = 17213184ull;
             const uint64_t e = 30709503ull;
@@ -152,6 +152,42 @@ int main(void) {
             assert(UkeUfsIsWriteAllowed(0u, 0u, unmap6, sizeof(unmap6), 0u, s, e) == 0);
             assert(UkeUfsIsWriteAllowed(0u, 0u, r10_gpt, sizeof(r10_gpt), 0u, s, e) == 1);
             assert(UkeUfsIsWriteAllowed(0u, 0u, w10_gpt, sizeof(w10_gpt), 0u, 0u, 0u) == 1);
+        }
+    }
+
+    /* 7. Microsoft boot-drive / dump-mode compliance checks */
+    {
+        assert(UFS_DUMP_UNCACHED_POOL_BYTES <= 32768u);
+        assert(UFS_DUMP_UNCACHED_POOL_BYTES == 12288u);
+        assert(UFS_DUMP_MAX_SCSI_SLOTS == 1u);
+        assert(UFS_DUMP_INTERNAL_SLOT == 0u);
+        assert(UFS_DUMP_MAX_XFER_BYTES == 65536u);
+
+        assert(UkeUfsParseDumpArgumentString(NULL) == 0u);
+        assert(UkeUfsParseDumpArgumentString("") == 0u);
+        assert(UkeUfsParseDumpArgumentString("dump=0") == 0u);
+        assert(UkeUfsParseDumpArgumentString("foo=bar;baz=1") == 0u);
+        assert(UkeUfsParseDumpArgumentString("dump=1") == 1u);
+        assert(UkeUfsParseDumpArgumentString("DUMP=1") == 1u);
+        assert(UkeUfsParseDumpArgumentString("foo=0; dump=1; bar=2") == 1u);
+        assert(UkeUfsParseDumpArgumentString("dump=2") == 2u);
+        assert(UkeUfsParseDumpArgumentString("hiber=1") == 2u);
+        assert(UkeUfsParseDumpArgumentString("HIBER=1") == 2u);
+        assert(UkeUfsParseDumpArgumentString("markdump=1") == 3u);
+        assert(UkeUfsParseDumpArgumentString("dump=3") == 3u);
+        assert(UkeUfsParseDumpArgumentString("dump=4") == 4u);
+        assert(UkeUfsParseDumpArgumentString("notdump=1") == 0u);
+
+        /* Direct streaming PRDT append without stack fragment array */
+        {
+            uint16_t cnt = 0u;
+            cnt = UkeUfsAppendPrdtSegment(slot.Prdt, UFS_DUMP_MAX_PRDT_ENTRIES, cnt, 0x0000000180000000ull, 0x1000u);
+            assert(cnt == 1u);
+            cnt = UkeUfsAppendPrdtSegment(slot.Prdt, UFS_DUMP_MAX_PRDT_ENTRIES, cnt, 0x0000000180004000ull, 0x2000u);
+            assert(cnt == 2u);
+            assert(slot.Prdt[0].DbAddr == 0x80000000u && slot.Prdt[0].DbCount == 0x0FFFu);
+            assert(slot.Prdt[1].DbAddr == 0x80004000u && slot.Prdt[1].DbCount == 0x1FFFu);
+            assert(UkeUfsAppendPrdtSegment(slot.Prdt, 2u, cnt, 0x80008000ull, 0x1000u) == 0u);
         }
     }
 

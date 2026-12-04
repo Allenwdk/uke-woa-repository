@@ -1,12 +1,38 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include <ntddk.h>
 #pragma warning(push)
-#pragma warning(disable: 4324)
+#pragma warning(disable: 4201 4214 4324)
+#include <miniport.h>
 #include <storport.h>
 #pragma warning(pop)
 #include <srbhelper.h>
+#ifdef _M_ARM64
+#include <intrin.h>
+#endif
+
+#ifndef REG_BINARY
+#define REG_BINARY 3u
+#endif
+#ifndef REG_DWORD
+#define REG_DWORD  4u
+#endif
+
+FORCEINLINE VOID UkeUfsMemZero(_Out_writes_bytes_all_(Len) PVOID Dst, _In_ SIZE_T Len) {
+    volatile UCHAR* p = (volatile UCHAR*)Dst;
+    SIZE_T i;
+    for (i = 0u; i < Len; ++i) {
+        p[i] = 0u;
+    }
+}
+
+FORCEINLINE VOID UkeUfsMemBarrier(VOID) {
+#ifdef _M_ARM64
+    __dmb(_ARM64_BARRIER_SY);
+#else
+    _ReadWriteBarrier();
+#endif
+}
 
 #include "uke_ufs_hw.h"
 #include "uke_ufs_codec.h"
@@ -75,15 +101,32 @@ typedef struct _UKE_UFS_SRB_EXT {
     ULONG   BounceBytes;
 } UKE_UFS_SRB_EXT, *PUKE_UFS_SRB_EXT;
 
+#define UKE_UFS_DUMP_DATA_MAGIC   0x44534655u /* 'UFSD' */
+#define UKE_UFS_DUMP_DATA_VERSION 1u
+
+typedef struct _UKE_UFS_DUMP_PRIVATE_DATA {
+    ULONG          Magic;
+    ULONG          Version;
+    ULONG          Size;
+    UKE_UFS_CONFIG Config;
+} UKE_UFS_DUMP_PRIVATE_DATA, *PUKE_UFS_DUMP_PRIVATE_DATA;
+
 typedef struct _UKE_UFS_EXTENSION {
     PVOID               MmioBase;
     ULONG               MmioLength;
     BOOLEAN             AdapterReady;
     BOOLEAN             InReset;
-    UCHAR               Reserved[2];
+    UCHAR               DumpMode;        /* 0=normal, non-zero=crash/hiber/mark/resume */
+    UCHAR               Reserved;
+
+    ULONG               MaxScsiSlots;    /* 31 in normal mode, 1 in dump mode */
+    ULONG               InternalSlot;    /* 31 in normal mode, 0 in dump mode */
+    ULONG               PoolBytes;       /* 136 KiB in normal mode, 12 KiB (<=32 KiB) in dump mode */
+    ULONG               MaxTransferLength;
 
     UKE_UFS_CONFIG      Config;
     UKE_UFS_TELEMETRY   Telemetry;
+    UKE_UFS_DUMP_PRIVATE_DATA DumpData;
 
     /* Uncached DMA buffers aligned to 4 KiB */
     PVOID               RawUncachedBase;
@@ -94,7 +137,7 @@ typedef struct _UKE_UFS_EXTENSION {
     UKE_UFS_UCD_SLOT*   Ucds;
     UINT64              UcdsPhysBase;
 
-    /* Active SCSI slots (0..UFS_MAX_SCSI_SLOTS - 1) synchronized by StorPort StartIo/ISR */
+    /* Active SCSI slots (0..MaxScsiSlots - 1) synchronized by StorPort StartIo/ISR */
     ULONG               ActiveSlotMask;
     UCHAR               NextTaskTag;
     UCHAR               Reserved2[3];
@@ -102,15 +145,18 @@ typedef struct _UKE_UFS_EXTENSION {
 } UKE_UFS_EXTENSION, *PUKE_UFS_EXTENSION;
 
 FORCEINLINE ULONG UkeUfsRegRead(_In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG Offset) {
-    return READ_REGISTER_ULONG((PULONG)((PUCHAR)Ext->MmioBase + Offset));
+    return StorPortReadRegisterUlong(Ext, (PULONG)((PUCHAR)Ext->MmioBase + Offset));
 }
 
 FORCEINLINE VOID UkeUfsRegWrite(_In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG Offset, _In_ ULONG Value) {
-    WRITE_REGISTER_ULONG((PULONG)((PUCHAR)Ext->MmioBase + Offset), Value);
+    StorPortWriteRegisterUlong(Ext, (PULONG)((PUCHAR)Ext->MmioBase + Offset), Value);
 }
 
+VOID UkeUfsInitDefaultConfig(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN IsDumpMode);
+VOID UkeUfsSanitizeConfig(_In_ PUKE_UFS_EXTENSION Ext);
 VOID UkeUfsReadConfig(_In_ PUKE_UFS_EXTENSION Ext);
-VOID UkeUfsSaveTelemetry(_In_ PUKE_UFS_EXTENSION Ext);
+VOID UkeUfsSaveTelemetry(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN AtPassive);
+BOOLEAN UkeUfsSyncCacheLun(_In_ PUKE_UFS_EXTENSION Ext, _In_ UCHAR Lun);
 
 BOOLEAN UkeUfsSendUic(
     _In_ PUKE_UFS_EXTENSION Ext,

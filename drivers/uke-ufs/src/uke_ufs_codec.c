@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: MIT
 #include "uke_ufs_codec.h"
 
-#ifdef UKE_KERNEL_BUILD
-#include <ntddk.h>
-#define uke_zero(dst, len) RtlZeroMemory((dst), (len))
-#define uke_copy(dst, src, len) RtlCopyMemory((dst), (src), (len))
-#else
-#include <string.h>
-#define uke_zero(dst, len) memset((dst), 0, (len))
-#define uke_copy(dst, src, len) memcpy((dst), (src), (len))
-#endif
+static void uke_zero(void* dst, size_t len) {
+    uint8_t* p = (uint8_t*)dst;
+    size_t i;
+    for (i = 0u; i < len; ++i) {
+        p[i] = 0u;
+    }
+}
+
+static void uke_copy(void* dst, const void* src, size_t len) {
+    uint8_t* d = (uint8_t*)dst;
+    const uint8_t* s = (const uint8_t*)src;
+    size_t i;
+    for (i = 0u; i < len; ++i) {
+        d[i] = s[i];
+    }
+}
 
 void UkeUfsEncodeUtrd(
     UKE_UFSHCI_UTRD* utrd,
@@ -90,6 +97,38 @@ void UkeUfsEncodeCommand(
     }
 }
 
+uint16_t UkeUfsAppendPrdtSegment(
+    UKE_UFSHCI_PRDT_ENTRY* prdt,
+    uint16_t maxEntries,
+    uint16_t currentCount,
+    uint64_t physAddr,
+    uint32_t length
+) {
+    uint16_t count = currentCount;
+    uint64_t addr = physAddr;
+    uint32_t rem = length;
+    if ((addr & 0x3ull) != 0ull || rem == 0u) {
+        return 0u; /* UFSHCI PRDT Base Address must be DWORD-aligned */
+    }
+    while (rem > 0u) {
+        uint32_t seg = (rem > UFS_MAX_PRDT_SEG_BYTES) ? UFS_MAX_PRDT_SEG_BYTES : rem;
+        uint32_t alignedSeg;
+        if (count >= maxEntries) {
+            return 0u;
+        }
+        /* UFSHCI DbCount bits[1:0] are 11b (4-byte granularity - 1). */
+        alignedSeg = (seg + 3u) & ~3u;
+        prdt[count].DbAddr = (uint32_t)(addr & 0xFFFFFFFCull);
+        prdt[count].DbAddrU = (uint32_t)(addr >> 32);
+        prdt[count].Reserved = 0u;
+        prdt[count].DbCount = (alignedSeg - 1u) & 0x3FFFFu;
+        ++count;
+        addr += seg;
+        rem -= seg;
+    }
+    return count;
+}
+
 uint16_t UkeUfsEncodePrdtFromFragments(
     UKE_UFSHCI_PRDT_ENTRY* prdt,
     uint16_t maxEntries,
@@ -102,34 +141,87 @@ uint16_t UkeUfsEncodePrdtFromFragments(
     uint32_t i;
 
     for (i = 0u; i < fragmentCount; ++i) {
-        uint64_t addr = fragments[i].PhysAddr;
-        uint32_t rem = fragments[i].Length;
-        if ((addr & 0x3ull) != 0ull) {
-            return 0u; /* UFSHCI PRDT Base Address must be DWORD-aligned */
+        uint16_t nextCount = UkeUfsAppendPrdtSegment(
+            prdt, maxEntries, count, fragments[i].PhysAddr, fragments[i].Length
+        );
+        if (nextCount == 0u) {
+            return 0u;
         }
-        while (rem > 0u) {
-            uint32_t seg = (rem > UFS_MAX_PRDT_SEG_BYTES) ? UFS_MAX_PRDT_SEG_BYTES : rem;
-            uint32_t alignedSeg;
-            if (count >= maxEntries) {
-                return 0u;
-            }
-            /* UFSHCI DbCount bits[1:0] are 11b (4-byte granularity - 1). */
-            alignedSeg = (seg + 3u) & ~3u;
-            prdt[count].DbAddr = (uint32_t)(addr & 0xFFFFFFFCull);
-            prdt[count].DbAddrU = (uint32_t)(addr >> 32);
-            prdt[count].Reserved = 0u;
-            prdt[count].DbCount = (alignedSeg - 1u) & 0x3FFFFu;
-            ++count;
-            addr += seg;
-            rem -= seg;
-            total += seg;
-        }
+        count = nextCount;
+        total += fragments[i].Length;
     }
 
     if (outTotalBytes != NULL) {
         *outTotalBytes = total;
     }
     return count;
+}
+
+static char uke_tolower_ascii(char c) {
+    if (c >= 'A' && c <= 'Z') {
+        return (char)(c + ('a' - 'A'));
+    }
+    return c;
+}
+
+static int uke_match_token_prefix(const char* p, const char* token) {
+    size_t i = 0u;
+    while (token[i] != '\0') {
+        if (p[i] == '\0' || uke_tolower_ascii(p[i]) != token[i]) {
+            return 0;
+        }
+        ++i;
+    }
+    return 1;
+}
+
+static int uke_is_delim(char c) {
+    return (c == '\0' || c == ' ' || c == '\t' || c == ';' || c == ',' || c == '\r' || c == '\n');
+}
+
+uint8_t UkeUfsParseDumpArgumentString(const char* argString) {
+    const char* p = argString;
+    if (p == NULL) {
+        return 0u;
+    }
+    while (*p != '\0') {
+        while (*p != '\0' && uke_is_delim(*p)) {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        if (uke_match_token_prefix(p, "dump=")) {
+            char v = p[5];
+            if (v == '1') {
+                return 1u; /* DUMP_MODE_CRASH */
+            }
+            if (v == '2') {
+                return 2u; /* DUMP_MODE_HIBER */
+            }
+            if (v == '3') {
+                return 3u; /* DUMP_MODE_MARK_MEMORY */
+            }
+            if (v == '4') {
+                return 4u; /* DUMP_MODE_RESUME */
+            }
+            if (v >= '1' && v <= '9') {
+                return 1u;
+            }
+        } else if (uke_match_token_prefix(p, "hiber=")) {
+            if (p[6] >= '1' && p[6] <= '9') {
+                return 2u; /* DUMP_MODE_HIBER */
+            }
+        } else if (uke_match_token_prefix(p, "markdump=")) {
+            if (p[9] >= '1' && p[9] <= '9') {
+                return 3u; /* DUMP_MODE_MARK_MEMORY */
+            }
+        }
+        while (*p != '\0' && !uke_is_delim(*p)) {
+            ++p;
+        }
+    }
+    return 0u;
 }
 
 void UkeUfsDecodeResponse(

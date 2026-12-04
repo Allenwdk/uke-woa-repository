@@ -155,6 +155,13 @@ extern "C" {
 #define UFS_MAX_PRDT_SEG_BYTES    0x40000u /* 256 KiB per PRDT entry per JESD223 */
 #define UFS_MAX_XFER_BYTES        (512u * 1024u)
 
+/* Dump/hibernation mode caps: <= 32 KiB noncached pool (Microsoft boot-drive restriction) */
+#define UFS_DUMP_MAX_SCSI_SLOTS   1u
+#define UFS_DUMP_INTERNAL_SLOT    0u
+#define UFS_DUMP_MAX_XFER_BYTES   (64u * 1024u)
+#define UFS_DUMP_MAX_PRDT_BREAKS  16u /* 17 pages covers 64 KiB even unaligned */
+#define UFS_DUMP_MAX_PRDT_ENTRIES 32u
+
 #define UFS_UCD_RESP_OFFSET_BYTES 0x0080u
 #define UFS_UCD_RESP_MAX_BYTES    0x0080u
 #define UFS_UCD_PRDT_OFFSET_BYTES 0x0100u
@@ -247,10 +254,12 @@ typedef struct _UKE_UFS_UCD_SLOT {
 
 #pragma pack(pop)
 
-/* Pool sizing: 4096 alignment headroom + 4096 header block + 32 * 4096 UCD slots */
-#define UFS_UNCACHED_POOL_BYTES (4096u + 4096u + (UFS_MAX_TRD_SLOTS * UFS_UCD_SLOT_STRIDE_BYTES))
+/* Pool sizing: 4096 alignment headroom + 4096 header block + N * 4096 UCD slots */
+#define UFS_UNCACHED_POOL_BYTES      (4096u + 4096u + (UFS_MAX_TRD_SLOTS * UFS_UCD_SLOT_STRIDE_BYTES))
+#define UFS_DUMP_UNCACHED_POOL_BYTES (4096u + 4096u + UFS_UCD_SLOT_STRIDE_BYTES) /* 12 KiB <= 32 KiB dump cap */
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(UFS_DUMP_UNCACHED_POOL_BYTES <= 32768u, "Dump mode uncached pool must not exceed 32 KiB");
 _Static_assert(sizeof(UKE_UFSHCI_UTRD) == 32, "UTRD must be 32 bytes");
 _Static_assert(sizeof(UKE_UFSHCI_PRDT_ENTRY) == 16, "PRDT entry must be 16 bytes");
 _Static_assert(sizeof(UKE_UFSHCI_UTMRD) == 80, "UTMRD must be 80 bytes");

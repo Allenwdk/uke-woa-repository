@@ -1,14 +1,20 @@
 {
-  "generated_at": "2026-12-03T23:12:55",
+  "generated_at": "2026-12-04T10:11:02",
   "woa_root": "E:\\!PROJECT_MIPAD7_WINARM\\WoA",
   "repo_root": "E:\\!PROJECT_MIPAD7_WINARM\\opensource\\uke-woa-repository",
-  "file_count": 259,
+  "file_count": 261,
   "files": [
     {
       "path": ".gitattributes",
       "source": "scaffold:.gitattributes",
       "bytes": 39,
       "sha256": "552a19a72d22a289991671e345a134ba0023558e9c459b52dc7e7c3487dc1f1d"
+    },
+    {
+      "path": ".github/workflows/codeql.yml",
+      "source": "scaffold:.github/workflows/codeql.yml",
+      "bytes": 1303,
+      "sha256": "9db8bc87546d9da7d335272866e3cba6176b96c42a25b7fa573f48c2e080f507"
     },
     {
       "path": ".gitignore",
@@ -37,8 +43,8 @@
     {
       "path": "docs/driver-status.md",
       "source": "generated:driver-status",
-      "bytes": 5881,
-      "sha256": "c4a207f10d58026dbaf2a6bd047f309e99ebc103ddf1c36f1f8f408f2f4776b7"
+      "bytes": 6065,
+      "sha256": "1e7ddb28dfd5841da9b5d817560a8aaa453ebea3308edb84d3030bf18ca61baa"
     },
     {
       "path": "docs/firmware.md",
@@ -73,8 +79,8 @@
     {
       "path": "docs/zh-CN/driver-status.md",
       "source": "generated:driver-status-zh",
-      "bytes": 6488,
-      "sha256": "cf32e8b3be9799a9ca2cf6d0649ffc45952162cd22cfaed13e861ec9bb6b7790"
+      "bytes": 6672,
+      "sha256": "14e06d37fd62e32d929ff7cc201317a59c0ea2a2a1f8ffe6255ba3620c7680ff"
     },
     {
       "path": "docs/zh-CN/firmware.md",
@@ -1099,62 +1105,62 @@
     {
       "path": "drivers/uke-ufs/build.py",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-ufs\\build.py",
-      "bytes": 4859,
-      "sha256": "71e63373386cc7a554475e9d23e096ecf403dbd3f9cd6f371bf41465bb4926b4"
+      "bytes": 5422,
+      "sha256": "9d14af5996c50edf24afb7aa9328fb1a1ccc1e34686279aa46bb237f540aa492"
     },
     {
       "path": "drivers/uke-ufs/README.md",
       "source": "generated:README",
-      "bytes": 891,
-      "sha256": "a921d890190f2a0b0808f3fc39356e36aa76c69641b94f4d5a99d279d14ee6c9"
+      "bytes": 1075,
+      "sha256": "9f0d423cb95ffc877f64e17135131a9f8c6f6047eaebf84a2557c7ed72dbfc45"
     },
     {
       "path": "drivers/uke-ufs/src/uke_ufs.h",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-ufs\\src\\uke_ufs.h",
-      "bytes": 4397,
-      "sha256": "3b3573db1d3d9575eeda6e7b3adc8a1448fdcf35834287ce421d597d0e119f35"
+      "bytes": 5882,
+      "sha256": "eba2dcdfce9b3d1af1fa7e1f885fa5c2e26ad893b868818d1225f8e5634c1051"
     },
     {
       "path": "drivers/uke-ufs/src/uke_ufs_codec.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-ufs\\src\\uke_ufs_codec.c",
-      "bytes": 8841,
-      "sha256": "374c2b042171091038d59e70844b621c42f397e3e952a1976e69710ce765a10e"
+      "bytes": 11078,
+      "sha256": "aad4a264a0124d498d5c7c5c4ff77dea55aea80059902e38cf4bf7ddd018eaf5"
     },
     {
       "path": "drivers/uke-ufs/src/uke_ufs_codec.h",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-ufs\\src\\uke_ufs_codec.h",
-      "bytes": 1708,
-      "sha256": "4fae5ccb4ef12b1c84bbb84f28f4cecdab5a78948d61767a8145fb3a13bd54b7"
+      "bytes": 2169,
+      "sha256": "957a87be2a6eb6988a3a1dd4e51309932a46eee13c60ed3c1186576f9dac02dd"
     },
     {
       "path": "drivers/uke-ufs/src/uke_ufs_hw.h",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-ufs\\src\\uke_ufs_hw.h",
-      "bytes": 10029,
-      "sha256": "eac5af82146b7600ba31c4a2ecf0b6088a49e970af726092019b0d945c0f286d"
+      "bytes": 10589,
+      "sha256": "d7156dba72169eb467aa0778b86ae7279707aa4db05106d7aa73633a3a5c3872"
     },
     {
       "path": "drivers/uke-ufs/src/uke_ufs_hwinit.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-ufs\\src\\uke_ufs_hwinit.c",
-      "bytes": 20628,
-      "sha256": "883fb60e758fb612e3af2b5448236e775cf439418db7ff2a0e6acf7cc8fb97d0"
+      "bytes": 22698,
+      "sha256": "f2184d5ebc4568dcb4f250ddac7f91cc5deb1fc53fadf1ce9304076f1b92bd62"
     },
     {
       "path": "drivers/uke-ufs/src/uke_ufs_storport.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-ufs\\src\\uke_ufs_storport.c",
-      "bytes": 19322,
-      "sha256": "b494d18d09ac7bdfb11e6ca0107f1bc7d1b34c19bde05c2133d46c48560af20f"
+      "bytes": 23695,
+      "sha256": "5a4667e335fb3d79faeff629e2a36c744159d7aecf436ca6f01d22c15aa6cdd3"
     },
     {
       "path": "drivers/uke-ufs/tests/uke_ufs_host_test.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-ufs\\tests\\uke_ufs_host_test.c",
-      "bytes": 8054,
-      "sha256": "e497d99127a2a10c6b091b417fa27d4db52e318ac7bdc6784f655070a7d936fe"
+      "bytes": 9991,
+      "sha256": "6fbfba6b23087d37f092229d9977e5fafe6115d5e85bc7c5b16702e00d407908"
     },
     {
       "path": "drivers/uke-ufs/uke_ufs.inf",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-ufs\\uke_ufs.inf",
       "bytes": 2266,
-      "sha256": "b11f368db8ba92f2fcce282477903e689b691eb36932a0103fd8baae53dc1140"
+      "sha256": "517da2570c873e371d1362aa9e0cebe1bcd934d2fe124be73cbc33f09e507d02"
     },
     {
       "path": "drivers/uke-usb-phy/build.py",
@@ -1535,10 +1541,16 @@
       "sha256": "7e809a2e1fddadb5c9f1198b024c5437bb66b2e7f77833b690f595c439e361c2"
     },
     {
+      "path": "tools/codeql_build.py",
+      "source": "scaffold:tools/codeql_build.py",
+      "bytes": 12362,
+      "sha256": "d0db8242067ea451153c64a880e8930049f6527a98fce988c49c1c30f604d01a"
+    },
+    {
       "path": "tools/manifest/drivers.json",
       "source": "scaffold:tools/manifest/drivers.json",
-      "bytes": 18705,
-      "sha256": "12cee9a2cdfd49510cd5f95394def93fb42ffbd56009c60a616f6eba274b5508"
+      "bytes": 20758,
+      "sha256": "2f2a8e21886357c617b92ff15a94c6338e12cd73c58c807055268fd05b2dd2d3"
     },
     {
       "path": "tools/manifest/references.json",
@@ -1549,8 +1561,8 @@
     {
       "path": "tools/sync_from_woa.py",
       "source": "scaffold:tools/sync_from_woa.py",
-      "bytes": 19796,
-      "sha256": "92ed79be1c525fb316da5051300c7510fdd54036d44d07c7ad28bc9038b6cb48"
+      "bytes": 19807,
+      "sha256": "536a26e13769fb809854f6aeacdcb87c9d64b3778f3f500e29f75ea0b71ac341"
     },
     {
       "path": "tools/verify_repo.py",

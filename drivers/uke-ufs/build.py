@@ -94,10 +94,24 @@ run_step(
         '/Fe' + str(sys_unsigned),
         '/link', '/driver', '/subsystem:native', '/entry:DriverEntry',
         '/nodefaultlib', '/incremental:no', '/integritycheck',
-        'ntoskrnl.lib', 'hal.lib', 'storport.lib',
+        'storport.lib',
     ],
     OUT_ARM64, env_arm64, OUT_ARM64 / 'build.log'
 )
+
+# 2b. Verify pure storport.sys-only imports (Microsoft boot-drive / dump-mode compliance)
+imports_out = run_step(
+    [str(VC / 'bin/Hostx64/arm64/dumpbin.exe'), '/imports', str(sys_unsigned)],
+    OUT_ARM64, env_arm64, OUT_ARM64 / 'imports.log'
+)
+imported_dlls = [
+    line.strip().lower()
+    for line in imports_out.splitlines()
+    if line.strip().lower().endswith(('.sys', '.dll', '.exe'))
+    and not line.strip().lower().startswith('dump of file ')
+]
+assert imported_dlls == ['storport.sys'], f'Non-Storport imports found: {imported_dlls}'
+print('IMPORTS_VERIFIED:', imported_dlls)
 
 # 3. Package layout + InfVerif + Inf2Cat verification
 pkg_sys = OUT_PKG / 'uke_ufs.sys'

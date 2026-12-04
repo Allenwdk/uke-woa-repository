@@ -55,6 +55,14 @@ void UkeUfsEncodeCommand(
     uint8_t cdbLength
 );
 
+uint16_t UkeUfsAppendPrdtSegment(
+    UKE_UFSHCI_PRDT_ENTRY* prdt,
+    uint16_t maxEntries,
+    uint16_t currentCount,
+    uint64_t physAddr,
+    uint32_t length
+);
+
 uint16_t UkeUfsEncodePrdtFromFragments(
     UKE_UFSHCI_PRDT_ENTRY* prdt,
     uint16_t maxEntries,
@@ -62,6 +70,13 @@ uint16_t UkeUfsEncodePrdtFromFragments(
     uint32_t fragmentCount,
     uint32_t* outTotalBytes
 );
+
+/*
+ * Parse Storport HwStorFindAdapter ArgumentString for boot/dump/hiber tokens
+ * ("dump=1", "dump=2", "hiber=1", "markdump=1", case-insensitive).
+ * Returns 0 if normal mode, or non-zero dump mode (1=crash, 2=hiber, 3=mark).
+ */
+uint8_t UkeUfsParseDumpArgumentString(const char* argString);
 
 void UkeUfsDecodeResponse(
     const UKE_UFSHCI_UTRD* utrd,
