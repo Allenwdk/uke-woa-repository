@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-04T10:11:02",
+  "generated_at": "2026-12-04T10:29:10",
   "woa_root": "E:\\!PROJECT_MIPAD7_WINARM\\WoA",
   "repo_root": "E:\\!PROJECT_MIPAD7_WINARM\\opensource\\uke-woa-repository",
-  "file_count": 261,
+  "file_count": 263,
   "files": [
     {
       "path": ".gitattributes",
@@ -14,13 +14,19 @@
       "path": ".github/workflows/codeql.yml",
       "source": "scaffold:.github/workflows/codeql.yml",
       "bytes": 1303,
-      "sha256": "9db8bc87546d9da7d335272866e3cba6176b96c42a25b7fa573f48c2e080f507"
+      "sha256": "c0d309d4b664b93fa8c1e0e35479091dd2d0ecd7d99af275daa4ea4b8f9c1dfc"
+    },
+    {
+      "path": ".github/workflows/sonarcloud.yml",
+      "source": "scaffold:.github/workflows/sonarcloud.yml",
+      "bytes": 1848,
+      "sha256": "f22944fcf5d080ed67d46e3ce8dc77dba9983862346df82f858517f118c4a953"
     },
     {
       "path": ".gitignore",
       "source": "scaffold:.gitignore",
-      "bytes": 304,
-      "sha256": "4894be934c0b80f3e997b37ce55c28e8881fccfdf5772bbd4e898a308774c8f4"
+      "bytes": 329,
+      "sha256": "190b7819e73935ae4c47281b1c89753ce570a8d49ab6e36439aafa4c94776b24"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -1523,6 +1529,12 @@
       "sha256": "de26171d49a0058e914e1284d9b82c73059e5769b89be8ff809da0a4f214ab39"
     },
     {
+      "path": "sonar-project.properties",
+      "source": "scaffold:sonar-project.properties",
+      "bytes": 389,
+      "sha256": "50c7646770d112d95dda7f49022a8c97d41b9224a1280db658b64122cce4c864"
+    },
+    {
       "path": "THIRD_PARTY_NOTICES.md",
       "source": "scaffold:THIRD_PARTY_NOTICES.md",
       "bytes": 11746,
@@ -1543,8 +1555,8 @@
     {
       "path": "tools/codeql_build.py",
       "source": "scaffold:tools/codeql_build.py",
-      "bytes": 12362,
-      "sha256": "d0db8242067ea451153c64a880e8930049f6527a98fce988c49c1c30f604d01a"
+      "bytes": 12360,
+      "sha256": "833a5efe915dc934ae59b238c0459227e1e3cf1ef20e42d76825eb06f3d0afb6"
     },
     {
       "path": "tools/manifest/drivers.json",
@@ -1561,8 +1573,8 @@
     {
       "path": "tools/sync_from_woa.py",
       "source": "scaffold:tools/sync_from_woa.py",
-      "bytes": 19807,
-      "sha256": "536a26e13769fb809854f6aeacdcb87c9d64b3778f3f500e29f75ea0b71ac341"
+      "bytes": 19835,
+      "sha256": "fdeead993ecfc7b9e6d6667a65163fb0f76ebf4709a28a5719c76f71cb17c7c2"
     },
     {
       "path": "tools/verify_repo.py",

@@ -233,13 +233,15 @@ def main() -> int:
                 inc_dirs.append(str(shared_dir))
 
         env = dict(base_env)
+        env["INCLUDE"] = ""
         cmd = [str(cl_x64), "/nologo", "/c", "/W3", "/O2", f"/Fo{obj_file}"]
+        sys_inc: list[str] = []
 
         if kind in ("km", "wificx"):
             if not km_inc:
                 skipped += 1
                 continue
-            env["INCLUDE"] = os.pathsep.join(wificx_inc if kind == "wificx" else km_inc)
+            sys_inc = wificx_inc if kind == "wificx" else km_inc
             cmd.extend([
                 "/kernel", "/GS-", "/D_AMD64_", "/DAMD64",
                 "/DUKE_KERNEL_BUILD=1", "/DUNICODE", "/D_UNICODE",
@@ -264,7 +266,7 @@ def main() -> int:
             if not umdf_inc:
                 skipped += 1
                 continue
-            env["INCLUDE"] = os.pathsep.join(umdf_inc)
+            sys_inc = umdf_inc
             cmd.extend([
                 "/D_AMD64_", "/DAMD64", "/DUMDF_VERSION_MAJOR=2", "/DUMDF_VERSION_MINOR=33",
                 "/DUMDF_USING_NTSTATUS",
@@ -272,14 +274,14 @@ def main() -> int:
             ])
             cmd.append("/TP" if is_cpp else "/TC")
         else:
-            env["INCLUDE"] = os.pathsep.join(um_inc)
+            sys_inc = um_inc
             cmd.extend(["/D_CRT_SECURE_NO_WARNINGS", "/D_WIN32_WINNT=0x0A00"])
             if is_cpp:
                 cmd.extend(["/TP", "/EHsc", "/std:c++20", "/permissive-", "/utf-8", "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX"])
             else:
                 cmd.extend(["/TC", "/std:c11"])
 
-        for inc in inc_dirs:
+        for inc in inc_dirs + sys_inc:
             cmd.append("/I" + inc)
         cmd.append(str(src))
 

@@ -1,6 +1,8 @@
 # Build outputs
 out/
 build/
+bw-output/
+.scannerwork/
 *.obj
 *.sys
 *.cat

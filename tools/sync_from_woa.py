@@ -344,7 +344,7 @@ def render_status(drivers: list[dict], excluded: list[dict], main_license: str) 
 def scaffold_files(scaffold: Path) -> list[Path]:
     result = []
     for name in ("README.md", "README.zh-CN.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.zh-CN.md",
-                 "CONTRIBUTING.md", "SECURITY.md", ".gitignore", ".gitattributes"):
+                 "CONTRIBUTING.md", "SECURITY.md", ".gitignore", ".gitattributes", "sonar-project.properties"):
         p = scaffold / name
         if p.is_file():
             result.append(p)
