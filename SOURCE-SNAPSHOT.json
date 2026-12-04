@@ -110,7 +110,8 @@
       "path": "drivers/uke-adsp/build.py",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-adsp\\build.py",
       "bytes": 8364,
-      "sha256": "8d4f1179d409905ec969cd2f699fb3a734b098d60146abb4a7cc2b399390b8f1"
+      "sha256": "ffa1968ee032cf146bd8f7ca09c002551aadf14a6d0a07836de6933297e47fe6",
+      "size": 8368
     },
     {
       "path": "drivers/uke-adsp/README.md",
@@ -1220,7 +1221,8 @@
       "path": "drivers/uke-sensors/build.py",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-sensors\\build.py",
       "bytes": 6126,
-      "sha256": "de18fd734b7f97097eef9f3e86cbc6d81c805dc4d6d5377d25499c6bc712deea"
+      "sha256": "20eeb6184fa439b65fe143a1b5dcd39df0e3e9431d9b2c2671a6283ffc8b7b40",
+      "size": 6130
     },
     {
       "path": "drivers/uke-sensors/README.md",
@@ -1892,7 +1894,8 @@
       "path": "sonar-project.properties",
       "source": "scaffold:sonar-project.properties",
       "bytes": 799,
-      "sha256": "718edb990434c6d16cfe58c0dca7dc5085d5825b45a5073a8e0447536b58d0e6"
+      "sha256": "e9d22eb714ef3492e424589e7cc8fb9826e204a7136933cdf60f4a5c4c189151",
+      "size": 821
     },
     {
       "path": "THIRD_PARTY_NOTICES.md",

@@ -25,7 +25,7 @@ VERSION = "10.0.26100.0"
 OUT = ROOT / "out"
 OUT_X64 = OUT / "x64"
 OUT_ARM64 = OUT / "arm64"
-PKG_VERSION = re.search(r"(?im)^DriverVer\s*=\s*[^,\r\n]+,([\d.]+)", (ROOT / "uke_adsp.inf").read_text())[1]
+PKG_VERSION = re.search(r"(?im)^DriverVer[ \t]*=[ \t]*[^,\s]+,([\d.]+)", (ROOT / "uke_adsp.inf").read_text())[1]
 OUT_PKG = OUT / f"unsigned-{PKG_VERSION}"
 for d in (OUT_X64, OUT_ARM64, OUT_PKG):
     d.mkdir(parents=True, exist_ok=True)
