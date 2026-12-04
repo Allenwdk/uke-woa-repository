@@ -9,7 +9,7 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parent
-ADSP_SRC = ROOT.parent / "uke-adsp/src"
+COMMON_INC = ROOT.parent / "common/include"
 VC = Path(os.environ.get("UKE_MSVC_DIR", ""))
 if not VC.is_dir():
     raise SystemExit("UKE_MSVC_DIR must point to the MSVC toolset directory")
@@ -105,7 +105,7 @@ def main() -> None:
         "/DUMDF_USING_NTSTATUS", "/DUNICODE", "/D_UNICODE",
         "/DNTDDI_VERSION=0x0A00000C", "/D_WIN32_WINNT=0x0A00",
         "/I" + str(ROOT / "src"),
-        "/I" + str(ADSP_SRC),
+        "/I" + str(COMMON_INC),
     ]
 
     objs = []

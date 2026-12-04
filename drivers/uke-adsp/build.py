@@ -138,7 +138,7 @@ def main() -> None:
         [
             str(VC / "bin/Hostx64/arm64/armasm64.exe"),
             "-nologo",
-            str(WPSS_SRC / "uke_wpss_smc.asm"),
+            str(ROOT.parent / "common/tier2_arch/uke_arm64_smc.asm"),
             "-o", str(smc_obj),
         ],
         OUT_ARM64, env_arm64, OUT_ARM64 / "uke_wpss_smc.log",

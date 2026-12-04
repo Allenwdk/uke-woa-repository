@@ -3,7 +3,7 @@
 
 #include <ntddk.h>
 #include "uke_audio_proto.h"
-#include "uke_adsp_ioctl.h"
+#include <uke/adsp_ioctl.h>
 
 #ifdef __cplusplus
 extern "C" {

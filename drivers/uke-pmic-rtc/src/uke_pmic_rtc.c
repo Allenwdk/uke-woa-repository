@@ -6,7 +6,7 @@
 #include <initguid.h>
 #pragma warning(pop)
 
-#include "uke_spmi_bus_if.h"
+#include <uke/spmi_bus_if.h>
 #include "uke_pmic_rtc_hw.h"
 
 #define UKE_RTC_REG_MAX_CHARS 191U

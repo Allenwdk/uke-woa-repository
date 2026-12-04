@@ -8,7 +8,7 @@
 #pragma warning(pop)
 
 #include "uke_spmi_hw.h"
-#include "uke_spmi_bus_if.h"
+#include <uke/spmi_bus_if.h>
 
 #define UKE_SPMI_BTN_POOL_TAG               'BtSU'
 #define UKE_SPMI_BTN_POLL_INTERVAL_MS       20U

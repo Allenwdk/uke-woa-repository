@@ -161,6 +161,12 @@ def main() -> int:
         for p in sorted((repo / "tools").rglob("*.py")):
             if p.is_file() and "SPDX-License-Identifier: MIT" not in p.read_text(encoding="utf-8", errors="replace"):
                 problems.append(f"missing MIT SPDX: {p.relative_to(repo)}")
+        common_root = repo / "drivers" / "common"
+        if common_root.is_dir():
+            for p in sorted(common_root.rglob("*")):
+                if p.is_file() and p.suffix.lower() in code_suffix:
+                    if "SPDX-License-Identifier: MIT" not in p.read_text(encoding="utf-8", errors="replace"):
+                        problems.append(f"missing MIT SPDX: {p.relative_to(repo)}")
         wrapper = thp / "uke_thp_replay.cpp"
         if wrapper.is_file() and "SPDX-License-Identifier: GPL-3.0-or-later" not in wrapper.read_text(encoding="utf-8", errors="replace"):
             problems.append("touch-thp wrapper missing GPL-3.0-or-later SPDX")

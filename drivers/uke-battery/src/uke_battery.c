@@ -9,10 +9,10 @@
 #include <initguid.h>
 #pragma warning(pop)
 
-#include "uke_spmi_bus_if.h"
+#include <uke/spmi_bus_if.h>
 #include "uke_battery_hw.h"
 #include "uke_batt_glink.h"
-#include "uke_adsp_ioctl.h"
+#include <uke/adsp_ioctl.h>
 
 #define UKE_BATT_POOL_TAG           'taBU'
 #define UKE_BATT_POLL_INTERVAL_MS   3000U

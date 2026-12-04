@@ -78,7 +78,7 @@ def make_arm64_env() -> dict[str, str]:
     ])
     env["INCLUDE"] = os.pathsep.join([
         str(ROOT / "src"),
-        str(ROOT.parent / "uke-spmi/src"),
+        str(ROOT.parent / "common/include"),
         str(WDK_ARM64 / f"Include/{VERSION}/km"),
         str(WDK_ARM64 / f"Include/{VERSION}/km/crt"),
         str(WDK_ARM64 / f"Include/{VERSION}/shared"),

@@ -16,7 +16,7 @@
 #include "uke_ssc_proto.h"
 #include "uke_tftp.h"
 #include "uke_fastrpc.h"
-#include "uke_adsp_ioctl.h"
+#include <uke/adsp_ioctl.h>
 
 #define UKE_SENSOR_COUNT            4U
 #define UKE_SENSOR_IDX_ACCEL        0U

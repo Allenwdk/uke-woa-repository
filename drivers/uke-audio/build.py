@@ -95,7 +95,7 @@ def main() -> None:
         [
             str(VC / "bin/Hostx64/arm64/armasm64.exe"),
             "-nologo",
-            str(WPSS_SRC / "uke_wpss_smc.asm"),
+            str(ROOT.parent / "common/tier2_arch/uke_arm64_smc.asm"),
             "-o", str(smc_obj),
         ],
         OUT_ARM64, env_arm64, OUT_ARM64 / "uke_wpss_smc.log",
@@ -107,7 +107,7 @@ def main() -> None:
         "/D_ARM64_", "/DARM64", "/DUKE_KERNEL_BUILD=1",
         "/DWINNT=1", "/DNTDDI_VERSION=0x0A00000C", "/D_WIN32_WINNT=0x0A00",
         "/I" + str(ROOT / "src"),
-        "/I" + str(ADSP_SRC),
+        "/I" + str(ROOT.parent / "common/include"),
         "/I" + str(I2C_SRC),
         "/I" + str(WPSS_SRC),
     ]

@@ -260,6 +260,25 @@ def main() -> int:
     overall_ok = True
     selected = {x.strip() for x in args.drivers.split(",") if x.strip()} if args.drivers else None
     if args.build_all or selected:
+        common_build = REPO / "drivers/common/build.py"
+        if common_build.is_file():
+            t0 = time.monotonic()
+            print("[uke_build] Building drivers/common (Tier 0-3 static libs & host tests)...")
+            cres = subprocess.run(
+                [sys.executable, str(common_build)],
+                cwd=str(common_build.parent),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            dt = round(time.monotonic() - t0, 2)
+            cok = cres.returncode == 0
+            print(f"  -> {'PASS' if cok else 'FAIL'} ({dt}s)")
+            if not cok:
+                overall_ok = False
+                for line in (cres.stdout + "\n" + cres.stderr).strip().splitlines()[-8:]:
+                    print(f"     {line}")
         comps = load_ordered_components(selected)
         comp_results = []
         for comp in comps:

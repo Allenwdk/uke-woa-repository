@@ -5,7 +5,7 @@
 #pragma warning(pop)
 
 #include "uke_audio_hw.h"
-#include "uke_adsp_ioctl.h"
+#include <uke/adsp_ioctl.h>
 #include "uke_qup_i2c_hw.h"
 #include "uke_wpss_power.h"
 #include "uke_wpss_smmu.h"

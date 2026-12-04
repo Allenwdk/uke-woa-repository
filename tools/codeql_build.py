@@ -272,6 +272,8 @@ def main() -> int:
         if "uke-sensors" in rel and (REPO / "drivers/uke-adsp/src").is_dir():
             inc_dirs.append(str(REPO / "drivers/uke-adsp/src"))
         for shared_sub in (
+            "drivers/common/include",
+            "drivers/common",
             "drivers/uke-adsp/src",
             "drivers/uke-qup-i2c/src",
             "drivers/uke-qup-uart/src",

@@ -21,7 +21,7 @@
 #include <vhf.h>
 #include "uke_pen_proto.h"
 #include "uke_pen_abi.h"
-#include "uke_touch_pen_abi.h"
+#include <uke/touch_pen_abi.h>
 #include "uke_pen_hand.h"
 
 /* The pure parser keeps its own copy of the ground-truth hand-packet layout
