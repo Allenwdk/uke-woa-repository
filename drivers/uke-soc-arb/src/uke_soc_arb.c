@@ -149,19 +149,38 @@ static void ArbSmmuWriteGr1(void *ctx, uke_u32 off, uke_u32 val)
 static uke_u32 ArbSmmuReadCb(void *ctx, uke_u32 cbIdx, uke_u32 off)
 {
     PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)ctx;
-    uke_u32 rel = dev->SmmuCbBaseOff + (cbIdx * dev->SmmuPageSize) + off;
-    if (rel + 4U > UKE_ARB_SMMU_SIZE) {
+    PHYSICAL_ADDRESS pa;
+    volatile UINT8 *va;
+    uke_u32 val = 0U;
+
+    if (dev == NULL || cbIdx >= dev->SmmuAlloc.NumCbs || (off + 4U) > dev->SmmuPageSize) {
         return 0U;
     }
-    return KmRead32((void *)dev->SmmuVa, rel);
+    pa.QuadPart = (LONGLONG)(UKE_ARB_SMMU_PHYS + (UINT64)dev->SmmuCbBaseOff +
+                             ((UINT64)cbIdx * (UINT64)dev->SmmuPageSize));
+    va = (volatile UINT8 *)MmMapIoSpaceEx(pa, dev->SmmuPageSize, PAGE_READWRITE | PAGE_NOCACHE);
+    if (va != NULL) {
+        val = KmRead32((void *)va, off);
+        MmUnmapIoSpace((PVOID)va, dev->SmmuPageSize);
+    }
+    return val;
 }
 
 static void ArbSmmuWriteCb(void *ctx, uke_u32 cbIdx, uke_u32 off, uke_u32 val)
 {
     PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)ctx;
-    uke_u32 rel = dev->SmmuCbBaseOff + (cbIdx * dev->SmmuPageSize) + off;
-    if (rel + 4U <= UKE_ARB_SMMU_SIZE) {
-        KmWrite32((void *)dev->SmmuVa, rel, val);
+    PHYSICAL_ADDRESS pa;
+    volatile UINT8 *va;
+
+    if (dev == NULL || cbIdx >= dev->SmmuAlloc.NumCbs || (off + 4U) > dev->SmmuPageSize) {
+        return;
+    }
+    pa.QuadPart = (LONGLONG)(UKE_ARB_SMMU_PHYS + (UINT64)dev->SmmuCbBaseOff +
+                             ((UINT64)cbIdx * (UINT64)dev->SmmuPageSize));
+    va = (volatile UINT8 *)MmMapIoSpaceEx(pa, dev->SmmuPageSize, PAGE_READWRITE | PAGE_NOCACHE);
+    if (va != NULL) {
+        KmWrite32((void *)va, off, val);
+        MmUnmapIoSpace((PVOID)va, dev->SmmuPageSize);
     }
 }
 
@@ -840,7 +859,7 @@ static VOID UnmapAllMmio(_Inout_ PUKE_ARB_DEV_CTX dev)
     dev->HwReady = FALSE;
     if (dev->CmdDbVa != NULL)   { MmUnmapIoSpace((PVOID)dev->CmdDbVa, UKE_ARB_CMDDB_SIZE); dev->CmdDbVa = NULL; }
     if (dev->RscVa != NULL)     { MmUnmapIoSpace((PVOID)dev->RscVa, UKE_ARB_RSC_SIZE); dev->RscVa = NULL; }
-    if (dev->SmmuVa != NULL)    { MmUnmapIoSpace((PVOID)dev->SmmuVa, UKE_ARB_SMMU_SIZE); dev->SmmuVa = NULL; }
+    if (dev->SmmuVa != NULL)    { MmUnmapIoSpace((PVOID)dev->SmmuVa, UKE_ARB_SMMU_GR_SIZE); dev->SmmuVa = NULL; }
     if (dev->GccVoteVa != NULL) { MmUnmapIoSpace((PVOID)dev->GccVoteVa, UKE_ARB_GCC_VOTE_SIZE); dev->GccVoteVa = NULL; }
     if (dev->QmpVa != NULL)     { MmUnmapIoSpace((PVOID)dev->QmpVa, UKE_ARB_QMP_SIZE); dev->QmpVa = NULL; }
     if (dev->IpccVa != NULL)    { MmUnmapIoSpace((PVOID)dev->IpccVa, UKE_ARB_IPCC_SIZE); dev->IpccVa = NULL; }
@@ -865,7 +884,7 @@ static NTSTATUS EvtPrepareHardware(
 
     dev->CmdDbVa   = MapFixedMmio(UKE_ARB_CMDDB_PHYS, UKE_ARB_CMDDB_SIZE);
     dev->RscVa     = MapFixedMmio(UKE_ARB_RSC_PHYS, UKE_ARB_RSC_SIZE);
-    dev->SmmuVa    = MapFixedMmio(UKE_ARB_SMMU_PHYS, UKE_ARB_SMMU_SIZE);
+    dev->SmmuVa    = MapFixedMmio(UKE_ARB_SMMU_PHYS, UKE_ARB_SMMU_GR_SIZE);
     dev->GccVoteVa = MapFixedMmio(UKE_ARB_GCC_VOTE_PHYS, UKE_ARB_GCC_VOTE_SIZE);
     dev->QmpVa     = MapFixedMmio(UKE_ARB_QMP_PHYS, UKE_ARB_QMP_SIZE);
     dev->IpccVa    = MapFixedMmio(UKE_ARB_IPCC_PHYS, UKE_ARB_IPCC_SIZE);

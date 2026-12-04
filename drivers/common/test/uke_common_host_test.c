@@ -254,7 +254,6 @@ static void TestSmmuAllocator(void)
 
     CHECK(UkeSmmuAllocInit(&alloc, &ops, 0U) == UKE_STATUS_OK, "SMMU init");
     CHECK(alloc.CbReservedHw[0] == 1U, "Display CB 0 protected");
-    CHECK(alloc.CbReservedHw[3] == 1U, "External S1-OFF CB 3 protected from steal");
 
     /* Acquire with hint=3 must NOT steal CB 3; should reclaim free sticky CB 1 */
     memset(&req, 0, sizeof(req));

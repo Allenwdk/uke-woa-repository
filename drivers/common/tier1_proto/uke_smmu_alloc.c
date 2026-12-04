@@ -84,7 +84,6 @@ UKE_STATUS UkeSmmuAllocInit(UKE_SMMU_ALLOC *alloc, const UKE_SMMU_HW_OPS *ops, u
 {
     uke_u32 idr0;
     uke_u32 idr1;
-    uke_u32 i;
 
     if (alloc == NULL || ops == NULL ||
         ops->ReadGr0 == NULL || ops->WriteGr0 == NULL ||
@@ -110,22 +109,12 @@ UKE_STATUS UkeSmmuAllocInit(UKE_SMMU_ALLOC *alloc, const UKE_SMMU_HW_OPS *ops, u
         alloc->NumCbs = UKE_SMMU_MAX_CBS;
     }
 
-    /* Protect Display handoff CB unconditionally. */
+    /* Protect Display handoff CB unconditionally.
+     * Other active UEFI/external/S1-OFF CBs are protected dynamically via live
+     * GR0.SMR/S2CR inspection in IsCbPhysicallyBusy (without probing CB.SCTLR,
+     * which faults on TZ/HYP-restricted context banks on SM7675). */
     if (displayCbIdx < alloc->NumCbs) {
         alloc->CbReservedHw[displayCbIdx] = 1U;
-    }
-
-    /* Snapshot live SMR/S2CR bindings so we never steal any active UEFI/external CB (H3). */
-    for (i = 0U; i < alloc->NumSmrs; ++i) {
-        uke_u32 smr = ops->ReadGr0(ops->Ctx, UKE_SMMU_GR0_SMR(i));
-        if ((smr & UKE_SMMU_SMR_VALID) != 0U) {
-            uke_u32 s2cr = ops->ReadGr0(ops->Ctx, UKE_SMMU_GR0_S2CR(i));
-            uke_u32 type = s2cr & UKE_SMMU_S2CR_TYPE_MASK;
-            uke_u32 cb = s2cr & UKE_SMMU_S2CR_CBNDX_MASK;
-            if (type == UKE_SMMU_S2CR_TYPE_TRANS && cb < alloc->NumCbs) {
-                alloc->CbReservedHw[cb] = 1U;
-            }
-        }
     }
 
     return UKE_STATUS_OK;
@@ -142,7 +131,8 @@ static uke_bool IsCbPhysicallyBusy(const UKE_SMMU_ALLOC *alloc, uke_u32 cbIdx)
         alloc->CbRefCount[cbIdx] != 0U) {
         return UKE_TRUE;
     }
-    /* Double-check live SMR/S2CR & SCTLR.M so even an external S1-OFF bypass CB (like Camera CB 70) cannot be stolen! */
+    /* Dynamically check live GR0 SMR/S2CR so no active UEFI/external S1-OFF CB can be stolen.
+     * NEVER read CB[cb].SCTLR here: untouched TZ/HYP CBs trigger ARM64 SError (WHEA 0x124)! */
     for (i = 0U; i < alloc->NumSmrs; ++i) {
         uke_u32 smr = alloc->Ops.ReadGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_SMR(i));
         if ((smr & UKE_SMMU_SMR_VALID) != 0U) {
@@ -152,9 +142,6 @@ static uke_bool IsCbPhysicallyBusy(const UKE_SMMU_ALLOC *alloc, uke_u32 cbIdx)
                 return UKE_TRUE;
             }
         }
-    }
-    if ((alloc->Ops.ReadCb(alloc->Ops.Ctx, cbIdx, UKE_SMMU_CB_SCTLR) & UKE_SMMU_CB_SCTLR_M) != 0U) {
-        return UKE_TRUE;
     }
     return UKE_FALSE;
 }
@@ -293,16 +280,17 @@ UKE_STATUS UkeSmmuAcquire(
             return UKE_STATUS_NO_RESOURCES;
         }
 
+        /* Program CBA2R before CBAR (claims CB for NS-EL1 under hyp.img), then clear
+         * SCTLR/FSR for S1-OFF bypass, then S2CR BEFORE SMR (H3). */
+        alloc->Ops.WriteGr1(alloc->Ops.Ctx, UKE_SMMU_GR1_CBA2R(cbIdx), 1U); /* VA64 */
+        alloc->Ops.WriteGr1(alloc->Ops.Ctx, UKE_SMMU_GR1_CBAR(cbIdx), req->CbarAttr);
+        SmmuBarrier(alloc);
+
         if (req->TransMode == UKE_SMMU_ALLOC_BYPASS_S1_OFF) {
             alloc->Ops.WriteCb(alloc->Ops.Ctx, cbIdx, UKE_SMMU_CB_SCTLR, 0U);
             alloc->Ops.WriteCb(alloc->Ops.Ctx, cbIdx, UKE_SMMU_CB_FSR, 0xFFFFFFFFU);
             SmmuBarrier(alloc);
         }
-
-        /* Program CBA2R before CBAR (EL2 S1+S2 rule), then S2CR BEFORE SMR (H3). */
-        alloc->Ops.WriteGr1(alloc->Ops.Ctx, UKE_SMMU_GR1_CBA2R(cbIdx), 1U); /* VA64 */
-        alloc->Ops.WriteGr1(alloc->Ops.Ctx, UKE_SMMU_GR1_CBAR(cbIdx), req->CbarAttr);
-        SmmuBarrier(alloc);
 
         alloc->Ops.WriteGr0(
             alloc->Ops.Ctx,
