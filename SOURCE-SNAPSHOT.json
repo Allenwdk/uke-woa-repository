@@ -13,8 +13,8 @@
     {
       "path": ".github/codeql/codeql-config.yml",
       "source": "generated",
-      "bytes": 290,
-      "sha256": "d07920dab2402ac0656c4a056fd9cfafb0fd678c837600fa4db6fe7f497ae8f7"
+      "bytes": 324,
+      "sha256": "b4b006ad1cecd545b90e1938c05f8ce6387c90e3374db08146cc094e19a837c6"
     },
     {
       "path": ".github/workflows/ci-baseline.yml",
@@ -121,8 +121,8 @@
     {
       "path": "drivers/uke-adsp/build.py",
       "source": "woa:drivers/uke-adsp/build.py",
-      "bytes": 8368,
-      "sha256": "ffa1968ee032cf146bd8f7ca09c002551aadf14a6d0a07836de6933297e47fe6",
+      "bytes": 8160,
+      "sha256": "2efc46f418b5d43afd5df210e70373a050ccda2d89c1b9ed0ef0fae04e919423",
       "size": 8368
     },
     {
@@ -1232,8 +1232,8 @@
     {
       "path": "drivers/uke-sensors/build.py",
       "source": "woa:drivers/uke-sensors/build.py",
-      "bytes": 6130,
-      "sha256": "20eeb6184fa439b65fe143a1b5dcd39df0e3e9431d9b2c2671a6283ffc8b7b40",
+      "bytes": 5979,
+      "sha256": "33138d11ba521464f1888d3c9f109a6edca40a539be7eb2289c2c7cb42822386",
       "size": 6130
     },
     {
@@ -1593,8 +1593,8 @@
     {
       "path": "drivers/uke-wpss/build.py",
       "source": "woa:drivers/uke-wpss/build.py",
-      "bytes": 31067,
-      "sha256": "1cb0aac4f54f7072cad885d91f13493bb62bb579e3ddd7959931540dcf99abe6"
+      "bytes": 30369,
+      "sha256": "2eae7744f7586000198cfd12512c580f34d02fdec054faa85f993b3ce531e6a4"
     },
     {
       "path": "drivers/uke-wpss/inf/uke_wpss.inf",
