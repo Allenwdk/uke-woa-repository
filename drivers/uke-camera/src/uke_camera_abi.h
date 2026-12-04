@@ -34,6 +34,67 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_CAM_IOCTL_BASE + 4, METHOD_BUFFERED, FILE_READ_DATA)
 #define IOCTL_UKE_CAM_READ_FRONT_ID \
     CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_CAM_IOCTL_BASE + 5, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_UKE_CAM_CAPTURE_RAW \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_CAM_IOCTL_BASE + 6, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
+
+#define UKE_CAM_CAP_FLAG_COLORBAR     (1U << 0)  /* OV13B10 0x5080=0x81 vertical color bar test pattern */
+#define UKE_CAM_CAP_FLAG_FRAME_BASED  (1U << 1)  /* IFE-Lite WM0 frame-based mode (0x00010001) */
+
+#define UKE_CAM_MODE2_WIDTH           2104U
+#define UKE_CAM_MODE2_HEIGHT          1184U
+#define UKE_CAM_MODE2_STRIDE          2640U      /* ALIGNUP(2104 * 5 / 4, 16) = 2640 B */
+#define UKE_CAM_MODE2_FRAME_BYTES     (UKE_CAM_MODE2_STRIDE * UKE_CAM_MODE2_HEIGHT) /* 3,125,760 B */
+
+typedef struct _UKE_CAM_CAPTURE_REQ {
+    ULONG Size;          /* sizeof(UKE_CAM_CAPTURE_REQ) */
+    ULONG Flags;         /* UKE_CAM_CAP_FLAG_* */
+    ULONG SettleCnt;     /* 0 = default 0x19 (125 ns @ 200 MHz csi1phytimer) */
+    ULONG TimeoutMs;     /* 0 = default 500 ms */
+} UKE_CAM_CAPTURE_REQ, *PUKE_CAM_CAPTURE_REQ;
+
+typedef struct _UKE_CAM_CAPTURE_HDR {
+    ULONG Size;              /* sizeof(UKE_CAM_CAPTURE_HDR) */
+    ULONG HwError;           /* UKE_CAM_HW_* (0 = OK) */
+    ULONG LastStep;          /* Step where HwError occurred (0 = complete) */
+    ULONG FlagsUsed;
+    ULONG Width;             /* 2104 */
+    ULONG Height;            /* 1184 */
+    ULONG Stride;            /* 2640 */
+    ULONG FrameBytes;        /* 3125760 (0 if caller buffer only asked for header) */
+    ULONG SensId;            /* Expected 0x560D42 */
+    ULONG SidUsed;           /* Expected 0x10 */
+    ULONG RegsWritten;       /* Number of OV13B10 init+mode2+ctrl registers written */
+    ULONG StreamOnReadback;  /* OV13B10 reg 0x0100 readback after streamOn */
+    ULONG CsidHwVer;         /* CSID-Lite0 +0x0000 (expected 0x60080000) */
+    ULONG VfeTopHwVer;       /* IFE-Lite0  +0x1000 */
+    ULONG VfeBusHwVer;       /* IFE-Lite0  +0x1200 */
+    ULONG RxIrqStat;         /* CSID-Lite0 +0x009C (DL0..3 SOT/EOT, LONG/SHORT PKT, CRC/ECC) */
+    ULONG Rdi0IrqStat;       /* CSID-Lite0 +0x00EC (SOF=0x10, EOF=0x08, RUP=0x800000) */
+    ULONG BufDoneIrqStat;    /* CSID-Lite0 +0x008C */
+    ULONG BusIrqStat;        /* IFE-Lite0  +0x1228 (BIT1=COMP_GRP_1 RDI0 done) */
+    ULONG TotalPkts;         /* CSID-Lite0 +0x0240 */
+    ULONG StatsEcc;          /* CSID-Lite0 +0x0244 */
+    ULONG TotalCrcErr;       /* CSID-Lite0 +0x0248 */
+    ULONG FormatMeasure0;    /* CSID-Lite0 +0x0588 (height[31:16], width[15:0]) */
+    ULONG ByteCntrPing;      /* CSID-Lite0 +0x0520 */
+    ULONG WmAddrStat0;       /* IFE-Lite0  +0x1478 */
+    ULONG BusViolation;      /* IFE-Lite0  +0x1264 */
+    ULONG BusOverflow;       /* IFE-Lite0  +0x1268 */
+    ULONG BusImgSizeViol;    /* IFE-Lite0  +0x1270 */
+    ULONG SmmuSlot;          /* apps_smmu SMR slot for SID 0x0800/0x0020 */
+    ULONG SmmuBank;          /* apps_smmu CB bank */
+    ULONG PollElapsedMs;     /* Time until frame done or timeout */
+    ULONG NonSentinelBytes;  /* Count of bytes in DMA buffer != 0xA5 */
+    ULONG FirstWords[4];     /* First 16 bytes of captured DMA buffer */
+    ULONG Stage1ClkMask;     /* Bitmask of Stage 1 clocks enabled */
+    ULONG UnwindOk;          /* 1 if clean reverse unwind succeeded */
+    ULONG QchStatus;         /* CPAS_TOP_QCHANNEL_STATUS (0x0AC13060) */
+    ULONG CamnocRtCbcr;      /* CAMCC_CAMNOC_RT_CBCR (0x0ADF3274) */
+    ULONG CamnocNrtCbcr;     /* CAMCC_CAMNOC_NRT_CBCR (0x0ADF3284) */
+    ULONG GccHfAxiCbcr;      /* GCC_CAMERA_HF_AXI_CBCR (0x00126010) */
+    ULONG GccSfAxiCbcr;      /* GCC_CAMERA_SF_AXI_CBCR (0x0012601C) */
+    ULONG CestaNd0Sts;       /* CAM_CESTA CRMB status (0x0ADD9920) */
+} UKE_CAM_CAPTURE_HDR, *PUKE_CAM_CAPTURE_HDR;
 
 typedef struct _UKE_CAM_STATUS_V1 {
     ULONG Size;

@@ -62,6 +62,10 @@ typedef struct _UKE_CAM_CTX {
     PVOID GccVotePageBase;
     PVOID Qup1Se0Base;
     PVOID SmmuBase;
+    PVOID Csiphy1Base;
+    PVOID IfeLite0Base;
+    PVOID CpasTopBase;
+    PVOID CamCestaBase;
     UKE_CAM_HW_CTX HwCtx;
 
     /* Front camera SPB I2C state (legacy PlatformPreInit=1 fallback) */
@@ -298,6 +302,22 @@ static PVOID UkeCamMapFixedMmio(ULONGLONG physAddr, ULONG size)
 
 static VOID UkeCamUnmapSelfPowerMmio(PUKE_CAM_CTX ctx)
 {
+    if (ctx->CamCestaBase != NULL) {
+        MmUnmapIoSpace(ctx->CamCestaBase, UKE_CAM_CESTA_SIZE);
+        ctx->CamCestaBase = NULL;
+    }
+    if (ctx->CpasTopBase != NULL) {
+        MmUnmapIoSpace(ctx->CpasTopBase, UKE_CAM_CPAS_TOP_SIZE);
+        ctx->CpasTopBase = NULL;
+    }
+    if (ctx->IfeLite0Base != NULL) {
+        MmUnmapIoSpace(ctx->IfeLite0Base, UKE_CAM_IFE_LITE0_SIZE);
+        ctx->IfeLite0Base = NULL;
+    }
+    if (ctx->Csiphy1Base != NULL) {
+        MmUnmapIoSpace(ctx->Csiphy1Base, UKE_CAM_CSIPHY1_SIZE);
+        ctx->Csiphy1Base = NULL;
+    }
     if (ctx->SmmuBase != NULL) {
         MmUnmapIoSpace(ctx->SmmuBase, UKE_CAM_APPS_SMMU_SIZE);
         ctx->SmmuBase = NULL;
@@ -366,6 +386,10 @@ static VOID UkeCamInitSelfPower(PUKE_CAM_CTX ctx)
     ctx->GccVotePageBase     = UkeCamMapFixedMmio(UKE_CAM_GCC_VOTE_PAGE_BASE, UKE_CAM_GCC_VOTE_PAGE_SIZE);
     ctx->Qup1Se0Base         = UkeCamMapFixedMmio(UKE_CAM_QUP1_SE0_BASE, UKE_CAM_QUP1_SE0_SIZE);
     ctx->SmmuBase            = UkeCamMapFixedMmio(UKE_CAM_APPS_SMMU_BASE, UKE_CAM_APPS_SMMU_SIZE);
+    ctx->Csiphy1Base         = UkeCamMapFixedMmio(UKE_CAM_CSIPHY1_BASE, UKE_CAM_CSIPHY1_SIZE);
+    ctx->IfeLite0Base        = UkeCamMapFixedMmio(UKE_CAM_IFE_LITE0_BASE, UKE_CAM_IFE_LITE0_SIZE);
+    ctx->CpasTopBase         = UkeCamMapFixedMmio(UKE_CAM_CPAS_TOP_BASE, UKE_CAM_CPAS_TOP_SIZE);
+    ctx->CamCestaBase        = UkeCamMapFixedMmio(UKE_CAM_CESTA_BASE, UKE_CAM_CESTA_SIZE);
 
     mmio.CmdDbBase           = (const volatile uke_u8 *)ctx->CmdDbBase;
     mmio.CmdDbSize           = (ctx->CmdDbBase != NULL) ? UKE_CAM_CMDDB_SIZE : 0U;
@@ -389,6 +413,14 @@ static VOID UkeCamInitSelfPower(PUKE_CAM_CTX ctx)
     mmio.Qup1Se0Size         = (ctx->Qup1Se0Base != NULL) ? UKE_CAM_QUP1_SE0_SIZE : 0U;
     mmio.SmmuBase            = (volatile uke_u8 *)ctx->SmmuBase;
     mmio.SmmuSize            = (ctx->SmmuBase != NULL) ? UKE_CAM_APPS_SMMU_SIZE : 0U;
+    mmio.Csiphy1Base         = (volatile uke_u8 *)ctx->Csiphy1Base;
+    mmio.Csiphy1Size         = (ctx->Csiphy1Base != NULL) ? UKE_CAM_CSIPHY1_SIZE : 0U;
+    mmio.IfeLite0Base        = (volatile uke_u8 *)ctx->IfeLite0Base;
+    mmio.IfeLite0Size        = (ctx->IfeLite0Base != NULL) ? UKE_CAM_IFE_LITE0_SIZE : 0U;
+    mmio.CpasTopBase         = (volatile uke_u8 *)ctx->CpasTopBase;
+    mmio.CpasTopSize         = (ctx->CpasTopBase != NULL) ? UKE_CAM_CPAS_TOP_SIZE : 0U;
+    mmio.CamCestaBase        = (volatile uke_u8 *)ctx->CamCestaBase;
+    mmio.CamCestaSize        = (ctx->CamCestaBase != NULL) ? UKE_CAM_CESTA_SIZE : 0U;
 
     UkeCamHwInit(&ctx->HwCtx, &mmio, &ops);
 
@@ -899,6 +931,128 @@ static VOID EvtIoReset(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
     WdfRequestComplete(Request, status);
 }
 
+static VOID EvtIoCaptureRaw(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
+                            size_t InputLength)
+{
+    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
+    PUKE_CAM_CTX ctx = UkeCamGetCtx(device);
+    UKE_CAM_CAPTURE_REQ req;
+    UKE_CAM_CAPTURE_HDR hdr;
+    UKE_CAM_STAGE1_RESULT s1;
+    PVOID inBuf = NULL;
+    PVOID outBuf = NULL;
+    size_t inSz = 0, outSz = 0;
+    NTSTATUS status;
+    PHYSICAL_ADDRESS low = { 0 }, high, boundary = { 0 }, pa;
+    PVOID dmaVa = NULL;
+    const ULONG allocBytes = 0x002FC000UL; /* 3,129,344 B (4 KiB-aligned, covers 2640*1184 = 3,125,760 B) */
+    ULONG copyFrameBytes = 0;
+    size_t totalOut = sizeof(UKE_CAM_CAPTURE_HDR);
+
+    if (ctx->Stopping) {
+        WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+        return;
+    }
+    if (OutputLength < sizeof(UKE_CAM_CAPTURE_HDR)) {
+        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+        return;
+    }
+    RtlZeroMemory(&req, sizeof(req));
+    req.Size      = sizeof(req);
+    req.Flags     = UKE_CAM_CAP_FLAG_COLORBAR;
+    req.SettleCnt = 0U;
+    req.TimeoutMs = 500U;
+    if (InputLength >= sizeof(UKE_CAM_CAPTURE_REQ)) {
+        if (NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(UKE_CAM_CAPTURE_REQ), &inBuf, &inSz))) {
+            RtlCopyMemory(&req, inBuf, sizeof(req));
+        }
+    }
+
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(UKE_CAM_CAPTURE_HDR), &outBuf, &outSz);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+
+    high.QuadPart = 0xFFFFFFFFLL;
+    dmaVa = MmAllocateContiguousMemorySpecifyCache((SIZE_T)allocBytes, low, high, boundary, MmNonCached);
+    if (dmaVa == NULL) {
+        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+    pa = MmGetPhysicalAddress(dmaVa);
+    if ((ULONGLONG)pa.QuadPart == 0ULL || (ULONGLONG)pa.QuadPart > 0xFFFFFFFFULL) {
+        MmFreeContiguousMemorySpecifyCache(dmaVa, (SIZE_T)allocBytes, MmNonCached);
+        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+
+    RtlZeroMemory(&s1, sizeof(s1));
+    (void)UkeCamHwCaptureRearRaw10(&ctx->HwCtx,
+                                   req.Flags,
+                                   req.SettleCnt,
+                                   req.TimeoutMs,
+                                   (volatile uke_u8 *)dmaVa,
+                                   (uke_u64)pa.QuadPart,
+                                   UKE_CAM_MODE2_FRAME_BYTES,
+                                   &s1);
+
+    RtlZeroMemory(&hdr, sizeof(hdr));
+    hdr.Size             = sizeof(hdr);
+    hdr.HwError          = s1.HwError;
+    hdr.LastStep         = s1.LastStep;
+    hdr.FlagsUsed        = s1.FlagsUsed;
+    hdr.Width            = UKE_CAM_MODE2_WIDTH;
+    hdr.Height           = UKE_CAM_MODE2_HEIGHT;
+    hdr.Stride           = UKE_CAM_MODE2_STRIDE;
+    hdr.SensId           = s1.SensId;
+    hdr.SidUsed          = s1.SidUsed;
+    hdr.RegsWritten      = s1.RegsWritten;
+    hdr.StreamOnReadback = s1.StreamOnReadback;
+    hdr.CsidHwVer        = s1.CsidHwVer;
+    hdr.VfeTopHwVer      = s1.VfeTopHwVer;
+    hdr.VfeBusHwVer      = s1.VfeBusHwVer;
+    hdr.RxIrqStat        = s1.RxIrqStat;
+    hdr.Rdi0IrqStat      = s1.Rdi0IrqStat;
+    hdr.BufDoneIrqStat   = s1.BufDoneIrqStat;
+    hdr.BusIrqStat       = s1.BusIrqStat;
+    hdr.TotalPkts        = s1.TotalPkts;
+    hdr.StatsEcc         = s1.StatsEcc;
+    hdr.TotalCrcErr      = s1.TotalCrcErr;
+    hdr.FormatMeasure0   = s1.FormatMeasure0;
+    hdr.ByteCntrPing     = s1.ByteCntrPing;
+    hdr.WmAddrStat0      = s1.WmAddrStat0;
+    hdr.BusViolation     = s1.BusViolation;
+    hdr.BusOverflow      = s1.BusOverflow;
+    hdr.BusImgSizeViol   = s1.BusImgSizeViol;
+    hdr.SmmuSlot         = s1.SmmuSlot;
+    hdr.SmmuBank         = s1.SmmuBank;
+    hdr.PollElapsedMs    = s1.PollElapsedMs;
+    hdr.NonSentinelBytes = s1.NonSentinelBytes;
+    hdr.FirstWords[0]    = s1.FirstWords[0];
+    hdr.FirstWords[1]    = s1.FirstWords[1];
+    hdr.FirstWords[2]    = s1.FirstWords[2];
+    hdr.FirstWords[3]    = s1.FirstWords[3];
+    hdr.Stage1ClkMask    = s1.Stage1ClkMask;
+    hdr.UnwindOk         = s1.UnwindOk;
+    hdr.QchStatus        = s1.QchStatus;
+    hdr.CamnocRtCbcr     = s1.CamnocRtCbcr;
+    hdr.CamnocNrtCbcr    = s1.CamnocNrtCbcr;
+    hdr.GccHfAxiCbcr     = s1.GccHfAxiCbcr;
+    hdr.GccSfAxiCbcr     = s1.GccSfAxiCbcr;
+    hdr.CestaNd0Sts      = s1.CestaNd0Sts;
+
+    if (outSz >= sizeof(UKE_CAM_CAPTURE_HDR) + UKE_CAM_MODE2_FRAME_BYTES) {
+        copyFrameBytes = UKE_CAM_MODE2_FRAME_BYTES;
+        hdr.FrameBytes = copyFrameBytes;
+        RtlCopyMemory((PUCHAR)outBuf + sizeof(UKE_CAM_CAPTURE_HDR), dmaVa, copyFrameBytes);
+        totalOut = sizeof(UKE_CAM_CAPTURE_HDR) + copyFrameBytes;
+    }
+    RtlCopyMemory(outBuf, &hdr, sizeof(hdr));
+    MmFreeContiguousMemorySpecifyCache(dmaVa, (SIZE_T)allocBytes, MmNonCached);
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, totalOut);
+}
+
 static VOID EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
                                size_t InputLength, ULONG IoControlCode)
 {
@@ -920,6 +1074,9 @@ static VOID EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Output
         break;
     case IOCTL_UKE_CAM_READ_FRONT_ID:
         EvtIoReadFrontId(Queue, Request, OutputLength, InputLength, IoControlCode);
+        break;
+    case IOCTL_UKE_CAM_CAPTURE_RAW:
+        EvtIoCaptureRaw(Queue, Request, OutputLength, InputLength);
         break;
     default:
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);

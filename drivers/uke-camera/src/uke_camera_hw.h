@@ -73,6 +73,146 @@ extern "C" {
 /* GCC page 0x00126000 */
 #define UKE_GCC_CAMERA_BCR_OFF        0x0000U     /* 0x00126000 */
 #define UKE_GCC_CAMERA_AHB_CBCR_OFF   0x0004U     /* 0x00126004 */
+#define UKE_GCC_QMIP_NRT_AHB_CBCR_OFF 0x0008U     /* 0x00126008 */
+#define UKE_GCC_QMIP_RT_AHB_CBCR_OFF  0x000CU     /* 0x0012600C */
+#define UKE_GCC_CAMERA_HF_AXI_OFF     0x0010U     /* 0x00126010 */
+#define UKE_GCC_CAMERA_SF_AXI_OFF     0x001CU     /* 0x0012601C */
+
+/* Stage 1 Rear CSIPHY1 + CSID-Lite0 / IFE-Lite0 + CPAS_TOP + CAM_CESTA fixed MMIO regions */
+#ifndef UKE_CAM_CSIPHY1_BASE
+#define UKE_CAM_CSIPHY1_BASE          0x0ACE6000ULL
+#endif
+#define UKE_CAM_CSIPHY1_SIZE          0x00002000U
+#define UKE_CAM_IFE_LITE0_BASE        0x0ACCB000ULL
+#define UKE_CAM_IFE_LITE0_SIZE        0x00002800U
+#define UKE_CAM_CPAS_TOP_BASE         0x0AC13000ULL
+#define UKE_CAM_CPAS_TOP_SIZE         0x00001000U
+#define UKE_CAM_CESTA_BASE            0x0ADD7000ULL
+#define UKE_CAM_CESTA_SIZE            0x00005000U /* covers base 0x0ADD7000 + crm_v/b/c up to 0x0ADDC000 */
+#define UKE_CAM_IFE_SMMU_SID          0x0800U
+#define UKE_CAM_IFE_SMMU_SID_MASK     0x0020U
+#define UKE_CCI_CMD_REPORT_VAL        0x08U       /* CCI_I2C_REPORT_CMD = 8 (0x0A is READ!) */
+#define UKE_CAM_CMDDB_SLV_BCM         5U
+
+/* CPAS_TOP Q-Channel registers (0x0AC13000, cam860_cpas100_qchannel_info) */
+#define UKE_CPAS_TOP_QCHANNEL_CTRL    0x005CU
+#define UKE_CPAS_TOP_QCHANNEL_STATUS  0x0060U
+
+/* CAM_CESTA (0x0ADD7000) SW DRV 0 registers (verified from crm.ko & uke-cliffs7-board.dts) */
+#define UKE_CESTA_ENABLE_REG          0x000CU     /* non-zero when enabled by TZ/AOP */
+/* CRMC perf_ol VCD 7 (cam_cc_cphy_rx_clk_src -> csiphy1_clk + ife_lite_cphy_rx_clk) */
+#define UKE_CESTA_VCD7_ACTIVE         0x107CU     /* 0x0ADD807C */
+#define UKE_CESTA_VCD7_SLEEP          0x10BCU     /* 0x0ADD80BC */
+#define UKE_CESTA_VCD7_WAKE           0x10FCU     /* 0x0ADD80FC */
+#define UKE_CESTA_VCD7_IRQ_STS        0x117CU     /* 0x0ADD817C */
+#define UKE_CESTA_VCD7_IRQ_CLR        0x11BCU     /* 0x0ADD81BC */
+#define UKE_CESTA_VCD7_IRQ_EN         0x11FCU     /* 0x0ADD81FC */
+#define UKE_CESTA_VCD7_CURR_OL        0x3E0CU     /* 0x0ADDAE0C (crm_c + 7*0x200 + 0x0C) */
+#define UKE_CESTA_VCD7_LUT_BASE       0x3F10U     /* 0x0ADDAF10 (+ ol*4 for ol=1..7) */
+/* CRMB bw_vote ND 0 (VCD 8: cam_cc_camnoc_axi_rt_clk_src -> camnoc_axi_rt/nrt) */
+#define UKE_CESTA_ND0_ACTIVE          0x1400U     /* 0x0ADD8400 */
+#define UKE_CESTA_ND0_SLEEP           0x1440U     /* 0x0ADD8440 */
+#define UKE_CESTA_ND0_WAKE            0x1480U     /* 0x0ADD8480 */
+#define UKE_CESTA_ND0_IRQ_STS         0x1500U     /* 0x0ADD8500 */
+#define UKE_CESTA_ND0_IRQ_CLR         0x1540U     /* 0x0ADD8540 */
+#define UKE_CESTA_ND0_IRQ_EN          0x1580U     /* 0x0ADD8580 */
+#define UKE_CESTA_CRMB_STS0           0x2920U     /* 0x0ADD9920 */
+#define UKE_CESTA_CRMB_STS1           0x2924U     /* 0x0ADD9924 */
+#define UKE_CESTA_CRMB_200M           0xE03200C8U /* BIT31|30|29 | vote_x=200 (<<14) | vote_y=200 MHz */
+#define UKE_CESTA_CRMB_OFF            0xE0000000U
+
+/* Stage 1 CAMCC RCG2 & CBCR offsets (all off cam_cc_pll0 1200/600/400 MHz) */
+#define UKE_CAMCC_RCG_CFG_PLL0_400M     0x00000105U /* src=1 (PLL0 MAIN 1200M), hid_div=5 (/3) */
+#define UKE_CAMCC_RCG_CFG_PLL0_200M     0x00000205U /* src=2 (PLL0 EVEN 600M),  hid_div=5 (/3) */
+#define UKE_CAMCC_RCG_CFG_PLL0_ODD_400M 0x00000301U /* src=3 (PLL0 ODD 400M),   hid_div=1 (/1) */
+#define UKE_CAMCC_CPHY_RX_CMD_RCGR    0x1104CU    /* CRM VCD 7 */
+#define UKE_CAMCC_IFE_LITE_CMD_RCGR   0x13000U    /* mnd=0, 400 MHz */
+#define UKE_CAMCC_IFE_LITE_CBCR       0x13018U
+#define UKE_CAMCC_CPAS_IFE_LITE_CBCR  0x13024U
+#define UKE_CAMCC_IFE_LITE_CSID_RCGR  0x13028U    /* mnd=0, 400 MHz */
+#define UKE_CAMCC_IFE_LITE_CSID_CBCR  0x13040U
+#define UKE_CAMCC_IFE_LITE_CPHY_CBCR  0x1304CU    /* CRM VCD 7 HW-gated */
+#define UKE_CAMCC_IFE_LITE_AHB_CBCR   0x13050U
+#define UKE_CAMCC_ICP_CMD_RCGR        0x131A4U    /* mnd=0, 400 MHz PLL0_OUT_ODD (for CPAS Q-Channel) */
+#define UKE_CAMCC_ICP_CBCR            0x131BCU
+#define UKE_CAMCC_ICP_AHB_CBCR        0x131C8U
+#define UKE_CAMCC_CAMNOC_RT_CMD_RCGR  0x1325CU    /* CRM ND 0 / VCD 8 */
+#define UKE_CAMCC_CAMNOC_RT_CBCR      0x13274U    /* CRM VCD 8 HW-gated */
+#define UKE_CAMCC_CAMNOC_NRT_CBCR     0x13284U    /* CRM VCD 8 HW-gated */
+#define UKE_CAMCC_CAMNOC_DCD_XO_CBCR  0x13290U
+#define UKE_CAMCC_CAMNOC_XO_CBCR      0x13294U
+#define UKE_CAMCC_QDSS_DEBUG_XO_CBCR  0x132B8U    /* cam_cc_qdss_debug_xo_clk (cam-cpas@ac13000) */
+#define UKE_CAMCC_GDSC_CBCR           0x132ECU    /* cam_cc_gdsc_clk (cam_cc_cliffs_probe) */
+#define UKE_CAMCC_SLEEP_CBCR          0x13308U    /* cam_cc_sleep_clk (cam_cc_cliffs_probe) */
+#define UKE_CAMCC_DRV_XO_CBCR         0x13314U    /* cam_cc_drv_xo_clk (cam_cc_cliffs_probe) */
+#define UKE_CAMCC_DRV_AHB_CBCR        0x13318U    /* cam_cc_drv_ahb_clk (cam_cc_cliffs_probe) */
+#define UKE_CAMCC_CSI1PHYTIMER_RCGR   0x15104U    /* mnd=0, 400 MHz (camcc-cliffs.ko -> 200 MHz PHY tick, 0x19=125 ns) */
+#define UKE_CAMCC_CSI1PHYTIMER_CBCR   0x1511CU
+#define UKE_CAMCC_CSIPHY1_CBCR        0x15120U    /* CRM VCD 7 HW-gated */
+
+/* Stage 1 CSIPHY1 + CSID-Lite0 + IFE-Lite0 Bus-WR register offsets */
+#define UKE_CSIPHY_LANE_EN_4LN_DPHY   0xD5U       /* BIT0|2|4|6|7 (lanes 0..3 + CLK) */
+#define UKE_CSIPHY_DEFAULT_SETTLE_200 0x19U       /* 125 ns @ 200 MHz timer clock */
+
+#define UKE_CSID_HW_VERSION           0x0000U
+#define UKE_CSID_RESET_CFG            0x000CU
+#define UKE_CSID_RESET_CMD            0x0010U
+#define UKE_CSID_IRQ_CMD              0x0014U
+#define UKE_CSID_RUP_AUP_CMD          0x0018U
+#define UKE_CSID_TOP_IRQ_STATUS       0x007CU
+#define UKE_CSID_TOP_IRQ_MASK         0x0080U
+#define UKE_CSID_TOP_IRQ_CLEAR        0x0084U
+#define UKE_CSID_BUFDONE_IRQ_STATUS   0x008CU
+#define UKE_CSID_BUFDONE_IRQ_MASK     0x0090U
+#define UKE_CSID_BUFDONE_IRQ_CLEAR    0x0094U
+#define UKE_CSID_RX_IRQ_STATUS        0x009CU
+#define UKE_CSID_RX_IRQ_MASK          0x00A0U
+#define UKE_CSID_RX_IRQ_CLEAR         0x00A4U
+#define UKE_CSID_RDI0_IRQ_STATUS      0x00ECU
+#define UKE_CSID_RDI0_IRQ_MASK        0x00F0U
+#define UKE_CSID_RDI0_IRQ_CLEAR       0x00F4U
+#define UKE_CSID_CSI2_RX_CFG0         0x0200U
+#define UKE_CSID_CSI2_RX_CFG1         0x0204U
+#define UKE_CSID_TOTAL_PKTS_RCVD      0x0240U
+#define UKE_CSID_STATS_ECC            0x0244U
+#define UKE_CSID_TOTAL_CRC_ERR        0x0248U
+#define UKE_CSID_RDI0_CFG0            0x0500U
+#define UKE_CSID_RDI0_CTRL            0x0504U
+#define UKE_CSID_RDI0_CFG1            0x0510U
+#define UKE_CSID_RDI0_ERR_REC_CFG0    0x0514U
+#define UKE_CSID_RDI0_DBG_BYTE_PING   0x0520U
+#define UKE_CSID_RDI0_FMT_MEAS_CFG0   0x0580U
+#define UKE_CSID_RDI0_FMT_MEAS0       0x0588U
+
+#define UKE_VFELITE_TOP_HW_VER        0x1000U
+#define UKE_VFELITE_TOP_DEBUG_CFG     0x1074U
+#define UKE_VFELITE_BUS_HW_VER        0x1200U
+#define UKE_VFELITE_BUS_IRQ_MASK0     0x1218U
+#define UKE_VFELITE_BUS_IRQ_CLEAR0    0x1220U
+#define UKE_VFELITE_BUS_IRQ_STATUS0   0x1228U
+#define UKE_VFELITE_BUS_IRQ_CMD       0x1230U
+#define UKE_VFELITE_BUS_OVF_CLEAR     0x1260U
+#define UKE_VFELITE_BUS_CCIF_VIOL     0x1264U
+#define UKE_VFELITE_BUS_OVF_STATUS    0x1268U
+#define UKE_VFELITE_BUS_IMGSIZE_VIOL  0x1270U
+#define UKE_VFELITE_WM0_CFG           0x1400U
+#define UKE_VFELITE_WM0_IMAGE_ADDR    0x1404U
+#define UKE_VFELITE_WM0_FRAME_INCR    0x1408U
+#define UKE_VFELITE_WM0_IMAGE_CFG0    0x140CU
+#define UKE_VFELITE_WM0_IMAGE_CFG1    0x1410U
+#define UKE_VFELITE_WM0_IMAGE_CFG2    0x1414U
+#define UKE_VFELITE_WM0_PACKER_CFG    0x1418U
+#define UKE_VFELITE_WM0_MMU_PREF_CFG  0x1460U
+#define UKE_VFELITE_WM0_MMU_PREF_MAX  0x1464U
+#define UKE_VFELITE_WM0_ADDR_CFG      0x1470U
+#define UKE_VFELITE_WM0_ADDR_STAT0    0x1478U
+#define UKE_VFELITE_WM0_DBG_STAT_CFG  0x1488U
+
+#define UKE_CAM_HW_ERR_CSID_RESET_TO  30U
+#define UKE_CAM_HW_ERR_CAPTURE_TO     31U
+#define UKE_CAM_HW_ERR_SENSOR_WR      32U
+#define UKE_CAM_HW_ERR_CESTA_TIMEOUT  33U
+#define UKE_CAM_HW_ERR_CPAS_QCH_TO    34U
 
 /* GCC QUPv3_1 pages (verified from ClockDxe_rev57.pe32 & uke_qup_i2c_hw.h) */
 /* Page 0x0011E000: gcc_qupv3_wrap1_s0_clk CBCR + RCG2 */
@@ -160,7 +300,12 @@ extern "C" {
 #define UKE_CAMCC_MCLK4_CBCR          0x15088U    /* 0x0ADF5088 (ClockDxe_rev57) */
 
 #define UKE_CAMCC_GDSC_SW_COLLAPSE    (1U << 0)
-#define UKE_CAMCC_GDSC_PWR_ON         (1U << 31)
+#define UKE_CAMCC_GDSC_HW_CONTROL     (1U << 1)
+#define UKE_CAMCC_GDSC_SW_OVERRIDE    (1U << 2)
+#define UKE_CAMCC_GDSC_RETAIN_FF_EN   (1U << 11)  /* qcom,retain-regs */
+#define UKE_CAMCC_GDSC_PWR_ON         (1U << 31)  /* GDSCR bit 31 */
+#define UKE_CAMCC_CFG_GDSC_PWR_DOWN   (1U << 15)  /* CFG_GDSCR (0x132C0) bit 15 */
+#define UKE_CAMCC_CFG_GDSC_PWR_UP     (1U << 16)  /* CFG_GDSCR (0x132C0) bit 16 */
 #define UKE_CAMCC_CBCR_CLK_ENABLE     (1U << 0)
 
 /* ---- TLMM direct register layout (verified from pinctrl-cliffs.c & uke-gpio/uke-audio) ---- */
@@ -411,6 +556,15 @@ typedef struct _UKE_CAM_HW_MMIO {
     uke_u32                Qup1Se0Size;
     volatile uke_u8       *SmmuBase;            /* 0x15000000, span >= 0x100000 */
     uke_u32                SmmuSize;
+    /* Stage 1 Rear MIPI streaming MMIO regions (CSIPHY1 + CSID-Lite0/IFE-Lite0 + CPAS_TOP + CAM_CESTA) */
+    volatile uke_u8       *Csiphy1Base;         /* 0x0ACE6000, span >= 0x2000 */
+    uke_u32                Csiphy1Size;
+    volatile uke_u8       *IfeLite0Base;        /* 0x0ACCB000, span >= 0x2800 */
+    uke_u32                IfeLite0Size;
+    volatile uke_u8       *CpasTopBase;         /* 0x0AC13000, span >= 0x1000 */
+    uke_u32                CpasTopSize;
+    volatile uke_u8       *CamCestaBase;        /* 0x0ADD7000, span >= 0x5000 */
+    uke_u32                CamCestaSize;
 } UKE_CAM_HW_MMIO;
 
 typedef struct _UKE_CAM_HW_CTX {
@@ -532,6 +686,57 @@ uke_u32 UkeCamHwQup1ReadOv08d10(
 uke_u32 UkeCamHwProbeFrontOv08d10(
     UKE_CAM_HW_CTX *ctx,
     UKE_CAM_FRONT_PROBE_RESULT *res
+);
+
+typedef struct _UKE_CAM_STAGE1_RESULT {
+    uke_u32 HwError;
+    uke_u32 LastStep;
+    uke_u32 FlagsUsed;
+    uke_u32 SensId;
+    uke_u32 SidUsed;
+    uke_u32 RegsWritten;
+    uke_u32 StreamOnReadback;
+    uke_u32 CsidHwVer;
+    uke_u32 VfeTopHwVer;
+    uke_u32 VfeBusHwVer;
+    uke_u32 RxIrqStat;
+    uke_u32 Rdi0IrqStat;
+    uke_u32 BufDoneIrqStat;
+    uke_u32 BusIrqStat;
+    uke_u32 TotalPkts;
+    uke_u32 StatsEcc;
+    uke_u32 TotalCrcErr;
+    uke_u32 FormatMeasure0;
+    uke_u32 ByteCntrPing;
+    uke_u32 WmAddrStat0;
+    uke_u32 BusViolation;
+    uke_u32 BusOverflow;
+    uke_u32 BusImgSizeViol;
+    uke_u32 SmmuSlot;
+    uke_u32 SmmuBank;
+    uke_u32 PollElapsedMs;
+    uke_u32 NonSentinelBytes;
+    uke_u32 FirstWords[4];
+    uke_u32 Stage1ClkMask;
+    uke_u32 UnwindOk;
+    uke_u32 QchStatus;
+    uke_u32 CamnocRtCbcr;
+    uke_u32 CamnocNrtCbcr;
+    uke_u32 GccHfAxiCbcr;
+    uke_u32 GccSfAxiCbcr;
+    uke_u32 CestaNd0Sts;
+} UKE_CAM_STAGE1_RESULT;
+
+/* Stage 1: Atomic Rear OV13B10 Mode 2 (2104x1184 RAW10) single-frame DMA capture -> clean unwind */
+uke_u32 UkeCamHwCaptureRearRaw10(
+    UKE_CAM_HW_CTX *ctx,
+    uke_u32 flags,
+    uke_u32 settleCntOverride,
+    uke_u32 timeoutMs,
+    volatile uke_u8 *dmaVa,
+    uke_u64 dmaPa,
+    uke_u32 dmaBytes,
+    UKE_CAM_STAGE1_RESULT *res
 );
 
 #ifdef __cplusplus

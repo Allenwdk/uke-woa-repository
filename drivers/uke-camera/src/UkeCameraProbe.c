@@ -10,9 +10,88 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "uke_camera_abi.h"
+
+static int DoCaptureRaw(ULONG flags, ULONG settleCnt, ULONG timeoutMs, const char *outPath)
+{
+    HANDLE h;
+    UKE_CAM_CAPTURE_REQ req;
+    DWORD bufSize = (DWORD)(sizeof(UKE_CAM_CAPTURE_HDR) + (outPath ? UKE_CAM_MODE2_FRAME_BYTES : 0U));
+    BYTE *buf;
+    DWORD ret = 0;
+    BOOL ok;
+    const UKE_CAM_CAPTURE_HDR *hdr;
+
+    h = CreateFileW(UKE_CAM_DEVICE_REAR, GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("{\"capture_open\":false,\"err\":%lu}\n", GetLastError());
+        return 2;
+    }
+    buf = (BYTE *)VirtualAlloc(NULL, bufSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf) {
+        CloseHandle(h);
+        printf("{\"capture_alloc\":false}\n");
+        return 3;
+    }
+    ZeroMemory(&req, sizeof(req));
+    req.Size      = sizeof(req);
+    req.Flags     = flags;
+    req.SettleCnt = settleCnt;
+    req.TimeoutMs = timeoutMs;
+
+    ok = DeviceIoControl(h, IOCTL_UKE_CAM_CAPTURE_RAW, &req, sizeof(req), buf, bufSize, &ret, NULL);
+    if (!ok || ret < sizeof(UKE_CAM_CAPTURE_HDR)) {
+        printf("{\"capture_ioctl\":false,\"err\":%lu,\"ret\":%lu}\n", GetLastError(), ret);
+        VirtualFree(buf, 0, MEM_RELEASE);
+        CloseHandle(h);
+        return 4;
+    }
+    hdr = (const UKE_CAM_CAPTURE_HDR *)buf;
+    printf("{\"capture\":true,\"hw_err\":%lu,\"hw_step\":%lu,\"flags\":\"0x%lx\","
+           "\"w\":%lu,\"h\":%lu,\"stride\":%lu,\"frame_bytes\":%lu,"
+           "\"sens_id\":\"0x%06lx\",\"sid\":\"0x%02lx\",\"regs_written\":%lu,\"stream_on_rb\":\"0x%02lx\","
+           "\"csid_ver\":\"0x%08lx\",\"vfe_top_ver\":\"0x%08lx\",\"vfe_bus_ver\":\"0x%08lx\","
+           "\"rx_irq\":\"0x%08lx\",\"rdi0_irq\":\"0x%08lx\",\"bufdone_irq\":\"0x%08lx\",\"bus_irq\":\"0x%08lx\","
+           "\"total_pkts\":%lu,\"stats_ecc\":%lu,\"crc_err\":%lu,"
+           "\"fmt_meas0\":\"0x%08lx\",\"byte_cntr\":%lu,\"wm_addr_stat0\":\"0x%08lx\","
+           "\"bus_viol\":\"0x%08lx\",\"bus_ovf\":\"0x%08lx\",\"bus_img_viol\":\"0x%08lx\","
+           "\"smmu_slot\":\"0x%lx\",\"smmu_bank\":\"0x%lx\",\"poll_ms\":%lu,"
+           "\"non_sentinel\":%lu,\"w0\":\"0x%08lx\",\"w1\":\"0x%08lx\",\"w2\":\"0x%08lx\",\"w3\":\"0x%08lx\","
+           "\"s1_clk_mask\":\"0x%lx\",\"unwind_ok\":%lu,"
+           "\"qch_st\":\"0x%08lx\",\"camnoc_rt\":\"0x%08lx\",\"camnoc_nrt\":\"0x%08lx\","
+           "\"gcc_hf\":\"0x%08lx\",\"gcc_sf\":\"0x%08lx\",\"cesta_nd0\":\"0x%08lx\"}\n",
+           hdr->HwError, hdr->LastStep, hdr->FlagsUsed,
+           hdr->Width, hdr->Height, hdr->Stride, hdr->FrameBytes,
+           hdr->SensId, hdr->SidUsed, hdr->RegsWritten, hdr->StreamOnReadback,
+           hdr->CsidHwVer, hdr->VfeTopHwVer, hdr->VfeBusHwVer,
+           hdr->RxIrqStat, hdr->Rdi0IrqStat, hdr->BufDoneIrqStat, hdr->BusIrqStat,
+           hdr->TotalPkts, hdr->StatsEcc, hdr->TotalCrcErr,
+           hdr->FormatMeasure0, hdr->ByteCntrPing, hdr->WmAddrStat0,
+           hdr->BusViolation, hdr->BusOverflow, hdr->BusImgSizeViol,
+           hdr->SmmuSlot, hdr->SmmuBank, hdr->PollElapsedMs,
+           hdr->NonSentinelBytes, hdr->FirstWords[0], hdr->FirstWords[1], hdr->FirstWords[2], hdr->FirstWords[3],
+           hdr->Stage1ClkMask, hdr->UnwindOk,
+           hdr->QchStatus, hdr->CamnocRtCbcr, hdr->CamnocNrtCbcr,
+           hdr->GccHfAxiCbcr, hdr->GccSfAxiCbcr, hdr->CestaNd0Sts);
+
+    int exitCode = (hdr->HwError == 0U && hdr->NonSentinelBytes > 0U) ? 0 : 5;
+    fflush(stdout);
+
+    if (outPath && hdr->FrameBytes > 0U && ret >= sizeof(UKE_CAM_CAPTURE_HDR) + hdr->FrameBytes) {
+        FILE *fp = fopen(outPath, "wb");
+        if (fp) {
+            fwrite(buf + sizeof(UKE_CAM_CAPTURE_HDR), 1, hdr->FrameBytes, fp);
+            fclose(fp);
+        }
+    }
+    VirtualFree(buf, 0, MEM_RELEASE);
+    CloseHandle(h);
+    return exitCode;
+}
 
 static void PrintDevice(const wchar_t *path)
 {
@@ -137,6 +216,11 @@ int main(int argc, char **argv)
     int readId = 0;
     int rear = 0;
     int front = 0;
+    int capture = 0;
+    ULONG capFlags = UKE_CAM_CAP_FLAG_COLORBAR;
+    ULONG settleCnt = 0U;
+    ULONG timeoutMs = 500U;
+    const char *outPath = NULL;
     int rc = 0;
     int i;
 
@@ -147,13 +231,30 @@ int main(int argc, char **argv)
             rear = 1;
         } else if (strcmp(argv[i], "--front") == 0) {
             front = 1;
+        } else if (strcmp(argv[i], "--capture") == 0) {
+            capture = 1;
+        } else if (strcmp(argv[i], "--colorbar") == 0) {
+            capFlags |= UKE_CAM_CAP_FLAG_COLORBAR;
+        } else if (strcmp(argv[i], "--real") == 0) {
+            capFlags &= ~UKE_CAM_CAP_FLAG_COLORBAR;
+        } else if (strcmp(argv[i], "--frame-based") == 0) {
+            capFlags |= UKE_CAM_CAP_FLAG_FRAME_BASED;
+        } else if (strcmp(argv[i], "--settle") == 0 && i + 1 < argc) {
+            settleCnt = (ULONG)strtoul(argv[++i], NULL, 0);
+        } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
+            timeoutMs = (ULONG)strtoul(argv[++i], NULL, 0);
+        } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+            outPath = argv[++i];
         } else if (strcmp(argv[i], "--help") == 0) {
-            printf("usage: UkeCameraProbe [--rear] [--front] [--read-id]\n");
+            printf("usage: UkeCameraProbe [--rear] [--front] [--read-id] [--capture [--colorbar|--real] [--frame-based] [--settle N] [--out path.raw]]\n");
             return 0;
         } else {
             fprintf(stderr, "unknown option: %s\n", argv[i]);
             return 1;
         }
+    }
+    if (capture) {
+        return DoCaptureRaw(capFlags, settleCnt, timeoutMs, outPath);
     }
     if (!rear && !front) {
         rear = 1;

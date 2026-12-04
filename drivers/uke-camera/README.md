@@ -2,16 +2,16 @@
 
 **Status:** `PARTIAL`  
 **License:** MIT  
-**Role:** Dual camera control plane (Rear OV13B10 + Front OV08D10)  
+**Role:** Dual camera control plane & Stage 1 MIPI CSI-2 RAW10 capture (Rear OV13B10 + Front OV08D10)  
 **Device IDs:** `ACPI\UKEC0001`
 
 ## Verification
 
-Host tests pass (448 assertions); PnP status 0 (1.0.0.6); native Windows power/clock/GPIO/CCI0/QUP1_SE0-I2C/SMMU bring-up and chip-ID reads verified on device for Rear OV13B10 (0x560D42) and Front OV08D10 (0x560847) with clean unwind. MIPI CSI-2 frame streaming and AVStream camera interface remain open.
+Host tests pass (448 assertions); PnP status 0 (1.0.0.12); native Windows bring-up and chip-ID reads verified for Rear OV13B10 (0x560D42) and Front OV08D10 (0x560847), plus live Rear OV13B10 Stage 1 MIPI CSI-2 4-lane D-PHY RAW10 DMA capture (2104x1184, CSIPHY1 -> CSID-Lite0 -> IFE-Lite0 Bus-WR WM0 -> CAMNOC CPAS Q-Channel -> apps_smmu, crc_err=0, stats_ecc=0, color-bar and real-scene frames) with consecutive capture/read-ID stability. Front OV08D10 streaming and AVStream camera interface remain open.
 
 ## Limits
 
-Control-plane KMDF driver only (exposes GUID_DEVINTERFACE_UKE_CAMERA); does not yet implement MIPI CSIPHY/CSID/IFE DMA streaming or AVStream KSCATEGORY_VIDEO_CAMERA for the Windows Camera app.
+KMDF control-plane + Stage 1 single-frame RAW10 capture IOCTL driver (GUID_DEVINTERFACE_UKE_CAMERA); does not yet expose AVStream KSCATEGORY_VIDEO_CAMERA for the Windows Camera app.
 
 ## Build
 
@@ -28,8 +28,8 @@ Outputs: `out/x64` (host tests), `out/arm64` (driver), `out/pkg` (INF/CAT).
 
 ## Scope
 
-SM7675 dual-camera KMDF control-plane driver for Rear OV13B10 (CCI0) and Front OV08D10 (QUP1 SE0 I2C + SMMU).
+SM7675 dual-camera KMDF driver with native bring-up and Stage 1 Rear OV13B10 MIPI CSI-2 RAW10 capture.
 
 ## 中文摘要
 
-SM7675 双摄 KMDF 控制面驱动，支持后摄 OV13B10（CCI0）与前摄 OV08D10（QUP1 SE0 I2C + SMMU）原生上电与读 ID。
+SM7675 双摄 KMDF 驱动，支持后摄 OV13B10 与前摄 OV08D10 原生上电读 ID 及后摄 Stage 1 MIPI CSI-2 RAW10 实机抓帧。

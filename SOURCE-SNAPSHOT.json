@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-04T10:38:53",
+  "generated_at": "2026-12-04T11:29:44",
   "woa_root": "E:\\!PROJECT_MIPAD7_WINARM\\WoA",
   "repo_root": "E:\\!PROJECT_MIPAD7_WINARM\\opensource\\uke-woa-repository",
-  "file_count": 263,
+  "file_count": 264,
   "files": [
     {
       "path": ".gitattributes",
@@ -49,8 +49,8 @@
     {
       "path": "docs/driver-status.md",
       "source": "generated:driver-status",
-      "bytes": 6065,
-      "sha256": "1e7ddb28dfd5841da9b5d817560a8aaa453ebea3308edb84d3030bf18ca61baa"
+      "bytes": 6301,
+      "sha256": "83e956989530739318759a8311bc2378f2a2be152fc315606c0159a276513d51"
     },
     {
       "path": "docs/firmware.md",
@@ -85,8 +85,8 @@
     {
       "path": "docs/zh-CN/driver-status.md",
       "source": "generated:driver-status-zh",
-      "bytes": 6672,
-      "sha256": "14e06d37fd62e32d929ff7cc201317a59c0ea2a2a1f8ffe6255ba3620c7680ff"
+      "bytes": 6876,
+      "sha256": "9c4f7b757b4470364ae101e0615dc7bc25c4b55ff833b758d83200ac401e5d40"
     },
     {
       "path": "docs/zh-CN/firmware.md",
@@ -361,38 +361,38 @@
     {
       "path": "drivers/uke-camera/build.py",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\build.py",
-      "bytes": 10099,
-      "sha256": "25a704db619bd71a26167f87234874da67ecdf363d26caa02b8c46a365b35758"
+      "bytes": 10091,
+      "sha256": "d358758a826bf3ff2a80fa73fee5f9e63ee17629e066f5bf1d471940089e050d"
     },
     {
       "path": "drivers/uke-camera/README.md",
       "source": "generated:README",
-      "bytes": 1322,
-      "sha256": "fd509bff44e67b9ee7761f81a6161a17a20f17a8c9cb231a3b951f3f18bf067a"
+      "bytes": 1543,
+      "sha256": "7c9310767ab5c62965a18c6942dc91deccccdb1327e6384be313b3d6bf88d86a"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\uke_camera.c",
-      "bytes": 42452,
-      "sha256": "fedec30c7d847587226309e0e8debc0dd7465d6ea17f88bec6b538ec9898d8be"
+      "bytes": 49221,
+      "sha256": "b69e4d455f699fa9ab11f0536437a8b3c937e026d5d7a43e9e0760d3b5259172"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_abi.h",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\uke_camera_abi.h",
-      "bytes": 5865,
-      "sha256": "29b5ddd66d16938e3eb2fdc85a12f18c42995dbe7138261d511eb97f2e481a3e"
+      "bytes": 9524,
+      "sha256": "d530346d428992d65d5dfa0a828ee81c186d7827110b2d94ae675657183837ed"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_hw.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\uke_camera_hw.c",
-      "bytes": 86647,
-      "sha256": "4e1334b58e3572d09b7e35cd90038cd3ba832df20eb14bd2dc7a91eeba7ebe53"
+      "bytes": 139355,
+      "sha256": "6e75e73e7ebe5b83a44b7bbe5099f4039801bc1514bda5d69d070bba99b2aac6"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_hw.h",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\uke_camera_hw.h",
-      "bytes": 25062,
-      "sha256": "838edddf04752c885e7ebf898ca874b3504850d5e3104e2219734711963281e2"
+      "bytes": 35135,
+      "sha256": "23be45f168b7b0fa515ade5bd258684fe00ec07c90c62dd45aa7cd71a3704658"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_model.c",
@@ -407,10 +407,16 @@
       "sha256": "9644d3555e31bb2b4d15a79be6af391e234f76a8a611782e6ecd058be0fad611"
     },
     {
+      "path": "drivers/uke-camera/src/uke_camera_stage1_tables.h",
+      "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\uke_camera_stage1_tables.h",
+      "bytes": 12429,
+      "sha256": "6d8228641aed32060bd68c08ef338843c2c799835f0f12a674511fdedb1ee965"
+    },
+    {
       "path": "drivers/uke-camera/src/UkeCameraProbe.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\UkeCameraProbe.c",
-      "bytes": 6510,
-      "sha256": "48e83b17bde5f501284913fe578574d83443cd9715a06204b3040f2f65fe35d7"
+      "bytes": 11486,
+      "sha256": "e3acc61be888421dbc96f9543ce81ac8f547d0d587b2fd5856630a046ef2c814"
     },
     {
       "path": "drivers/uke-camera/tests/uke_camera_host_test.c",
@@ -421,8 +427,8 @@
     {
       "path": "drivers/uke-camera/uke_camera.inf",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\uke_camera.inf",
-      "bytes": 2049,
-      "sha256": "7374644a56319c7bd453da9fa9593f8e873d882d761d04c16fe6f12701b35514"
+      "bytes": 2050,
+      "sha256": "55aacb4ddc826249d46416d95a5203a101261fc281db96ab3e196b2917b19a10"
     },
     {
       "path": "drivers/uke-gpio/build.py",
@@ -1513,14 +1519,14 @@
     {
       "path": "README.md",
       "source": "scaffold:README.md",
-      "bytes": 12509,
-      "sha256": "7e137b5c27b4ba2d1e488d04a2730ba53791186dcee4ae6ee48b6139d0feb1f3"
+      "bytes": 12502,
+      "sha256": "6bbb96a4a5f3d2a64cfc09deb04434201d3bebcdbb384213ce7617a3e2e5540f"
     },
     {
       "path": "README.zh-CN.md",
       "source": "scaffold:README.zh-CN.md",
-      "bytes": 12421,
-      "sha256": "d2f31b3ef2e7e0d662e49605f707b953a5a8ed1e051066f83eaf396cc11df1ff"
+      "bytes": 12424,
+      "sha256": "db0425e42ab2cb9e802b5330e75ba5b934d50890f5460a08370e1e1976912e6c"
     },
     {
       "path": "SECURITY.md",
@@ -1561,8 +1567,8 @@
     {
       "path": "tools/manifest/drivers.json",
       "source": "scaffold:tools/manifest/drivers.json",
-      "bytes": 20758,
-      "sha256": "2f2a8e21886357c617b92ff15a94c6338e12cd73c58c807055268fd05b2dd2d3"
+      "bytes": 20979,
+      "sha256": "8c5d3ac29549435770a8c52de4d37c68c87f79e4417b37ccf75442368598d8d8"
     },
     {
       "path": "tools/manifest/references.json",

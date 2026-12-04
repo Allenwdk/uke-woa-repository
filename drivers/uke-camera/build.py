@@ -24,7 +24,7 @@ VERSION = "10.0.26100.0"
 OUT = ROOT / "out"
 OUT_X64 = OUT / "x64"
 OUT_ARM64 = OUT / "arm64"
-OUT_PKG = OUT / "pkg-1.0.0.6-unsigned"
+OUT_PKG = OUT / "pkg-1.0.0.12-unsigned"
 OUT_SYM = OUT / "symbols"
 for d in (OUT_X64, OUT_ARM64, OUT_PKG, OUT_SYM):
     d.mkdir(parents=True, exist_ok=True)
@@ -224,8 +224,8 @@ def main() -> None:
 
     headers = (OUT_ARM64 / "headers.log").read_text(encoding="utf-8", errors="replace")
     manifest = {
-        "version": "1.0.0.5",
-        "status": "OFFLINE BUILT & VERIFIED (UNSIGNED CANDIDATE — READY FOR SIGNING & LIVE WINDOWS TEST)",
+        "version": "1.0.0.12",
+        "status": "OFFLINE BUILT & VERIFIED (Stage 1 Rear OV13B10 RAW10 + Front OV08D10 READ_ID)",
         "physical_verified": False,
         "x64_unit_test_passed": "UKE_CAMERA_HOST_TEST=PASS" in test_out,
         "x64_unit_test_output": test_out,
