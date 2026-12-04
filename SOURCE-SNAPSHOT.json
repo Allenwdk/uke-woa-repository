@@ -2,7 +2,7 @@
   "generated_at": "2026-12-04T13:02:37",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
-  "file_count": 354,
+  "file_count": 355,
   "files": [
     {
       "path": ".gitattributes",
@@ -237,6 +237,12 @@
       "source": "generated",
       "bytes": 5013,
       "sha256": "e2192c9f7772ed011d0c9266c0b6d834569fdacd03c723d414574f08b2d71699"
+    },
+    {
+      "path": "drivers/common/tier3_km/uke_km_spmi_client.h",
+      "source": "generated",
+      "bytes": 5376,
+      "sha256": "102e8ff54d5ead066ee8d6506d0c0cbb094a3f224f7b3ae160b650ca5d617ab3"
     },
     {
       "path": "drivers/uke-adsp/build.py",
@@ -1238,8 +1244,8 @@
     {
       "path": "drivers/uke-qup-i2c/src/uke_qup_i2c.c",
       "source": "woa:drivers/uke-qup-i2c/src/uke_qup_i2c.c",
-      "bytes": 70166,
-      "sha256": "dfffc5dd1e708d1a1ba5e633bc1239b791b125609285ef73d99f211e60f057c2"
+      "bytes": 69955,
+      "sha256": "8b9de70358a7f39afeb5ef77cbf820aa3715b767b06d8ec8b1c541d82ce4a3ed"
     },
     {
       "path": "drivers/uke-qup-i2c/src/uke_qup_i2c_hw.c",
@@ -1473,8 +1479,8 @@
     {
       "path": "drivers/uke-spmi/src/uke_spmi_bus.c",
       "source": "woa:drivers/uke-spmi/src/uke_spmi_bus.c",
-      "bytes": 18470,
-      "sha256": "2d9d5604162b9625829d0e5916f35829168f4d3b1129daf0775a6f45ac26989d"
+      "bytes": 22843,
+      "sha256": "fb6a385dc965053479393e917a983d5b2d339a9b6d5a1b07a2bfe4d7a8597eea"
     },
     {
       "path": "drivers/uke-spmi/src/uke_spmi_bus_if.h",
@@ -1485,14 +1491,14 @@
     {
       "path": "drivers/uke-spmi/src/uke_spmi_hw.c",
       "source": "woa:drivers/uke-spmi/src/uke_spmi_hw.c",
-      "bytes": 10796,
-      "sha256": "d17f6b5499556a624b904ff840c69f9b890b498ccd04d38a68c91233128d853c"
+      "bytes": 13332,
+      "sha256": "3cd42995225db0faed5982d5522fd3514601d930aa77d1458d6870c1d88b082c"
     },
     {
       "path": "drivers/uke-spmi/src/uke_spmi_hw.h",
       "source": "woa:drivers/uke-spmi/src/uke_spmi_hw.h",
-      "bytes": 6011,
-      "sha256": "fe7205624efbfc567af6468f1e283e847458e421908d089743438fa5c2844e61"
+      "bytes": 6314,
+      "sha256": "4d8fd201d4871a98bfbeda6729975d55563e0c0e17702752314e0e6e4b0efd3d"
     },
     {
       "path": "drivers/uke-spmi/tests/uke_spmi_bus_host_test.c",
@@ -1713,8 +1719,8 @@
     {
       "path": "drivers/uke-usb-phy/src/uke_usb_phy.c",
       "source": "woa:drivers/uke-usb-phy/src/uke_usb_phy.c",
-      "bytes": 57895,
-      "sha256": "08136b4b95ae5d392fb35f1117ab3fc3025f8256516272f3965bc0c68f7c8dd1"
+      "bytes": 49115,
+      "sha256": "cd370a9faa4e3759fd961e940e0d7e981d64ce7fbe9125cde3c66e154e92916c"
     },
     {
       "path": "drivers/uke-usb-phy/src/uke_usb_phy_hw.c",
@@ -1773,8 +1779,8 @@
     {
       "path": "drivers/uke-wpss/src/uke_wpss.c",
       "source": "woa:drivers/uke-wpss/src/uke_wpss.c",
-      "bytes": 205683,
-      "sha256": "1fc1e7a5d2e9dcc7cb8335c3b091d0be54528acde6ca17f8d0370fe30c4f9299"
+      "bytes": 202818,
+      "sha256": "5712126229829fdc3d84e550175c0cb73c13ea9d708f199cafc475a5a7ee1a39"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_ce.c",

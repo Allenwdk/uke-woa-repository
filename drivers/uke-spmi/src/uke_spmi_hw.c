@@ -378,3 +378,92 @@ UKE_SPMI_STATUS UkeSpmiReadBytes(
     }
     return UkeSpmiReadBytesApid(bus, apid, regOff, outBuf, len);
 }
+
+static uke_u32 UkeSpmiPackBytesLe(const uke_u8 *src, uke_u32 count)
+{
+    uke_u32 v = 0U;
+    uke_u32 i;
+    for (i = 0U; i < count && i < 4U; ++i) {
+        v |= ((uke_u32)src[i]) << (i * 8U);
+    }
+    return v;
+}
+
+UKE_SPMI_STATUS UkeSpmiWriteBytesApid(
+    UKE_SPMI_BUS *bus,
+    uke_u32 apid,
+    uke_u8 regOff,
+    const uke_u8 *inBuf,
+    uke_u32 len
+)
+{
+    uke_u32 chnlBase;
+    uke_u32 pos = 0U;
+    UKE_SPMI_STATUS st = UkeSpmiValidateApidXfer(bus, apid, regOff, inBuf, len);
+
+    if (st != UKE_SPMI_OK) {
+        return st;
+    }
+    if (bus->EnforceWriteOwner != 0U && bus->Scanned != 0U && bus->Apids[apid].Owner != bus->Ee) {
+        bus->LastOpStatus = UKE_SPMI_ERR_NOT_OWNER;
+        return UKE_SPMI_ERR_NOT_OWNER;
+    }
+
+    chnlBase = apid * UKE_SPMI_V7_CHNLS_STRIDE;
+    if (bus->ChnlsSpanBytes == 0U) {
+        bus->LastOpStatus = UKE_SPMI_ERR_NO_CHNLS;
+        return UKE_SPMI_ERR_NO_CHNLS;
+    }
+    if ((chnlBase + UKE_SPMI_CHNL_REG_WINDOW) > bus->ChnlsSpanBytes) {
+        bus->LastOpStatus = UKE_SPMI_ERR_BOUNDS;
+        return UKE_SPMI_ERR_BOUNDS;
+    }
+
+    while (pos < len) {
+        uke_u32 chunk = len - pos;
+        uke_u32 cmd;
+        if (chunk > UKE_SPMI_MAX_CHUNK_BYTES) {
+            chunk = UKE_SPMI_MAX_CHUNK_BYTES;
+        }
+        bus->Ops.Write32(bus->OpsCtx, UkeSpmiRegionChnls, chnlBase + UKE_SPMI_REG_WDATA0,
+                         UkeSpmiPackBytesLe(inBuf + pos, (chunk <= 4U) ? chunk : 4U));
+        if (chunk > 4U) {
+            bus->Ops.Write32(bus->OpsCtx, UkeSpmiRegionChnls, chnlBase + UKE_SPMI_REG_WDATA1,
+                             UkeSpmiPackBytesLe(inBuf + pos + 4U, chunk - 4U));
+        }
+        cmd = UkeSpmiBuildCmd(
+            UKE_SPMI_OP_EXT_WRITEL,
+            UKE_SPMI_CMD_PRIO_LOW,
+            (uke_u8)(regOff + pos),
+            chunk
+        );
+        bus->Ops.Write32(bus->OpsCtx, UkeSpmiRegionChnls, chnlBase + UKE_SPMI_REG_CMD, cmd);
+
+        st = UkeSpmiWaitForDone(bus, UkeSpmiRegionChnls, chnlBase);
+        if (st != UKE_SPMI_OK) {
+            return st;
+        }
+        pos += chunk;
+    }
+
+    bus->LastOpStatus = UKE_SPMI_OK;
+    return UKE_SPMI_OK;
+}
+
+UKE_SPMI_STATUS UkeSpmiWriteBytes(
+    UKE_SPMI_BUS *bus,
+    uke_u8 sid,
+    uke_u8 periphId,
+    uke_u8 regOff,
+    const uke_u8 *inBuf,
+    uke_u32 len
+)
+{
+    uke_u32 apid = UKE_SPMI_INVALID_APID;
+    UKE_SPMI_STATUS st = UkeSpmiFindApid(bus, sid, periphId, &apid, 0);
+
+    if (st != UKE_SPMI_OK) {
+        return st;
+    }
+    return UkeSpmiWriteBytesApid(bus, apid, regOff, inBuf, len);
+}

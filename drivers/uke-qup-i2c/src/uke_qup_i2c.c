@@ -417,7 +417,7 @@ static VOID UkeI2cFreeContigBuffer(
         *Mdl = NULL;
     }
     if (*Va != NULL) {
-        MmFreeContiguousMemorySpecifyCache(*Va, Bytes, MmCached);
+        MmFreeContiguousMemorySpecifyCache(*Va, Bytes, MmNonCached);
         *Va = NULL;
     }
     Pa->QuadPart = 0;
@@ -443,26 +443,20 @@ static NTSTATUS UkeI2cAllocContigBuffer(
     OutPa->QuadPart = 0;
     *OutMdl = NULL;
 
-    /* Prefer <4GB physical memory (no SMMU translation in WinPE); fallback if exhausted. */
-    va = (uke_u8 *)MmAllocateContiguousMemorySpecifyCache(Bytes, lowAddr, highAddr, boundary, MmCached);
-    if (va == NULL) {
-        highAddr.QuadPart = -1LL;
-        va = (uke_u8 *)MmAllocateContiguousMemorySpecifyCache(Bytes, lowAddr, highAddr, boundary, MmCached);
-    }
+    /* H10: Strictly allocate <4 GiB MmNonCached (no >4 GiB fallback, no ARM64 no-op KeFlushIoBuffers). */
+    va = (uke_u8 *)MmAllocateContiguousMemorySpecifyCache(Bytes, lowAddr, highAddr, boundary, MmNonCached);
     if (va == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     mdl = IoAllocateMdl(va, (ULONG)Bytes, FALSE, FALSE, NULL);
     if (mdl == NULL) {
-        MmFreeContiguousMemorySpecifyCache(va, Bytes, MmCached);
+        MmFreeContiguousMemorySpecifyCache(va, Bytes, MmNonCached);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     MmBuildMdlForNonPagedPool(mdl);
     RtlZeroMemory(va, Bytes);
-    KeMemoryBarrier();
-    KeFlushIoBuffers(mdl, FALSE, TRUE);
     KeMemoryBarrier();
 
     *OutVa = va;

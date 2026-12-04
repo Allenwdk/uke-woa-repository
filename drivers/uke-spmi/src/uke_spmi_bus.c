@@ -33,7 +33,11 @@ typedef struct _UKE_SPMI_BUS_CTX {
     ULONG                SpmiCoreId;
     ULONG                HwApidCount;
     ULONGLONG            TotalReads;
+    ULONGLONG            TotalWrites;
     ULONG                ReadErrors;
+    ULONG                WriteErrors;
+    PUCHAR               ActiveChnlVa;
+    ULONG                ActiveChnlApid;
 } UKE_SPMI_BUS_CTX, *PUKE_SPMI_BUS_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_SPMI_BUS_CTX, UkeSpmiBusGetCtx);
@@ -124,6 +128,13 @@ static uke_u32 UkeSpmiBusMmioRead32(void *rawCtx, UKE_SPMI_REGION region, uke_u3
     if (ctx == NULL || idx >= ARRAYSIZE(ctx->Regions)) {
         return 0U;
     }
+    if (region == UkeSpmiRegionChnls) {
+        ULONG apidOff = ctx->ActiveChnlApid * UKE_SPMI_V7_CHNLS_STRIDE;
+        if (ctx->ActiveChnlVa == NULL || offset < apidOff || (offset - apidOff) + sizeof(ULONG) > 0x1000U) {
+            return 0U;
+        }
+        return READ_REGISTER_ULONG((volatile ULONG *)(ctx->ActiveChnlVa + (offset - apidOff)));
+    }
     if (ctx->Regions[idx].Va == NULL ||
         offset > ctx->Regions[idx].SpanBytes ||
         (ctx->Regions[idx].SpanBytes - offset) < sizeof(ULONG)) {
@@ -137,8 +148,19 @@ static void UkeSpmiBusMmioWrite32(void *rawCtx, UKE_SPMI_REGION region, uke_u32 
     PUKE_SPMI_BUS_CTX ctx = (PUKE_SPMI_BUS_CTX)rawCtx;
     ULONG idx = (ULONG)region;
 
-    /* Strict read-only enforcement on Core/Cnfg and never map Chnls */
-    if (region != UkeSpmiRegionObsrvr || ctx == NULL || idx >= ARRAYSIZE(ctx->Regions)) {
+    /* Strict read-only enforcement on Core/Cnfg; Chnls permitted only on the active HLOS-owned 4KB page */
+    if (ctx == NULL || idx >= ARRAYSIZE(ctx->Regions)) {
+        return;
+    }
+    if (region == UkeSpmiRegionChnls) {
+        ULONG apidOff = ctx->ActiveChnlApid * UKE_SPMI_V7_CHNLS_STRIDE;
+        if (ctx->ActiveChnlVa == NULL || offset < apidOff || (offset - apidOff) + sizeof(ULONG) > 0x1000U) {
+            return;
+        }
+        WRITE_REGISTER_ULONG((volatile ULONG *)(ctx->ActiveChnlVa + (offset - apidOff)), value);
+        return;
+    }
+    if (region != UkeSpmiRegionObsrvr) {
         return;
     }
     if (ctx->Regions[idx].Va == NULL ||
@@ -192,6 +214,75 @@ static NTSTATUS UkeSpmiBusIfReadBytes(
     ctx->TotalReads += 1ULL;
     if (!NT_SUCCESS(status)) {
         ctx->ReadErrors++;
+    }
+    WdfWaitLockRelease(ctx->BusLock);
+    return status;
+}
+
+static NTSTATUS UkeSpmiBusIfWriteBytes(
+    _In_ PVOID Context,
+    _In_ UINT8 Sid,
+    _In_ UINT8 PeriphId,
+    _In_ UINT8 RegOff,
+    _In_reads_bytes_(Len) const UINT8 *InBuf,
+    _In_ ULONG Len
+)
+{
+    PUKE_SPMI_BUS_CTX ctx = (PUKE_SPMI_BUS_CTX)Context;
+    uke_u32 apid = UKE_SPMI_INVALID_APID;
+    uke_u8 owner = 0xFFU;
+    UKE_SPMI_STATUS spmiSt;
+    PHYSICAL_ADDRESS chPa;
+    PUCHAR chVa;
+    NTSTATUS status;
+
+    if (ctx == NULL || InBuf == NULL || Len == 0U || Len > 64U) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    WdfWaitLockAcquire(ctx->BusLock, NULL);
+    if (InterlockedCompareExchange(&ctx->HwReady, 1L, 1L) != 1L) {
+        WdfWaitLockRelease(ctx->BusLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    spmiSt = UkeSpmiFindApid(&ctx->Bus, Sid, PeriphId, &apid, &owner);
+    if (spmiSt != UKE_SPMI_OK) {
+        ctx->WriteErrors++;
+        WdfWaitLockRelease(ctx->BusLock);
+        return UkeSpmiMapStatus(spmiSt);
+    }
+    if (owner != ctx->Bus.Ee) {
+        ctx->WriteErrors++;
+        WdfWaitLockRelease(ctx->BusLock);
+        return STATUS_ACCESS_DENIED;
+    }
+
+    /* On-demand 4 KiB single-APID channel map under BusLock (never map full 4 MiB Chnls) */
+    chPa.QuadPart = (LONGLONG)(UKE_SPMI_PHYS_CHNLS + ((ULONGLONG)apid * UKE_SPMI_V7_CHNLS_STRIDE));
+    chVa = (PUCHAR)MmMapIoSpaceEx(chPa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
+    if (chVa == NULL) {
+        ctx->WriteErrors++;
+        WdfWaitLockRelease(ctx->BusLock);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ctx->ActiveChnlVa = chVa;
+    ctx->ActiveChnlApid = apid;
+    ctx->Bus.ChnlsSpanBytes = (apid + 1U) * UKE_SPMI_V7_CHNLS_STRIDE;
+    spmiSt = UkeSpmiWriteBytesApid(&ctx->Bus, apid, RegOff, InBuf, (uke_u32)Len);
+    ctx->Bus.ChnlsSpanBytes = 0U;
+    ctx->ActiveChnlVa = NULL;
+    ctx->ActiveChnlApid = 0U;
+    MmUnmapIoSpace(chVa, 0x1000U);
+
+    status = UkeSpmiMapStatus(spmiSt);
+    ctx->TotalWrites += 1ULL;
+    if (!NT_SUCCESS(status)) {
+        ctx->WriteErrors++;
     }
     WdfWaitLockRelease(ctx->BusLock);
     return status;
@@ -554,6 +645,38 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
             return status;
         }
         ctx->ChildCount++;
+    }
+
+    /* H7: Publish v2 bus interface + device interface on FDO for peer drivers (uke-usb-phy, uke-wpss). */
+    {
+        UKE_SPMI_BUS_INTERFACE_V2 fdoIf;
+        WDF_QUERY_INTERFACE_CONFIG qiCfg;
+
+        RtlZeroMemory(&fdoIf, sizeof(fdoIf));
+        fdoIf.InterfaceHeader.Size = (USHORT)sizeof(fdoIf);
+        fdoIf.InterfaceHeader.Version = (USHORT)UKE_SPMI_BUS_INTERFACE_VERSION_2;
+        fdoIf.InterfaceHeader.Context = ctx;
+        fdoIf.InterfaceHeader.InterfaceReference = WdfDeviceInterfaceReferenceNoOp;
+        fdoIf.InterfaceHeader.InterfaceDereference = WdfDeviceInterfaceDereferenceNoOp;
+        fdoIf.ReadBytes = UkeSpmiBusIfReadBytes;
+        fdoIf.FindApid = UkeSpmiBusIfFindApid;
+        fdoIf.GetBusInfo = UkeSpmiBusIfGetInfo;
+        fdoIf.WriteBytes = UkeSpmiBusIfWriteBytes;
+
+        WDF_QUERY_INTERFACE_CONFIG_INIT(
+            &qiCfg,
+            (PINTERFACE)&fdoIf,
+            &GUID_UKE_SPMI_BUS_INTERFACE,
+            NULL
+        );
+        status = WdfDeviceAddQueryInterface(device, &qiCfg);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_UKE_SPMI_BUS, NULL);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
     }
 
     UkeSpmiBusPublishTelemetry(ctx);

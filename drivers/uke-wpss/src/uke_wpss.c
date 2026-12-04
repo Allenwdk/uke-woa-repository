@@ -17,6 +17,7 @@
 #include "uke_wpss_dp.h"
 #include "uke_wpss_wmi.h"
 #include "uke_wpss_internal.h"
+#include "../../common/tier3_km/uke_km_spmi_client.h"
 
 #define UKE_WPSS_POOL_TAG                   'WekU'
 #define UKE_WPSS_QMI_POOL_TAG               'QekU'
@@ -1770,55 +1771,10 @@ static VOID UkeWpssExecuteF2bPowerOnLocked(
 }
 
 /*
- * Clean-room SM7675 PMK8550 GPIO3 32.768 kHz Sleep Clock enable (SPMI Arbiter v7).
+ * Clean-room SM7675 PMK8550 GPIO3 32.768 kHz Sleep Clock enable (via uke-spmi bus, H7).
  * On Xiaomi Pad 7 (uke), PMK8550 GPIO3 (SPMI EE 0, SID 0, PPID 0x0BA, base 0xB800)
- * feeds the 32.768 kHz sleep clock into WCN6750. Without it, WPSS boots but WMAC
- * ILP/CCA/RXDMA moderation timers stay at 0 and HWSCH TX stalls.
+ * feeds the 32.768 kHz sleep clock into WCN6750.
  */
-static BOOLEAN UkeSpmiV7PollDone(_In_ volatile ULONG *ChBase, _Out_opt_ ULONG *OutStatus)
-{
-    ULONG iter;
-    for (iter = 0U; iter < 1000U; ++iter) {
-        ULONG st = READ_REGISTER_ULONG(ChBase + (0x08U / 4U));
-        if (OutStatus != NULL) {
-            *OutStatus = st;
-        }
-        if (st == 0xFFFFFFFFU) {
-            return FALSE;
-        }
-        if ((st & 0x01U) != 0U) {
-            return ((st & 0x0EU) == 0U) ? TRUE : FALSE;
-        }
-        if ((st & 0x08U) != 0U) {
-            return FALSE;
-        }
-        KeStallExecutionProcessor(1U);
-    }
-    return FALSE;
-}
-
-static BOOLEAN UkeSpmiV7ObsRead8(_In_ volatile ULONG *ObsCh, _In_ UINT8 RegOff, _Out_ UINT8 *OutVal)
-{
-    ULONG cmd = (1U << 27U) | (((ULONG)RegOff) << 4U); /* EXT_READL, prio 0, len 1 */
-    WRITE_REGISTER_ULONG(ObsCh + (0x00U / 4U), cmd);
-    KeMemoryBarrier();
-    if (!UkeSpmiV7PollDone(ObsCh, NULL)) {
-        return FALSE;
-    }
-    *OutVal = (UINT8)(READ_REGISTER_ULONG(ObsCh + (0x18U / 4U)) & 0xFFU);
-    return TRUE;
-}
-
-static BOOLEAN UkeSpmiV7ChnlWrite8(_In_ volatile ULONG *ChnlCh, _In_ UINT8 RegOff, _In_ UINT8 Val)
-{
-    ULONG cmd = (0U << 27U) | (((ULONG)RegOff) << 4U); /* EXT_WRITEL, prio 0, len 1 */
-    WRITE_REGISTER_ULONG(ChnlCh + (0x10U / 4U), (ULONG)Val);
-    KeMemoryBarrier();
-    WRITE_REGISTER_ULONG(ChnlCh + (0x00U / 4U), cmd);
-    KeMemoryBarrier();
-    return UkeSpmiV7PollDone(ChnlCh, NULL);
-}
-
 static BOOLEAN UkeSleepClkIsConfigured(_In_ const UINT8 *Regs)
 {
     /* Regs: [0]=0x04 type, [1]=0x05 subtype, [2]=0x40 mode, [3]=0x41 vin, [4]=0x42 pull, [5]=0x44 src, [6]=0x46 en */
@@ -1839,70 +1795,34 @@ static VOID UkeWpssPrepareSleepClockLocked(_Inout_ PUKE_WPSS_CTX Ctx)
         { 0x40U, 0x01U }, /* MODE_CTL: digital output */
         { 0x46U, 0x80U }  /* EN_CTL: enable */
     };
-    const ULONG kSleepClkPpid = 0x0BAU; /* PMK8550 SID 0, GPIO3 (0xB800 + 2*0x100) */
-    PHYSICAL_ADDRESS pa;
-    PUCHAR coreVa = NULL;
-    PUCHAR cnfgVa = NULL;
-    PUCHAR obsVa  = NULL;
-    PUCHAR chnlVa = NULL;
-    SIZE_T obsSpan = 0U;
+    const UINT8 kSleepClkSid = 0x00U;
+    const UINT8 kSleepClkPeriph = 0xBAU; /* PMK8550 SID 0, GPIO3 (0xB800 + 2*0x100) */
+    UKE_SPMI_CLIENT_SESSION spmi;
     ULONG status = 100U;
     ULONG apidFound = 0xFFFFFFFFU;
+    UINT8 ownerByte = 0xFFU;
     ULONG ownerFound = 0xFFFFFFFFU;
     UINT8 before[7] = { 0 };
     UINT8 after[7]  = { 0 };
-    ULONG version = 0U;
-    ULONG apids = 0U;
     ULONG i;
 
     UNREFERENCED_PARAMETER(Ctx);
+    RtlZeroMemory(&spmi, sizeof(spmi));
 
-    pa.QuadPart = 0x0C400000LL;
-    coreVa = (PUCHAR)MmMapIoSpace(pa, 0x3000U, MmNonCached);
-    pa.QuadPart = 0x0C42D000LL;
-    cnfgVa = (PUCHAR)MmMapIoSpace(pa, 0x4000U, MmNonCached);
-    if (coreVa == NULL || cnfgVa == NULL) {
-        status = 2U; /* map core/cnfg failed */
+    /* H7: Route PMK8550 GPIO3 SPMI access through uke-spmi (serialized under BusLock). */
+    if (!NT_SUCCESS(UkeSpmiClientConnect(&spmi, 5000U))) {
+        status = 2U; /* uke-spmi bus unavailable */
         goto done;
     }
 
-    version = READ_REGISTER_ULONG((volatile ULONG *)(coreVa + 0x0000U));
-    apids   = READ_REGISTER_ULONG((volatile ULONG *)(coreVa + 0x0004U)) & 0x07FFU;
-    if ((version >> 28U) != 7U || apids == 0U || apids > 1024U) {
-        status = 3U; /* unsupported SPMI arbiter version/apids */
-        goto done;
-    }
-
-    for (i = 0U; i < apids; ++i) {
-        ULONG entry = READ_REGISTER_ULONG((volatile ULONG *)(coreVa + 0x2000U + (i * 4U)));
-        if (entry == 0U || ((entry >> 8U) & 0x0FFFU) != kSleepClkPpid) {
-            continue;
-        }
-        {
-            ULONG candOwner = READ_REGISTER_ULONG((volatile ULONG *)(cnfgVa + (i * 4U))) & 0x07U;
-            if (apidFound == 0xFFFFFFFFU || candOwner == 0U) {
-                apidFound  = i;
-                ownerFound = candOwner;
-            }
-        }
-    }
-    if (apidFound == 0xFFFFFFFFU) {
+    if (!NT_SUCCESS(spmi.If.FindApid(spmi.If.InterfaceHeader.Context, kSleepClkSid, kSleepClkPeriph, &apidFound, &ownerByte))) {
         status = 4U; /* PPID 0x0BA not found */
         goto done;
     }
-
-    obsSpan = (((SIZE_T)apids * 0x20U) + 0xFFFU) & ~(SIZE_T)0xFFFU;
-    pa.QuadPart = 0x0C440000LL;
-    obsVa = (PUCHAR)MmMapIoSpace(pa, obsSpan, MmNonCached);
-    pa.QuadPart = 0x0C500000LL + ((LONGLONG)apidFound * 0x1000LL);
-    chnlVa = (PUCHAR)MmMapIoSpace(pa, 0x1000U, MmNonCached);
-    if (obsVa == NULL || chnlVa == NULL) {
-        status = 5U; /* map obs/chnl failed */
-        goto done;
-    }
+    ownerFound = (ULONG)ownerByte;
 
     for (i = 0U; i < 7U; ++i) {
-        if (!UkeSpmiV7ObsRead8((volatile ULONG *)(obsVa + (apidFound * 0x20U)), kReadRegs[i], &before[i])) {
+        if (!NT_SUCCESS(UkeSpmiClientRead8(&spmi, kSleepClkSid, kSleepClkPeriph, kReadRegs[i], &before[i]))) {
             status = 6U; /* pre-read failed */
             goto done;
         }
@@ -1925,14 +1845,14 @@ static VOID UkeWpssPrepareSleepClockLocked(_Inout_ PUKE_WPSS_CTX Ctx)
     }
 
     for (i = 0U; i < 5U; ++i) {
-        if (!UkeSpmiV7ChnlWrite8((volatile ULONG *)chnlVa, kCfgRegs[i][0], kCfgRegs[i][1])) {
+        if (!NT_SUCCESS(UkeSpmiClientWrite8(&spmi, kSleepClkSid, kSleepClkPeriph, kCfgRegs[i][0], kCfgRegs[i][1]))) {
             status = 9U; /* write failed */
             goto done;
         }
     }
 
     for (i = 0U; i < 7U; ++i) {
-        if (!UkeSpmiV7ObsRead8((volatile ULONG *)(obsVa + (apidFound * 0x20U)), kReadRegs[i], &after[i])) {
+        if (!NT_SUCCESS(UkeSpmiClientRead8(&spmi, kSleepClkSid, kSleepClkPeriph, kReadRegs[i], &after[i]))) {
             status = 10U; /* post-read failed */
             goto done;
         }
@@ -1941,10 +1861,7 @@ static VOID UkeWpssPrepareSleepClockLocked(_Inout_ PUKE_WPSS_CTX Ctx)
     status = UkeSleepClkIsConfigured(after) ? 1U : 11U; /* 1=programmed OK, 11=verify mismatch */
 
 done:
-    if (chnlVa != NULL) { MmUnmapIoSpace(chnlVa, 0x1000U); }
-    if (obsVa  != NULL) { MmUnmapIoSpace(obsVa, obsSpan); }
-    if (cnfgVa != NULL) { MmUnmapIoSpace(cnfgVa, 0x4000U); }
-    if (coreVa != NULL) { MmUnmapIoSpace(coreVa, 0x3000U); }
+    UkeSpmiClientDisconnect(&spmi);
 
     {
         const UKE_WPSS_DIAG_DWORD entries[] = {

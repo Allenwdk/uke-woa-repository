@@ -13,6 +13,7 @@
 #include "uke_usb_phy_hw.h"
 #include "uke_usb_phy_ioctl.h"
 #include "../../uke-wpss/src/uke_soc_lock_p1.h"
+#include "../../common/tier3_km/uke_km_spmi_client.h"
 
 #define UKE_USB_PHY_POOL_TAG        'puKU'
 #define UKE_USB_PHY_REG_MAX_CHARS   191U
@@ -405,161 +406,40 @@ done:
     return status;
 }
 
-/* --- Step 2: PM7550BA eUSB2 Repeater (SPMI v7 EE 0, PPID 0x7FD) --- */
-static NTSTATUS UkeUsbSpmiWaitDone(_In_ volatile ULONG *Base, _In_ ULONG StatusRegOff)
-{
-    ULONG i;
-    for (i = 0U; i < 1000U; ++i) {
-        ULONG st = READ_REGISTER_ULONG(&Base[StatusRegOff / 4U]);
-        if (st == 0xFFFFFFFFU) {
-            return STATUS_IO_DEVICE_ERROR;
-        }
-        if ((st & UKE_USB_SPMI_STATUS_DONE) != 0U) {
-            if ((st & UKE_USB_SPMI_STATUS_ERR_MASK) != 0U) {
-                return STATUS_ACCESS_DENIED;
-            }
-            return STATUS_SUCCESS;
-        }
-        KeStallExecutionProcessor(1U);
-    }
-    return STATUS_IO_TIMEOUT;
-}
-
-static NTSTATUS UkeUsbSpmiReadReg8(
-    _In_ volatile ULONG *ObsPage,
-    _In_ ULONG ObsInPageOff,
-    _In_ uke_u8 RegOff,
-    _Out_ uke_u8 *OutVal
-)
-{
-    NTSTATUS status;
-    ULONG cmd = UkeUsbSpmiBuildCmd(UKE_USB_SPMI_OP_EXT_READL, RegOff, 1U);
-
-    *OutVal = 0U;
-    WRITE_REGISTER_ULONG(&ObsPage[(ObsInPageOff + UKE_USB_SPMI_REG_CMD) / 4U], cmd);
-    UkeUsbBarrier();
-    status = UkeUsbSpmiWaitDone(ObsPage, ObsInPageOff + UKE_USB_SPMI_REG_STATUS);
-    if (NT_SUCCESS(status)) {
-        *OutVal = (uke_u8)(READ_REGISTER_ULONG(&ObsPage[(ObsInPageOff + UKE_USB_SPMI_REG_RDATA0) / 4U]) & 0xFFU);
-    }
-    return status;
-}
-
-static NTSTATUS UkeUsbSpmiWriteReg8(
-    _In_ volatile ULONG *ChnlPage,
-    _In_ uke_u8 RegOff,
-    _In_ uke_u8 Val
-)
-{
-    ULONG cmd = UkeUsbSpmiBuildCmd(UKE_USB_SPMI_OP_EXT_WRITEL, RegOff, 1U);
-
-    WRITE_REGISTER_ULONG(&ChnlPage[UKE_USB_SPMI_REG_WDATA0 / 4U], (ULONG)Val);
-    UkeUsbBarrier();
-    WRITE_REGISTER_ULONG(&ChnlPage[UKE_USB_SPMI_REG_CMD / 4U], cmd);
-    UkeUsbBarrier();
-    return UkeUsbSpmiWaitDone(ChnlPage, UKE_USB_SPMI_REG_STATUS);
-}
-
-static NTSTATUS UkeUsbSpmiUpdateBits8(
-    _In_ volatile ULONG *ObsPage,
-    _In_ ULONG ObsInPageOff,
-    _In_ volatile ULONG *ChnlPage,
-    _In_ uke_u8 RegOff,
-    _In_ uke_u8 Mask,
-    _In_ uke_u8 Val
-)
-{
-    uke_u8 cur = 0U;
-    uke_u8 next;
-    NTSTATUS status;
-
-    status = UkeUsbSpmiReadReg8(ObsPage, ObsInPageOff, RegOff, &cur);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    next = (uke_u8)((cur & (uke_u8)(~Mask)) | (Val & Mask));
-    return UkeUsbSpmiWriteReg8(ChnlPage, RegOff, next);
-}
-
+/* --- Step 2: PM7550BA eUSB2 Repeater + SCPQ DCDC/Type-C via uke-spmi bus (H7) --- */
 static NTSTATUS UkeUsbConfigureEusb2Repeater(_Inout_ PUKE_USB_PHY_CTX Ctx, _In_ BOOLEAN ApplyHost)
 {
-    PHYSICAL_ADDRESS pa;
-    volatile ULONG *core = NULL;
-    volatile ULONG *cnfg = NULL;
-    volatile ULONG *obsPage = NULL;
-    volatile ULONG *chnlPage = NULL;
-    uke_u32 ver;
-    uke_u32 features;
-    uke_u32 limit;
-    uke_u32 apid = 0xFFFFFFFFU;
-    uke_u8 owner = 0xFFU;
+    UKE_SPMI_CLIENT_SESSION spmi;
+    ULONG apid = 0xFFFFFFFFU;
+    UINT8 owner = 0xFFU;
     uke_u32 i;
-    uke_u32 obsOff;
-    uke_u32 obsInPage;
-    uke_u32 chnlOff;
     uke_u8 reg08 = 0U, reg46 = 0U, regE8 = 0U, regED = 0U;
     NTSTATUS status = STATUS_NOT_FOUND;
+    const UINT8 repSid = (UINT8)((UKE_USB_EUSB2_PPID >> 8U) & 0x0FU);
+    const UINT8 repPer = (UINT8)(UKE_USB_EUSB2_PPID & 0xFFU);
+    const UINT8 dcdcSid = (UINT8)((UKE_USB_SCPQ_DCDC_PPID >> 8U) & 0x0FU);
+    const UINT8 dcdcPer = (UINT8)(UKE_USB_SCPQ_DCDC_PPID & 0xFFU);
+    const UINT8 typecSid = (UINT8)((UKE_USB_SCPQ_TYPEC_PPID >> 8U) & 0x0FU);
+    const UINT8 typecPer = (UINT8)(UKE_USB_SCPQ_TYPEC_PPID & 0xFFU);
 
-    pa.QuadPart = (LONGLONG)UKE_USB_SPMI_CORE_BASE;
-    core = (volatile ULONG *)MmMapIoSpaceEx(pa, UKE_USB_SPMI_CORE_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
-    if (core == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(&spmi, sizeof(spmi));
+    status = UkeSpmiClientConnect(&spmi, 5000U);
+    if (!NT_SUCCESS(status)) {
         goto done;
     }
 
-    ver = READ_REGISTER_ULONG(&core[UKE_USB_SPMI_CORE_VERSION_REG / 4U]);
-    if (ver == 0U || ver == 0xFFFFFFFFU || ((ver >> 28U) != 7U)) {
-        status = STATUS_DEVICE_CONFIGURATION_ERROR;
-        goto done;
-    }
-
-    features = READ_REGISTER_ULONG(&core[UKE_USB_SPMI_CORE_FEATURES_REG / 4U]);
-    limit = features & 0x07FFU;
-    if (limit == 0U || limit > UKE_USB_SPMI_MAX_APIDS) {
-        limit = UKE_USB_SPMI_MAX_APIDS;
-    }
-
-    pa.QuadPart = (LONGLONG)UKE_USB_SPMI_CNFG_BASE;
-    cnfg = (volatile ULONG *)MmMapIoSpaceEx(pa, UKE_USB_SPMI_CNFG_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
-    if (cnfg == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto done;
-    }
-
-    for (i = 0U; i < limit; ++i) {
-        uke_u32 entry = READ_REGISTER_ULONG(&core[(UKE_USB_SPMI_CORE_APID_MAP_OFF / 4U) + i]);
-        if (UkeUsbSpmiDecodePpid(entry) == UKE_USB_EUSB2_PPID) {
-            uke_u32 rawOwner = READ_REGISTER_ULONG(&cnfg[i]);
-            owner = (uke_u8)(rawOwner & UKE_USB_SPMI_CNFG_OWNER_MASK);
-            apid = i;
-            if (owner == UKE_USB_SPMI_EE_HLOS) {
-                break;
-            }
-        }
-    }
-
+    status = spmi.If.FindApid(spmi.If.InterfaceHeader.Context, repSid, repPer, &apid, &owner);
     Ctx->Status.RepeaterApid = apid;
     Ctx->Status.RepeaterOwner = owner;
-    if (apid == 0xFFFFFFFFU) {
+    if (!NT_SUCCESS(status) || apid == 0xFFFFFFFFU) {
         status = STATUS_NOT_FOUND;
         goto done;
     }
 
-    obsOff = UkeUsbSpmiObsOffset(UKE_USB_SPMI_EE_HLOS, apid);
-    obsInPage = obsOff & 0x0FFFU;
-    pa.QuadPart = (LONGLONG)(UKE_USB_SPMI_OBSRVR_BASE + (uke_u64)(obsOff & ~0x0FFFU));
-    obsPage = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-    if (obsPage == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto done;
-    }
-
-    /* Check current repeater state first: if Rev55+ UEFI already reset & configured Host mode,
-     * avoid disturbing the live eUSB2 link while inbox USBXHCI is running. */
-    (void)UkeUsbSpmiReadReg8(obsPage, obsInPage, UKE_USB_EUSB2_REG_STATUS, &reg08);
-    (void)UkeUsbSpmiReadReg8(obsPage, obsInPage, UKE_USB_EUSB2_REG_EN_CTL1, &reg46);
-    (void)UkeUsbSpmiReadReg8(obsPage, obsInPage, UKE_USB_EUSB2_REG_HOST_CTL1, &regE8);
-    (void)UkeUsbSpmiReadReg8(obsPage, obsInPage, UKE_USB_EUSB2_REG_HOST_CTL2, &regED);
+    (void)UkeSpmiClientRead8(&spmi, repSid, repPer, UKE_USB_EUSB2_REG_STATUS, &reg08);
+    (void)UkeSpmiClientRead8(&spmi, repSid, repPer, UKE_USB_EUSB2_REG_EN_CTL1, &reg46);
+    (void)UkeSpmiClientRead8(&spmi, repSid, repPer, UKE_USB_EUSB2_REG_HOST_CTL1, &regE8);
+    (void)UkeSpmiClientRead8(&spmi, repSid, repPer, UKE_USB_EUSB2_REG_HOST_CTL2, &regED);
 
     if (ApplyHost && owner == UKE_USB_SPMI_EE_HLOS &&
         ((reg08 & UKE_USB_EUSB2_STATUS_READY_BIT) != 0U) &&
@@ -573,17 +453,9 @@ static NTSTATUS UkeUsbConfigureEusb2Repeater(_Inout_ PUKE_USB_PHY_CTX Ctx, _In_ 
         uke_u32 tuneCount = 0U;
 
         UkeUsbWriteParamDword(L"RepeaterAlreadyHost", 0U);
-        chnlOff = UkeUsbSpmiChnlOffset(apid);
-        pa.QuadPart = (LONGLONG)(UKE_USB_SPMI_CHNLS_BASE + (uke_u64)chnlOff);
-        chnlPage = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-        if (chnlPage == NULL) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            goto done;
-        }
 
-        /* Reset & enable repeater (0x46 bit 7: 0 -> 1) */
-        status = UkeUsbSpmiUpdateBits8(
-            obsPage, obsInPage, chnlPage,
+        status = UkeSpmiClientUpdateBits8(
+            &spmi, repSid, repPer,
             UKE_USB_EUSB2_REG_EN_CTL1,
             UKE_USB_EUSB2_EN_CTL1_ENABLE_BIT,
             0x00U
@@ -593,8 +465,8 @@ static NTSTATUS UkeUsbConfigureEusb2Repeater(_Inout_ PUKE_USB_PHY_CTX Ctx, _In_ 
         }
         KeStallExecutionProcessor(200U);
 
-        status = UkeUsbSpmiUpdateBits8(
-            obsPage, obsInPage, chnlPage,
+        status = UkeSpmiClientUpdateBits8(
+            &spmi, repSid, repPer,
             UKE_USB_EUSB2_REG_EN_CTL1,
             UKE_USB_EUSB2_EN_CTL1_ENABLE_BIT,
             UKE_USB_EUSB2_EN_CTL1_ENABLE_BIT
@@ -604,34 +476,31 @@ static NTSTATUS UkeUsbConfigureEusb2Repeater(_Inout_ PUKE_USB_PHY_CTX Ctx, _In_ 
         }
         KeStallExecutionProcessor(100U);
 
-        /* Apply Pad 7 DTS host tuning table (0x50..0x5B) */
         tuneTbl = UkeUsbGetEusb2TuneTable(1, &tuneCount);
         for (i = 0U; i < tuneCount; ++i) {
-            status = UkeUsbSpmiWriteReg8(chnlPage, tuneTbl[i].Offset, tuneTbl[i].Value);
+            status = UkeSpmiClientWrite8(&spmi, repSid, repPer, tuneTbl[i].Offset, tuneTbl[i].Value);
             if (!NT_SUCCESS(status)) {
                 goto readback;
             }
         }
 
-        /* Set Host mode in 0xE8 and 0xED (bit 6 = 0x40) */
-        status = UkeUsbSpmiUpdateBits8(
-            obsPage, obsInPage, chnlPage,
+        status = UkeSpmiClientUpdateBits8(
+            &spmi, repSid, repPer,
             UKE_USB_EUSB2_REG_HOST_CTL1,
             UKE_USB_EUSB2_HOST_MODE_BIT,
             UKE_USB_EUSB2_HOST_MODE_BIT
         );
         if (NT_SUCCESS(status)) {
-            status = UkeUsbSpmiUpdateBits8(
-                obsPage, obsInPage, chnlPage,
+            status = UkeSpmiClientUpdateBits8(
+                &spmi, repSid, repPer,
                 UKE_USB_EUSB2_REG_HOST_CTL2,
                 UKE_USB_EUSB2_HOST_MODE_BIT,
                 UKE_USB_EUSB2_HOST_MODE_BIT
             );
         }
 
-        /* Poll STATUS (0x08) bit 7 for repeater ready */
         for (i = 0U; i < 40U; ++i) {
-            if (NT_SUCCESS(UkeUsbSpmiReadReg8(obsPage, obsInPage, UKE_USB_EUSB2_REG_STATUS, &reg08)) &&
+            if (NT_SUCCESS(UkeSpmiClientRead8(&spmi, repSid, repPer, UKE_USB_EUSB2_REG_STATUS, &reg08)) &&
                 ((reg08 & UKE_USB_EUSB2_STATUS_READY_BIT) != 0U)) {
                 break;
             }
@@ -642,171 +511,80 @@ static NTSTATUS UkeUsbConfigureEusb2Repeater(_Inout_ PUKE_USB_PHY_CTX Ctx, _In_ 
     }
 
 readback:
-    (void)UkeUsbSpmiReadReg8(obsPage, obsInPage, UKE_USB_EUSB2_REG_STATUS, &reg08);
-    (void)UkeUsbSpmiReadReg8(obsPage, obsInPage, UKE_USB_EUSB2_REG_EN_CTL1, &reg46);
-    (void)UkeUsbSpmiReadReg8(obsPage, obsInPage, UKE_USB_EUSB2_REG_HOST_CTL1, &regE8);
-    (void)UkeUsbSpmiReadReg8(obsPage, obsInPage, UKE_USB_EUSB2_REG_HOST_CTL2, &regED);
+    (void)UkeSpmiClientRead8(&spmi, repSid, repPer, UKE_USB_EUSB2_REG_STATUS, &reg08);
+    (void)UkeSpmiClientRead8(&spmi, repSid, repPer, UKE_USB_EUSB2_REG_EN_CTL1, &reg46);
+    (void)UkeSpmiClientRead8(&spmi, repSid, repPer, UKE_USB_EUSB2_REG_HOST_CTL1, &regE8);
+    (void)UkeSpmiClientRead8(&spmi, repSid, repPer, UKE_USB_EUSB2_REG_HOST_CTL2, &regED);
     Ctx->Status.RepeaterReg08 = reg08;
     Ctx->Status.RepeaterReg46 = reg46;
     Ctx->Status.RepeaterRegE8 = regE8;
     Ctx->Status.RepeaterRegED = regED;
 
-    /* Scan PM7550BA (SID 7) charger/DCDC/TYPE_C/VBUS peripherals (0x10..0x5F), log type/subtype/owner,
-     * and configure HW-autonomous DRP + Type-C OTG VBUS if HLOS-owned. */
+    /* PM7550BA (SID 7) SCPQ DCDC (0x727) & TYPE_C (0x72B) via uke-spmi (serialized with uke-battery!). */
     {
-        uke_u32 dcdcApid = 0xFFFFFFFFU, typecApid = 0xFFFFFFFFU;
-        uke_u8 dcdcOwner = 0xFFU, typecOwner = 0xFFU;
-        uke_u32 scanIdx = 0U;
+        ULONG dcdcApid = 0xFFFFFFFFU, typecApid = 0xFFFFFFFFU;
+        UINT8 dcdcOwner = 0xFFU, typecOwner = 0xFFU;
 
-        for (i = 0U; i < limit; ++i) {
-            uke_u32 entry = READ_REGISTER_ULONG(&core[(UKE_USB_SPMI_CORE_APID_MAP_OFF / 4U) + i]);
-            uke_u16 ppid = UkeUsbSpmiDecodePpid(entry);
-            uke_u8 sid = (uke_u8)((ppid >> 8U) & 0x0FU);
-            uke_u8 per = (uke_u8)(ppid & 0xFFU);
-
-            if (sid == UKE_USB_EUSB2_SID && per >= 0x20U && per <= 0x4FU) {
-                uke_u8 own = (uke_u8)(READ_REGISTER_ULONG(&cnfg[i]) & UKE_USB_SPMI_CNFG_OWNER_MASK);
-                uke_u32 pObsOff = UkeUsbSpmiObsOffset(UKE_USB_SPMI_EE_HLOS, i);
-                uke_u32 pObsIn = pObsOff & 0x0FFFU;
-                PHYSICAL_ADDRESS pPa;
-                volatile ULONG *pObs;
-                uke_u8 t04 = 0U, s05 = 0U;
-
-                pPa.QuadPart = (LONGLONG)(UKE_USB_SPMI_OBSRVR_BASE + (uke_u64)(pObsOff & ~0x0FFFU));
-                pObs = (volatile ULONG *)MmMapIoSpaceEx(pPa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-                if (pObs != NULL) {
-                    (void)UkeUsbSpmiReadReg8(pObs, pObsIn, 0x04U, &t04);
-                    (void)UkeUsbSpmiReadReg8(pObs, pObsIn, 0x05U, &s05);
-                    MmUnmapIoSpace((PVOID)pObs, 0x1000U);
-                }
-
-                if (scanIdx < 16U) {
-                    WCHAR nameBuf[12];
-                    static const WCHAR hex[] = L"0123456789ABCDEF";
-                    ULONG packed = (((ULONG)ppid & 0x0FFFU) << 20) |
-                                   (((ULONG)own & 0x0FU) << 16) |
-                                   (((ULONG)t04) << 8) |
-                                   ((ULONG)s05);
-                    nameBuf[0] = L'P'; nameBuf[1] = L'm'; nameBuf[2] = L'7';
-                    nameBuf[3] = L'P'; nameBuf[4] = hex[(scanIdx >> 4) & 0xFU];
-                    nameBuf[5] = hex[scanIdx & 0xFU]; nameBuf[6] = L'\0';
-                    UkeUsbWriteParamDword(nameBuf, packed);
-                }
-                scanIdx++;
-
-                /* Match PM7550BA SCPQ DCDC (PPID 0x727) and TYPE_C (PPID 0x72B) */
-                if ((ppid == UKE_USB_SCPQ_DCDC_PPID || (t04 == 0x1BU && s05 == 0x02U)) && dcdcApid == 0xFFFFFFFFU) {
-                    dcdcApid = i;
-                    dcdcOwner = own;
-                }
-                if ((ppid == UKE_USB_SCPQ_TYPEC_PPID || (t04 == 0x1BU && s05 == 0x06U)) && typecApid == 0xFFFFFFFFU) {
-                    typecApid = i;
-                    typecOwner = own;
-                }
-            }
-        }
-        UkeUsbWriteParamDword(L"Pm7ScanCount", scanIdx);
+        (void)spmi.If.FindApid(spmi.If.InterfaceHeader.Context, dcdcSid, dcdcPer, &dcdcApid, &dcdcOwner);
+        (void)spmi.If.FindApid(spmi.If.InterfaceHeader.Context, typecSid, typecPer, &typecApid, &typecOwner);
         UkeUsbWriteParamDword(L"PmDcdcApid", dcdcApid);
         UkeUsbWriteParamDword(L"PmDcdcOwner", dcdcOwner);
         UkeUsbWriteParamDword(L"PmTypecApid", typecApid);
         UkeUsbWriteParamDword(L"PmTypecOwner", typecOwner);
 
         if (dcdcApid != 0xFFFFFFFFU) {
-            uke_u32 dObsOff = UkeUsbSpmiObsOffset(UKE_USB_SPMI_EE_HLOS, dcdcApid);
-            uke_u32 dObsIn = dObsOff & 0x0FFFU;
-            PHYSICAL_ADDRESS dPa;
-            volatile ULONG *dObs;
-            dPa.QuadPart = (LONGLONG)(UKE_USB_SPMI_OBSRVR_BASE + (uke_u64)(dObsOff & ~0x0FFFU));
-            dObs = (volatile ULONG *)MmMapIoSpaceEx(dPa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-            if (dObs != NULL) {
-                uke_u8 r04 = 0U, r05 = 0U, r0B = 0U, r10 = 0U, r40 = 0U, r52 = 0U, r53 = 0U;
-                (void)UkeUsbSpmiReadReg8(dObs, dObsIn, UKE_USB_SCPQ_DCDC_REG_TYPE, &r04);
-                (void)UkeUsbSpmiReadReg8(dObs, dObsIn, UKE_USB_SCPQ_DCDC_REG_SUBTYPE, &r05);
-                (void)UkeUsbSpmiReadReg8(dObs, dObsIn, UKE_USB_SCPQ_DCDC_REG_STATUS, &r0B);
-                (void)UkeUsbSpmiReadReg8(dObs, dObsIn, UKE_USB_SCPQ_DCDC_REG_INT_RT_STS, &r10);
-                (void)UkeUsbSpmiReadReg8(dObs, dObsIn, UKE_USB_SCPQ_DCDC_REG_CMD_OTG, &r40);
-                (void)UkeUsbSpmiReadReg8(dObs, dObsIn, UKE_USB_SCPQ_DCDC_REG_OTG_ILIM, &r52);
-                (void)UkeUsbSpmiReadReg8(dObs, dObsIn, UKE_USB_SCPQ_DCDC_REG_OTG_CFG, &r53);
-                UkeUsbWriteParamDword(L"PmDcdcTypeSub", ((ULONG)r04 << 8) | r05);
-                UkeUsbWriteParamDword(L"PmDcdcStsRt", ((ULONG)r0B << 8) | r10);
-                UkeUsbWriteParamDword(L"PmDcdcOtgBefore", ((ULONG)r40 << 16) | ((ULONG)r52 << 8) | r53);
+            uke_u8 r04 = 0U, r05 = 0U, r0B = 0U, r10 = 0U, r40 = 0U, r52 = 0U, r53 = 0U;
+            (void)UkeSpmiClientRead8(&spmi, dcdcSid, dcdcPer, UKE_USB_SCPQ_DCDC_REG_TYPE, &r04);
+            (void)UkeSpmiClientRead8(&spmi, dcdcSid, dcdcPer, UKE_USB_SCPQ_DCDC_REG_SUBTYPE, &r05);
+            (void)UkeSpmiClientRead8(&spmi, dcdcSid, dcdcPer, UKE_USB_SCPQ_DCDC_REG_STATUS, &r0B);
+            (void)UkeSpmiClientRead8(&spmi, dcdcSid, dcdcPer, UKE_USB_SCPQ_DCDC_REG_INT_RT_STS, &r10);
+            (void)UkeSpmiClientRead8(&spmi, dcdcSid, dcdcPer, UKE_USB_SCPQ_DCDC_REG_CMD_OTG, &r40);
+            (void)UkeSpmiClientRead8(&spmi, dcdcSid, dcdcPer, UKE_USB_SCPQ_DCDC_REG_OTG_ILIM, &r52);
+            (void)UkeSpmiClientRead8(&spmi, dcdcSid, dcdcPer, UKE_USB_SCPQ_DCDC_REG_OTG_CFG, &r53);
+            UkeUsbWriteParamDword(L"PmDcdcTypeSub", ((ULONG)r04 << 8) | r05);
+            UkeUsbWriteParamDword(L"PmDcdcStsRt", ((ULONG)r0B << 8) | r10);
+            UkeUsbWriteParamDword(L"PmDcdcOtgBefore", ((ULONG)r40 << 16) | ((ULONG)r52 << 8) | r53);
 
-                if (ApplyHost && dcdcOwner == UKE_USB_SPMI_EE_HLOS) {
-                    PHYSICAL_ADDRESS dChPa;
-                    volatile ULONG *dCh;
-                    dChPa.QuadPart = (LONGLONG)(UKE_USB_SPMI_CHNLS_BASE + (uke_u64)UkeUsbSpmiChnlOffset(dcdcApid));
-                    dCh = (volatile ULONG *)MmMapIoSpaceEx(dChPa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-                    if (dCh != NULL) {
-                        NTSTATUS wrSt = UkeUsbSpmiUpdateBits8(
-                            dObs, dObsIn, dCh,
-                            UKE_USB_SCPQ_DCDC_REG_OTG_CFG,
-                            UKE_USB_SCPQ_DCDC_OTG_EN_SRC_TYPEC,
-                            UKE_USB_SCPQ_DCDC_OTG_EN_SRC_TYPEC
-                        );
-                        UkeUsbWriteParamDword(L"PmDcdcWriteSt", (ULONG)wrSt);
-                        (void)UkeUsbSpmiReadReg8(dObs, dObsIn, UKE_USB_SCPQ_DCDC_REG_CMD_OTG, &r40);
-                        (void)UkeUsbSpmiReadReg8(dObs, dObsIn, UKE_USB_SCPQ_DCDC_REG_OTG_CFG, &r53);
-                        UkeUsbWriteParamDword(L"PmDcdcOtgAfter", ((ULONG)r40 << 8) | r53);
-                        MmUnmapIoSpace((PVOID)dCh, 0x1000U);
-                    }
-                }
-                MmUnmapIoSpace((PVOID)dObs, 0x1000U);
+            if (ApplyHost && dcdcOwner == UKE_USB_SPMI_EE_HLOS) {
+                NTSTATUS wrSt = UkeSpmiClientUpdateBits8(
+                    &spmi, dcdcSid, dcdcPer,
+                    UKE_USB_SCPQ_DCDC_REG_OTG_CFG,
+                    UKE_USB_SCPQ_DCDC_OTG_EN_SRC_TYPEC,
+                    UKE_USB_SCPQ_DCDC_OTG_EN_SRC_TYPEC
+                );
+                UkeUsbWriteParamDword(L"PmDcdcWriteSt", (ULONG)wrSt);
+                (void)UkeSpmiClientRead8(&spmi, dcdcSid, dcdcPer, UKE_USB_SCPQ_DCDC_REG_CMD_OTG, &r40);
+                (void)UkeSpmiClientRead8(&spmi, dcdcSid, dcdcPer, UKE_USB_SCPQ_DCDC_REG_OTG_CFG, &r53);
+                UkeUsbWriteParamDword(L"PmDcdcOtgAfter", ((ULONG)r40 << 8) | r53);
             }
         }
 
         if (typecApid != 0xFFFFFFFFU) {
-            uke_u32 tObsOff = UkeUsbSpmiObsOffset(UKE_USB_SPMI_EE_HLOS, typecApid);
-            uke_u32 tObsIn = tObsOff & 0x0FFFU;
-            PHYSICAL_ADDRESS tPa;
-            volatile ULONG *tObs;
-            tPa.QuadPart = (LONGLONG)(UKE_USB_SPMI_OBSRVR_BASE + (uke_u64)(tObsOff & ~0x0FFFU));
-            tObs = (volatile ULONG *)MmMapIoSpaceEx(tPa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-            if (tObs != NULL) {
-                uke_u8 r06 = 0U, r08 = 0U, r0B = 0U, r44 = 0U, r46 = 0U;
-                (void)UkeUsbSpmiReadReg8(tObs, tObsIn, UKE_USB_SCPQ_TYPEC_REG_SNK_STS, &r06);
-                (void)UkeUsbSpmiReadReg8(tObs, tObsIn, UKE_USB_SCPQ_TYPEC_REG_SRC_STS, &r08);
-                (void)UkeUsbSpmiReadReg8(tObs, tObsIn, UKE_USB_SCPQ_TYPEC_REG_MISC_STS, &r0B);
-                (void)UkeUsbSpmiReadReg8(tObs, tObsIn, UKE_USB_SCPQ_TYPEC_REG_MODE_CFG, &r44);
-                (void)UkeUsbSpmiReadReg8(tObs, tObsIn, UKE_USB_SCPQ_TYPEC_REG_VCONN_CTL, &r46);
-                UkeUsbWriteParamDword(L"PmTypecSts", ((ULONG)r06 << 16) | ((ULONG)r08 << 8) | r0B);
-                UkeUsbWriteParamDword(L"PmTypecCfgBefore", ((ULONG)r44 << 8) | r46);
+            uke_u8 r06 = 0U, r08 = 0U, r0B = 0U, r44 = 0U, r46 = 0U;
+            (void)UkeSpmiClientRead8(&spmi, typecSid, typecPer, UKE_USB_SCPQ_TYPEC_REG_SNK_STS, &r06);
+            (void)UkeSpmiClientRead8(&spmi, typecSid, typecPer, UKE_USB_SCPQ_TYPEC_REG_SRC_STS, &r08);
+            (void)UkeSpmiClientRead8(&spmi, typecSid, typecPer, UKE_USB_SCPQ_TYPEC_REG_MISC_STS, &r0B);
+            (void)UkeSpmiClientRead8(&spmi, typecSid, typecPer, UKE_USB_SCPQ_TYPEC_REG_MODE_CFG, &r44);
+            (void)UkeSpmiClientRead8(&spmi, typecSid, typecPer, UKE_USB_SCPQ_TYPEC_REG_VCONN_CTL, &r46);
+            UkeUsbWriteParamDword(L"PmTypecSts", ((ULONG)r06 << 16) | ((ULONG)r08 << 8) | r0B);
+            UkeUsbWriteParamDword(L"PmTypecCfgBefore", ((ULONG)r44 << 8) | r46);
 
-                if (ApplyHost && typecOwner == UKE_USB_SPMI_EE_HLOS) {
-                    PHYSICAL_ADDRESS tChPa;
-                    volatile ULONG *tCh;
-                    tChPa.QuadPart = (LONGLONG)(UKE_USB_SPMI_CHNLS_BASE + (uke_u64)UkeUsbSpmiChnlOffset(typecApid));
-                    tCh = (volatile ULONG *)MmMapIoSpaceEx(tChPa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-                    if (tCh != NULL) {
-                        NTSTATUS wrSt = UkeUsbSpmiUpdateBits8(
-                            tObs, tObsIn, tCh,
-                            UKE_USB_SCPQ_TYPEC_REG_MODE_CFG,
-                            (uke_u8)(UKE_USB_SCPQ_TYPEC_EN_SNK_ONLY | UKE_USB_SCPQ_TYPEC_EN_SRC_ONLY),
-                            0x00U
-                        );
-                        UkeUsbWriteParamDword(L"PmTypecWriteSt", (ULONG)wrSt);
-                        (void)UkeUsbSpmiReadReg8(tObs, tObsIn, UKE_USB_SCPQ_TYPEC_REG_MODE_CFG, &r44);
-                        UkeUsbWriteParamDword(L"PmTypecCfgAfter", ((ULONG)r44 << 8) | r46);
-                        MmUnmapIoSpace((PVOID)tCh, 0x1000U);
-                    }
-                }
-                MmUnmapIoSpace((PVOID)tObs, 0x1000U);
+            if (ApplyHost && typecOwner == UKE_USB_SPMI_EE_HLOS) {
+                NTSTATUS wrSt = UkeSpmiClientUpdateBits8(
+                    &spmi, typecSid, typecPer,
+                    UKE_USB_SCPQ_TYPEC_REG_MODE_CFG,
+                    (uke_u8)(UKE_USB_SCPQ_TYPEC_EN_SNK_ONLY | UKE_USB_SCPQ_TYPEC_EN_SRC_ONLY),
+                    0x00U
+                );
+                UkeUsbWriteParamDword(L"PmTypecWriteSt", (ULONG)wrSt);
+                (void)UkeSpmiClientRead8(&spmi, typecSid, typecPer, UKE_USB_SCPQ_TYPEC_REG_MODE_CFG, &r44);
+                UkeUsbWriteParamDword(L"PmTypecCfgAfter", ((ULONG)r44 << 8) | r46);
             }
         }
     }
 
 done:
-    if (chnlPage != NULL) {
-        MmUnmapIoSpace((PVOID)chnlPage, 0x1000U);
-    }
-    if (obsPage != NULL) {
-        MmUnmapIoSpace((PVOID)obsPage, 0x1000U);
-    }
-    if (cnfg != NULL) {
-        MmUnmapIoSpace((PVOID)cnfg, UKE_USB_SPMI_CNFG_SPAN);
-    }
-    if (core != NULL) {
-        MmUnmapIoSpace((PVOID)core, UKE_USB_SPMI_CORE_SPAN);
-    }
+    UkeSpmiClientDisconnect(&spmi);
     Ctx->Status.RepeaterStatus = (unsigned int)status;
     return status;
 }

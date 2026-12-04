@@ -188,3 +188,20 @@ UKE_SPMI_STATUS UkeSpmiReadBytes(
     uke_u8 *outBuf,
     uke_u32 len
 );
+
+UKE_SPMI_STATUS UkeSpmiWriteBytesApid(
+    UKE_SPMI_BUS *bus,
+    uke_u32 apid,
+    uke_u8 regOff,
+    const uke_u8 *inBuf,
+    uke_u32 len
+);
+
+UKE_SPMI_STATUS UkeSpmiWriteBytes(
+    UKE_SPMI_BUS *bus,
+    uke_u8 sid,
+    uke_u8 periphId,
+    uke_u8 regOff,
+    const uke_u8 *inBuf,
+    uke_u32 len
+);
