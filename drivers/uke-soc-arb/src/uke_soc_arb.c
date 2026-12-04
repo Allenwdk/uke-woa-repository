@@ -21,6 +21,9 @@
 #include "../../common/tier1_proto/uke_rpmh_agg.h"
 #include "../../common/tier1_proto/uke_smmu_alloc.h"
 #include "../../common/tier1_proto/uke_clk_agg.h"
+#include "../../common/tier3_km/uke_km_trace.h"
+
+UKE_TRACE_DEFINE_PROVIDER(g_UkeSocArbTrace, "UkeWoA.SocArb", UKE_ETW_GUID_SOC_ARB);
 
 #define UKE_ARB_POOL_TAG 'brAU'
 
@@ -59,6 +62,7 @@ typedef struct _UKE_ARB_DEV_CTX {
     UKE_ARB_CLIENT_SLOT  Clients[UKE_RPMH_MAX_CLIENTS];
 
     LONG                 ActiveClients;
+    LONG                 InterfaceRefCount;
     LONG                 QmpMsgCount;
     LONG                 Tcsr3AcquireCount;
     BOOLEAN              HwReady;
@@ -967,6 +971,24 @@ static NTSTATUS EvtReleaseHardware(
     return STATUS_SUCCESS;
 }
 
+static VOID ArbIfReference(_In_ PVOID Context)
+{
+    PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)Context;
+    if (dev != NULL && dev->Device != NULL) {
+        WdfObjectReference(dev->Device);
+        InterlockedIncrement(&dev->InterfaceRefCount);
+    }
+}
+
+static VOID ArbIfDereference(_In_ PVOID Context)
+{
+    PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)Context;
+    if (dev != NULL && dev->Device != NULL) {
+        InterlockedDecrement(&dev->InterfaceRefCount);
+        WdfObjectDereference(dev->Device);
+    }
+}
+
 static NTSTATUS EvtDeviceAdd(
     _In_ WDFDRIVER Driver,
     _Inout_ PWDFDEVICE_INIT DeviceInit
@@ -1009,8 +1031,8 @@ static NTSTATUS EvtDeviceAdd(
     arbIf.InterfaceHeader.Size = (USHORT)sizeof(arbIf);
     arbIf.InterfaceHeader.Version = (USHORT)UKE_SOC_ARB_INTERFACE_VERSION;
     arbIf.InterfaceHeader.Context = dev;
-    arbIf.InterfaceHeader.InterfaceReference = WdfDeviceInterfaceReferenceNoOp;
-    arbIf.InterfaceHeader.InterfaceDereference = WdfDeviceInterfaceDereferenceNoOp;
+    arbIf.InterfaceHeader.InterfaceReference = ArbIfReference;
+    arbIf.InterfaceHeader.InterfaceDereference = ArbIfDereference;
     arbIf.RegisterClient = ArbIfRegisterClient;
     arbIf.UnregisterClient = ArbIfUnregisterClient;
     arbIf.VoteVrm = ArbIfVoteVrm;
@@ -1045,13 +1067,27 @@ static NTSTATUS EvtDeviceAdd(
     return status;
 }
 
+static VOID EvtDriverUnload(_In_ WDFDRIVER Driver)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    UKE_TRACE_UNREGISTER(g_UkeSocArbTrace);
+}
+
 NTSTATUS DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
     _In_ PUNICODE_STRING RegistryPath
 )
 {
     WDF_DRIVER_CONFIG cfg;
+    NTSTATUS status;
+
+    UKE_TRACE_REGISTER(g_UkeSocArbTrace);
     WDF_DRIVER_CONFIG_INIT(&cfg, EvtDeviceAdd);
+    cfg.EvtDriverUnload = EvtDriverUnload;
     cfg.DriverPoolTag = UKE_ARB_POOL_TAG;
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status)) {
+        UKE_TRACE_UNREGISTER(g_UkeSocArbTrace);
+    }
+    return status;
 }

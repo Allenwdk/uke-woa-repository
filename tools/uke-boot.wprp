@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Windows Performance Recorder (WPR) ETW profile for Xiaomi Pad 7 (xiaomi-uke) WoA BSP -->
+<!-- Usage: wpr -start tools\uke-boot.wprp!UkeWoA.Boot -filemode  ...  wpr -stop uke-boot.etl -->
+<WindowsPerformanceRecorder Version="1.0" Author="UKE WoA BSP" Team="xiaomi-uke">
+  <Profiles>
+    <EventCollector Id="UkeEventCollector" Name="UkeWoA-ETW-Collector">
+      <BufferSize Value="1024" />
+      <Buffers Value="64" />
+    </EventCollector>
+
+    <EventProvider Id="UkeWoA.SocArb" Name="554b4503-4554-5701-554b-450000000001" Level="5" />
+    <EventProvider Id="UkeWoA.Wpss"   Name="554b4503-4554-5701-554b-450000000002" Level="5" />
+    <EventProvider Id="UkeWoA.Adsp"   Name="554b4503-4554-5701-554b-450000000003" Level="5" />
+    <EventProvider Id="UkeWoA.Audio"  Name="554b4503-4554-5701-554b-450000000004" Level="5" />
+    <EventProvider Id="UkeWoA.Camera" Name="554b4503-4554-5701-554b-450000000005" Level="5" />
+    <EventProvider Id="UkeWoA.QupSpi" Name="554b4503-4554-5701-554b-450000000006" Level="5" />
+    <EventProvider Id="UkeWoA.QupI2c" Name="554b4503-4554-5701-554b-450000000007" Level="5" />
+    <EventProvider Id="UkeWoA.Kbd"    Name="554b4503-4554-5701-554b-450000000008" Level="5" />
+    <EventProvider Id="UkeWoA.Spmi"   Name="554b4503-4554-5701-554b-450000000009" Level="5" />
+    <EventProvider Id="UkeWoA.Battery" Name="554b4503-4554-5701-554b-45000000000a" Level="5" />
+    <EventProvider Id="UkeWoA.Pen"    Name="554b4503-4554-5701-554b-45000000000b" Level="5" />
+    <EventProvider Id="MS.KernelPnP"  Name="9c205a39-1250-487d-abd7-e831c6290539" Level="4" />
+    <EventProvider Id="MS.KernelPower" Name="331c3b3a-2005-44c2-ac5e-77220c37d6b4" Level="4" />
+
+    <Profile Id="UkeWoA.Boot.Verbose.File" Name="UkeWoA.Boot" Description="Xiaomi Pad 7 WoA BSP Boot &amp; Lifecycle ETW" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <EventCollectorId Value="UkeEventCollector">
+          <EventProviders>
+            <EventProviderId Value="UkeWoA.SocArb" />
+            <EventProviderId Value="UkeWoA.Wpss" />
+            <EventProviderId Value="UkeWoA.Adsp" />
+            <EventProviderId Value="UkeWoA.Audio" />
+            <EventProviderId Value="UkeWoA.Camera" />
+            <EventProviderId Value="UkeWoA.QupSpi" />
+            <EventProviderId Value="UkeWoA.QupI2c" />
+            <EventProviderId Value="UkeWoA.Kbd" />
+            <EventProviderId Value="UkeWoA.Spmi" />
+            <EventProviderId Value="UkeWoA.Battery" />
+            <EventProviderId Value="UkeWoA.Pen" />
+            <EventProviderId Value="MS.KernelPnP" />
+            <EventProviderId Value="MS.KernelPower" />
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

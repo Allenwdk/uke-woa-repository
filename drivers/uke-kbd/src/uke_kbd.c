@@ -10,6 +10,9 @@
 #include <ntddvdeo.h>
 #pragma warning(pop)
 #include "uke_kbd_proto.h"
+#include "../../common/tier3_km/uke_km_trace.h"
+
+UKE_TRACE_DEFINE_PROVIDER(g_UkeKbdTrace, "UkeWoA.Kbd", UKE_ETW_GUID_KBD);
 
 #define UKE_KBD_POOL_TAG      'dbKU'
 #define UKE_KBD_IO_TIMEOUT_MS 1500U
@@ -59,6 +62,7 @@ typedef struct _UKE_KBD_CTX {
     VHFHANDLE       VhfHandle;
     BOOLEAN         VhfStarted;
     volatile LONG   DeviceReady;
+    EX_RUNDOWN_REF  ActivityRundown;
 
     BOOLEAN         HasSpb;
     LARGE_INTEGER   SpbConnId;
@@ -1761,6 +1765,9 @@ static VOID UkeKbdHrPollTimerCb(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
         InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) == 0) {
         return;
     }
+    if (!ExAcquireRundownProtection(&ctx->ActivityRundown)) {
+        return;
+    }
 
     curIsr = InterlockedCompareExchange(&ctx->IsrCount, 0, 0);
     if (curIsr != ctx->LastPollIsrCount) {
@@ -1768,6 +1775,7 @@ static VOID UkeKbdHrPollTimerCb(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
         ctx->StuckIrqTicks = 0U;
         ctx->LowIrqTicks = 0U;
         ctx->PollFallbackActive = FALSE;
+        ExReleaseRundownProtection(&ctx->ActivityRundown);
         return;
     }
 
@@ -1804,6 +1812,7 @@ static VOID UkeKbdHrPollTimerCb(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
             }
         }
     }
+    ExReleaseRundownProtection(&ctx->ActivityRundown);
 }
 
 static VOID UkeKbdDumpGicdAndTlmmDiag(VOID)
@@ -2116,13 +2125,15 @@ static VOID EvtVhfWriteReport(
             InterlockedExchange(&ctx->PendingLedState, (LONG)capsOn);
             InterlockedExchange(&ctx->LedAcked, 0);
             InterlockedExchange(&ctx->DiagDirty, 1);
-            if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
+            if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
+                ExAcquireRundownProtection(&ctx->ActivityRundown)) {
                 if (ctx->LedWorkItem != NULL) {
                     WdfWorkItemEnqueue(ctx->LedWorkItem);
                 }
                 if (ctx->LedRetryTimer != NULL) {
                     WdfTimerStart(ctx->LedRetryTimer, WDF_REL_TIMEOUT_IN_MS(80U));
                 }
+                ExReleaseRundownProtection(&ctx->ActivityRundown);
             }
         }
     }
@@ -2288,33 +2299,58 @@ static NTSTATUS EvtDevicePrepareHardware(
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN UkeKbdQuiesceTimersAndWorkItems(_In_ PUKE_KBD_CTX Ctx, _In_ BOOLEAN DeleteHrTimer)
+{
+    InterlockedExchange(&Ctx->DeviceReady, 0);
+    ExWaitForRundownProtectionRelease(&Ctx->ActivityRundown);
+
+    if (Ctx->DiagTimer != NULL) {
+        WdfTimerStop(Ctx->DiagTimer, TRUE);
+    }
+    if (Ctx->LedRetryTimer != NULL) {
+        WdfTimerStop(Ctx->LedRetryTimer, TRUE);
+    }
+    if (Ctx->HrPollTimer != NULL) {
+        if (DeleteHrTimer) {
+            EXT_DELETE_PARAMETERS delParams;
+            ExInitializeDeleteTimerParameters(&delParams);
+            (void)ExDeleteTimer(Ctx->HrPollTimer, TRUE, TRUE, &delParams);
+            Ctx->HrPollTimer = NULL;
+        } else {
+            (void)ExCancelTimer(Ctx->HrPollTimer, NULL);
+            KeFlushQueuedDpcs();
+        }
+    }
+
+    if (!UkeKbdWaitForWorkItems(Ctx)) {
+        return FALSE;
+    }
+
+    /* Flush any queued-but-not-yet-started work items now that new enqueues are blocked. */
+    if (Ctx->ReadWorkItem != NULL) {
+        WdfWorkItemFlush(Ctx->ReadWorkItem);
+    }
+    if (Ctx->LedWorkItem != NULL) {
+        WdfWorkItemFlush(Ctx->LedWorkItem);
+    }
+    if (Ctx->DiagWorkItem != NULL) {
+        WdfWorkItemFlush(Ctx->DiagWorkItem);
+    }
+    return TRUE;
+}
+
 static NTSTATUS EvtDeviceReleaseHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesTranslated
 )
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(Device);
+    BOOLEAN drained;
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-    InterlockedExchange(&ctx->DeviceReady, 0);
-    if (ctx->DiagTimer != NULL) {
-        WdfTimerStop(ctx->DiagTimer, TRUE);
-    }
-    if (ctx->LedRetryTimer != NULL) {
-        WdfTimerStop(ctx->LedRetryTimer, TRUE);
-    }
-    if (ctx->HrPollTimer != NULL) {
-        EXT_DELETE_PARAMETERS delParams;
-        ExInitializeDeleteTimerParameters(&delParams);
-        (void)ExDeleteTimer(ctx->HrPollTimer, TRUE, TRUE, &delParams);
-        ctx->HrPollTimer = NULL;
-    }
-    /*
-     * Bounded wait instead of unbounded WdfWorkItemFlush. If a work item is
-     * still using the SPB/GPIO targets or the mapped TLMM page after 5 s, leave
-     * those resources allocated (leak) rather than tear them down under it.
-     */
-    if (!UkeKbdWaitForWorkItems(ctx)) {
+    drained = UkeKbdQuiesceTimersAndWorkItems(ctx, TRUE);
+    UKE_TRACE_LIFECYCLE(g_UkeKbdTrace, "ReleaseHardware", drained ? STATUS_SUCCESS : STATUS_IO_TIMEOUT, 0U);
+    if (!drained) {
         return STATUS_SUCCESS;
     }
     if (ctx->SpbTarget != NULL) {
@@ -2390,6 +2426,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         ctx->VhfStarted = TRUE;
     }
 
+    ExReInitializeRundownProtection(&ctx->ActivityRundown);
     InterlockedExchange(&ctx->DeviceReady, 1);
     if (ctx->DiagTimer != NULL) {
         WdfTimerStart(ctx->DiagTimer, WDF_REL_TIMEOUT_IN_MS(1000U));
@@ -2401,25 +2438,18 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         (void)ExSetTimer(ctx->HrPollTimer, -40000LL, 40000LL, &setParams);
     }
     UkeKbdRecordStep(UKE_KBD_STEP_D0_ENTRY_OK);
+    UKE_TRACE_POWER(g_UkeKbdTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(Device);
-    UNREFERENCED_PARAMETER(TargetState);
+    BOOLEAN drained;
 
-    InterlockedExchange(&ctx->DeviceReady, 0);
-    if (ctx->DiagTimer != NULL) {
-        WdfTimerStop(ctx->DiagTimer, TRUE);
-    }
-    if (ctx->LedRetryTimer != NULL) {
-        WdfTimerStop(ctx->LedRetryTimer, TRUE);
-    }
-    if (ctx->HrPollTimer != NULL) {
-        (void)ExCancelTimer(ctx->HrPollTimer, NULL);
-    }
-    if (!UkeKbdWaitForWorkItems(ctx)) {
+    drained = UkeKbdQuiesceTimersAndWorkItems(ctx, FALSE);
+    UKE_TRACE_POWER(g_UkeKbdTrace, "D0Exit", (ULONG)TargetState, drained ? STATUS_SUCCESS : STATUS_IO_TIMEOUT);
+    if (!drained) {
         /* A work item may still own the SPB/GPIO targets; skip the sleep writes. */
         return STATUS_SUCCESS;
     }
@@ -2432,6 +2462,13 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
         (void)UkeKbdWriteGpioOutPins(ctx, 0x02U);
     }
     return STATUS_SUCCESS;
+}
+
+static VOID EvtDeviceSurpriseRemoval(_In_ WDFDEVICE Device)
+{
+    PUKE_KBD_CTX ctx = UkeKbdGetCtx(Device);
+    (void)UkeKbdQuiesceTimersAndWorkItems(ctx, FALSE);
+    UKE_TRACE_LIFECYCLE(g_UkeKbdTrace, "SurpriseRemoval", STATUS_SUCCESS, 0U);
 }
 
 static NTSTATUS EvtDeviceSelfManagedIoInit(_In_ WDFDEVICE Device)
@@ -2494,6 +2531,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     pnpCfg.EvtDeviceReleaseHardware = EvtDeviceReleaseHardware;
     pnpCfg.EvtDeviceD0Entry = EvtDeviceD0Entry;
     pnpCfg.EvtDeviceD0Exit = EvtDeviceD0Exit;
+    pnpCfg.EvtDeviceSurpriseRemoval = EvtDeviceSurpriseRemoval;
     pnpCfg.EvtDeviceSelfManagedIoInit = EvtDeviceSelfManagedIoInit;
     pnpCfg.EvtDeviceSelfManagedIoRestart = EvtDeviceSelfManagedIoRestart;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCfg);
@@ -2509,6 +2547,8 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     ctx = UkeKbdGetCtx(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
+    ExInitializeRundownProtection(&ctx->ActivityRundown);
+    ExRundownCompleted(&ctx->ActivityRundown);
     KeInitializeEvent(&ctx->WorkItemsIdleEvent, NotificationEvent, TRUE);
     ctx->PendingLedState = -1L;
     ctx->PendingBacklightLevel = -1L;
@@ -2547,20 +2587,29 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     return STATUS_SUCCESS;
 }
 
+static VOID EvtDriverUnload(_In_ WDFDRIVER Driver)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    UKE_TRACE_UNREGISTER(g_UkeKbdTrace);
+}
+
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;
     NTSTATUS status;
 
+    UKE_TRACE_REGISTER(g_UkeKbdTrace);
     UkeKbdInitTelemetryPath(RegistryPath);
     UkeKbdWriteParamDword(L"FailStep", 0);
     UkeKbdWriteParamDword(L"LastError", 0);
     UkeKbdRecordStep(UKE_KBD_STEP_DRIVER_ENTRY);
 
     WDF_DRIVER_CONFIG_INIT(&config, EvtDriverDeviceAdd);
+    config.EvtDriverUnload = EvtDriverUnload;
     status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) {
         UkeKbdRecordFailure(UKE_KBD_STEP_DRIVER_ENTRY, status);
+        UKE_TRACE_UNREGISTER(g_UkeKbdTrace);
     }
     return status;
 }

@@ -7,6 +7,7 @@
 #include "../tier0_hdr/uke_barrier.h"
 #include "../tier0_hdr/uke_endian.h"
 #include "../tier0_hdr/uke_buf.h"
+#include "../tier0_hdr/uke_dma_quarantine.h"
 #include "../tier1_proto/uke_rpmh_agg.h"
 #include "../tier1_proto/uke_smmu_alloc.h"
 #include "../tier1_proto/uke_clk_agg.h"
@@ -381,12 +382,52 @@ static void TestClkAggregator(void)
     CHECK(hw.Regs[1] == 0x00000004U, "Bit7 cleared after last client; UEFI bit2 preserved");
 }
 
+static uke_u32 g_qRelCount = 0U;
+static uke_u64 g_qRelBytes = 0ULL;
+
+static void MockQuarantineRelease(uke_u64 va, uke_u64 pa, uke_u64 sz, uke_u32 tag, void *ctx)
+{
+    (void)va;
+    (void)pa;
+    (void)tag;
+    (void)ctx;
+    g_qRelCount++;
+    g_qRelBytes += sz;
+}
+
+static void TestDmaQuarantine(void)
+{
+    UKE_DMA_QUARANTINE_LEDGER q;
+    UkeDmaQuarantineInit(&q, 1024U * 1024U);
+    CHECK(q.QuarantinedRegions == 0U && q.Degraded == UKE_FALSE, "Quarantine init clean");
+
+    CHECK(UkeDmaQuarantineAdd(&q, 0xFFFF0000ULL, 0x80000000ULL, 256U * 1024U, 1000ULL,
+                              UKE_DMA_Q_REASON_STOP_TIMEOUT, 1U) == UKE_STATUS_QUARANTINED,
+          "Quarantine region 1");
+    CHECK(q.QuarantinedRegions == 1U && q.QuarantinedBytes == 256U * 1024U && q.Degraded == UKE_FALSE,
+          "Quarantine accounting 1");
+    CHECK(UkeDmaQuarantineOldestAgeMs(&q, 1550ULL) == 550ULL, "OldestAgeMs accurate");
+
+    CHECK(UkeDmaQuarantineAdd(&q, 0xFFFF1000ULL, 0x80100000ULL, 800U * 1024U, 1200ULL,
+                              UKE_DMA_Q_REASON_SURPRISE_REMOVE, 2U) == UKE_STATUS_QUARANTINED,
+          "Quarantine region 2 triggers cap");
+    CHECK(q.QuarantinedRegions == 2U && q.Degraded == UKE_TRUE, "Cap triggers degraded flag");
+
+    g_qRelCount = 0U;
+    g_qRelBytes = 0ULL;
+    CHECK(UkeDmaQuarantineReclaimAll(&q, MockQuarantineRelease, NULL) == 2U, "ReclaimAll frees 2 regions");
+    CHECK(g_qRelCount == 2U && g_qRelBytes == (256U + 800U) * 1024ULL, "Release callback got exact bytes");
+    CHECK(q.QuarantinedRegions == 0U && q.QuarantinedBytes == 0ULL && q.Degraded == UKE_FALSE,
+          "Reclaim clears degraded flag");
+}
+
 int main(void)
 {
     TestTier0();
     TestRpmhAggregator();
     TestSmmuAllocator();
     TestClkAggregator();
+    TestDmaQuarantine();
     printf("UKE_COMMON_HOST_TEST=%s (pass=%d fail=%d)\n",
            (g_fail == 0) ? "PASS" : "FAIL", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -41,6 +41,7 @@ typedef uint64_t uke_u64;
 #define UKE_SE_DMA_TX_LEN                   0x0C3CU
 #define UKE_SE_DMA_TX_IRQ_STAT              0x0C40U
 #define UKE_SE_DMA_TX_IRQ_CLR               0x0C44U
+#define UKE_SE_DMA_TX_IRQ_EN                0x0C48U
 #define UKE_SE_DMA_TX_IRQ_EN_SET            0x0C4CU
 #define UKE_SE_DMA_TX_LEN_IN                0x0C54U
 #define UKE_SE_DMA_TX_FSM_RST               0x0C58U
@@ -50,6 +51,7 @@ typedef uint64_t uke_u64;
 #define UKE_SE_DMA_RX_LEN                   0x0D3CU
 #define UKE_SE_DMA_RX_IRQ_STAT              0x0D40U
 #define UKE_SE_DMA_RX_IRQ_CLR               0x0D44U
+#define UKE_SE_DMA_RX_IRQ_EN                0x0D48U
 #define UKE_SE_DMA_RX_IRQ_EN_SET            0x0D4CU
 #define UKE_SE_DMA_RX_LEN_IN                0x0D54U
 #define UKE_SE_DMA_RX_FSM_RST               0x0D58U

@@ -18,6 +18,10 @@
 #include "uke_wpss_internal.h"
 #include "../../common/tier3_km/uke_km_arb_client.h"
 #include "../../common/tier3_km/uke_km_spmi_client.h"
+#include "../../common/tier0_hdr/uke_dma_quarantine.h"
+#include "../../common/tier3_km/uke_km_trace.h"
+
+UKE_TRACE_DEFINE_PROVIDER(g_UkeWpssTrace, "UkeWoA.Wpss", UKE_ETW_GUID_WPSS);
 
 /* {554B4502-5750-5353-0000-000000000008} */
 static const GUID GUID_UKE_ARB_CLIENT_WPSS = {
@@ -198,6 +202,7 @@ typedef struct _UKE_WPSS_CTX {
     UINT64                  DpDmaPoolPa;
     ULONG                   DpDmaPoolBytes;
     BOOLEAN                 DpDmaPoolMapped;
+    UKE_DMA_QUARANTINE_LEDGER DmaQuarantine;
 
     /* Interrupt telemetry (atomic counters updated by ISRs) */
     volatile LONG           F2bIpccActive;
@@ -1032,8 +1037,8 @@ static UINT32 UkeKernelMapPilRam(
     }
 
     pa.QuadPart = (LONGLONG)PhysAddr;
-    /* Map MmCached for fast 25 MiB copy; UkePilBoot runs UkeArmDcCivacRange + UnmapPilRam BEFORE PAS_AUTH_AND_RESET! */
-    va = MmMapIoSpace(pa, Size, MmCached);
+    /* Map cached for fast 25 MiB copy; UkePilBoot runs UkeArmDcCivacRange + UnmapPilRam BEFORE PAS_AUTH_AND_RESET! */
+    va = MmMapIoSpaceEx(pa, Size, PAGE_READWRITE);
     if (va == NULL) {
         return 1U;
     }
@@ -1327,16 +1332,29 @@ static VOID UkeWpssUnmapCoreResources(_Inout_ PUKE_WPSS_CTX Ctx)
     }
 }
 
-static VOID UkeWpssFreeHostChunksLocked(_Inout_ PUKE_WPSS_CTX Ctx)
+static VOID UkeWpssFreeHostChunksLocked(_Inout_ PUKE_WPSS_CTX Ctx, _In_ BOOLEAN Quarantine)
 {
     UINT32 i;
+    uke_u64 nowMs = (uke_u64)(KeQueryInterruptTime() / 10000ULL);
     for (i = 0U; i < UKE_WPSS_MAX_HOST_CHUNKS; ++i) {
         if (Ctx->HostChunks[i].Va != NULL && Ctx->HostChunks[i].AllocBytes > 0U) {
-            MmFreeContiguousMemorySpecifyCache(
-                Ctx->HostChunks[i].Va,
-                Ctx->HostChunks[i].AllocBytes,
-                MmCached
-            );
+            if (Quarantine) {
+                (void)UkeDmaQuarantineAdd(
+                    &Ctx->DmaQuarantine,
+                    (uke_u64)(ULONG_PTR)Ctx->HostChunks[i].Va,
+                    Ctx->HostChunks[i].Pa,
+                    (uke_u64)Ctx->HostChunks[i].AllocBytes,
+                    nowMs,
+                    UKE_DMA_Q_REASON_STOP_TIMEOUT,
+                    0x100U + i
+                );
+            } else {
+                MmFreeContiguousMemorySpecifyCache(
+                    Ctx->HostChunks[i].Va,
+                    Ctx->HostChunks[i].AllocBytes,
+                    MmCached
+                );
+            }
         }
         RtlZeroMemory(&Ctx->HostChunks[i], sizeof(Ctx->HostChunks[i]));
     }
@@ -1351,12 +1369,18 @@ static VOID UkeWpssFreeWmiAndHostChunksLocked(_Inout_ PUKE_WPSS_CTX Ctx)
         ExFreePoolWithTag(Ctx->WmiCtx, UKE_WPSS_WMI_POOL_TAG);
         Ctx->WmiCtx = NULL;
     }
-    UkeWpssFreeHostChunksLocked(Ctx);
+    UkeWpssFreeHostChunksLocked(Ctx, FALSE);
 }
 
-static VOID UkeWpssFreeF2bMappingsAndDma(_Inout_ PUKE_WPSS_CTX Ctx)
+static VOID UkeWpssFreeF2bMappingsAndDmaEx(_Inout_ PUKE_WPSS_CTX Ctx, _In_ BOOLEAN QuarantineDma)
 {
-    UkeWpssFreeWmiAndHostChunksLocked(Ctx);
+    uke_u64 nowMs = (uke_u64)(KeQueryInterruptTime() / 10000ULL);
+
+    if (Ctx->WmiCtx != NULL) {
+        ExFreePoolWithTag(Ctx->WmiCtx, UKE_WPSS_WMI_POOL_TAG);
+        Ctx->WmiCtx = NULL;
+    }
+    UkeWpssFreeHostChunksLocked(Ctx, QuarantineDma);
     if (Ctx->BarVa != NULL) {
         MmUnmapIoSpace(Ctx->BarVa, Ctx->BarSpan);
         Ctx->BarVa = NULL;
@@ -1374,22 +1398,50 @@ static VOID UkeWpssFreeF2bMappingsAndDma(_Inout_ PUKE_WPSS_CTX Ctx)
         Ctx->SmmuGrSpan = 0U;
     }
     if (Ctx->SmmuPtPoolVa != NULL) {
-        MmFreeContiguousMemorySpecifyCache(Ctx->SmmuPtPoolVa, Ctx->SmmuPtPoolBytes, MmCached);
+        if (QuarantineDma) {
+            (void)UkeDmaQuarantineAdd(&Ctx->DmaQuarantine, (uke_u64)(ULONG_PTR)Ctx->SmmuPtPoolVa,
+                                      Ctx->SmmuPtPoolPa, (uke_u64)Ctx->SmmuPtPoolBytes,
+                                      nowMs, UKE_DMA_Q_REASON_STOP_TIMEOUT, 1U);
+        } else {
+            MmFreeContiguousMemorySpecifyCache(Ctx->SmmuPtPoolVa, Ctx->SmmuPtPoolBytes, MmCached);
+        }
         Ctx->SmmuPtPoolVa = NULL;
         Ctx->SmmuPtPoolPa = 0ULL;
         Ctx->SmmuPtPoolBytes = 0U;
     }
     if (Ctx->DmaPoolVa != NULL) {
-        MmFreeContiguousMemorySpecifyCache(Ctx->DmaPoolVa, Ctx->DmaPoolBytes, MmCached);
+        if (QuarantineDma) {
+            (void)UkeDmaQuarantineAdd(&Ctx->DmaQuarantine, (uke_u64)(ULONG_PTR)Ctx->DmaPoolVa,
+                                      Ctx->DmaPoolPa, (uke_u64)Ctx->DmaPoolBytes,
+                                      nowMs, UKE_DMA_Q_REASON_STOP_TIMEOUT, 2U);
+        } else {
+            MmFreeContiguousMemorySpecifyCache(Ctx->DmaPoolVa, Ctx->DmaPoolBytes, MmCached);
+        }
         Ctx->DmaPoolVa = NULL;
         Ctx->DmaPoolPa = 0ULL;
         Ctx->DmaPoolBytes = 0U;
     }
     if (Ctx->DpDmaPoolVa != NULL) {
-        MmFreeContiguousMemorySpecifyCache(Ctx->DpDmaPoolVa, Ctx->DpDmaPoolBytes, MmCached);
+        if (QuarantineDma) {
+            (void)UkeDmaQuarantineAdd(&Ctx->DmaQuarantine, (uke_u64)(ULONG_PTR)Ctx->DpDmaPoolVa,
+                                      Ctx->DpDmaPoolPa, (uke_u64)Ctx->DpDmaPoolBytes,
+                                      nowMs, UKE_DMA_Q_REASON_STOP_TIMEOUT, 3U);
+        } else {
+            MmFreeContiguousMemorySpecifyCache(Ctx->DpDmaPoolVa, Ctx->DpDmaPoolBytes, MmCached);
+        }
         Ctx->DpDmaPoolVa = NULL;
         Ctx->DpDmaPoolPa = 0ULL;
         Ctx->DpDmaPoolBytes = 0U;
+    }
+    if (QuarantineDma && Ctx->DmaQuarantine.QuarantinedRegions > 0U) {
+        UKE_TRACE_DMA_QUARANTINE(
+            g_UkeWpssTrace,
+            UKE_DMA_Q_REASON_STOP_TIMEOUT,
+            Ctx->DmaQuarantine.QuarantinedRegions,
+            Ctx->DmaQuarantine.QuarantinedBytes,
+            UkeDmaQuarantineOldestAgeMs(&Ctx->DmaQuarantine, nowMs),
+            Ctx->DmaQuarantine.Degraded
+        );
     }
     Ctx->DpDmaPoolMapped = FALSE;
     if (Ctx->CmdDbVa != NULL) {
@@ -1442,12 +1494,17 @@ static VOID UkeWpssTeardownDpSynchronized(_Inout_ PUKE_WPSS_CTX Ctx)
     KeReleaseSpinLock(&Ctx->DpTxLock, oldIrql);
 }
 
+static VOID UkeWpssFreeF2bMappingsAndDma(_Inout_ PUKE_WPSS_CTX Ctx)
+{
+    UkeWpssFreeF2bMappingsAndDmaEx(Ctx, FALSE);
+}
+
 static BOOLEAN UkeWpssEnsureF2bPowerMmioLocked(_Inout_ PUKE_WPSS_CTX Ctx)
 {
     if (Ctx->CmdDbVa == NULL && Ctx->CmdDbRes.Found) {
         ULONG len = (Ctx->CmdDbRes.Length > UKE_WPSS_CMDDB_SPAN) ? UKE_WPSS_CMDDB_SPAN : Ctx->CmdDbRes.Length;
         if (len >= UKE_CMDDB_HDR_SIZE && UkeWpssIsForbiddenPhysRange((UINT64)Ctx->CmdDbRes.Start.QuadPart, len) == 0) {
-            Ctx->CmdDbVa = (PUCHAR)MmMapIoSpace(Ctx->CmdDbRes.Start, len, MmNonCached);
+            Ctx->CmdDbVa = (PUCHAR)MmMapIoSpaceEx(Ctx->CmdDbRes.Start, len, PAGE_READWRITE | PAGE_NOCACHE);
             if (Ctx->CmdDbVa != NULL) {
                 Ctx->CmdDbSpan = len;
             }
@@ -1456,7 +1513,7 @@ static BOOLEAN UkeWpssEnsureF2bPowerMmioLocked(_Inout_ PUKE_WPSS_CTX Ctx)
     if (Ctx->RscVa == NULL && Ctx->RscRes.Found) {
         ULONG len = (Ctx->RscRes.Length > UKE_WPSS_RSC_SPAN) ? UKE_WPSS_RSC_SPAN : Ctx->RscRes.Length;
         if (len >= UKE_WPSS_RSC_RO_MAP_SPAN && UkeWpssIsForbiddenPhysRange((UINT64)Ctx->RscRes.Start.QuadPart, len) == 0) {
-            Ctx->RscVa = (PUCHAR)MmMapIoSpace(Ctx->RscRes.Start, len, MmNonCached);
+            Ctx->RscVa = (PUCHAR)MmMapIoSpaceEx(Ctx->RscRes.Start, len, PAGE_READWRITE | PAGE_NOCACHE);
             if (Ctx->RscVa != NULL) {
                 Ctx->RscSpan = len;
             }
@@ -1465,7 +1522,7 @@ static BOOLEAN UkeWpssEnsureF2bPowerMmioLocked(_Inout_ PUKE_WPSS_CTX Ctx)
     if (Ctx->QmpVa == NULL && Ctx->QmpRes.Found) {
         ULONG len = (Ctx->QmpRes.Length > UKE_WPSS_QMP_SPAN) ? UKE_WPSS_QMP_SPAN : Ctx->QmpRes.Length;
         if (len >= UKE_QMP_MIN_RO_SPAN && UkeWpssIsForbiddenPhysRange((UINT64)Ctx->QmpRes.Start.QuadPart, len) == 0) {
-            Ctx->QmpVa = (PUCHAR)MmMapIoSpace(Ctx->QmpRes.Start, len, MmNonCached);
+            Ctx->QmpVa = (PUCHAR)MmMapIoSpaceEx(Ctx->QmpRes.Start, len, PAGE_READWRITE | PAGE_NOCACHE);
             if (Ctx->QmpVa != NULL) {
                 Ctx->QmpSpan = len;
             }
@@ -1474,7 +1531,7 @@ static BOOLEAN UkeWpssEnsureF2bPowerMmioLocked(_Inout_ PUKE_WPSS_CTX Ctx)
     if (Ctx->TcsrLock3Va == NULL && Ctx->TcsrLock3Res.Found) {
         ULONG len = (Ctx->TcsrLock3Res.Length > UKE_WPSS_TCSR_LOCK3_SPAN) ? UKE_WPSS_TCSR_LOCK3_SPAN : Ctx->TcsrLock3Res.Length;
         if (len >= sizeof(ULONG) && UkeWpssIsForbiddenPhysRange((UINT64)Ctx->TcsrLock3Res.Start.QuadPart, len) == 0) {
-            Ctx->TcsrLock3Va = (PUCHAR)MmMapIoSpace(Ctx->TcsrLock3Res.Start, len, MmNonCached);
+            Ctx->TcsrLock3Va = (PUCHAR)MmMapIoSpaceEx(Ctx->TcsrLock3Res.Start, len, PAGE_READWRITE | PAGE_NOCACHE);
             if (Ctx->TcsrLock3Va != NULL) {
                 Ctx->TcsrLock3Span = len;
             }
@@ -1551,7 +1608,7 @@ static VOID UkeWpssExecuteF2aProbeLocked(
         Report->Flags |= UKE_F2A_FLAG_CMDDB_RES_FOUND;
 
         if (mapLen >= UKE_CMDDB_HDR_SIZE && UkeWpssIsForbiddenPhysRange(pa, (UINT32)mapLen) == 0) {
-            PVOID va = MmMapIoSpace(Ctx->CmdDbRes.Start, mapLen, MmNonCached);
+            PVOID va = MmMapIoSpaceEx(Ctx->CmdDbRes.Start, mapLen, PAGE_READWRITE | PAGE_NOCACHE);
             if (va != NULL) {
                 Report->Flags |= UKE_F2A_FLAG_CMDDB_MAPPED;
                 (VOID)UkeCmdDbParse((const volatile UINT8 *)va, (UINT32)mapLen, Report);
@@ -1568,7 +1625,7 @@ static VOID UkeWpssExecuteF2aProbeLocked(
         Report->Flags |= UKE_F2A_FLAG_RSC_RES_FOUND;
 
         if (mapLen >= 0x10U && UkeWpssIsForbiddenPhysRange(pa, (UINT32)mapLen) == 0) {
-            PVOID va = MmMapIoSpace(Ctx->RscRes.Start, mapLen, MmNonCached);
+            PVOID va = MmMapIoSpaceEx(Ctx->RscRes.Start, mapLen, PAGE_READWRITE | PAGE_NOCACHE);
             if (va != NULL) {
                 Report->RscMapped = 1U;
                 Report->Flags |= UKE_F2A_FLAG_RSC_MAPPED;
@@ -1586,7 +1643,7 @@ static VOID UkeWpssExecuteF2aProbeLocked(
         Report->Flags |= UKE_F2A_FLAG_QMP_RES_FOUND;
 
         if (mapLen >= UKE_QMP_MIN_RO_SPAN && UkeWpssIsForbiddenPhysRange(pa, (UINT32)mapLen) == 0) {
-            PVOID va = MmMapIoSpace(Ctx->QmpRes.Start, mapLen, MmNonCached);
+            PVOID va = MmMapIoSpaceEx(Ctx->QmpRes.Start, mapLen, PAGE_READWRITE | PAGE_NOCACHE);
             if (va != NULL) {
                 Report->QmpMapped = 1U;
                 Report->Flags |= UKE_F2A_FLAG_QMP_MAPPED;
@@ -1604,7 +1661,7 @@ static VOID UkeWpssExecuteF2aProbeLocked(
         Report->Flags |= UKE_F2A_FLAG_TCSR_RES_FOUND;
 
         if (mapLen >= sizeof(ULONG) && UkeWpssIsForbiddenPhysRange(pa, (UINT32)mapLen) == 0) {
-            PVOID va = MmMapIoSpace(Ctx->TcsrLock3Res.Start, mapLen, MmNonCached);
+            PVOID va = MmMapIoSpaceEx(Ctx->TcsrLock3Res.Start, mapLen, PAGE_READWRITE | PAGE_NOCACHE);
             if (va != NULL) {
                 Report->TcsrLock3Mapped = 1U;
                 Report->Flags |= UKE_F2A_FLAG_TCSR_MAPPED;
@@ -1683,7 +1740,7 @@ static VOID UkeWpssExecuteSmmuRoProbeLocked(
         if (mapLen >= 0x1000U &&
             UkeWpssIsForbiddenPhysRange(pa, (UINT32)mapLen) == 0 &&
             UkeWpssIsValidSmmuRoMapRange(pa, (UINT32)mapLen) != 0) {
-            PVOID va = MmMapIoSpace(Ctx->SmmuRes.Start, mapLen, MmNonCached);
+            PVOID va = MmMapIoSpaceEx(Ctx->SmmuRes.Start, mapLen, PAGE_READWRITE | PAGE_NOCACHE);
             if (va != NULL) {
                 Report->SmmuMappedLength = (UINT32)mapLen;
                 Report->Flags |= UKE_SMMU_RO_FLAG_MAPPED;
@@ -2117,7 +2174,7 @@ static VOID UkeWpssExecuteF2bSmmuInitLocked(
     }
 
     /* 1. Map GR0+GR1 (0x2000) and discover live IDR0/IDR1/free SMR & free CB */
-    Ctx->SmmuGrVa = (PUCHAR)MmMapIoSpace(Ctx->SmmuRes.Start, UKE_WPSS_SMMU_RO_MAP_SPAN, MmNonCached);
+    Ctx->SmmuGrVa = (PUCHAR)MmMapIoSpaceEx(Ctx->SmmuRes.Start, UKE_WPSS_SMMU_RO_MAP_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
     if (Ctx->SmmuGrVa == NULL) {
         Report->ErrorCode = UKE_SMMU_ERR_INVALID_ARG;
         return;
@@ -2181,7 +2238,7 @@ static VOID UkeWpssExecuteF2bSmmuInitLocked(
         {
             PHYSICAL_ADDRESS cbPa;
             cbPa.QuadPart = (LONGLONG)Ctx->SmmuState.CbPhysAddr;
-            Ctx->SmmuCbVa = (PUCHAR)MmMapIoSpace(cbPa, UKE_SMMU_PAGE_SIZE, MmNonCached);
+            Ctx->SmmuCbVa = (PUCHAR)MmMapIoSpaceEx(cbPa, UKE_SMMU_PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
             if (Ctx->SmmuCbVa == NULL) {
                 (VOID)UkeArbSmmuRelease(&Ctx->Arb, arbGrant.Handle, TRUE, 0ULL);
                 Ctx->SmmuState.ArbHandle = 0U;
@@ -2335,7 +2392,7 @@ static UINT32 UkeWpssQmiHookOnDeviceInfo(_In_opt_ void *HookCtx, _In_ const UKE_
     /* Map 2 MiB static window span (bar_size >= 0x200000 verified) */
     mapLen = (DevInfo->BarSize > 0x00400000U) ? 0x00400000U : DevInfo->BarSize;
     barPa.QuadPart = (LONGLONG)DevInfo->BarAddr;
-    ctx->BarVa = (PUCHAR)MmMapIoSpace(barPa, mapLen, MmNonCached);
+    ctx->BarVa = (PUCHAR)MmMapIoSpaceEx(barPa, mapLen, PAGE_READWRITE | PAGE_NOCACHE);
     if (ctx->BarVa == NULL) {
         return 1U;
     }
@@ -3331,11 +3388,16 @@ static VOID UkeWpssExecuteF2bShutdownPostLocked(
         Ctx->PowerActive = FALSE;
     }
 
-    /* 6. Disable F2b IPCC ISR mode & unmap persistent F2b MMIO/DMA allocations */
+    /* 6. Disable F2b IPCC ISR mode & unmap persistent F2b MMIO/DMA allocations.
+     * S6 / ADR-005: if PIL shutdown or WPSS power-off failed, quarantine DMA pools
+     * instead of freeing memory that a live WPSS could still touch. */
     if (InterlockedCompareExchange(&Ctx->F2bIpccActive, 0L, 0L) != 0L) {
         UkeWpssConfigureIpccF2bLocked(Ctx, FALSE);
     }
-    UkeWpssFreeF2bMappingsAndDma(Ctx);
+    {
+        BOOLEAN quarantineDma = (Report->PilShutdownError != 0U || Report->PowerOffError != 0U) ? TRUE : FALSE;
+        UkeWpssFreeF2bMappingsAndDmaEx(Ctx, quarantineDma);
+    }
 }
 
 /*
@@ -3639,7 +3701,7 @@ static NTSTATUS UkeWpssEvtPrepareHardware(
                 /* Res[0]: IPCC MPROC APPS slice 0x00406000 (0x1000, MmNonCached) */
                 ULONG mapLen = (len > UKE_WPSS_IPCC_SPAN) ? UKE_WPSS_IPCC_SPAN : len;
                 if (mapLen >= sizeof(ULONG) && ctx->IpccVa == NULL) {
-                    PVOID va = MmMapIoSpace(desc->u.Memory.Start, mapLen, MmNonCached);
+                    PVOID va = MmMapIoSpaceEx(desc->u.Memory.Start, mapLen, PAGE_READWRITE | PAGE_NOCACHE);
                     if (va != NULL) {
                         ctx->IpccVa = (PUCHAR)va;
                         ctx->IpccSpan = mapLen;
@@ -3652,7 +3714,7 @@ static NTSTATUS UkeWpssEvtPrepareHardware(
                 /* Res[1]: SMEM 0x81D00000 (2 MiB, MmNonCached) */
                 ULONG mapLen = (len > UKE_WPSS_SMEM_SPAN) ? UKE_WPSS_SMEM_SPAN : len;
                 if (mapLen >= (2U * UKE_SMEM_TOC_SIZE) && ctx->SmemVa == NULL) {
-                    PVOID va = MmMapIoSpace(desc->u.Memory.Start, mapLen, MmNonCached);
+                    PVOID va = MmMapIoSpaceEx(desc->u.Memory.Start, mapLen, PAGE_READWRITE | PAGE_NOCACHE);
                     if (va != NULL) {
                         ctx->SmemVa = (PUCHAR)va;
                         ctx->SmemSpan = mapLen;
@@ -3883,6 +3945,7 @@ static NTSTATUS UkeWpssEvtReleaseHardware(
         UkeWpssPublishF2bShutdownDiag(UKE_WPSS_DIAG_STEP_RELEASE_HW, &sdRep);
     }
     UkeWpssPublishInfoDiag(&diagCopy, NULL);
+    UKE_TRACE_LIFECYCLE(g_UkeWpssTrace, "ReleaseHardware", STATUS_SUCCESS, hadActiveF2b ? 1U : 0U);
     return STATUS_SUCCESS;
 }
 
@@ -3916,6 +3979,20 @@ static NTSTATUS UkeWpssEvtD0Entry(
     WdfWaitLockRelease(ctx->Lock);
 
     UkeWpssPublishInfoDiag(&diagCopy, NULL);
+    UKE_TRACE_POWER(g_UkeWpssTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS UkeWpssEvtD0Exit(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE TargetState
+)
+{
+    NTSTATUS wifiSt;
+
+    /* S6: Quiesce WDI command work item, stop poll thread, and shut down WPSS stack on D3/S0ix. */
+    wifiSt = UkeWifiOnReleaseHardware(Device);
+    UKE_TRACE_POWER(g_UkeWpssTrace, "D0Exit", (ULONG)TargetState, wifiSt);
     return STATUS_SUCCESS;
 }
 
@@ -4276,6 +4353,7 @@ static NTSTATUS UkeWpssEvtDeviceAdd(
     pnpCfg.EvtDevicePrepareHardware = UkeWpssEvtPrepareHardware;
     pnpCfg.EvtDeviceReleaseHardware = UkeWpssEvtReleaseHardware;
     pnpCfg.EvtDeviceD0Entry         = UkeWpssEvtD0Entry;
+    pnpCfg.EvtDeviceD0Exit          = UkeWpssEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCfg);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, UKE_WPSS_CTX);
@@ -4288,6 +4366,7 @@ static NTSTATUS UkeWpssEvtDeviceAdd(
     ctx = UkeWpssGetCtx(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     KeInitializeSpinLock(&ctx->DpTxLock);
+    UkeDmaQuarantineInit(&ctx->DmaQuarantine, UKE_DMA_QUARANTINE_DEFAULT_CAP);
     ctx->Device            = device;
     ctx->HostChunkNextIova = UKE_SMMU_IOVA_DYNAMIC_BASE;
     ctx->Info.Version      = UKE_WPSS_IOCTL_VERSION;
@@ -5142,19 +5221,32 @@ NTSTATUS UkeWpssWifiDumpDiagLog(
     return STATUS_SUCCESS;
 }
 
+static VOID UkeWpssEvtDriverUnload(_In_ WDFDRIVER Driver)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    UKE_TRACE_UNREGISTER(g_UkeWpssTrace);
+}
+
 NTSTATUS DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
     _In_ PUNICODE_STRING RegistryPath
 )
 {
     WDF_DRIVER_CONFIG config;
+    NTSTATUS status;
 
+    UKE_TRACE_REGISTER(g_UkeWpssTrace);
     WDF_DRIVER_CONFIG_INIT(&config, UkeWpssEvtDeviceAdd);
-    return WdfDriverCreate(
+    config.EvtDriverUnload = UkeWpssEvtDriverUnload;
+    status = WdfDriverCreate(
         DriverObject,
         RegistryPath,
         WDF_NO_OBJECT_ATTRIBUTES,
         &config,
         WDF_NO_HANDLE
     );
+    if (!NT_SUCCESS(status)) {
+        UKE_TRACE_UNREGISTER(g_UkeWpssTrace);
+    }
+    return status;
 }

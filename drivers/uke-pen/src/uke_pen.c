@@ -23,6 +23,9 @@
 #include "uke_pen_abi.h"
 #include <uke/touch_pen_abi.h>
 #include "uke_pen_hand.h"
+#include "../../common/tier3_km/uke_km_trace.h"
+
+UKE_TRACE_DEFINE_PROVIDER(g_UkePenTrace, "UkeWoA.Pen", UKE_ETW_GUID_PEN);
 
 /* The pure parser keeps its own copy of the ground-truth hand-packet layout
  * so it stays host-testable without the touch ABI.  Fail the build if the two
@@ -315,11 +318,29 @@ static NTSTATUS UkePenSendPanelIoctl(
                                              bytesReturned);
 }
 
+static NTSTATUS EvtPanelTargetQueryRemove(_In_ WDFIOTARGET IoTarget)
+{
+    WdfIoTargetCloseForQueryRemove(IoTarget);
+    UKE_TRACE_LIFECYCLE(g_UkePenTrace, "PanelTargetQueryRemove", STATUS_SUCCESS, 0U);
+    return STATUS_SUCCESS;
+}
+
+static VOID EvtPanelTargetRemoveCanceled(_In_ WDFIOTARGET IoTarget)
+{
+    WDF_IO_TARGET_OPEN_PARAMS openParams;
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_REOPEN(&openParams);
+    (void)WdfIoTargetOpen(IoTarget, &openParams);
+}
+
+static VOID EvtPanelTargetRemoveComplete(_In_ WDFIOTARGET IoTarget)
+{
+    WdfIoTargetClose(IoTarget);
+    UKE_TRACE_LIFECYCLE(g_UkePenTrace, "PanelTargetRemoveComplete", STATUS_SUCCESS, 0U);
+}
+
 static BOOLEAN UkePenTryOpenInterface(PUKE_PEN_CTX ctx, PCWSTR symbolicLink)
 {
     UNICODE_STRING name;
-    PFILE_OBJECT fileObject = NULL;
-    PDEVICE_OBJECT deviceObject = NULL;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_IO_TARGET_OPEN_PARAMS openParams;
     WDFIOTARGET target = NULL;
@@ -332,24 +353,23 @@ static BOOLEAN UkePenTryOpenInterface(PUKE_PEN_CTX ctx, PCWSTR symbolicLink)
     }
 
     RtlInitUnicodeString(&name, symbolicLink);
-    status = IoGetDeviceObjectPointer(&name, FILE_READ_DATA, &fileObject, &deviceObject);
-    if (!NT_SUCCESS(status)) {
-        return FALSE;
-    }
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = ctx->Device;
     status = WdfIoTargetCreate(ctx->Device, &attributes, &target);
     if (!NT_SUCCESS(status)) {
-        ObDereferenceObject(fileObject);
         return FALSE;
     }
 
-    WDF_IO_TARGET_OPEN_PARAMS_INIT_EXISTING_DEVICE(&openParams, deviceObject);
+    /* S9: OpenByName registers EventCategoryTargetDeviceChange automatically so uke-touch-hid is never pinned. */
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&openParams, &name, FILE_READ_DATA);
+    openParams.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    openParams.EvtIoTargetQueryRemove = EvtPanelTargetQueryRemove;
+    openParams.EvtIoTargetRemoveCanceled = EvtPanelTargetRemoveCanceled;
+    openParams.EvtIoTargetRemoveComplete = EvtPanelTargetRemoveComplete;
     status = WdfIoTargetOpen(target, &openParams);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(target);
-        ObDereferenceObject(fileObject);
         return FALSE;
     }
 
@@ -364,14 +384,14 @@ static BOOLEAN UkePenTryOpenInterface(PUKE_PEN_CTX ctx, PCWSTR symbolicLink)
         info.RawFrameSize != (UINT32)UKE_TOUCH_PEN_RAW_FRAME_SIZE ||
         (ctx->HandParseEnabled &&
          info.CaptureSize < (UINT32)UKE_TOUCH_PEN_CAPTURE_SIZE)) {
+        WdfIoTargetClose(target);
         WdfObjectDelete(target);
-        ObDereferenceObject(fileObject);
         return FALSE;
     }
 
     ctx->PanelTarget = target;
-    ctx->PanelDeviceObject = deviceObject;
-    ctx->PanelFileObject = fileObject;
+    ctx->PanelDeviceObject = NULL;
+    ctx->PanelFileObject = NULL;
     ctx->PanelHasHandCapture =
         ((info.Flags & UKE_PEN_INFO_FLAG_HAND_CAPTURE) != 0U) ? TRUE : FALSE;
     /* PenSwitchState 1 selects M80p (Focus Pen 0x4D80, raw 0..8191);
@@ -1069,14 +1089,25 @@ static NTSTATUS EvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resource
     return STATUS_SUCCESS;
 }
 
+static VOID EvtDriverUnload(_In_ WDFDRIVER Driver)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    UKE_TRACE_UNREGISTER(g_UkePenTrace);
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;
     NTSTATUS status;
 
+    UKE_TRACE_REGISTER(g_UkePenTrace);
     WDF_DRIVER_CONFIG_INIT(&config, EvtDeviceAdd);
+    config.EvtDriverUnload = EvtDriverUnload;
     status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES,
                              &config, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status)) {
+        UKE_TRACE_UNREGISTER(g_UkePenTrace);
+    }
     return status;
 }
 

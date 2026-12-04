@@ -5,6 +5,7 @@
 #include "uke_audio_proto.h"
 #include <uke/adsp_ioctl.h>
 #include "../../common/tier3_km/uke_km_arb_client.h"
+#include "../../common/tier0_hdr/uke_dma_quarantine.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -83,9 +84,15 @@ typedef struct _UKE_AUDIO_HW_CTX {
     UINT64                  PlayDspAddr;
     UINT64                  CapDspAddr;
 
-    /* ADSP device reference (\DosDevices\UkeAdsp) */
+    /* ADSP device reference (\DosDevices\UkeAdsp) + EventCategoryTargetDeviceChange (S9) */
+    PDRIVER_OBJECT  DriverObject;
+    FAST_MUTEX      AdspTargetLock;
     PFILE_OBJECT    AdspFileObj;
     PDEVICE_OBJECT  AdspDevObj;
+    PVOID           AdspPnpNotify;
+    volatile LONG   AdspTargetRemoved;
+    volatile LONG   PowerSuspended;
+    UKE_DMA_QUARANTINE_LEDGER DmaQuarantine;
 
     /* FS19xx firmware & probe state */
     UINT8                  *PresetRaw;
@@ -289,10 +296,13 @@ typedef struct _UKE_AUDIO_HW_CTX {
 
 NTSTATUS UkeAudioHwInit(
     _Inout_ PUKE_AUDIO_HW_CTX Ctx,
-    _In_opt_ PUNICODE_STRING RegistryPath
+    _In_opt_ PUNICODE_STRING RegistryPath,
+    _In_opt_ PDRIVER_OBJECT DriverObject
 );
 
 VOID UkeAudioHwCleanup(_Inout_ PUKE_AUDIO_HW_CTX Ctx);
+
+VOID UkeAudioHwSetPowerState(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOLEAN PowerOn);
 
 VOID UkeAudioHwFlushTelemetry(_Inout_ PUKE_AUDIO_HW_CTX Ctx);
 

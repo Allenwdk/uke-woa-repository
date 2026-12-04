@@ -7,11 +7,99 @@
 #pragma warning(pop)
 
 #include "uke_audio_hw.h"
+#include "../../common/tier3_km/uke_km_trace.h"
 
-static UKE_AUDIO_HW_CTX g_UkeAudioHw;
-static BOOLEAN          g_UkeAudioHwInited = FALSE;
+UKE_TRACE_DEFINE_PROVIDER(g_UkeAudioTrace, "UkeWoA.Audio", UKE_ETW_GUID_AUDIO);
+
 static WCHAR            g_UkeAudioRegBuf[260];
 static UNICODE_STRING   g_UkeAudioRegPath = { 0, 0, nullptr };
+static PDRIVER_OBJECT   g_UkeAudioDriverObj = nullptr;
+
+/* =========================================================================
+ * Per-Device Adapter Object (S8: eliminates global g_UkeAudioHw singleton
+ * and implements IAdapterPowerManagement for D0/D3 amp mute & quiesce)
+ * ========================================================================= */
+
+class CUkeAudioAdapter : public IAdapterPowerManagement, public CUnknown
+{
+private:
+    PUKE_AUDIO_HW_CTX   m_Hw;
+    DEVICE_POWER_STATE  m_PowerState;
+
+public:
+    DECLARE_STD_UNKNOWN();
+
+    CUkeAudioAdapter(_In_opt_ PUNKNOWN OuterUnknown)
+        : CUnknown(OuterUnknown), m_Hw(nullptr), m_PowerState(PowerDeviceD0)
+    {}
+
+    virtual ~CUkeAudioAdapter()
+    {
+        if (m_Hw != nullptr) {
+            UkeAudioHwCleanup(m_Hw);
+            ExFreePoolWithTag(m_Hw, UKE_AUDIO_POOL_TAG);
+            m_Hw = nullptr;
+        }
+    }
+
+    NTSTATUS Init(_In_opt_ PUNICODE_STRING RegPath, _In_opt_ PDRIVER_OBJECT DriverObj)
+    {
+        m_Hw = (PUKE_AUDIO_HW_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*m_Hw), UKE_AUDIO_POOL_TAG);
+        if (m_Hw == nullptr) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        NTSTATUS st = UkeAudioHwInit(m_Hw, RegPath, DriverObj);
+        if (!NT_SUCCESS(st)) {
+            ExFreePoolWithTag(m_Hw, UKE_AUDIO_POOL_TAG);
+            m_Hw = nullptr;
+        }
+        return st;
+    }
+
+    PUKE_AUDIO_HW_CTX GetHw() const { return m_Hw; }
+
+    IMP_IAdapterPowerManagement;
+};
+
+STDMETHODIMP_(NTSTATUS) CUkeAudioAdapter::NonDelegatingQueryInterface(
+    _In_ REFIID Interface,
+    _COM_Outptr_ PVOID *Object
+)
+{
+    if (IsEqualGUIDAligned(Interface, IID_IUnknown)) {
+        *Object = PVOID(PUNKNOWN(PADAPTERPOWERMANAGEMENT(this)));
+    } else if (IsEqualGUIDAligned(Interface, IID_IAdapterPowerManagement)) {
+        *Object = PVOID(PADAPTERPOWERMANAGEMENT(this));
+    } else {
+        *Object = nullptr;
+        return STATUS_INVALID_PARAMETER;
+    }
+    PUNKNOWN(*Object)->AddRef();
+    return STATUS_SUCCESS;
+}
+
+STDMETHODIMP_(void) CUkeAudioAdapter::PowerChangeState(_In_ POWER_STATE NewState)
+{
+    DEVICE_POWER_STATE devState = NewState.DeviceState;
+    if (devState != m_PowerState) {
+        m_PowerState = devState;
+        if (m_Hw != nullptr) {
+            UkeAudioHwSetPowerState(m_Hw, (devState == PowerDeviceD0) ? TRUE : FALSE);
+        }
+    }
+}
+
+STDMETHODIMP_(NTSTATUS) CUkeAudioAdapter::QueryPowerChangeState(_In_ POWER_STATE NewStateQuery)
+{
+    UNREFERENCED_PARAMETER(NewStateQuery);
+    return STATUS_SUCCESS;
+}
+
+STDMETHODIMP_(NTSTATUS) CUkeAudioAdapter::QueryDeviceCapabilities(_Inout_ PDEVICE_CAPABILITIES PowerDeviceCaps)
+{
+    UNREFERENCED_PARAMETER(PowerDeviceCaps);
+    return STATUS_SUCCESS;
+}
 
 /* =========================================================================
  * WaveRT Pin & Filter Descriptors (48 kHz 16-bit Stereo Render + Capture)
@@ -423,15 +511,20 @@ STDMETHODIMP_(NTSTATUS) CUkeWaveRtStream::GetClockRegister(_Out_ KSRTAUDIO_HWREG
 class CUkeWaveRtMiniport : public IMiniportWaveRT, public CUnknown
 {
 private:
+    CUkeAudioAdapter *m_Adapter;
     PUKE_AUDIO_HW_CTX m_Hw;
     PPORTWAVERT       m_Port;
 
 public:
     DECLARE_STD_UNKNOWN();
 
-    CUkeWaveRtMiniport(_In_opt_ PUNKNOWN OuterUnknown)
-        : CUnknown(OuterUnknown), m_Hw(&g_UkeAudioHw), m_Port(nullptr)
-    {}
+    CUkeWaveRtMiniport(_In_opt_ PUNKNOWN OuterUnknown, _In_ CUkeAudioAdapter *Adapter)
+        : CUnknown(OuterUnknown), m_Adapter(Adapter), m_Hw(Adapter ? Adapter->GetHw() : nullptr), m_Port(nullptr)
+    {
+        if (m_Adapter != nullptr) {
+            m_Adapter->AddRef();
+        }
+    }
 
     virtual ~CUkeWaveRtMiniport()
     {
@@ -439,6 +532,11 @@ public:
             m_Port->Release();
             m_Port = nullptr;
         }
+        if (m_Adapter != nullptr) {
+            m_Adapter->Release();
+            m_Adapter = nullptr;
+        }
+        m_Hw = nullptr;
     }
 
     IMP_IMiniportWaveRT;
@@ -625,9 +723,16 @@ static NTSTATUS PropertyHandler_CpuResources(_In_ PPCPROPERTY_REQUEST Req)
     return STATUS_INVALID_PARAMETER;
 }
 
+class CUkeTopologyMiniport;
+static PUKE_AUDIO_HW_CTX UkeTopoGetHw(_In_ PPCPROPERTY_REQUEST Req);
+
 static NTSTATUS PropertyHandler_Volume(_In_ PPCPROPERTY_REQUEST Req)
 {
     BOOLEAN isMic = (Req->Node == NODE_MIC_VOLUME);
+    PUKE_AUDIO_HW_CTX hw = UkeTopoGetHw(Req);
+    if (hw == nullptr) {
+        return STATUS_DEVICE_NOT_READY;
+    }
     LONG minDb  = isMic ? UKE_MIC_VOL_MIN_DB  : UKE_VOL_MIN_DB;
     LONG maxDb  = isMic ? UKE_MIC_VOL_MAX_DB  : UKE_VOL_MAX_DB;
     LONG stepDb = isMic ? UKE_MIC_VOL_STEP_DB : UKE_VOL_STEP_DB;
@@ -683,9 +788,9 @@ static NTSTATUS PropertyHandler_Volume(_In_ PPCPROPERTY_REQUEST Req)
 
     if (Req->Verb & KSPROPERTY_TYPE_GET) {
         if (isMic) {
-            *(PLONG)Req->Value = UkeAudioHwGetMicGainDb(&g_UkeAudioHw) * 65536;
+            *(PLONG)Req->Value = UkeAudioHwGetMicGainDb(hw) * 65536;
         } else {
-            *(PLONG)Req->Value = PctToDb(UkeAudioHwGetSpeakerVolume(&g_UkeAudioHw));
+            *(PLONG)Req->Value = PctToDb(UkeAudioHwGetSpeakerVolume(hw));
         }
         Req->ValueSize = sizeof(LONG);
         return STATUS_SUCCESS;
@@ -694,9 +799,9 @@ static NTSTATUS PropertyHandler_Volume(_In_ PPCPROPERTY_REQUEST Req)
         LONG dbVal = *(PLONG)Req->Value;
         if (isMic) {
             LONG relDb = (dbVal >= 0) ? ((dbVal + 32768) / 65536) : ((dbVal - 32768) / 65536);
-            UkeAudioHwSetMicGainDb(&g_UkeAudioHw, relDb);
+            UkeAudioHwSetMicGainDb(hw, relDb);
         } else {
-            UkeAudioHwSetSpeakerVolume(&g_UkeAudioHw, DbToPct(dbVal));
+            UkeAudioHwSetSpeakerVolume(hw, DbToPct(dbVal));
         }
         return STATUS_SUCCESS;
     }
@@ -706,6 +811,10 @@ static NTSTATUS PropertyHandler_Volume(_In_ PPCPROPERTY_REQUEST Req)
 static NTSTATUS PropertyHandler_Mute(_In_ PPCPROPERTY_REQUEST Req)
 {
     BOOLEAN isMic = (Req->Node == NODE_MIC_MUTE);
+    PUKE_AUDIO_HW_CTX hw = UkeTopoGetHw(Req);
+    if (hw == nullptr) {
+        return STATUS_DEVICE_NOT_READY;
+    }
 
     if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
         if (Req->ValueSize == 0) {
@@ -724,16 +833,16 @@ static NTSTATUS PropertyHandler_Mute(_In_ PPCPROPERTY_REQUEST Req)
         return STATUS_BUFFER_TOO_SMALL;
     }
     if (Req->Verb & KSPROPERTY_TYPE_GET) {
-        *(PBOOL)Req->Value = (isMic ? UkeAudioHwGetMicMute(&g_UkeAudioHw) : UkeAudioHwGetSpeakerMute(&g_UkeAudioHw)) ? TRUE : FALSE;
+        *(PBOOL)Req->Value = (isMic ? UkeAudioHwGetMicMute(hw) : UkeAudioHwGetSpeakerMute(hw)) ? TRUE : FALSE;
         Req->ValueSize = sizeof(BOOL);
         return STATUS_SUCCESS;
     }
     if (Req->Verb & KSPROPERTY_TYPE_SET) {
         BOOLEAN muted = (*(PBOOL)Req->Value != FALSE);
         if (isMic) {
-            UkeAudioHwSetMicMute(&g_UkeAudioHw, muted);
+            UkeAudioHwSetMicMute(hw, muted);
         } else {
-            UkeAudioHwSetSpeakerMute(&g_UkeAudioHw, muted);
+            UkeAudioHwSetSpeakerMute(hw, muted);
         }
         return STATUS_SUCCESS;
     }
@@ -855,14 +964,19 @@ static PCFILTER_DESCRIPTOR g_TopoFilterDesc = {
 class CUkeTopologyMiniport : public IMiniportTopology, public CUnknown
 {
 private:
-    PPORTTOPOLOGY m_Port;
+    CUkeAudioAdapter *m_Adapter;
+    PPORTTOPOLOGY     m_Port;
 
 public:
     DECLARE_STD_UNKNOWN();
 
-    CUkeTopologyMiniport(_In_opt_ PUNKNOWN OuterUnknown)
-        : CUnknown(OuterUnknown), m_Port(nullptr)
-    {}
+    CUkeTopologyMiniport(_In_opt_ PUNKNOWN OuterUnknown, _In_ CUkeAudioAdapter *Adapter)
+        : CUnknown(OuterUnknown), m_Adapter(Adapter), m_Port(nullptr)
+    {
+        if (m_Adapter != nullptr) {
+            m_Adapter->AddRef();
+        }
+    }
 
     virtual ~CUkeTopologyMiniport()
     {
@@ -870,10 +984,28 @@ public:
             m_Port->Release();
             m_Port = nullptr;
         }
+        if (m_Adapter != nullptr) {
+            m_Adapter->Release();
+            m_Adapter = nullptr;
+        }
+    }
+
+    PUKE_AUDIO_HW_CTX GetHw() const
+    {
+        return (m_Adapter != nullptr) ? m_Adapter->GetHw() : nullptr;
     }
 
     IMP_IMiniportTopology;
 };
+
+static PUKE_AUDIO_HW_CTX UkeTopoGetHw(_In_ PPCPROPERTY_REQUEST Req)
+{
+    if (Req == nullptr || Req->MajorTarget == nullptr) {
+        return nullptr;
+    }
+    CUkeTopologyMiniport *topo = static_cast<CUkeTopologyMiniport *>(PMINIPORTTOPOLOGY(Req->MajorTarget));
+    return topo->GetHw();
+}
 
 STDMETHODIMP_(NTSTATUS) CUkeTopologyMiniport::NonDelegatingQueryInterface(
     _In_ REFIID Interface,
@@ -941,18 +1073,28 @@ static NTSTATUS UkeAudioStartDevice(
     _In_ PRESOURCELIST ResourceList
 )
 {
+    CUkeAudioAdapter *adapter = nullptr;
     PPORT wavePort = nullptr;
     PPORT topoPort = nullptr;
     CUkeWaveRtMiniport *waveMini = nullptr;
     CUkeTopologyMiniport *topoMini = nullptr;
     NTSTATUS st;
 
-    if (!g_UkeAudioHwInited) {
-        st = UkeAudioHwInit(&g_UkeAudioHw, &g_UkeAudioRegPath);
-        if (!NT_SUCCESS(st)) {
-            return st;
-        }
-        g_UkeAudioHwInited = TRUE;
+    adapter = new (NonPagedPoolNx, UKE_AUDIO_POOL_TAG) CUkeAudioAdapter(nullptr);
+    if (adapter == nullptr) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    adapter->AddRef();
+
+    st = adapter->Init(&g_UkeAudioRegPath, g_UkeAudioDriverObj);
+    if (!NT_SUCCESS(st)) {
+        goto Cleanup;
+    }
+
+    /* Register IAdapterPowerManagement so PortCls notifies us on D0/D3 & releases adapter on Stop/Remove */
+    st = PcRegisterAdapterPowerManagement(PUNKNOWN(PADAPTERPOWERMANAGEMENT(adapter)), DeviceObject);
+    if (!NT_SUCCESS(st)) {
+        goto Cleanup;
     }
 
     /* 1. Create and register WaveRT subdevice ("Wave") */
@@ -960,7 +1102,7 @@ static NTSTATUS UkeAudioStartDevice(
     if (!NT_SUCCESS(st)) {
         goto Cleanup;
     }
-    waveMini = new (NonPagedPoolNx, UKE_AUDIO_POOL_TAG) CUkeWaveRtMiniport(nullptr);
+    waveMini = new (NonPagedPoolNx, UKE_AUDIO_POOL_TAG) CUkeWaveRtMiniport(nullptr, adapter);
     if (waveMini == nullptr) {
         st = STATUS_INSUFFICIENT_RESOURCES;
         goto Cleanup;
@@ -980,7 +1122,7 @@ static NTSTATUS UkeAudioStartDevice(
     if (!NT_SUCCESS(st)) {
         goto Cleanup;
     }
-    topoMini = new (NonPagedPoolNx, UKE_AUDIO_POOL_TAG) CUkeTopologyMiniport(nullptr);
+    topoMini = new (NonPagedPoolNx, UKE_AUDIO_POOL_TAG) CUkeTopologyMiniport(nullptr, adapter);
     if (topoMini == nullptr) {
         st = STATUS_INSUFFICIENT_RESOURCES;
         goto Cleanup;
@@ -999,11 +1141,14 @@ static NTSTATUS UkeAudioStartDevice(
     (void)PcRegisterPhysicalConnection(DeviceObject, wavePort, PIN_WAVE_RENDER_BRIDGE, topoPort, PIN_TOPO_RENDER_IN);
     (void)PcRegisterPhysicalConnection(DeviceObject, topoPort, PIN_TOPO_CAPTURE_OUT, wavePort, PIN_WAVE_CAPTURE_BRIDGE);
 
+    UKE_TRACE_LIFECYCLE(g_UkeAudioTrace, "StartDevice", STATUS_SUCCESS, 0U);
+
 Cleanup:
     if (waveMini != nullptr) waveMini->Release();
     if (topoMini != nullptr) topoMini->Release();
     if (wavePort != nullptr) wavePort->Release();
     if (topoPort != nullptr) topoPort->Release();
+    if (adapter != nullptr) adapter->Release();
     return st;
 }
 
@@ -1016,10 +1161,7 @@ static PDRIVER_UNLOAD g_OrigUnload = nullptr;
 
 static VOID UkeAudioDriverUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
-    if (g_UkeAudioHwInited) {
-        UkeAudioHwCleanup(&g_UkeAudioHw);
-        g_UkeAudioHwInited = FALSE;
-    }
+    UKE_TRACE_UNREGISTER(g_UkeAudioTrace);
     if (g_OrigUnload != nullptr) {
         g_OrigUnload(DriverObject);
     }
@@ -1031,6 +1173,9 @@ extern "C" NTSTATUS DriverEntry(
 )
 {
     NTSTATUS st;
+
+    UKE_TRACE_REGISTER(g_UkeAudioTrace);
+    g_UkeAudioDriverObj = DriverObject;
 
     if (RegistryPathName != nullptr && RegistryPathName->Buffer != nullptr &&
         RegistryPathName->Length > 0 && RegistryPathName->Length < sizeof(g_UkeAudioRegBuf) - sizeof(WCHAR)) {
@@ -1045,6 +1190,8 @@ extern "C" NTSTATUS DriverEntry(
     if (NT_SUCCESS(st)) {
         g_OrigUnload = DriverObject->DriverUnload;
         DriverObject->DriverUnload = UkeAudioDriverUnload;
+    } else {
+        UKE_TRACE_UNREGISTER(g_UkeAudioTrace);
     }
     return st;
 }

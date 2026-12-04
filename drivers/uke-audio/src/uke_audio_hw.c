@@ -5,6 +5,16 @@
 #pragma warning(pop)
 
 #include "uke_audio_hw.h"
+#include "../../common/tier3_km/uke_km_trace.h"
+
+UKE_TRACE_DECLARE_PROVIDER(g_UkeAudioTrace);
+
+static const GUID UKE_GUID_TARGET_DEV_QUERY_REMOVE = {
+    0xCB3A4005U, 0x46F0U, 0x11D0U, { 0xB0U, 0x8FU, 0x00U, 0x60U, 0x97U, 0x13U, 0x05U, 0x3FU }
+};
+static const GUID UKE_GUID_TARGET_DEV_REMOVE_COMPLETE = {
+    0xCB3A4006U, 0x46F0U, 0x11D0U, { 0xB0U, 0x8FU, 0x00U, 0x60U, 0x97U, 0x13U, 0x05U, 0x3FU }
+};
 #include <uke/adsp_ioctl.h>
 #include "uke_qup_i2c_hw.h"
 #include "uke_wpss_smmu.h"
@@ -1019,6 +1029,63 @@ static VOID Fs19xxStopAll(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
  * ADSP (\DosDevices\UkeAdsp) IOCTL Client & AudioReach Helpers
  * ========================================================================= */
 
+static NTSTATUS UkeAudioAdspTargetChangeCb(
+    _In_ PVOID NotificationStructure,
+    _In_opt_ PVOID Context
+)
+{
+    PTARGET_DEVICE_REMOVAL_NOTIFICATION notif = (PTARGET_DEVICE_REMOVAL_NOTIFICATION)NotificationStructure;
+    PUKE_AUDIO_HW_CTX ctx = (PUKE_AUDIO_HW_CTX)Context;
+
+    if (ctx == NULL || notif == NULL) {
+        return STATUS_SUCCESS;
+    }
+    if (IsEqualGUID(&notif->Event, &UKE_GUID_TARGET_DEV_QUERY_REMOVE) ||
+        IsEqualGUID(&notif->Event, &UKE_GUID_TARGET_DEV_REMOVE_COMPLETE)) {
+        PVOID notifyEntry = NULL;
+        PFILE_OBJECT fileObj = NULL;
+        InterlockedExchange(&ctx->AdspTargetRemoved, 1L);
+        ExAcquireFastMutex(&ctx->AdspTargetLock);
+        notifyEntry = ctx->AdspPnpNotify;
+        ctx->AdspPnpNotify = NULL;
+        fileObj = ctx->AdspFileObj;
+        ctx->AdspFileObj = NULL;
+        ctx->AdspDevObj = NULL;
+        ctx->AdspReady = FALSE;
+        ExReleaseFastMutex(&ctx->AdspTargetLock);
+        if (notifyEntry != NULL) {
+            (void)IoUnregisterPlugPlayNotification(notifyEntry);
+        }
+        if (fileObj != NULL) {
+            ObDereferenceObject(fileObj);
+        }
+        UKE_TRACE_LIFECYCLE(g_UkeAudioTrace, "AdspTargetRemove", STATUS_SUCCESS, 0U);
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID UkeAudioCloseAdspTarget(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
+{
+    PVOID notifyEntry = NULL;
+    PFILE_OBJECT fileObj = NULL;
+
+    ExAcquireFastMutex(&Ctx->AdspTargetLock);
+    notifyEntry = Ctx->AdspPnpNotify;
+    Ctx->AdspPnpNotify = NULL;
+    fileObj = Ctx->AdspFileObj;
+    Ctx->AdspFileObj = NULL;
+    Ctx->AdspDevObj = NULL;
+    Ctx->AdspReady = FALSE;
+    ExReleaseFastMutex(&Ctx->AdspTargetLock);
+
+    if (notifyEntry != NULL) {
+        (void)IoUnregisterPlugPlayNotificationEx(notifyEntry);
+    }
+    if (fileObj != NULL) {
+        ObDereferenceObject(fileObj);
+    }
+}
+
 static NTSTATUS UkeAudioCallAdspIoctl(
     _In_ PUKE_AUDIO_HW_CTX Ctx,
     _In_ ULONG IoControlCode,
@@ -1032,25 +1099,46 @@ static NTSTATUS UkeAudioCallAdspIoctl(
     IO_STATUS_BLOCK iosb;
     PIRP irp;
     NTSTATUS st;
+    PFILE_OBJECT fileObj = NULL;
+    PDEVICE_OBJECT devObj = NULL;
 
-    if (Ctx->AdspDevObj == NULL) {
+    ExAcquireFastMutex(&Ctx->AdspTargetLock);
+    if (Ctx->AdspFileObj != NULL && Ctx->AdspDevObj != NULL &&
+        InterlockedCompareExchange(&Ctx->AdspTargetRemoved, 0L, 0L) == 0L) {
+        fileObj = Ctx->AdspFileObj;
+        devObj = Ctx->AdspDevObj;
+        ObReferenceObject(fileObj);
+    }
+    ExReleaseFastMutex(&Ctx->AdspTargetLock);
+
+    if (devObj == NULL) {
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
     KeInitializeEvent(&ev, NotificationEvent, FALSE);
     RtlZeroMemory(&iosb, sizeof(iosb));
     irp = IoBuildDeviceIoControlRequest(
-        IoControlCode, Ctx->AdspDevObj, InBuf, InLen, OutBuf, OutLen, FALSE, &ev, &iosb
+        IoControlCode, devObj, InBuf, InLen, OutBuf, OutLen, FALSE, &ev, &iosb
     );
     if (irp == NULL) {
+        ObDereferenceObject(fileObj);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    st = IoCallDriver(Ctx->AdspDevObj, irp);
+    st = IoCallDriver(devObj, irp);
     if (st == STATUS_PENDING) {
-        (void)KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
-        st = iosb.Status;
+        LARGE_INTEGER waitTo;
+        waitTo.QuadPart = -100000000LL; /* 10 s bounded wait */
+        st = KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, &waitTo);
+        if (st == STATUS_TIMEOUT) {
+            (void)IoCancelIrp(irp);
+            (void)KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
+            st = STATUS_IO_TIMEOUT;
+        } else {
+            st = iosb.Status;
+        }
     }
+    ObDereferenceObject(fileObj);
     return st;
 }
 
@@ -1058,14 +1146,55 @@ static NTSTATUS UkeAudioEnsureAdspConnected(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 {
     UKE_ADSP_STATUS *stBuf = &Ctx->IoctlStatusBuf;
     NTSTATUS st;
+    BOOLEAN needOpen = FALSE;
 
-    if (Ctx->AdspDevObj == NULL) {
+    ExAcquireFastMutex(&Ctx->AdspTargetLock);
+    needOpen = (Ctx->AdspDevObj == NULL);
+    ExReleaseFastMutex(&Ctx->AdspTargetLock);
+
+    if (needOpen) {
         UNICODE_STRING sym;
+        PFILE_OBJECT fileObj = NULL;
+        PDEVICE_OBJECT devObj = NULL;
+        PVOID notifyEntry = NULL;
+
         RtlInitUnicodeString(&sym, UKE_ADSP_SYMLINK_NAME_W);
-        st = IoGetDeviceObjectPointer(&sym, FILE_ALL_ACCESS, &Ctx->AdspFileObj, &Ctx->AdspDevObj);
+        st = IoGetDeviceObjectPointer(&sym, FILE_ALL_ACCESS, &fileObj, &devObj);
         if (!NT_SUCCESS(st)) {
             Ctx->AdspReady = FALSE;
             return st;
+        }
+        if (Ctx->DriverObject != NULL) {
+            st = IoRegisterPlugPlayNotification(
+                EventCategoryTargetDeviceChange,
+                0U,
+                fileObj,
+                Ctx->DriverObject,
+                UkeAudioAdspTargetChangeCb,
+                Ctx,
+                &notifyEntry
+            );
+            if (!NT_SUCCESS(st)) {
+                ObDereferenceObject(fileObj);
+                Ctx->AdspReady = FALSE;
+                return st;
+            }
+        }
+        ExAcquireFastMutex(&Ctx->AdspTargetLock);
+        if (Ctx->AdspFileObj == NULL) {
+            InterlockedExchange(&Ctx->AdspTargetRemoved, 0L);
+            Ctx->AdspFileObj = fileObj;
+            Ctx->AdspDevObj = devObj;
+            Ctx->AdspPnpNotify = notifyEntry;
+            fileObj = NULL;
+            notifyEntry = NULL;
+        }
+        ExReleaseFastMutex(&Ctx->AdspTargetLock);
+        if (notifyEntry != NULL) {
+            (void)IoUnregisterPlugPlayNotificationEx(notifyEntry);
+        }
+        if (fileObj != NULL) {
+            ObDereferenceObject(fileObj);
         }
     }
 
@@ -3079,8 +3208,9 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
     (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
     while (InterlockedCompareExchange(&ctx->Stopping, 0, 0) == 0) {
-        BOOLEAN wantPlay = (InterlockedCompareExchange(&ctx->Render.Running, 0, 0) != 0);
-        BOOLEAN wantCap  = (InterlockedCompareExchange(&ctx->Capture.Running, 0, 0) != 0);
+        BOOLEAN suspended = (InterlockedCompareExchange(&ctx->PowerSuspended, 0, 0) != 0);
+        BOOLEAN wantPlay = !suspended && (InterlockedCompareExchange(&ctx->Render.Running, 0, 0) != 0);
+        BOOLEAN wantCap  = !suspended && (InterlockedCompareExchange(&ctx->Capture.Running, 0, 0) != 0);
 
         (void)KeWaitForSingleObject(&ctx->HwMutex, Executive, KernelMode, FALSE, NULL);
 
@@ -3196,15 +3326,22 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
  * Public Init / Cleanup / Stream / Volume API
  * ========================================================================= */
 
-NTSTATUS UkeAudioHwInit(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_opt_ PUNICODE_STRING RegistryPath)
+NTSTATUS UkeAudioHwInit(
+    _Inout_ PUKE_AUDIO_HW_CTX Ctx,
+    _In_opt_ PUNICODE_STRING RegistryPath,
+    _In_opt_ PDRIVER_OBJECT DriverObject
+)
 {
     PHYSICAL_ADDRESS pa;
     HANDLE hThread = NULL;
     NTSTATUS st;
 
     RtlZeroMemory(Ctx, sizeof(*Ctx));
+    Ctx->DriverObject = DriverObject;
     KeInitializeSpinLock(&Ctx->StateLock);
     KeInitializeMutex(&Ctx->HwMutex, 0);
+    ExInitializeFastMutex(&Ctx->AdspTargetLock);
+    UkeDmaQuarantineInit(&Ctx->DmaQuarantine, UKE_DMA_QUARANTINE_DEFAULT_CAP);
     KeInitializeEvent(&Ctx->WorkerWakeEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Ctx->WorkerStopEvent, NotificationEvent, FALSE);
     KeInitializeMutex(&Ctx->MicSnapMutex, 0);
@@ -3273,31 +3410,81 @@ NTSTATUS UkeAudioHwInit(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_opt_ PUNICODE_STRING 
     return STATUS_SUCCESS;
 }
 
+VOID UkeAudioHwSetPowerState(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOLEAN PowerOn)
+{
+    if (Ctx == NULL) {
+        return;
+    }
+    if (!PowerOn) {
+        InterlockedExchange(&Ctx->PowerSuspended, 1L);
+        KeSetEvent(&Ctx->WorkerWakeEvent, IO_NO_INCREMENT, FALSE);
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            LARGE_INTEGER waitTo;
+            waitTo.QuadPart = -50000000LL; /* 5 s bounded wait */
+            if (KeWaitForSingleObject(&Ctx->HwMutex, Executive, KernelMode, FALSE, &waitTo) == STATUS_SUCCESS) {
+                UkeAudioClosePlaybackGraph(Ctx);
+                UkeAudioCloseCaptureGraph(Ctx);
+                Fs19xxStopAll(Ctx);
+                (void)KeReleaseMutex(&Ctx->HwMutex, FALSE);
+            }
+            UkeAudioCloseAdspTarget(Ctx);
+        }
+    } else {
+        InterlockedExchange(&Ctx->PowerSuspended, 0L);
+        KeSetEvent(&Ctx->WorkerWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
+    UKE_TRACE_POWER(g_UkeAudioTrace, PowerOn ? "PowerD0" : "PowerD3", PowerOn ? 1U : 4U, STATUS_SUCCESS);
+}
+
 VOID UkeAudioHwCleanup(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 {
+    LARGE_INTEGER waitTo;
+
     if (Ctx == NULL) {
         return;
     }
     InterlockedExchange(&Ctx->Stopping, 1);
     KeSetEvent(&Ctx->WorkerWakeEvent, IO_NO_INCREMENT, FALSE);
     if (Ctx->WorkerThread != NULL) {
-        (void)KeWaitForSingleObject(Ctx->WorkerThread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(Ctx->WorkerThread);
+        waitTo.QuadPart = -100000000LL; /* 10 s bounded wait */
+        if (KeWaitForSingleObject(Ctx->WorkerThread, Executive, KernelMode, FALSE, &waitTo) == STATUS_SUCCESS) {
+            ObDereferenceObject(Ctx->WorkerThread);
+        } else {
+            Ctx->GraphCloseFailed = TRUE;
+        }
         Ctx->WorkerThread = NULL;
     }
     InterlockedExchange(&Ctx->MicSnapStopping, 1);
     KeSetEvent(&Ctx->MicSnapWakeEvent, IO_NO_INCREMENT, FALSE);
     if (Ctx->MicSnapThread != NULL) {
-        (void)KeWaitForSingleObject(Ctx->MicSnapThread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(Ctx->MicSnapThread);
+        waitTo.QuadPart = -50000000LL;
+        if (KeWaitForSingleObject(Ctx->MicSnapThread, Executive, KernelMode, FALSE, &waitTo) == STATUS_SUCCESS) {
+            ObDereferenceObject(Ctx->MicSnapThread);
+        }
         Ctx->MicSnapThread = NULL;
     }
-    if (Ctx->AdspFileObj != NULL) {
-        ObDereferenceObject(Ctx->AdspFileObj);
-        Ctx->AdspFileObj = NULL;
-        Ctx->AdspDevObj  = NULL;
-    }
+    UkeAudioCloseAdspTarget(Ctx);
     UkeAudioTeardownSmmu(Ctx);
+    if (Ctx->GraphCloseFailed) {
+        uke_u64 nowMs = (uke_u64)(KeQueryInterruptTime() / 10000ULL);
+        if (Ctx->PlayDmaVa != NULL) {
+            (void)UkeDmaQuarantineAdd(&Ctx->DmaQuarantine, (uke_u64)(ULONG_PTR)Ctx->PlayDmaVa,
+                                      (uke_u64)Ctx->PlayDmaPa.QuadPart, UKE_AUDIO_DMA_MAP_BYTES,
+                                      nowMs, UKE_DMA_Q_REASON_STOP_TIMEOUT, 1U);
+        }
+        if (Ctx->CapDmaVa != NULL) {
+            (void)UkeDmaQuarantineAdd(&Ctx->DmaQuarantine, (uke_u64)(ULONG_PTR)Ctx->CapDmaVa,
+                                      (uke_u64)Ctx->CapDmaPa.QuadPart, UKE_AUDIO_DMA_MAP_BYTES,
+                                      nowMs, UKE_DMA_Q_REASON_STOP_TIMEOUT, 2U);
+        }
+        UKE_TRACE_DMA_QUARANTINE(
+            g_UkeAudioTrace,
+            UKE_DMA_Q_REASON_STOP_TIMEOUT,
+            Ctx->DmaQuarantine.QuarantinedRegions,
+            Ctx->DmaQuarantine.QuarantinedBytes,
+            UkeDmaQuarantineOldestAgeMs(&Ctx->DmaQuarantine, nowMs),
+            Ctx->DmaQuarantine.Degraded);
+    }
     if (Ctx->PlayDmaVa != NULL && !Ctx->GraphCloseFailed) {
         MmFreeContiguousMemorySpecifyCache(Ctx->PlayDmaVa, UKE_AUDIO_DMA_MAP_BYTES, MmCached);
         Ctx->PlayDmaVa = NULL;

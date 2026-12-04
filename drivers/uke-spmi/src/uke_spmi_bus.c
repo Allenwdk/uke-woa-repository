@@ -8,6 +8,9 @@
 
 #include "uke_spmi_hw.h"
 #include "uke_spmi_bus_if.h"
+#include "../../common/tier3_km/uke_km_trace.h"
+
+UKE_TRACE_DEFINE_PROVIDER(g_UkeSpmiTrace, "UkeWoA.Spmi", UKE_ETW_GUID_SPMI);
 
 #define UKE_SPMI_BUS_REG_MAX_CHARS 191U
 
@@ -21,6 +24,8 @@ typedef struct _UKE_SPMI_MMIO_REGION {
 typedef struct _UKE_SPMI_BUS_CTX {
     WDFDEVICE            Device;
     WDFWAITLOCK          BusLock;
+    EX_RUNDOWN_REF       InterfaceRundown;
+    volatile LONG        InterfaceRefCount;
     volatile LONG        HwReady;
 
     UKE_SPMI_MMIO_REGION Regions[4];
@@ -183,6 +188,24 @@ static const UKE_SPMI_BUS_OPS g_UkeSpmiBusMmioOps = {
     UkeSpmiBusMmioDelayUs
 };
 
+static VOID UkeSpmiBusIfReference(_In_ PVOID Context)
+{
+    PUKE_SPMI_BUS_CTX ctx = (PUKE_SPMI_BUS_CTX)Context;
+    if (ctx != NULL && ctx->Device != NULL) {
+        WdfObjectReference(ctx->Device);
+        InterlockedIncrement(&ctx->InterfaceRefCount);
+    }
+}
+
+static VOID UkeSpmiBusIfDereference(_In_ PVOID Context)
+{
+    PUKE_SPMI_BUS_CTX ctx = (PUKE_SPMI_BUS_CTX)Context;
+    if (ctx != NULL && ctx->Device != NULL) {
+        InterlockedDecrement(&ctx->InterfaceRefCount);
+        WdfObjectDereference(ctx->Device);
+    }
+}
+
 static NTSTATUS UkeSpmiBusIfReadBytes(
     _In_ PVOID Context,
     _In_ UINT8 Sid,
@@ -202,10 +225,14 @@ static NTSTATUS UkeSpmiBusIfReadBytes(
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+    if (!ExAcquireRundownProtection(&ctx->InterfaceRundown)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
 
     WdfWaitLockAcquire(ctx->BusLock, NULL);
     if (InterlockedCompareExchange(&ctx->HwReady, 1L, 1L) != 1L) {
         WdfWaitLockRelease(ctx->BusLock);
+        ExReleaseRundownProtection(&ctx->InterfaceRundown);
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -216,6 +243,7 @@ static NTSTATUS UkeSpmiBusIfReadBytes(
         ctx->ReadErrors++;
     }
     WdfWaitLockRelease(ctx->BusLock);
+    ExReleaseRundownProtection(&ctx->InterfaceRundown);
     return status;
 }
 
@@ -242,10 +270,14 @@ static NTSTATUS UkeSpmiBusIfWriteBytes(
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+    if (!ExAcquireRundownProtection(&ctx->InterfaceRundown)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
 
     WdfWaitLockAcquire(ctx->BusLock, NULL);
     if (InterlockedCompareExchange(&ctx->HwReady, 1L, 1L) != 1L) {
         WdfWaitLockRelease(ctx->BusLock);
+        ExReleaseRundownProtection(&ctx->InterfaceRundown);
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -253,11 +285,13 @@ static NTSTATUS UkeSpmiBusIfWriteBytes(
     if (spmiSt != UKE_SPMI_OK) {
         ctx->WriteErrors++;
         WdfWaitLockRelease(ctx->BusLock);
+        ExReleaseRundownProtection(&ctx->InterfaceRundown);
         return UkeSpmiMapStatus(spmiSt);
     }
     if (owner != ctx->Bus.Ee) {
         ctx->WriteErrors++;
         WdfWaitLockRelease(ctx->BusLock);
+        ExReleaseRundownProtection(&ctx->InterfaceRundown);
         return STATUS_ACCESS_DENIED;
     }
 
@@ -267,6 +301,7 @@ static NTSTATUS UkeSpmiBusIfWriteBytes(
     if (chVa == NULL) {
         ctx->WriteErrors++;
         WdfWaitLockRelease(ctx->BusLock);
+        ExReleaseRundownProtection(&ctx->InterfaceRundown);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -285,6 +320,7 @@ static NTSTATUS UkeSpmiBusIfWriteBytes(
         ctx->WriteErrors++;
     }
     WdfWaitLockRelease(ctx->BusLock);
+    ExReleaseRundownProtection(&ctx->InterfaceRundown);
     return status;
 }
 
@@ -307,15 +343,20 @@ static NTSTATUS UkeSpmiBusIfFindApid(
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+    if (!ExAcquireRundownProtection(&ctx->InterfaceRundown)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
 
     WdfWaitLockAcquire(ctx->BusLock, NULL);
     if (InterlockedCompareExchange(&ctx->HwReady, 1L, 1L) != 1L) {
         WdfWaitLockRelease(ctx->BusLock);
+        ExReleaseRundownProtection(&ctx->InterfaceRundown);
         return STATUS_DEVICE_NOT_READY;
     }
 
     spmiSt = UkeSpmiFindApid(&ctx->Bus, Sid, PeriphId, &apid, &owner);
     WdfWaitLockRelease(ctx->BusLock);
+    ExReleaseRundownProtection(&ctx->InterfaceRundown);
 
     *OutApid = apid;
     if (OutOwner != NULL) {
@@ -334,11 +375,16 @@ static NTSTATUS UkeSpmiBusIfGetInfo(
     if (ctx == NULL || OutCoreId == NULL || OutHwApidCount == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (!ExAcquireRundownProtection(&ctx->InterfaceRundown)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
     if (InterlockedCompareExchange(&ctx->HwReady, 1L, 1L) != 1L) {
+        ExReleaseRundownProtection(&ctx->InterfaceRundown);
         return STATUS_DEVICE_NOT_READY;
     }
     *OutCoreId = ctx->SpmiCoreId;
     *OutHwApidCount = ctx->HwApidCount;
+    ExReleaseRundownProtection(&ctx->InterfaceRundown);
     return STATUS_SUCCESS;
 }
 
@@ -434,8 +480,8 @@ static NTSTATUS UkeSpmiBusCreateStaticChild(
     busIf.InterfaceHeader.Size = (USHORT)sizeof(busIf);
     busIf.InterfaceHeader.Version = UKE_SPMI_BUS_INTERFACE_VERSION;
     busIf.InterfaceHeader.Context = BusCtx;
-    busIf.InterfaceHeader.InterfaceReference = WdfDeviceInterfaceReferenceNoOp;
-    busIf.InterfaceHeader.InterfaceDereference = WdfDeviceInterfaceDereferenceNoOp;
+    busIf.InterfaceHeader.InterfaceReference = UkeSpmiBusIfReference;
+    busIf.InterfaceHeader.InterfaceDereference = UkeSpmiBusIfDereference;
     busIf.ReadBytes = UkeSpmiBusIfReadBytes;
     busIf.FindApid = UkeSpmiBusIfFindApid;
     busIf.GetBusInfo = UkeSpmiBusIfGetInfo;
@@ -576,9 +622,11 @@ static NTSTATUS EvtDevicePrepareHardware(
     }
 
     ctx->DiagStep = 3U;
+    ExReInitializeRundownProtection(&ctx->InterfaceRundown);
     InterlockedExchange(&ctx->HwReady, 1L);
     WdfWaitLockRelease(ctx->BusLock);
 
+    UKE_TRACE_LIFECYCLE(g_UkeSpmiTrace, "PrepareHardware", STATUS_SUCCESS, ctx->HwApidCount);
     UkeSpmiBusPublishTelemetry(ctx);
     return STATUS_SUCCESS;
 }
@@ -588,11 +636,13 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     PUKE_SPMI_BUS_CTX ctx = UkeSpmiBusGetCtx(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-    WdfWaitLockAcquire(ctx->BusLock, NULL);
     InterlockedExchange(&ctx->HwReady, 0L);
+    ExWaitForRundownProtectionRelease(&ctx->InterfaceRundown);
+    WdfWaitLockAcquire(ctx->BusLock, NULL);
     UkeSpmiBusUnmapAll(ctx);
     WdfWaitLockRelease(ctx->BusLock);
 
+    UKE_TRACE_LIFECYCLE(g_UkeSpmiTrace, "ReleaseHardware", STATUS_SUCCESS, (ULONG)ctx->InterfaceRefCount);
     UkeSpmiBusPublishTelemetry(ctx);
     return STATUS_SUCCESS;
 }
@@ -631,6 +681,8 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
     ctx->DiagStep = 1U;
+    ExInitializeRundownProtection(&ctx->InterfaceRundown);
+    ExRundownCompleted(&ctx->InterfaceRundown);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
@@ -656,8 +708,8 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
         fdoIf.InterfaceHeader.Size = (USHORT)sizeof(fdoIf);
         fdoIf.InterfaceHeader.Version = (USHORT)UKE_SPMI_BUS_INTERFACE_VERSION_2;
         fdoIf.InterfaceHeader.Context = ctx;
-        fdoIf.InterfaceHeader.InterfaceReference = WdfDeviceInterfaceReferenceNoOp;
-        fdoIf.InterfaceHeader.InterfaceDereference = WdfDeviceInterfaceDereferenceNoOp;
+        fdoIf.InterfaceHeader.InterfaceReference = UkeSpmiBusIfReference;
+        fdoIf.InterfaceHeader.InterfaceDereference = UkeSpmiBusIfDereference;
         fdoIf.ReadBytes = UkeSpmiBusIfReadBytes;
         fdoIf.FindApid = UkeSpmiBusIfFindApid;
         fdoIf.GetBusInfo = UkeSpmiBusIfGetInfo;
@@ -683,11 +735,24 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     return STATUS_SUCCESS;
 }
 
+static VOID EvtDriverUnload(_In_ WDFDRIVER Driver)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    UKE_TRACE_UNREGISTER(g_UkeSpmiTrace);
+}
+
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;
+    NTSTATUS status;
 
+    UKE_TRACE_REGISTER(g_UkeSpmiTrace);
     UkeSpmiBusInitTelemetryPath(RegistryPath);
     WDF_DRIVER_CONFIG_INIT(&config, EvtDriverDeviceAdd);
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    config.EvtDriverUnload = EvtDriverUnload;
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status)) {
+        UKE_TRACE_UNREGISTER(g_UkeSpmiTrace);
+    }
+    return status;
 }

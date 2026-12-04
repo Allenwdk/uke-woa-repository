@@ -9,6 +9,9 @@
 #pragma warning(pop)
 #include "uke_qup_i2c_hw.h"
 #include "../../common/tier3_km/uke_km_arb_client.h"
+#include "../../common/tier3_km/uke_km_trace.h"
+
+UKE_TRACE_DEFINE_PROVIDER(g_UkeI2cTrace, "UkeWoA.QupI2c", UKE_ETW_GUID_QUP_I2C);
 
 /* {554B4502-4932-4300-0000-000000000001} */
 static const GUID GUID_UKE_ARB_CLIENT_I2C = {
@@ -1575,6 +1578,49 @@ static VOID UkeI2cProbeI2caNfc57(_In_ PUKE_I2C_DEV_CTX Ctx)
     }
 }
 
+static BOOLEAN UkeI2cMaskIrqsSynced(_In_ WDFINTERRUPT Interrupt, _In_ WDFCONTEXT Context)
+{
+    PUKE_I2C_DEV_CTX ctx = (PUKE_I2C_DEV_CTX)Context;
+    UNREFERENCED_PARAMETER(Interrupt);
+    if (ctx != NULL && ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable) {
+        UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
+        UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
+        UkeWrite32(ctx, UKE_GENI_S_IRQ_EN, 0U);
+        UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_EN, 0U);
+        UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_EN, 0U);
+        UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
+    }
+    return TRUE;
+}
+
+static NTSTATUS EvtInterruptDisable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE AssociatedDevice)
+{
+    PUKE_I2C_DEV_CTX ctx = UkeI2cGetDevCtx(AssociatedDevice);
+    (void)UkeI2cMaskIrqsSynced(Interrupt, ctx);
+    return STATUS_SUCCESS;
+}
+
+static VOID UkeI2cQuiesceEngine(_In_ PUKE_I2C_DEV_CTX ctx)
+{
+    if (ctx->Interrupt != NULL) {
+        (void)WdfInterruptSynchronize(ctx->Interrupt, UkeI2cMaskIrqsSynced, ctx);
+        if (ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable) {
+            (void)WdfInterruptSynchronize(ctx->Interrupt, UkeI2cAbortSync, ctx);
+        }
+    } else {
+        (void)UkeI2cMaskIrqsSynced(NULL, ctx);
+    }
+    if (ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable) {
+        UkeWrite32(ctx, UKE_SE_DMA_TX_FSM_RST, 1U);
+        UkeWrite32(ctx, UKE_SE_DMA_RX_FSM_RST, 1U);
+        UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
+        UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+        UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+        UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
+        UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
+    }
+}
+
 static NTSTATUS EvtDevicePrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
@@ -1606,6 +1652,7 @@ static NTSTATUS EvtDevicePrepareHardware(
             if (ctx->Interrupt == NULL) {
                 WDF_INTERRUPT_CONFIG irqCfg;
                 WDF_INTERRUPT_CONFIG_INIT(&irqCfg, EvtInterruptIsr, EvtInterruptDpc);
+                irqCfg.EvtInterruptDisable = EvtInterruptDisable;
                 irqCfg.InterruptRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
                 irqCfg.InterruptTranslated = desc;
                 status = WdfInterruptCreate(Device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
@@ -1710,6 +1757,36 @@ static NTSTATUS EvtDevicePrepareHardware(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PUKE_I2C_DEV_CTX ctx = UkeI2cGetDevCtx(Device);
+    if (ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable) {
+        UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+        UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+        UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
+        UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
+        UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0xFFFFFFFFU);
+    }
+    UKE_TRACE_POWER(g_UkeI2cTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    PUKE_I2C_DEV_CTX ctx = UkeI2cGetDevCtx(Device);
+
+    WdfTimerStop(ctx->WatchdogTimer, TRUE);
+    if (ctx->PollWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->PollWorkItem);
+    }
+    if (ctx->TelemetryWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->TelemetryWorkItem);
+    }
+    UkeI2cQuiesceEngine(ctx);
+    UKE_TRACE_POWER(g_UkeI2cTrace, "D0Exit", (ULONG)TargetState, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)
 {
     PUKE_I2C_DEV_CTX ctx = UkeI2cGetDevCtx(Device);
@@ -1723,20 +1800,18 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     if (ctx->TelemetryWorkItem != NULL) {
         WdfWorkItemFlush(ctx->TelemetryWorkItem);
     }
+    /* S7: Mask IRQs & abort/reset GENI + SE_DMA strictly BEFORE freeing DMA bounce buffers. */
+    UkeI2cQuiesceEngine(ctx);
     UkeI2cFreeContigBuffer(UKE_I2C_DMA_BUF_BYTES, &ctx->TxBounce, &ctx->TxBouncePhys, &ctx->TxBounceMdl);
     UkeI2cFreeContigBuffer(UKE_I2C_DMA_BUF_BYTES, &ctx->RxBounce, &ctx->RxBouncePhys, &ctx->RxBounceMdl);
     if (ctx->SeBase != NULL) {
-        if (ctx->ClocksReady && ctx->EngineUsable) {
-            UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
-            UkeWrite32(ctx, UKE_GENI_S_IRQ_EN, 0U);
-            UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
-        }
         MmUnmapIoSpace((PVOID)ctx->SeBase, ctx->SeSpan);
         ctx->SeBase = NULL;
     }
     ctx->ClocksReady = FALSE;
     ctx->EngineUsable = FALSE;
     UkeArbClientDisconnect(&ctx->Arb, TRUE);
+    UKE_TRACE_LIFECYCLE(g_UkeI2cTrace, "ReleaseHardware", STATUS_SUCCESS, 0U);
 
     return STATUS_SUCCESS;
 }
@@ -1761,6 +1836,8 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCfg);
     pnpCfg.EvtDevicePrepareHardware = EvtDevicePrepareHardware;
     pnpCfg.EvtDeviceReleaseHardware = EvtDeviceReleaseHardware;
+    pnpCfg.EvtDeviceD0Entry = EvtDeviceD0Entry;
+    pnpCfg.EvtDeviceD0Exit = EvtDeviceD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCfg);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttrs, UKE_I2C_DEV_CTX);
@@ -1836,15 +1913,28 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     return STATUS_SUCCESS;
 }
 
+static VOID EvtDriverUnload(_In_ WDFDRIVER Driver)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    UKE_TRACE_UNREGISTER(g_UkeI2cTrace);
+}
+
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;
+    NTSTATUS status;
 
+    UKE_TRACE_REGISTER(g_UkeI2cTrace);
     UkeI2cInitTelemetryPath(RegistryPath);
     UkeI2cWriteParamDword(L"TargetConnectCount", 0U);
     UkeI2cWriteParamDword(L"TargetConnectStep", 0U);
     UkeI2cWriteParamDword(L"TargetConnectStatus", 0U);
 
     WDF_DRIVER_CONFIG_INIT(&config, EvtDriverDeviceAdd);
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    config.EvtDriverUnload = EvtDriverUnload;
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status)) {
+        UKE_TRACE_UNREGISTER(g_UkeI2cTrace);
+    }
+    return status;
 }

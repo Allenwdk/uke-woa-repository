@@ -7,12 +7,16 @@
 #include <wmilib.h>
 #include <batclass.h>
 #include <initguid.h>
+#include <wdmguid.h>
 #pragma warning(pop)
 
 #include <uke/spmi_bus_if.h>
 #include "uke_battery_hw.h"
 #include "uke_batt_glink.h"
 #include <uke/adsp_ioctl.h>
+#include "../../common/tier3_km/uke_km_trace.h"
+
+UKE_TRACE_DEFINE_PROVIDER(g_UkeBattTrace, "UkeWoA.Battery", UKE_ETW_GUID_BATTERY);
 
 #define UKE_BATT_POOL_TAG           'taBU'
 #define UKE_BATT_POLL_INTERVAL_MS   3000U
@@ -53,6 +57,8 @@ typedef struct _UKE_BATT_CTX {
     /* Stage 5 PMIC GLINK (PMIC_RTR_ADSP_APPS) client & fast-charge handshake state */
     PFILE_OBJECT           AdspFileObj;
     PDEVICE_OBJECT         AdspDevObj;
+    PVOID                  AdspPnpNotify;
+    volatile LONG          AdspTargetRemoved;
     BOOLEAN                PmicGlinkOk;
     BOOLEAN                PmicNotifyEnabled;
     uke_u32                LastAppliedThermalLevel;
@@ -325,6 +331,138 @@ static NTSTATUS UkeBattReadRegBytes(
     return UkeBattReadPeriphRegBytes(Ctx, UKE_BCL_PERIPH, RegOff, OutBuf, Len);
 }
 
+static NTSTATUS UkeBattAdspTargetChangeCb(
+    _In_ PVOID NotificationStructure,
+    _In_opt_ PVOID Context
+)
+{
+    PTARGET_DEVICE_REMOVAL_NOTIFICATION notif = (PTARGET_DEVICE_REMOVAL_NOTIFICATION)NotificationStructure;
+    PUKE_BATT_CTX ctx = (PUKE_BATT_CTX)Context;
+
+    if (ctx == NULL || notif == NULL) {
+        return STATUS_SUCCESS;
+    }
+    if (IsEqualGUID(&notif->Event, &GUID_TARGET_DEVICE_QUERY_REMOVE) ||
+        IsEqualGUID(&notif->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE)) {
+        PVOID notifyEntry = NULL;
+        PFILE_OBJECT fileObj = NULL;
+        InterlockedExchange(&ctx->AdspTargetRemoved, 1L);
+        WdfWaitLockAcquire(ctx->DataLock, NULL);
+        notifyEntry = ctx->AdspPnpNotify;
+        ctx->AdspPnpNotify = NULL;
+        fileObj = ctx->AdspFileObj;
+        ctx->AdspFileObj = NULL;
+        ctx->AdspDevObj = NULL;
+        ctx->PmicGlinkOk = FALSE;
+        WdfWaitLockRelease(ctx->DataLock);
+        if (notifyEntry != NULL) {
+            (void)IoUnregisterPlugPlayNotification(notifyEntry);
+        }
+        if (fileObj != NULL) {
+            ObDereferenceObject(fileObj);
+        }
+        UKE_TRACE_LIFECYCLE(g_UkeBattTrace, "AdspTargetRemove", STATUS_SUCCESS, 0U);
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID UkeBattCloseAdspTarget(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    PVOID notifyEntry = NULL;
+    PFILE_OBJECT fileObj = NULL;
+
+    WdfWaitLockAcquire(Ctx->DataLock, NULL);
+    notifyEntry = Ctx->AdspPnpNotify;
+    Ctx->AdspPnpNotify = NULL;
+    fileObj = Ctx->AdspFileObj;
+    Ctx->AdspFileObj = NULL;
+    Ctx->AdspDevObj = NULL;
+    Ctx->PmicGlinkOk = FALSE;
+    WdfWaitLockRelease(Ctx->DataLock);
+
+    if (notifyEntry != NULL) {
+        (void)IoUnregisterPlugPlayNotificationEx(notifyEntry);
+    }
+    if (fileObj != NULL) {
+        ObDereferenceObject(fileObj);
+    }
+}
+
+static BOOLEAN UkeBattEnsureAdspOpenLocked(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    UNICODE_STRING sym;
+    PFILE_OBJECT fileObj = NULL;
+    PDEVICE_OBJECT devObj = NULL;
+    PVOID notifyEntry = NULL;
+    NTSTATUS st;
+
+    if (Ctx->AdspDevObj != NULL) {
+        return TRUE;
+    }
+    RtlInitUnicodeString(&sym, UKE_ADSP_SYMLINK_NAME_W);
+    st = IoGetDeviceObjectPointer(&sym, FILE_ALL_ACCESS, &fileObj, &devObj);
+    if (!NT_SUCCESS(st)) {
+        return FALSE;
+    }
+    st = IoRegisterPlugPlayNotification(
+        EventCategoryTargetDeviceChange,
+        0U,
+        fileObj,
+        WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Ctx->Device)),
+        UkeBattAdspTargetChangeCb,
+        Ctx,
+        &notifyEntry
+    );
+    if (!NT_SUCCESS(st)) {
+        ObDereferenceObject(fileObj);
+        return FALSE;
+    }
+    InterlockedExchange(&Ctx->AdspTargetRemoved, 0L);
+    Ctx->AdspFileObj = fileObj;
+    Ctx->AdspDevObj = devObj;
+    Ctx->AdspPnpNotify = notifyEntry;
+    return TRUE;
+}
+
+static NTSTATUS UkeBattCallAdspIoctlBounded(
+    _In_ PDEVICE_OBJECT DevObj,
+    _In_ ULONG IoControlCode,
+    _In_reads_bytes_opt_(InLen) PVOID InBuf,
+    _In_ ULONG InLen,
+    _Out_writes_bytes_opt_(OutLen) PVOID OutBuf,
+    _In_ ULONG OutLen,
+    _In_ ULONG TimeoutMs
+)
+{
+    KEVENT ev;
+    IO_STATUS_BLOCK iosb;
+    PIRP irp;
+    NTSTATUS st;
+
+    if (DevObj == NULL) {
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+    KeInitializeEvent(&ev, NotificationEvent, FALSE);
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    irp = IoBuildDeviceIoControlRequest(IoControlCode, DevObj, InBuf, InLen, OutBuf, OutLen, FALSE, &ev, &iosb);
+    if (irp == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    st = IoCallDriver(DevObj, irp);
+    if (st == STATUS_PENDING) {
+        LARGE_INTEGER waitTo;
+        waitTo.QuadPart = -((LONGLONG)TimeoutMs * 10000LL);
+        st = KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, &waitTo);
+        if (st == STATUS_TIMEOUT) {
+            (void)IoCancelIrp(irp);
+            (void)KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
+            return STATUS_IO_TIMEOUT;
+        }
+        st = iosb.Status;
+    }
+    return st;
+}
+
 static BOOLEAN UkeBattQueryPmicGlinkProp(
     _Inout_ UKE_BATT_CTX *Ctx,
     _In_ uke_u32 Opcode,
@@ -333,19 +471,12 @@ static BOOLEAN UkeBattQueryPmicGlinkProp(
 )
 {
     UKE_ADSP_GLINK_MSG *txMsg, *rxReq, *rxRsp;
-    KEVENT ev;
-    IO_STATUS_BLOCK iosb;
-    PIRP irp;
     NTSTATUS st;
     BOOLEAN ok = FALSE;
     UINT32 tries;
 
-    if (Ctx->AdspDevObj == NULL) {
-        UNICODE_STRING sym;
-        RtlInitUnicodeString(&sym, UKE_ADSP_SYMLINK_NAME_W);
-        if (!NT_SUCCESS(IoGetDeviceObjectPointer(&sym, FILE_ALL_ACCESS, &Ctx->AdspFileObj, &Ctx->AdspDevObj))) {
-            return FALSE;
-        }
+    if (!UkeBattEnsureAdspOpenLocked(Ctx)) {
+        return FALSE;
     }
 
     txMsg = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*txMsg), UKE_BATT_POOL_TAG);
@@ -362,36 +493,18 @@ static BOOLEAN UkeBattQueryPmicGlinkProp(
     txMsg->TimeoutMs    = 300U;
     txMsg->Length       = UkePmicBuildGetPropReq(Opcode, PropId, txMsg->Data);
 
-    KeInitializeEvent(&ev, NotificationEvent, FALSE);
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    irp = IoBuildDeviceIoControlRequest(IOCTL_UKE_ADSP_GLINK_SEND, Ctx->AdspDevObj,
-                                        txMsg, sizeof(*txMsg), NULL, 0, FALSE, &ev, &iosb);
-    if (irp != NULL) {
-        st = IoCallDriver(Ctx->AdspDevObj, irp);
-        if (st == STATUS_PENDING) {
-            (void)KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
-            st = iosb.Status;
-        }
-        if (NT_SUCCESS(st)) {
-            for (tries = 0U; tries < 6U && !ok; ++tries) {
-                RtlZeroMemory(rxReq, sizeof(*rxReq));
-                rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
-                rxReq->TimeoutMs    = 250U;
-                KeInitializeEvent(&ev, NotificationEvent, FALSE);
-                RtlZeroMemory(&iosb, sizeof(iosb));
-                irp = IoBuildDeviceIoControlRequest(IOCTL_UKE_ADSP_GLINK_RECV, Ctx->AdspDevObj,
-                                                    rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp),
-                                                    FALSE, &ev, &iosb);
-                if (irp == NULL) break;
-                st = IoCallDriver(Ctx->AdspDevObj, irp);
-                if (st == STATUS_PENDING) {
-                    (void)KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
-                    st = iosb.Status;
-                }
-                if (!NT_SUCCESS(st)) break;
-                if (UkePmicParsePropRsp(rxRsp->Data, rxRsp->Length, Opcode, PropId, OutVal) != 0) {
-                    ok = TRUE;
-                }
+    st = UkeBattCallAdspIoctlBounded(Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_SEND,
+                                     txMsg, sizeof(*txMsg), NULL, 0U, 2000U);
+    if (NT_SUCCESS(st)) {
+        for (tries = 0U; tries < 6U && !ok; ++tries) {
+            RtlZeroMemory(rxReq, sizeof(*rxReq));
+            rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
+            rxReq->TimeoutMs    = 250U;
+            st = UkeBattCallAdspIoctlBounded(Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_RECV,
+                                             rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), 2000U);
+            if (!NT_SUCCESS(st)) break;
+            if (UkePmicParsePropRsp(rxRsp->Data, rxRsp->Length, Opcode, PropId, OutVal) != 0) {
+                ok = TRUE;
             }
         }
     }
@@ -440,9 +553,6 @@ static BOOLEAN UkeBattSendPmicGlinkRaw(
 )
 {
     UKE_ADSP_GLINK_MSG *txMsg;
-    KEVENT ev;
-    IO_STATUS_BLOCK iosb;
-    PIRP irp;
     NTSTATUS st;
     BOOLEAN ok = FALSE;
 
@@ -458,18 +568,9 @@ static BOOLEAN UkeBattSendPmicGlinkRaw(
     txMsg->Length       = Len;
     RtlCopyMemory(txMsg->Data, Payload, Len);
 
-    KeInitializeEvent(&ev, NotificationEvent, FALSE);
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    irp = IoBuildDeviceIoControlRequest(IOCTL_UKE_ADSP_GLINK_SEND, Ctx->AdspDevObj,
-                                        txMsg, sizeof(*txMsg), NULL, 0, FALSE, &ev, &iosb);
-    if (irp != NULL) {
-        st = IoCallDriver(Ctx->AdspDevObj, irp);
-        if (st == STATUS_PENDING) {
-            (void)KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
-            st = iosb.Status;
-        }
-        ok = NT_SUCCESS(st);
-    }
+    st = UkeBattCallAdspIoctlBounded(Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_SEND,
+                                     txMsg, sizeof(*txMsg), NULL, 0U, 2000U);
+    ok = NT_SUCCESS(st);
     ExFreePoolWithTag(txMsg, UKE_BATT_POOL_TAG);
     return ok;
 }
@@ -483,9 +584,6 @@ static BOOLEAN UkeBattSetPmicGlinkProp(
 {
     uke_u8 reqBuf[UKE_PMIC_REQ_BYTES];
     UKE_ADSP_GLINK_MSG *rxReq, *rxRsp;
-    KEVENT ev;
-    IO_STATUS_BLOCK iosb;
-    PIRP irp;
     NTSTATUS st;
     BOOLEAN ok = FALSE;
     UINT32 tries;
@@ -510,17 +608,8 @@ static BOOLEAN UkeBattSetPmicGlinkProp(
         RtlZeroMemory(rxReq, sizeof(*rxReq));
         rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
         rxReq->TimeoutMs    = 250U;
-        KeInitializeEvent(&ev, NotificationEvent, FALSE);
-        RtlZeroMemory(&iosb, sizeof(iosb));
-        irp = IoBuildDeviceIoControlRequest(IOCTL_UKE_ADSP_GLINK_RECV, Ctx->AdspDevObj,
-                                            rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp),
-                                            FALSE, &ev, &iosb);
-        if (irp == NULL) break;
-        st = IoCallDriver(Ctx->AdspDevObj, irp);
-        if (st == STATUS_PENDING) {
-            (void)KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
-            st = iosb.Status;
-        }
+        st = UkeBattCallAdspIoctlBounded(Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_RECV,
+                                         rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), 2000U);
         if (!NT_SUCCESS(st)) break;
         if (UkePmicParseSetRsp(rxRsp->Data, rxRsp->Length, Opcode, PropId) != 0) {
             ok = TRUE;
@@ -1373,44 +1462,27 @@ static NTSTATUS UkeBattEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLI
         RtlZeroMemory(&ctx->SpmiIf, sizeof(ctx->SpmiIf));
         ctx->HasSpmiIf = FALSE;
     }
-    if (ctx->AdspFileObj != NULL) {
-        ObDereferenceObject(ctx->AdspFileObj);
-        ctx->AdspFileObj = NULL;
-        ctx->AdspDevObj  = NULL;
-    }
+    UkeBattCloseAdspTarget(ctx);
 
     UkePmicClearPenDockSnapshot(&clearedSnap);
     UkeBattPublishPenDockSnapshot(&clearedSnap);
     UkeBattPublishTelemetry(ctx);
+    UKE_TRACE_LIFECYCLE(g_UkeBattTrace, "ReleaseHardware", STATUS_SUCCESS, 0U);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS UkeBattEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_BATT_CTX ctx = UkeBattGetCtx(Device);
-    UKE_PEN_DOCK_SNAPSHOT dockSnap;
-    UNREFERENCED_PARAMETER(PreviousState);
 
-    WdfWaitLockAcquire(ctx->DataLock, NULL);
-    UkeBattSampleLocked(ctx);
+    /* S9: Keep D0Entry non-blocking; trigger initial SPMI/ADSP sample asynchronously on PollWorkItem. */
     ctx->DiagStep = 4U;
-    if (ctx->PmicGlinkOk) {
-        UkePmicBuildPenDockSnapshot(&ctx->PmicData, &ctx->PenDockSequence, KeQueryInterruptTime(), &dockSnap);
-    } else {
-        UkePmicClearPenDockSnapshot(&dockSnap);
-    }
-    ctx->LastPenValidMask = ctx->PmicData.PenValidMask;
-    ctx->LastPenMacLo = ctx->PmicData.PenMacLo;
-    ctx->LastPenMacHi = ctx->PmicData.PenMacHi;
-    ctx->LastPenSoc = ctx->PmicData.PenSoc;
-    ctx->LastPenHall3 = ctx->PmicData.PenHall3;
-    ctx->LastPenHall4 = ctx->PmicData.PenHall4;
-    WdfWaitLockRelease(ctx->DataLock);
-
-    UkeBattPublishPenDockSnapshot(&dockSnap);
-    UkeBattPublishTelemetry(ctx);
     InterlockedExchange(&ctx->PollingActive, 1L);
+    if (ctx->PollWorkItem != NULL) {
+        WdfWorkItemEnqueue(ctx->PollWorkItem);
+    }
     (VOID)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(UKE_BATT_POLL_INTERVAL_MS));
+    UKE_TRACE_POWER(g_UkeBattTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -1418,7 +1490,6 @@ static NTSTATUS UkeBattEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
 {
     PUKE_BATT_CTX ctx = UkeBattGetCtx(Device);
     UKE_PEN_DOCK_SNAPSHOT clearedSnap;
-    UNREFERENCED_PARAMETER(TargetState);
 
     InterlockedExchange(&ctx->PollingActive, 0L);
     if (ctx->PollTimer != NULL) {
@@ -1427,9 +1498,11 @@ static NTSTATUS UkeBattEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     if (ctx->PollWorkItem != NULL) {
         WdfWorkItemFlush(ctx->PollWorkItem);
     }
+    UkeBattCloseAdspTarget(ctx);
     UkePmicClearPenDockSnapshot(&clearedSnap);
     UkeBattPublishPenDockSnapshot(&clearedSnap);
     UkeBattPublishTelemetry(ctx);
+    UKE_TRACE_POWER(g_UkeBattTrace, "D0Exit", (ULONG)TargetState, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -1608,11 +1681,24 @@ static NTSTATUS UkeBattEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_IN
     return STATUS_SUCCESS;
 }
 
+static VOID UkeBattEvtDriverUnload(_In_ WDFDRIVER Driver)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    UKE_TRACE_UNREGISTER(g_UkeBattTrace);
+}
+
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;
+    NTSTATUS status;
 
+    UKE_TRACE_REGISTER(g_UkeBattTrace);
     UkeBattInitSvcPath(RegistryPath);
     WDF_DRIVER_CONFIG_INIT(&config, UkeBattEvtDeviceAdd);
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    config.EvtDriverUnload = UkeBattEvtDriverUnload;
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status)) {
+        UKE_TRACE_UNREGISTER(g_UkeBattTrace);
+    }
+    return status;
 }
