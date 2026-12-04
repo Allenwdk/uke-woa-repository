@@ -3,7 +3,8 @@
 # Driver status
 
 Status values: `ACCEPTED` (hardware-verified baseline), `PARTIAL` (some paths verified, some open),
-`DEPLOYED` (bound on device, no dedicated acceptance matrix), `OFFLINE` (host/offline only).
+`DEPLOYED` (bound on device, no dedicated acceptance matrix), `OFFLINE` (host/offline only),
+`RESEARCHING` (device-independent core published; hardware validation pending).
 
 ## Published drivers - MIT
 
@@ -32,6 +33,7 @@ Status values: `ACCEPTED` (hardware-verified baseline), `PARTIAL` (some paths ve
 | `uke-adsp` | PARTIAL | ADSP core subsystem (PIL/GLINK/GPR/QRTR) | `ROOT\UKEADSP0`<br>`ACPI\UKEA0000` | Host tests pass; PnP status 0 (1.0.0.14); GLINK, QRTR, and concurrent FastRPC listener/peer open/close under active audio playback verified on device. Firmware version/hash reporting is still open. |
 | `uke-pen` | ACCEPTED | Integrated stylus digitizer (panel hand + BLE pressure) | `ACPI\UKEP0001` | Host tests pass (335+114 assertions + bridge 60 assertions); PnP status 0 (1.0.0.7); ~310 Hz high-resolution polling, sub-channel slope interpolation, real BLE pressure, hover/tip transitions, and hardened UkePenBridge verified on device. |
 | `uke-camera` | ACCEPTED | Dual camera AVStream (ks.sys) driver (Rear OV13B10 + Front OV08D10) | `ACPI\UKEC0001` | Host tests pass (1,505 assertions including pure-C RAW10->NV12 ISP and AE/AWB); PnP Class=Camera status 0 (2.0.0.4); live Windows 11 FrameServer / Media Foundation streaming verified at 29.93 fps for both Rear OV13B10 (1024x576 NV12, 297 ms startup) and Front OV08D10 (1600x1200 NV12, 328 ms startup) with seamless Rear/Front switching and zero timeouts. |
+| `uke-gpu` | RESEARCHING | Adreno 732 WDDM GPU core (device-independent modules) | none (no device node published) | `UKE_GPU_HOST_TEST=PASS` (12 binaries, /W4 /WX /std:c11; 484 assertions). No physical GPU validation claim. |
 
 ## GPL component
 
@@ -44,4 +46,3 @@ Status values: `ACCEPTED` (hardware-verified baseline), `PARTIAL` (some paths ve
 | Driver | Status | Reason |
 |---|---|---|
 | `uke-display` | FAILED_POST_START | KMDOD install failed with Problem 43; based on the Microsoft MS-PL KMDOD sample. Excluded from the first release; if published later, use a separate MS-PL directory and keep its notice. |
-| `uke-gpu` | RESEARCHING | Active GPU bring-up with large offline research and Mesa reference material. Not hardware-validated. Excluded from the release. |

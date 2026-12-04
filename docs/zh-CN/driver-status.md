@@ -2,7 +2,7 @@
 
 # 驱动状态
 
-状态：`ACCEPTED` 已有真机基线验证；`PARTIAL` 部分路径已验证；`DEPLOYED` 已在真机绑定但无专项验收矩阵；`OFFLINE` 仅主机/离线验证。
+状态：`ACCEPTED` 已有真机基线验证；`PARTIAL` 部分路径已验证；`DEPLOYED` 已在真机绑定但无专项验收矩阵；`OFFLINE` 仅主机/离线验证；`RESEARCHING` 已发布与设备无关的核心模块，待真机验证。
 
 ## 已发布驱动 - MIT
 
@@ -31,6 +31,7 @@
 | `uke-adsp` | PARTIAL | ADSP PIL/GLINK/GPR/QRTR 核心子系统驱动。 | `ROOT\UKEADSP0`<br>`ACPI\UKEA0000` | Host tests pass; PnP status 0 (1.0.0.14); GLINK, QRTR, and concurrent FastRPC listener/peer open/close under active audio playback verified on device. Firmware version/hash reporting is still open. |
 | `uke-pen` | ACCEPTED | 集成手写笔 HID 驱动，融合 Novatek 触控面板手笔帧与 BLE 压感上报。 | `ACPI\UKEP0001` | Host tests pass (335+114 assertions + bridge 60 assertions); PnP status 0 (1.0.0.7); ~310 Hz high-resolution polling, sub-channel slope interpolation, real BLE pressure, hover/tip transitions, and hardened UkePenBridge verified on device. |
 | `uke-camera` | ACCEPTED | SM7675 双摄纯内核 AVStream (`ks.sys`) 驱动，单 ACPI 节点原生暴露后摄 OV13B10（1024×576@30fps NV12）与前摄 OV08D10（1600×1200@30fps NV12）Windows 相机接口。 | `ACPI\UKEC0001` | Host tests pass (1,505 assertions including pure-C RAW10->NV12 ISP and AE/AWB); PnP Class=Camera status 0 (2.0.0.4); live Windows 11 FrameServer / Media Foundation streaming verified at 29.93 fps for both Rear OV13B10 (1024x576 NV12, 297 ms startup) and Front OV08D10 (1600x1200 NV12, 328 ms startup) with seamless Rear/Front switching and zero timeouts. |
+| `uke-gpu` | RESEARCHING | Adreno 732 WDDM GPU 核心（与设备无关的模块）。 | 无（本次不发布设备节点） | `UKE_GPU_HOST_TEST=PASS`（12 个 host 测试，/W4 /WX /std:c11；484 项断言）。不做真机 GPU 验证声明。 |
 
 ## GPL 组件
 
@@ -43,4 +44,3 @@
 | 驱动 | 状态 | 原因 |
 |---|---|---|
 | `uke-display` | FAILED_POST_START | KMDOD install failed with Problem 43; based on the Microsoft MS-PL KMDOD sample. Excluded from the first release; if published later, use a separate MS-PL directory and keep its notice. |
-| `uke-gpu` | RESEARCHING | Active GPU bring-up with large offline research and Mesa reference material. Not hardware-validated. Excluded from the release. |
