@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Apply the repository license to generated sources.
 
 Run only after verify_repo.py and the representative driver builds pass.
@@ -83,28 +84,41 @@ def main() -> int:
                     added += 1
                     print("GPL3", p.relative_to(repo))
 
+    # Ensure repository tooling scripts carry MIT SPDX headers.
+    for p in sorted((repo / "tools").rglob("*.py")):
+        if p.is_file() and add_spdx(p, MIT_ID, f"# {MIT_ID}"):
+            added += 1
+            print("MIT ", p.relative_to(repo))
+
     print(f"added {added} SPDX headers")
 
     # Refresh the snapshot so verify_repo --license-ready sees the final bytes.
     snap_path = repo / "SOURCE-SNAPSHOT.json"
     if snap_path.is_file():
         snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        # Strip any local developer workspace paths from top-level and per-file provenance.
+        for k in ("woa_root", "repo_root", "source_woa", "source_scaffold"):
+            if k in snap:
+                snap[k] = "redacted-local-workspace"
         known = {f["path"]: f for f in snap.get("files", [])}
         files = []
         for p in sorted(repo.rglob("*")):
             if not p.is_file():
                 continue
             rel = p.relative_to(repo).as_posix()
-            if rel.startswith(".git/") or rel == "SOURCE-SNAPSHOT.json":
+            if rel == ".git" or rel.startswith(".git/") or rel == "SOURCE-SNAPSHOT.json":
                 continue
             data = p.read_bytes()
-            entry = known.get(rel, {"path": rel, "source": "generated"})
+            entry = dict(known.get(rel, {"path": rel, "source": "generated"}))
+            src = str(entry.get("source", "generated"))
+            if ":\\" in src or ":/" in src:
+                entry["source"] = f"woa:{rel}" if "WoA" in src else f"scaffold:{rel}"
             entry["bytes"] = len(data)
             entry["sha256"] = hashlib.sha256(data).hexdigest()
             files.append(entry)
         snap["files"] = files
         snap["file_count"] = len(files)
-        snap_path.write_text(json.dumps(snap, indent=2, ensure_ascii=False), encoding="utf-8", newline="\n")
+        snap_path.write_text(json.dumps(snap, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
         print(f"refreshed SOURCE-SNAPSHOT.json ({len(files)} files)")
     return 0
 

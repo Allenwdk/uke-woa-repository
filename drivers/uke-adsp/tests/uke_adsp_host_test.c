@@ -129,18 +129,22 @@ static void TestRealMdtFiles(void)
     UINT8 *adspData = ReadWholeFile("../../firmware/adsp.mdt", &adspLen);
     UKE_ADSP_ELF_PLAN plan;
 
-    CHECK(dtbData != NULL && dtbLen > 52U, "Load real adsp_dtb.mdt");
-    if (dtbData) {
-        UINT32 err = UkeAdspParseMdt(dtbData, dtbLen, UKE_ADSP_DTB_CARVEOUT_BASE, UKE_ADSP_DTB_CARVEOUT_SIZE, &plan);
+    if (dtbData != NULL) {
+        UINT32 err;
+        CHECK(dtbLen > 52U, "Load real adsp_dtb.mdt");
+        err = UkeAdspParseMdt(dtbData, dtbLen, UKE_ADSP_DTB_CARVEOUT_BASE, UKE_ADSP_DTB_CARVEOUT_SIZE, &plan);
         CHECK(err == UKE_ADSP_OK, "Parse real adsp_dtb.mdt");
         CHECK(plan.PhNum == 3U && plan.LoadableCount == 1U, "adsp_dtb has 3 phdrs, 1 loadable seg");
         CHECK(plan.RelocSize <= UKE_ADSP_DTB_CARVEOUT_SIZE, "adsp_dtb fits in 512 KiB carveout");
         free(dtbData);
+    } else {
+        printf("  [SKIP] optional user-supplied ../../firmware/adsp_dtb.mdt not present\n");
     }
 
-    CHECK(adspData != NULL && adspLen > 52U, "Load real adsp.mdt");
-    if (adspData) {
-        UINT32 err = UkeAdspParseMdt(adspData, adspLen, UKE_ADSP_CARVEOUT_BASE, UKE_ADSP_CARVEOUT_SIZE, &plan);
+    if (adspData != NULL) {
+        UINT32 err;
+        CHECK(adspLen > 52U, "Load real adsp.mdt");
+        err = UkeAdspParseMdt(adspData, adspLen, UKE_ADSP_CARVEOUT_BASE, UKE_ADSP_CARVEOUT_SIZE, &plan);
         CHECK(err == UKE_ADSP_OK, "Parse real adsp.mdt (53 phdrs)");
         CHECK(plan.PhNum == 53U && plan.LoadableCount == 51U, "adsp.mdt has 53 phdrs, 51 loadable segs");
         CHECK(plan.MinPa == 0x9D400000U, "adsp.mdt MinPa == 0x9D400000");
@@ -156,6 +160,8 @@ static void TestRealMdtFiles(void)
             CHECK(foundBss == 1U, "adsp.mdt segment 51 detected as BSS (NeedsFile=0)");
         }
         free(adspData);
+    } else {
+        printf("  [SKIP] optional user-supplied ../../firmware/adsp.mdt not present\n");
     }
 }
 

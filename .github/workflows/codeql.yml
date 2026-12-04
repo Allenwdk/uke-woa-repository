@@ -43,7 +43,7 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-          queries: security-extended
+          config-file: ./.github/codeql/codeql-config.yml
 
       - name: Compile C/C++ drivers and host tests for CodeQL
         if: matrix.language == 'c-cpp'

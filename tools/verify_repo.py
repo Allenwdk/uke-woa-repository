@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Verify the public repository tree before commit.
 
 Checks structure, required touch components, exclusions, internal strings,
@@ -23,11 +24,11 @@ FORBIDDEN_SUFFIX = {
 }
 FORBIDDEN_TEXT = [
     (re.compile(r"192\.168\.\d+\.\d+"), "private IPv4"),
-    (re.compile(r"C:\\Users\\", re.I), "user profile path"),
-    (re.compile(r"C:\\UKE-PROVISION", re.I), "provisioning path"),
-    (re.compile(r"E:\\!PROJECT", re.I), "project absolute path"),
-    (re.compile(r"E:\\PadRom", re.I), "ROM absolute path"),
-    (re.compile(r"D:\\Tools", re.I), "toolchain absolute path"),
+    (re.compile(r"C:\\+Users\\+", re.I), "user profile path"),
+    (re.compile(r"C:\\+UKE-PROVISION", re.I), "provisioning path"),
+    (re.compile(r"E:\\+!PROJECT", re.I), "project absolute path"),
+    (re.compile(r"E:\\+PadRom", re.I), "ROM absolute path"),
+    (re.compile(r"D:\\+Tools", re.I), "toolchain absolute path"),
     (re.compile(r"password\s*=\s*['\"]123456", re.I), "documented VM password"),
     (re.compile(r"UkePadHub|UkeAutoRotate", re.I), "Pad Hub"),
 ]
@@ -108,7 +109,7 @@ def main() -> int:
         if not p.is_file():
             continue
         rel = p.relative_to(repo).as_posix()
-        if rel.startswith(".git/"):
+        if rel == ".git" or rel.startswith(".git/"):
             continue
         seen.add(rel)
         parts = set(rel.lower().split("/"))
@@ -148,7 +149,7 @@ def main() -> int:
             lt = lic.read_text(encoding="utf-8", errors="replace")
             if "MIT License" not in lt or "Permission is hereby granted" not in lt:
                 problems.append("LICENSE is not MIT")
-        code_suffix = {".c", ".h", ".cpp", ".hpp", ".asm", ".inf"}
+        code_suffix = {".c", ".h", ".cpp", ".hpp", ".asm", ".inf", ".py", ".ps1"}
         for d in mit:
             root = repo / d["dest"]
             if not root.is_dir():
@@ -157,6 +158,9 @@ def main() -> int:
                 if p.is_file() and p.suffix.lower() in code_suffix:
                     if "SPDX-License-Identifier: MIT" not in p.read_text(encoding="utf-8", errors="replace"):
                         problems.append(f"missing MIT SPDX: {p.relative_to(repo)}")
+        for p in sorted((repo / "tools").rglob("*.py")):
+            if p.is_file() and "SPDX-License-Identifier: MIT" not in p.read_text(encoding="utf-8", errors="replace"):
+                problems.append(f"missing MIT SPDX: {p.relative_to(repo)}")
         wrapper = thp / "uke_thp_replay.cpp"
         if wrapper.is_file() and "SPDX-License-Identifier: GPL-3.0-or-later" not in wrapper.read_text(encoding="utf-8", errors="replace"):
             problems.append("touch-thp wrapper missing GPL-3.0-or-later SPDX")
@@ -164,6 +168,26 @@ def main() -> int:
             if p.is_file() and p.suffix.lower() in code_suffix:
                 if "SPDX-License-Identifier: MIT" in p.read_text(encoding="utf-8", errors="replace"):
                     problems.append(f"MIT SPDX inside GPL tree: {p.relative_to(repo)}")
+
+    # INF-vs-manifest Device ID cross-check.
+    dev_id_rx = re.compile(r"\b(?:ACPI|UKE|ROOT)\\[A-Za-z0-9_]+\b")
+    for d in mit:
+        root = repo / d["dest"]
+        infs = sorted(root.rglob("*.inf"))
+        if not infs:
+            continue
+        inf_ids: set[str] = set()
+        for inf in infs:
+            for line in inf.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.split(";", 1)[0]
+                if "=" in stripped and "," in stripped:
+                    for m in dev_id_rx.findall(stripped):
+                        inf_ids.add(m.upper())
+        manifest_ids = {x.upper() for x in d.get("devices", [])}
+        if inf_ids != manifest_ids:
+            problems.append(
+                f"INF-vs-manifest Device ID drift in {d['name']}: inf={sorted(inf_ids)} manifest={sorted(manifest_ids)}"
+            )
 
     if problems:
         print("\n".join(f"FAIL {p}" for p in problems))

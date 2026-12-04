@@ -162,7 +162,8 @@
       "status": "ACCEPTED",
       "role": "SPMI hardware buttons",
       "devices": [
-        "ACPI\\UKEB0001"
+        "ACPI\\UKEB0001",
+        "UKE\\SPMI_BUTTONS"
       ],
       "verified": "Host tests pass; PnP status 0 in the golden baseline.",
       "limits": "Power and volume keys only; no GPIO key matrix.",
@@ -287,7 +288,8 @@
       "status": "PARTIAL",
       "role": "WCN6750 Bluetooth UART BTHX bus",
       "devices": [
-        "ACPI\\UKEB0002"
+        "ACPI\\UKEB0002",
+        "ROOT\\UKEBT6750"
       ],
       "verified": "Host tests pass; PnP status 0; a Bluetooth headset enumerated. Audio latency and input stability remain open.",
       "limits": "Requires msbtfw12 and msnv12 firmware from the user's own device; firmware is not in this repository.",
@@ -329,7 +331,8 @@
       "status": "DEPLOYED",
       "role": "SPI infrared blaster (QUP0 SE1)",
       "devices": [
-        "ACPI\\UKEI0001"
+        "ACPI\\UKEI0001",
+        "ROOT\\UKEIR0"
       ],
       "verified": "Host tests pass; PnP status 0 in the golden baseline.",
       "limits": "No dedicated IR remote acceptance matrix; carrier/duty programming is board-specific.",
@@ -350,7 +353,8 @@
       "status": "ACCEPTED",
       "role": "ADSP SSC sensor hub",
       "devices": [
-        "ACPI\\UKES0005"
+        "ACPI\\UKES0005",
+        "ROOT\\UKESENSORS0"
       ],
       "verified": "Host tests pass (56 assertions + worker shutdown); PnP status 0 (1.0.0.18); accelerometer, gyroscope, magnetometer, front ALS, rear SIP1328 ALS (ambient_light_back), and Windows auto-rotation verified on device.",
       "limits": "Depends on ADSP/SSC firmware and sensor configuration from the device's own firmware partition.",
@@ -457,7 +461,8 @@
       "status": "ACCEPTED",
       "role": "Integrated stylus digitizer (panel hand + BLE pressure)",
       "devices": [
-        "ACPI\\UKEP0001"
+        "ACPI\\UKEP0001",
+        "ROOT\\UKE_PEN"
       ],
       "verified": "Host tests pass (335+114 assertions + bridge 60 assertions); PnP status 0 (1.0.0.7); ~310 Hz high-resolution polling, sub-channel slope interpolation, real BLE pressure, hover/tip transitions, and hardened UkePenBridge verified on device.",
       "limits": "Consumes 0x1D panel hand frames from uke-touch-hid and BLE pressure reports via UkePenBridge; requires ACPI\\UKEP0001 and a paired Xiaomi Focus Pen.",

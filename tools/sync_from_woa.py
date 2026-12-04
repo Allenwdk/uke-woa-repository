@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Generate the public uke-woa-repository tree from a read-only WoA checkout.
 
 Only reads WoA/drivers. Writes only below the repository root. The generated
@@ -262,7 +263,7 @@ def render_status_zh(drivers: list[dict], excluded: list[dict]) -> str:
         "",
         "# 驱动状态",
         "",
-        "状态：`ACCEPTED` 已有真机基线验证；`PARTIAL` 部分路径已验证；`DEPLOYED` 已在真机绑定但无专项验收矩阵；`OFFLINE` 仅主机/离线验证。",
+        "状态：`ACCEPTED` 已有真机基线验证；`PARTIAL` 部分路径已验证；`DEPLOYED` 已在真机绑定但无专项验收矩阵；`RESEARCHING` 正在研发中的设备无关/核心模块；`OFFLINE` 仅主机/离线验证。",
         "",
         "## 已发布驱动 - MIT",
         "",
@@ -305,7 +306,7 @@ def render_status(drivers: list[dict], excluded: list[dict], main_license: str) 
         "# Driver status",
         "",
         "Status values: `ACCEPTED` (hardware-verified baseline), `PARTIAL` (some paths verified, some open),",
-        "`DEPLOYED` (bound on device, no dedicated acceptance matrix), `OFFLINE` (host/offline only).",
+        "`DEPLOYED` (bound on device, no dedicated acceptance matrix), `RESEARCHING` (in-development core modules), `OFFLINE` (host/offline only).",
         "",
         f"## Published drivers - {main_license}",
         "",

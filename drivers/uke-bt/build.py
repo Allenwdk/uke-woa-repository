@@ -174,16 +174,23 @@ def main() -> None:
 
     shutil.copy2(sys_out, OUT_PKG / "uke_bt.sys")
     shutil.copy2(ROOT / "uke_bt.inf", OUT_PKG / "uke_bt.inf")
-    for fw in ("msbtfw12.mbn", "msbtfw12.tlv", "msnv12.bin"):
+    fw_files = ("msbtfw12.mbn", "msbtfw12.tlv", "msnv12.bin")
+    have_all_fw = True
+    for fw in fw_files:
         fw_path = ROOT / "firmware" / fw
         if fw_path.exists():
             shutil.copy2(fw_path, OUT_PKG / fw)
+        else:
+            have_all_fw = False
 
     infverif = WDK_X64 / f"tools/{VERSION}/x64/infverif.exe"
     run_step([str(infverif), "/v", str(OUT_PKG / "uke_bt.inf")], OUT_PKG, os.environ.copy(), OUT_PKG / "infverif.log")
-    inf2cat = WDK_X64 / f"bin/{VERSION}/x86/Inf2Cat.exe"
-    run_step([str(inf2cat), f"/driver:{OUT_PKG}", "/os:10_VB_ARM64"], OUT_PKG, os.environ.copy(), OUT_PKG / "inf2cat.log")
-    assert (OUT_PKG / "uke_bt.cat").exists(), "Inf2Cat did not produce uke_bt.cat"
+    if have_all_fw:
+        inf2cat = WDK_X64 / f"bin/{VERSION}/x86/Inf2Cat.exe"
+        run_step([str(inf2cat), f"/driver:{OUT_PKG}", "/os:10_VB_ARM64"], OUT_PKG, os.environ.copy(), OUT_PKG / "inf2cat.log")
+        assert (OUT_PKG / "uke_bt.cat").exists(), "Inf2Cat did not produce uke_bt.cat"
+    else:
+        print("[SKIP] Inf2Cat skipped: user-supplied BT firmware blobs not present in firmware/")
 
     manifest = {
         "driver": "uke_bt",

@@ -119,7 +119,7 @@ _Bring-up 指南或先例参考；未复制代码。_
 | 组件 | 来源 | 许可证 |
 |---|---|---|
 | `vendor/nvt_touch_core.cpp`、`vendor/nvt_touch_core.hpp` | `ianchb/xiaomi-sheng-thp`，commit `34046210932d654a4c0df0121ecc31c008f8148c` | Apache-2.0 |
-| `vendor/touch-thp-packet.hpp`、`patches/*.patch` | `MCC45TR/uke-linux-hardware-support`，commit `5e583fe91832e0079e7cd4dbe4dfc684a62902b1` | GPL-2.0-or-later（文件级） |
+| `vendor/touch-thp-packet.hpp`、`vendor/touch-thp-geometry-linux-reference.hpp`、`patches/*.patch` | `MCC45TR/uke-linux-hardware-support`，commit `5e583fe91832e0079e7cd4dbe4dfc684a62902b1` | GPL-2.0-or-later（文件级） |
 | `uke_thp_replay.cpp`、本地移植修改 | 本项目 | GPL-3.0-or-later |
 
 Apache-2.0 与 GPL-2.0-or-later 组件与 GPL-3.0 兼容。四个 patch 保持原文；上游归因见本文件与 `gpl/uke-touch-thp/NOTICE.md`。
@@ -135,7 +135,6 @@ MIT 驱动为本项目自研代码，未复制第三方源码。使用的系统�
 | 组件 | 上游 | 许可证 | 说明 |
 |---|---|---|---|
 | `uke-display` | Microsoft `Windows-driver-samples` KMDOD，commit `d49bb7d72f3651952b2b6e4ad28d14fe2247eb69` | MS-PL | 保留 MS-PL 声明；不使用商标 |
-| `uke-pen` | `Allenwdk/NativeFocusPenPro`，commit `b946ec01745f4888020339f2137a634339b9443f` | BSD-2-Clause-Patent | 常量/行为重推导；未复制 Apple 平台代码 |
 | `uke-gpu` 编译器 | Mesa `freedreno`/`ir3`/`a7xx`，commit `1c3d88375e565ff02b63f9a2b94a340af45f0804` | MIT（文件级审计） | 若后续复用，保留版权/许可证 |
 
 ## 许可证全文

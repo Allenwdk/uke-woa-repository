@@ -1,0 +1,72 @@
+name: "Phase 0 Baseline CI"
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  governance:
+    name: Governance & License Integrity
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Verify repository structure, snapshot & SPDX readiness
+        run: python tools/verify_repo.py --license-ready
+
+  arm64-build-matrix:
+    name: ARM64 WDK Build, Host Tests, InfVerif & UFS Import Gate
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Cache pinned WDK 10.0.26100.6584 NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/uke-wdk-26100-6584
+          key: uke-wdk-10.0.26100.6584-v1
+
+      - name: Build all drivers, run host tests, verify InfVerif & UFS imports, export ARM64 compdb
+        shell: pwsh
+        run: |
+          $wdkDir = "$env:RUNNER_TEMP\uke-wdk-26100-6584"
+          $artDir = "$env:RUNNER_TEMP\uke-ci-artifacts"
+          New-Item -ItemType Directory -Force -Path $artDir | Out-Null
+          python tools/uke_build.py `
+            --fetch-wdk "$wdkDir" `
+            --build-all `
+            --check-ufs-imports `
+            --check-inf `
+            --export-compile-commands "$artDir\compile_commands.arm64.json" `
+            --compdb-arch arm64 `
+            --report "$artDir\build-report.json" `
+            --clean-out
+
+      - name: Upload Phase 0 build report & ARM64 compile_commands.json
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-phase0-build-evidence
+          path: |
+            ${{ runner.temp }}/uke-ci-artifacts/build-report.json
+            ${{ runner.temp }}/uke-ci-artifacts/compile_commands.arm64.json
+          retention-days: 14

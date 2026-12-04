@@ -1,0 +1,8 @@
+name: "UKE WoA CodeQL Config (Security + Windows Drivers)"
+
+packs:
+  cpp:
+    - codeql/cpp-queries:codeql-suites/cpp-security-extended.qls
+    - microsoft/windows-drivers:windows-driver-suites/recommended.qls
+  python:
+    - codeql/python-queries:codeql-suites/python-security-extended.qls

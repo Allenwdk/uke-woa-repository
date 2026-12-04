@@ -119,7 +119,7 @@ This directory is GPL-3.0-or-later. It combines:
 | Component | Origin | License |
 |---|---|---|
 | `vendor/nvt_touch_core.cpp`, `vendor/nvt_touch_core.hpp` | `ianchb/xiaomi-sheng-thp`, commit `34046210932d654a4c0df0121ecc31c008f8148c` | Apache-2.0 |
-| `vendor/touch-thp-packet.hpp`, `patches/*.patch` | `MCC45TR/uke-linux-hardware-support`, commit `5e583fe91832e0079e7cd4dbe4dfc684a62902b1` | GPL-2.0-or-later (file-level) |
+| `vendor/touch-thp-packet.hpp`, `vendor/touch-thp-geometry-linux-reference.hpp`, `patches/*.patch` | `MCC45TR/uke-linux-hardware-support`, commit `5e583fe91832e0079e7cd4dbe4dfc684a62902b1` | GPL-2.0-or-later (file-level) |
 | `uke_thp_replay.cpp`, local portability changes | This project | GPL-3.0-or-later |
 
 The Apache-2.0 and GPL-2.0-or-later components are compatible with GPL-3.0. The four patch files are kept verbatim; their upstream provenance is recorded here and in `gpl/uke-touch-thp/NOTICE.md`.
@@ -135,7 +135,6 @@ The following components are not in the first release. Their notices apply if th
 | Component | Upstream | License | Note |
 |---|---|---|---|
 | `uke-display` | Microsoft `Windows-driver-samples` KMDOD, commit `d49bb7d72f3651952b2b6e4ad28d14fe2247eb69` | MS-PL | Keep the MS-PL notice; no trademark use |
-| `uke-pen` | `Allenwdk/NativeFocusPenPro`, commit `b946ec01745f4888020339f2137a634339b9443f` | BSD-2-Clause-Patent | Constants/behavior re-derived; no Apple-platform code copied |
 | `uke-gpu` compiler | Mesa `freedreno`/`ir3`/`a7xx`, commit `1c3d88375e565ff02b63f9a2b94a340af45f0804` | MIT (file-level audit) | Preserve copyright/license if code is later reused |
 
 ## Full license texts

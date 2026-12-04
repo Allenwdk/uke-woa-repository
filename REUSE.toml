@@ -1,0 +1,37 @@
+version = 1
+SPDX-PackageName = "uke-woa-repository"
+SPDX-PackageDownloadLocation = "https://github.com/MuxYang/uke-woa-repository"
+
+[[annotations]]
+path = [
+    ".github/**",
+    ".gitignore",
+    "REUSE.toml",
+    "README.md",
+    "README.zh-CN.md",
+    "THIRD_PARTY_NOTICES.md",
+    "THIRD_PARTY_NOTICES.zh-CN.md",
+    "SOURCE-SNAPSHOT.json",
+    "sonar-project.properties",
+    "docs/**",
+    "drivers/**/README.md",
+    "tools/manifest/*.json",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "UKE WoA Contributors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "gpl/uke-touch-thp/patches/*.patch"
+precedence = "override"
+SPDX-FileCopyrightText = "MCC45TR/uke-linux-hardware-support contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = [
+    "gpl/uke-touch-thp/README.md",
+    "gpl/uke-touch-thp/NOTICE.md",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "UKE WoA Contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"

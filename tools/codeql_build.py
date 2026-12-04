@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Compile all C/C++ driver sources and host tests for CodeQL c-cpp analysis.
 
 Compiles translation units with MSVC cl.exe (/c) into a temporary directory
@@ -13,6 +14,8 @@ Environment overrides (optional):
 """
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -23,9 +26,22 @@ import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+PINNED_WDK_VERSION = ".".join(("10", "0", "26100", "6584"))
 NUGET_WDK_PACKAGES = [
-    ("microsoft.windows.wdk.x64", "10.0.26100.2454"),
+    (
+        "microsoft.windows.wdk.x64",
+        PINNED_WDK_VERSION,
+        "c393d03dfb640b5c92f546b32f6770ef68cd3aaf691956e7d66d8e2c28a1b55e",
+    ),
 ]
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
 
 
 def find_msvc() -> Path:
@@ -77,22 +93,21 @@ def ensure_wdk(temp_root: Path) -> tuple[Path, str] | tuple[None, None]:
             if (ver_dir / "km/ntddk.h").is_file() and (sdk / "Include/wdf/kmdf").is_dir():
                 return sdk, ver_dir.name
 
-    # Fetch official Microsoft WDK NuGet package (headers only, outside repo)
+    # Fetch pinned official Microsoft WDK NuGet package (headers only, outside repo)
     wdk_dir = temp_root / "wdk"
     wdk_dir.mkdir(parents=True, exist_ok=True)
-    for pkg_id, fallback_ver in NUGET_WDK_PACKAGES:
-        try:
-            idx_url = f"https://api.nuget.org/v3-flatcontainer/{pkg_id}/index.json"
-            with urllib.request.urlopen(idx_url, timeout=30) as resp:
-                versions = json.loads(resp.read().decode("utf-8"))["versions"]
-            ver = next((v for v in reversed(versions) if v.startswith("10.0.26100.")), versions[-1])
-        except Exception:
-            ver = fallback_ver
+    for pkg_id, ver, expected_sha256 in NUGET_WDK_PACKAGES:
         nupkg = wdk_dir / f"{pkg_id}.{ver}.nupkg"
         if not nupkg.is_file():
             url = f"https://api.nuget.org/v3-flatcontainer/{pkg_id}/{ver}/{pkg_id}.{ver}.nupkg"
-            print(f"[codeql] Fetching {url}")
+            print(f"[codeql] Fetching pinned {url}")
             urllib.request.urlretrieve(url, nupkg)
+        actual_sha256 = _sha256_file(nupkg)
+        if actual_sha256 != expected_sha256:
+            nupkg.unlink(missing_ok=True)
+            raise SystemExit(
+                f"SHA-256 mismatch for {nupkg.name}: expected {expected_sha256}, got {actual_sha256}"
+            )
         extract_dir = wdk_dir / pkg_id
         if not (extract_dir / "c/Include").is_dir():
             with zipfile.ZipFile(nupkg, "r") as zf:
@@ -147,19 +162,25 @@ def classify_file(path: Path) -> str:
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser(description="Compile C/C++ driver sources for CodeQL/Sonar and optionally emit compile_commands.json")
+    ap.add_argument("--arch", choices=("x64", "arm64"), default="x64")
+    ap.add_argument("--export-compile-commands", default="", help="Optional path to write compile_commands.json")
+    ap.add_argument("--no-compile", action="store_true", help="Only emit compile_commands.json without invoking cl.exe")
+    args = ap.parse_args()
+
     vc = find_msvc()
     sdk, sdk_ver = find_sdk()
-    temp_root = Path(tempfile.gettempdir()) / "uke-codeql-build"
+    temp_root = Path(tempfile.gettempdir()) / f"uke-codeql-build-{args.arch}"
     obj_root = temp_root / "obj"
     obj_root.mkdir(parents=True, exist_ok=True)
     wdk, wdk_ver = ensure_wdk(temp_root)
 
-    cl_x64 = vc / "bin/Hostx64/x64/cl.exe"
-    if not cl_x64.is_file():
-        raise SystemExit(f"cl.exe not found at {cl_x64}")
+    cl_exe = vc / ("bin/Hostx64/arm64/cl.exe" if args.arch == "arm64" else "bin/Hostx64/x64/cl.exe")
+    if not cl_exe.is_file():
+        raise SystemExit(f"cl.exe not found at {cl_exe}")
 
     base_env = os.environ.copy()
-    base_env["PATH"] = str(cl_x64.parent) + os.pathsep + base_env.get("PATH", "")
+    base_env["PATH"] = str(cl_exe.parent) + os.pathsep + base_env.get("PATH", "")
 
     um_inc = [
         str(vc / "include"),
@@ -217,6 +238,8 @@ def main() -> int:
     compiled = 0
     skipped = 0
     failed: list[tuple[str, str]] = []
+    compdb: list[dict[str, object]] = []
+    arch_defs = ["/D_ARM64_", "/DARM64"] if args.arch == "arm64" else ["/D_AMD64_", "/DAMD64"]
 
     for src in sources:
         rel = src.relative_to(REPO).as_posix()
@@ -262,7 +285,8 @@ def main() -> int:
 
         env = dict(base_env)
         env["INCLUDE"] = ""
-        cmd = [str(cl_x64), "/nologo", "/c", "/W3", "/O2", f"/Fo{obj_file}"]
+        use_cl = cl_exe if kind in ("km", "wificx", "umdf") else (vc / "bin/Hostx64/x64/cl.exe")
+        cmd = [str(use_cl), "/nologo", "/c", "/W3", "/O2", f"/Fo{obj_file}"]
         sys_inc: list[str] = []
 
         if kind in ("km", "wificx"):
@@ -271,7 +295,7 @@ def main() -> int:
                 continue
             sys_inc = wificx_inc if kind == "wificx" else km_inc
             cmd.extend([
-                "/kernel", "/GS-", "/D_AMD64_", "/DAMD64",
+                "/kernel", "/GS-", *arch_defs,
                 "/DUKE_KERNEL_BUILD=1", "/DUNICODE", "/D_UNICODE",
                 "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33",
             ])
@@ -302,7 +326,7 @@ def main() -> int:
                 continue
             sys_inc = umdf_inc
             cmd.extend([
-                "/D_AMD64_", "/DAMD64", "/DUMDF_VERSION_MAJOR=2", "/DUMDF_VERSION_MINOR=33",
+                *arch_defs, "/DUMDF_VERSION_MAJOR=2", "/DUMDF_VERSION_MINOR=33",
                 "/DUMDF_USING_NTSTATUS",
                 "/DNTDDI_VERSION=0x0A00000C", "/D_WIN32_WINNT=0x0A00", "/DUNICODE", "/D_UNICODE",
             ])
@@ -319,6 +343,16 @@ def main() -> int:
             cmd.append("/I" + inc)
         cmd.append(str(src))
 
+        compdb.append({
+            "directory": str(src.parent),
+            "file": str(src),
+            "output": str(obj_file),
+            "arguments": cmd,
+        })
+        if args.no_compile:
+            compiled += 1
+            continue
+
         res = subprocess.run(cmd, cwd=src.parent, env=env, capture_output=True)
         if res.returncode == 0:
             compiled += 1
@@ -326,7 +360,13 @@ def main() -> int:
             out = (res.stdout + res.stderr).decode("utf-8", errors="replace").strip()
             failed.append((rel, out.splitlines()[-1] if out else f"rc={res.returncode}"))
 
-    print(f"[codeql_build] compiled={compiled} skipped={skipped} failed={len(failed)} total={len(sources)}")
+    if args.export_compile_commands:
+        out_db = Path(args.export_compile_commands)
+        out_db.parent.mkdir(parents=True, exist_ok=True)
+        out_db.write_text(json.dumps(compdb, indent=2) + "\n", encoding="utf-8", newline="\n")
+        print(f"[codeql_build] wrote {len(compdb)} entries to {out_db}")
+
+    print(f"[codeql_build] arch={args.arch} compiled={compiled} skipped={skipped} failed={len(failed)} total={len(sources)}")
     for rel, msg in failed:
         print(f"  FAIL {rel}: {msg}")
     return 0 if compiled > 0 and not failed else 1
