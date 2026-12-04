@@ -97,6 +97,47 @@ void UkeUfsEncodeCommand(
     }
 }
 
+void UkeUfsEncodeTmRequest(
+    UKE_UFSHCI_UTMRD* utmrd,
+    uint8_t taskTag,
+    uint8_t lun,
+    uint8_t tmFunc,
+    uint8_t targetTaskTag
+) {
+    uint32_t p1Be;
+    uint32_t p2Be;
+    uke_zero(utmrd, sizeof(*utmrd));
+    utmrd->Dw0 = (1u << 24); /* Interrupt on completion */
+    utmrd->Dw2 = UFS_TRD_OCS_INIT;
+    utmrd->TmReq[0] = UFS_UPIU_TX_TASK_REQ;
+    utmrd->TmReq[2] = lun;
+    utmrd->TmReq[3] = taskTag;
+    utmrd->TmReq[5] = tmFunc;
+    p1Be = UkeSwap32((uint32_t)lun);
+    p2Be = UkeSwap32((uint32_t)targetTaskTag);
+    uke_copy(utmrd->TmReq + 12u, &p1Be, 4u);
+    uke_copy(utmrd->TmReq + 16u, &p2Be, 4u);
+}
+
+void UkeUfsDecodeTmResponse(
+    const UKE_UFSHCI_UTMRD* utmrd,
+    uint8_t* outOcs,
+    uint8_t* outSvcResp
+) {
+    uint8_t ocs = (uint8_t)(utmrd->Dw2 & 0xFFu);
+    uint8_t svc = 0xFFu;
+    if ((utmrd->TmResp[0] & 0x3Fu) == UFS_UPIU_TX_TASK_RESP && utmrd->TmResp[6] == 0u) {
+        /* JESD223 Table 10.22: Output Parameter 1 (bytes 12..15, big-endian) low byte = TM Service Response */
+        svc = utmrd->TmResp[15];
+    }
+    if (outOcs != NULL) {
+        *outOcs = ocs;
+    }
+    if (outSvcResp != NULL) {
+        *outSvcResp = svc;
+    }
+}
+
 uint16_t UkeUfsAppendPrdtSegment(
     UKE_UFSHCI_PRDT_ENTRY* prdt,
     uint16_t maxEntries,
@@ -249,20 +290,29 @@ void UkeUfsDecodeResponse(
 
 int UkeUfsIsWriteCommand(uint8_t cdbOpcode) {
     switch (cdbOpcode) {
+    case 0x04u: /* FORMAT UNIT */
     case 0x0Au: /* WRITE(6) */
+    case 0x15u: /* MODE SELECT(6) */
     case 0x2Au: /* WRITE(10) */
     case 0x2Eu: /* WRITE AND VERIFY(10) */
     case 0x35u: /* SYNCHRONIZE CACHE(10) */
     case 0x3Bu: /* WRITE BUFFER */
+    case 0x3Fu: /* WRITE LONG(10) */
     case 0x41u: /* WRITE SAME(10) */
     case 0x42u: /* UNMAP */
+    case 0x48u: /* SANITIZE */
+    case 0x55u: /* MODE SELECT(10) */
+    case 0x83u: /* EXTENDED COPY */
+    case 0x89u: /* COMPARE AND WRITE */
     case 0x8Au: /* WRITE(16) */
+    case 0x8Bu: /* ORWRITE(16) */
     case 0x8Eu: /* WRITE AND VERIFY(16) */
     case 0x91u: /* SYNCHRONIZE CACHE(16) */
     case 0x93u: /* WRITE SAME(16) */
+    case 0x9Au: /* WRITE STREAM(16) */
+    case 0x9Fu: /* WRITE LONG(16) */
     case 0xAAu: /* WRITE(12) */
     case 0xB5u: /* SECURITY PROTOCOL OUT */
-    case 0x04u: /* FORMAT UNIT */
         return 1;
     default:
         return 0;
@@ -374,6 +424,61 @@ int UkeUfsIsWriteAllowed(
     }
     if ((blocks - 1u) > (allowEndLba - lba)) {
         return 0;
+    }
+    return 1;
+}
+
+int UkeUfsIsUnmapPayloadAllowed(
+    uint8_t readOnlyMode,
+    uint8_t lun,
+    const uint8_t* cdb,
+    uint8_t cdbLength,
+    const uint8_t* payload,
+    uint32_t payloadLen,
+    uint8_t allowLun,
+    uint64_t allowStartLba,
+    uint64_t allowEndLba
+) {
+    uint32_t dataLen;
+    uint32_t blkDescLen;
+    uint32_t descCount;
+    uint32_t i;
+
+    if (cdb == NULL || cdbLength < 10u || cdb[0] != 0x42u) {
+        return 0;
+    }
+    if (readOnlyMode != 0u) {
+        return 0;
+    }
+    if (allowEndLba <= allowStartLba) {
+        return 1; /* Unwindowed full R/W mode */
+    }
+    if (lun != allowLun) {
+        return 0;
+    }
+    if (payload == NULL || payloadLen < 8u) {
+        return 0;
+    }
+    dataLen = ((uint32_t)payload[0] << 8) | (uint32_t)payload[1];
+    blkDescLen = ((uint32_t)payload[2] << 8) | (uint32_t)payload[3];
+    if ((2u + dataLen) > payloadLen || (blkDescLen & 0xFu) != 0u || (8u + blkDescLen) > payloadLen) {
+        return 0;
+    }
+    descCount = blkDescLen / 16u;
+    for (i = 0u; i < descCount; ++i) {
+        const uint8_t* d = payload + 8u + (i * 16u);
+        uint64_t lba = ((uint64_t)d[0] << 56) | ((uint64_t)d[1] << 48) |
+                       ((uint64_t)d[2] << 40) | ((uint64_t)d[3] << 32) |
+                       ((uint64_t)d[4] << 24) | ((uint64_t)d[5] << 16) |
+                       ((uint64_t)d[6] << 8)  | (uint64_t)d[7];
+        uint32_t blocks = ((uint32_t)d[8] << 24) | ((uint32_t)d[9] << 16) |
+                          ((uint32_t)d[10] << 8) | (uint32_t)d[11];
+        if (blocks == 0u) {
+            continue;
+        }
+        if (lba < allowStartLba || lba > allowEndLba || ((uint64_t)(blocks - 1u) > (allowEndLba - lba))) {
+            return 0;
+        }
     }
     return 1;
 }

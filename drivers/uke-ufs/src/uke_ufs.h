@@ -157,6 +157,7 @@ VOID UkeUfsSanitizeConfig(_In_ PUKE_UFS_EXTENSION Ext);
 VOID UkeUfsReadConfig(_In_ PUKE_UFS_EXTENSION Ext);
 VOID UkeUfsSaveTelemetry(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN AtPassive);
 BOOLEAN UkeUfsSyncCacheLun(_In_ PUKE_UFS_EXTENSION Ext, _In_ UCHAR Lun);
+BOOLEAN UkeUfsSendTaskMgmt(_In_ PUKE_UFS_EXTENSION Ext, _In_ UCHAR Lun, _In_ UCHAR TmFunc, _In_ UCHAR TargetTaskTag);
 
 BOOLEAN UkeUfsSendUic(
     _In_ PUKE_UFS_EXTENSION Ext,

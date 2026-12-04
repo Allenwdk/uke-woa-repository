@@ -132,10 +132,21 @@ extern "C" {
 
 #define UFS_UPIU_TX_NOP_OUT       0x00u
 #define UFS_UPIU_TX_COMMAND       0x01u
+#define UFS_UPIU_TX_TASK_REQ      0x04u
 #define UFS_UPIU_TX_QUERY_REQ     0x16u
 #define UFS_UPIU_TX_NOP_IN        0x20u
 #define UFS_UPIU_TX_RESPONSE      0x21u
+#define UFS_UPIU_TX_TASK_RESP     0x24u
 #define UFS_UPIU_TX_QUERY_RESP    0x36u
+
+#define UFS_TM_FUNC_ABORT_TASK          0x01u
+#define UFS_TM_FUNC_ABORT_TASK_SET      0x02u
+#define UFS_TM_FUNC_CLEAR_TASK_SET      0x04u
+#define UFS_TM_FUNC_LOGICAL_UNIT_RESET  0x08u
+#define UFS_TM_FUNC_QUERY_TASK          0x80u
+
+#define UFS_TM_RESP_COMPLETE            0x00u
+#define UFS_TM_RESP_SUCCEEDED           0x08u
 
 #define UFS_UPIU_CMD_FLAG_READ    0x40u
 #define UFS_UPIU_CMD_FLAG_WRITE   0x20u

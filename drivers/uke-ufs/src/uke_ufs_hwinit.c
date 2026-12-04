@@ -71,11 +71,16 @@ static ULONG UkeUfsReadDwordParam(
 }
 
 VOID UkeUfsInitDefaultConfig(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN IsDumpMode) {
+    UNREFERENCED_PARAMETER(IsDumpMode);
     Ext->Config.HighSpeedGearMode = 3u;
     Ext->Config.HSSeries = 2u;
     Ext->Config.NumLanes = 2u;
-    /* In dump/hiber mode writes MUST be permitted without registry; normal mode defaults fail-safe until ReadConfig. */
-    Ext->Config.ReadOnlyMode = IsDumpMode ? 0u : 1u;
+    /*
+     * F1: Always default fail-safe ReadOnlyMode=1 (including dump mode if
+     * MiniportDumpData is missing/corrupt). Validated MiniportDumpData from the
+     * normal driver transfers the active write policy & LBA window into dump mode.
+     */
+    Ext->Config.ReadOnlyMode = 1u;
     Ext->Config.SkipHsInit = 0u;
     Ext->Config.TimeoutMs = 250u;
     Ext->Config.WriteAllowLun = 0u;
@@ -223,10 +228,12 @@ static BOOLEAN UkeUfsSubmitSlotAndPoll(
     UkeUfsMemBarrier();
     UkeUfsRegWrite(Ext, UFS_REG_UTRLDBR, bit);
     if (!UkeUfsPollReg(Ext, UFS_REG_UTRLDBR, bit, 0u, TimeoutMs, NULL, AtPassive)) {
-        ULONG clr = UkeUfsRegRead(Ext, UFS_REG_UTRLCLR);
-        UkeUfsRegWrite(Ext, UFS_REG_UTRLCLR, clr & ~bit);
+        /* F3: UFSHCI UTRLCLR is write-0-to-clear; write ~bit to clear only this slot */
+        UkeUfsRegWrite(Ext, UFS_REG_UTRLCLR, ~bit);
         return FALSE;
     }
+    /* F2: ARM64 barrier after UTRLDBR clears before reading DMA-written OCS & RespBytes */
+    UkeUfsMemBarrier();
     UkeUfsRegWrite(Ext, UFS_REG_IS, UFS_IS_UTRCS);
     return ((Ext->Utrl[Slot].Dw2 & 0xFFu) == UFS_TRD_OCS_SUCCESS);
 }
@@ -339,6 +346,36 @@ BOOLEAN UkeUfsSyncCacheLun(_In_ PUKE_UFS_EXTENSION Ext, _In_ UCHAR Lun) {
         0u
     );
     return UkeUfsSubmitSlotAndPoll(Ext, intSlot, 500u, FALSE);
+}
+
+BOOLEAN UkeUfsSendTaskMgmt(
+    _In_ PUKE_UFS_EXTENSION Ext,
+    _In_ UCHAR Lun,
+    _In_ UCHAR TmFunc,
+    _In_ UCHAR TargetTaskTag
+) {
+    uint8_t ocs = 0xFFu;
+    uint8_t svc = 0xFFu;
+    UCHAR tag;
+
+    if (!Ext->AdapterReady || Ext->MmioBase == NULL || Ext->Utmrl == NULL || Lun >= 8u) {
+        return FALSE;
+    }
+    if ((UkeUfsRegRead(Ext, UFS_REG_UTMRLDBR) & 1u) != 0u) {
+        return FALSE;
+    }
+    tag = (UCHAR)(0xC0u | (Ext->NextTaskTag++ & 0x1Fu));
+    UkeUfsEncodeTmRequest(&Ext->Utmrl[0], tag, Lun, TmFunc, TargetTaskTag);
+    UkeUfsMemBarrier();
+    UkeUfsRegWrite(Ext, UFS_REG_UTMRLDBR, 1u);
+    if (!UkeUfsPollReg(Ext, UFS_REG_UTMRLDBR, 1u, 0u, 500u, NULL, FALSE)) {
+        UkeUfsRegWrite(Ext, UFS_REG_UTMRLCLR, ~1u);
+        return FALSE;
+    }
+    UkeUfsMemBarrier();
+    UkeUfsRegWrite(Ext, UFS_REG_IS, UFS_IS_UTMRCS);
+    UkeUfsDecodeTmResponse(&Ext->Utmrl[0], &ocs, &svc);
+    return (ocs == UFS_TRD_OCS_SUCCESS && (svc == UFS_TM_RESP_COMPLETE || svc == UFS_TM_RESP_SUCCEEDED));
 }
 
 static VOID UkeUfsConfigureVendorClocks(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN AtPassive) {

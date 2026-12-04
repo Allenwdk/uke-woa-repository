@@ -122,6 +122,15 @@ int main(void) {
         assert(UkeUfsIsWriteCommand(0x35u) == 1);
         assert(UkeUfsIsWriteCommand(0x41u) == 1);
         assert(UkeUfsIsWriteCommand(0x93u) == 1);
+        assert(UkeUfsIsWriteCommand(0x15u) == 1);
+        assert(UkeUfsIsWriteCommand(0x3Fu) == 1);
+        assert(UkeUfsIsWriteCommand(0x48u) == 1);
+        assert(UkeUfsIsWriteCommand(0x55u) == 1);
+        assert(UkeUfsIsWriteCommand(0x83u) == 1);
+        assert(UkeUfsIsWriteCommand(0x89u) == 1);
+        assert(UkeUfsIsWriteCommand(0x8Bu) == 1);
+        assert(UkeUfsIsWriteCommand(0x9Au) == 1);
+        assert(UkeUfsIsWriteCommand(0x9Fu) == 1);
         assert(UkeUfsIsWriteCommand(0x28u) == 0);
         assert(UkeUfsIsWriteCommand(0x12u) == 0);
         assert(UkeUfsIsWriteCommand(0xA0u) == 0);
@@ -189,6 +198,55 @@ int main(void) {
             assert(slot.Prdt[1].DbAddr == 0x80004000u && slot.Prdt[1].DbCount == 0x1FFFu);
             assert(UkeUfsAppendPrdtSegment(slot.Prdt, 2u, cnt, 0x80008000ull, 0x1000u) == 0u);
         }
+    }
+
+    /* 8. UNMAP descriptor range validation & UTMRL Task Management UPIU codec (P1-W3) */
+    {
+        const uint64_t winStart = 17078016ull; /* real Pad 7 esp+msr+win start (4 KiB blocks) */
+        const uint64_t winEnd   = 30709503ull; /* real Pad 7 win end before backup GPT 30709755 */
+        uint8_t unmapCdb[10] = { 0x42u, 0, 0, 0, 0, 0, 0, 0, 24u, 0 };
+        uint8_t unmapOk[24] = {
+            0x00u, 22u, 0x00u, 16u, 0, 0, 0, 0,
+            0, 0, 0, 0, 0x01u, 0x04u, 0x97u, 0x00u, /* LBA 17078016 */
+            0, 0, 0, 16u,                            /* 16 blocks */
+            0, 0, 0, 0
+        };
+        uint8_t unmapGpt[24] = {
+            0x00u, 22u, 0x00u, 16u, 0, 0, 0, 0,
+            0, 0, 0, 0, 0x00u, 0x00u, 0x00u, 0x01u, /* Primary GPT LBA 1 */
+            0, 0, 0, 1u,
+            0, 0, 0, 0
+        };
+        uint8_t unmapBackupGpt[24] = {
+            0x00u, 22u, 0x00u, 16u, 0, 0, 0, 0,
+            0, 0, 0, 0, 0x01u, 0xD4u, 0x96u, 0xFFu, /* LBA 30709503 */
+            0, 0, 0, 2u,                             /* crosses past winEnd */
+            0, 0, 0, 0
+        };
+        UKE_UFSHCI_UTMRD tm;
+        uint8_t ocs = 0xFFu, svc = 0xFFu;
+
+        assert(UkeUfsIsUnmapPayloadAllowed(0u, 0u, unmapCdb, sizeof(unmapCdb), unmapOk, sizeof(unmapOk), 0u, winStart, winEnd) == 1);
+        assert(UkeUfsIsUnmapPayloadAllowed(1u, 0u, unmapCdb, sizeof(unmapCdb), unmapOk, sizeof(unmapOk), 0u, winStart, winEnd) == 0);
+        assert(UkeUfsIsUnmapPayloadAllowed(0u, 1u, unmapCdb, sizeof(unmapCdb), unmapOk, sizeof(unmapOk), 0u, winStart, winEnd) == 0);
+        assert(UkeUfsIsUnmapPayloadAllowed(0u, 0u, unmapCdb, sizeof(unmapCdb), unmapGpt, sizeof(unmapGpt), 0u, winStart, winEnd) == 0);
+        assert(UkeUfsIsUnmapPayloadAllowed(0u, 0u, unmapCdb, sizeof(unmapCdb), unmapBackupGpt, sizeof(unmapBackupGpt), 0u, winStart, winEnd) == 0);
+        assert(UkeUfsIsUnmapPayloadAllowed(0u, 0u, unmapCdb, sizeof(unmapCdb), unmapOk, 12u, 0u, winStart, winEnd) == 0);
+        assert(UkeUfsIsUnmapPayloadAllowed(0u, 0u, unmapCdb, sizeof(unmapCdb), NULL, 24u, 0u, winStart, winEnd) == 0);
+
+        UkeUfsEncodeTmRequest(&tm, 0xC3u, 0x02u, UFS_TM_FUNC_ABORT_TASK, 0x07u);
+        assert(tm.Dw0 == (1u << 24));
+        assert((tm.Dw2 & 0xFFu) == UFS_TRD_OCS_INIT);
+        assert(tm.TmReq[0] == UFS_UPIU_TX_TASK_REQ);
+        assert(tm.TmReq[2] == 0x02u && tm.TmReq[3] == 0xC3u && tm.TmReq[5] == UFS_TM_FUNC_ABORT_TASK);
+        assert(tm.TmReq[15] == 0x02u && tm.TmReq[19] == 0x07u);
+
+        tm.Dw2 = UFS_TRD_OCS_SUCCESS;
+        tm.TmResp[0] = UFS_UPIU_TX_TASK_RESP;
+        tm.TmResp[6] = 0x00u;
+        tm.TmResp[15] = UFS_TM_RESP_COMPLETE;
+        UkeUfsDecodeTmResponse(&tm, &ocs, &svc);
+        assert(ocs == UFS_TRD_OCS_SUCCESS && svc == UFS_TM_RESP_COMPLETE);
     }
 
     puts("UKE UFS codec and UFSHCI structure unit tests PASSED.");

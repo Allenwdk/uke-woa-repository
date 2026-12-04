@@ -55,6 +55,20 @@ void UkeUfsEncodeCommand(
     uint8_t cdbLength
 );
 
+void UkeUfsEncodeTmRequest(
+    UKE_UFSHCI_UTMRD* utmrd,
+    uint8_t taskTag,
+    uint8_t lun,
+    uint8_t tmFunc,
+    uint8_t targetTaskTag
+);
+
+void UkeUfsDecodeTmResponse(
+    const UKE_UFSHCI_UTMRD* utmrd,
+    uint8_t* outOcs,
+    uint8_t* outSvcResp
+);
+
 uint16_t UkeUfsAppendPrdtSegment(
     UKE_UFSHCI_PRDT_ENTRY* prdt,
     uint16_t maxEntries,
@@ -91,6 +105,18 @@ int UkeUfsIsWriteAllowed(
     uint8_t lun,
     const uint8_t* cdb,
     uint8_t cdbLength,
+    uint8_t allowLun,
+    uint64_t allowStartLba,
+    uint64_t allowEndLba
+);
+
+int UkeUfsIsUnmapPayloadAllowed(
+    uint8_t readOnlyMode,
+    uint8_t lun,
+    const uint8_t* cdb,
+    uint8_t cdbLength,
+    const uint8_t* payload,
+    uint32_t payloadLen,
     uint8_t allowLun,
     uint64_t allowStartLba,
     uint64_t allowEndLba

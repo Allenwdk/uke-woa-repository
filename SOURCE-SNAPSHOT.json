@@ -1497,44 +1497,44 @@
     {
       "path": "drivers/uke-ufs/src/uke_ufs.h",
       "source": "woa:drivers/uke-ufs/src/uke_ufs.h",
-      "bytes": 5882,
-      "sha256": "eba2dcdfce9b3d1af1fa7e1f885fa5c2e26ad893b868818d1225f8e5634c1051"
+      "bytes": 6000,
+      "sha256": "3f72bbacb48caffee8441aaf612e24cc46e0386f2ac4c3bb75e459d65b688c82"
     },
     {
       "path": "drivers/uke-ufs/src/uke_ufs_codec.c",
       "source": "woa:drivers/uke-ufs/src/uke_ufs_codec.c",
-      "bytes": 11078,
-      "sha256": "aad4a264a0124d498d5c7c5c4ff77dea55aea80059902e38cf4bf7ddd018eaf5"
+      "bytes": 14312,
+      "sha256": "be91efd9e9bc264ca6d9defc2681eb3269b0d80680c1a08c7795d5c66f9dc2c9"
     },
     {
       "path": "drivers/uke-ufs/src/uke_ufs_codec.h",
       "source": "woa:drivers/uke-ufs/src/uke_ufs_codec.h",
-      "bytes": 2169,
-      "sha256": "957a87be2a6eb6988a3a1dd4e51309932a46eee13c60ed3c1186576f9dac02dd"
+      "bytes": 2682,
+      "sha256": "e00fe28d486966ba3530271154eba9cd7a4023c191a704404501c971086027e0"
     },
     {
       "path": "drivers/uke-ufs/src/uke_ufs_hw.h",
       "source": "woa:drivers/uke-ufs/src/uke_ufs_hw.h",
-      "bytes": 10589,
-      "sha256": "d7156dba72169eb467aa0778b86ae7279707aa4db05106d7aa73633a3a5c3872"
+      "bytes": 10993,
+      "sha256": "48120fa222c8830d218289f763a0210f19ec5cd7e2e3f592b621fc14801aaa38"
     },
     {
       "path": "drivers/uke-ufs/src/uke_ufs_hwinit.c",
       "source": "woa:drivers/uke-ufs/src/uke_ufs_hwinit.c",
-      "bytes": 22698,
-      "sha256": "f2184d5ebc4568dcb4f250ddac7f91cc5deb1fc53fadf1ce9304076f1b92bd62"
+      "bytes": 24007,
+      "sha256": "f7944d784d6baf41f9183bc46517c5099961cdf812ae23eaf839111ffa618468"
     },
     {
       "path": "drivers/uke-ufs/src/uke_ufs_storport.c",
       "source": "woa:drivers/uke-ufs/src/uke_ufs_storport.c",
-      "bytes": 23695,
-      "sha256": "5a4667e335fb3d79faeff629e2a36c744159d7aecf436ca6f01d22c15aa6cdd3"
+      "bytes": 30871,
+      "sha256": "6a367f6b3bdd1eeebc601a41145b56df3bc4766cad93658625451dbe31b171c1"
     },
     {
       "path": "drivers/uke-ufs/tests/uke_ufs_host_test.c",
       "source": "woa:drivers/uke-ufs/tests/uke_ufs_host_test.c",
-      "bytes": 9991,
-      "sha256": "6fbfba6b23087d37f092229d9977e5fafe6115d5e85bc7c5b16702e00d407908"
+      "bytes": 13230,
+      "sha256": "70a2a30f215e32b5ce453de5f4e42d7682ed324a55e0e2d1f7636fec67122b25"
     },
     {
       "path": "drivers/uke-ufs/uke_ufs.inf",
