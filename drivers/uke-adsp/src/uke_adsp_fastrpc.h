@@ -51,14 +51,33 @@ UINT64 UkeFastRpcMakeCtx(UINT32 Seq, UINT32 CtxIdx, UINT32 PdType);
 
 #define UKE_FASTRPC_DMA_BYTES 0x40000U
 #define UKE_FASTRPC_SLOT_COUNT 8U
+#define UKE_FASTRPC_DEFAULT_CLIENT_MAX_SLOTS  6U
+#define UKE_FASTRPC_DEFAULT_CLIENT_MAX_BYTES  (192U * 1024U)
+
 typedef struct _UKE_FASTRPC_SLOT {
     UINT64 Ctx;
     UINT32 Offset;
     UINT32 Bytes;
-    INT32 Retval;
+    INT32  Retval;
     UINT32 Done;
     UINT32 Abandoned;
+    UINT32 Epoch;
+    UINT32 ClientHandleId;
+    UINT64 AbandonedAtMs;
 } UKE_FASTRPC_SLOT;
+
+typedef struct _UKE_FASTRPC_ALLOC_STATS {
+    UINT32 ActiveSlots;
+    UINT32 PeakActiveSlots;
+    UINT32 AbandonedSlots;
+    UINT32 UsedDmaBytes;
+    UINT32 AbandonedDmaBytes;
+    UINT32 PeakDmaBytes;
+    UINT32 QuotaRejects;
+    UINT32 FragmentationRejects;
+    UINT32 StaleEpochDrops;
+    UINT32 DuplicateReplies;
+} UKE_FASTRPC_ALLOC_STATS;
 
 UINT32 UkeFastRpcPacketBytes(UINT32 Sc, const UINT32 BufLen[UKE_FASTRPC_MAX_BUFS]);
 int UkeFastRpcValidateOutbufs(
@@ -69,8 +88,19 @@ int UkeFastRpcValidateOutbufs(
 );
 int UkeFastRpcReserve(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
                       UINT32 Bytes, UINT32 Seq, UINT32 PdType);
+int UkeFastRpcReserveEx(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
+                        UINT32 Bytes, UINT32 Seq, UINT32 PdType,
+                        UINT32 Epoch, UINT32 ClientHandleId,
+                        UINT32 MaxClientSlots, UINT32 MaxClientBytes,
+                        UKE_FASTRPC_ALLOC_STATS *Stats);
 int UkeFastRpcDeliver(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT], const UKE_FASTRPC_SMQ_RSP *Rsp);
+int UkeFastRpcDeliverEx(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
+                        const UKE_FASTRPC_SMQ_RSP *Rsp,
+                        UINT32 CurrentEpoch,
+                        UKE_FASTRPC_ALLOC_STATS *Stats,
+                        int *OutWasAbandoned);
 void UkeFastRpcRelease(UKE_FASTRPC_SLOT *Slot, int Submitted);
+void UkeFastRpcReleaseEx(UKE_FASTRPC_SLOT *Slot, int Submitted, UINT64 NowMs);
 
 int UkeFastRpcPackInvoke(
     UINT8 *DmaVa,

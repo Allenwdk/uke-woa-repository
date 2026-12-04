@@ -999,8 +999,21 @@ static UINT32 GlinkTxWrite(
         if (head >= g->TxFifoSize) { head -= g->TxFifoSize; }
     }
 
-    head = (head + 7U) & ~7U;
-    if (head >= g->TxFifoSize) { head -= g->TxFifoSize; }
+    /* Zero 1..7 trailing alignment bytes in SMEM TX FIFO (ADSP-G9 hygiene). */
+    {
+        UINT32 pad = aligned - total;
+        if (pad > 0U) {
+            static const UINT8 zeros[8] = { 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U };
+            first = g->TxFifoSize - head;
+            if (first > pad) { first = pad; }
+            AdspMmioCopyTo(g->SmemBase, g->TxFifoOffset + head, zeros, first);
+            if (pad > first) {
+                AdspMmioCopyTo(g->SmemBase, g->TxFifoOffset, zeros + first, pad - first);
+            }
+            head += pad;
+            if (head >= g->TxFifoSize) { head -= g->TxFifoSize; }
+        }
+    }
 
     AdspBarrier();
     AdspWr32(g->SmemBase, g->DescOffset + 0x04U, head);
@@ -1045,6 +1058,59 @@ static UINT32 GlinkSendCmd(UKE_ADSP_GLINK_CTX *g, UINT16 cmd, UINT16 p1, UINT32 
     return GlinkTxWrite(g, msg, 8U, 0, 0U);
 }
 
+/* ADSP-G10: Bounded control-command retry queue so handshakes & RX_DONE_REUSE are never silently lost. */
+static void GlinkDrainCtrlQueue(UKE_ADSP_GLINK_CTX *g)
+{
+    while (g->CtrlQCount > 0U) {
+        UKE_ADSP_GLINK_CTRL_ITEM *it = &g->CtrlQ[g->CtrlQHead];
+        if (GlinkSendCmd(g, it->Cmd, it->P1, it->P2) != UKE_ADSP_OK) {
+            break;
+        }
+        g->CtrlQHead = (g->CtrlQHead + 1U) % UKE_ADSP_GLINK_CTRL_Q_DEPTH;
+        g->CtrlQCount--;
+    }
+}
+
+static void GlinkSendCmdReliable(UKE_ADSP_GLINK_CTX *g, UINT16 cmd, UINT16 p1, UINT32 p2)
+{
+    GlinkDrainCtrlQueue(g);
+    if (g->CtrlQCount == 0U && GlinkSendCmd(g, cmd, p1, p2) == UKE_ADSP_OK) {
+        return;
+    }
+    if (g->CtrlQCount < UKE_ADSP_GLINK_CTRL_Q_DEPTH) {
+        UINT32 tail = (g->CtrlQHead + g->CtrlQCount) % UKE_ADSP_GLINK_CTRL_Q_DEPTH;
+        g->CtrlQ[tail].Cmd = cmd;
+        g->CtrlQ[tail].P1  = p1;
+        g->CtrlQ[tail].P2  = p2;
+        g->CtrlQCount++;
+    } else {
+        g->CtrlRetryDrops++;
+    }
+}
+
+static void GlinkResetChannelState(UKE_ADSP_GLINK_CH *ch)
+{
+    UINT32 k;
+    ch->RemoteCid          = 0U;
+    ch->LocalOpenSent      = 0U;
+    ch->LocalOpenAcked     = 0U;
+    ch->RemoteOpen         = 0U;
+    ch->IntentsPosted      = 0U;
+    ch->IntentsPostedCount = 0U;
+    ch->Up                 = 0U;
+    ch->IntentReqPending   = 0U;
+    for (k = 0U; k < UKE_ADSP_GLINK_MAX_LOCAL_INT; ++k) {
+        ch->LocalIntents[k].ReceivedLen = 0U;
+        ch->LocalIntents[k].Overflowed  = 0U;
+    }
+    for (k = 0U; k < UKE_ADSP_GLINK_MAX_REMOTE_INT; ++k) {
+        ch->RemoteIntents[k].Riid  = 0U;
+        ch->RemoteIntents[k].Size  = 0U;
+        ch->RemoteIntents[k].Valid = 0U;
+        ch->RemoteIntents[k].InUse = 0U;
+    }
+}
+
 static UINT32 GlinkSendOpen(UKE_ADSP_GLINK_CTX *g, UKE_ADSP_GLINK_CH *ch)
 {
     UINT8 hdr[8];
@@ -1067,14 +1133,17 @@ static void GlinkPostLocalIntents(UKE_ADSP_GLINK_CTX *g, UKE_ADSP_GLINK_CH *ch)
     if (ch->IntentsPosted != 0U) {
         return;
     }
-    for (i = 0U; i < ch->LocalIntentCount; ++i) {
+    for (i = ch->IntentsPostedCount; i < ch->LocalIntentCount; ++i) {
         UINT8 msg[16];
         WrLe16(msg + 0U, (UINT16)UKE_ADSP_GLINK_CMD_RX_INTENT);
         WrLe16(msg + 2U, (UINT16)ch->LocalCid);
         WrLe32(msg + 4U, 1U);
         WrLe32(msg + 8U, ch->LocalIntents[i].Size);
         WrLe32(msg + 12U, ch->LocalIntents[i].Liid);
-        (void)GlinkTxWrite(g, msg, 16U, 0, 0U);
+        if (GlinkTxWrite(g, msg, 16U, 0, 0U) != UKE_ADSP_OK) {
+            return;
+        }
+        ch->IntentsPostedCount = i + 1U;
     }
     ch->IntentsPosted = 1U;
 }
@@ -1329,7 +1398,35 @@ UINT32 UkeAdspGlinkRegisterChannel(
 static void AppendUnknownName(UKE_ADSP_GLINK_CTX *g, const char *name)
 {
     UINT32 cur = AdspStrLen(g->UnknownNames, (UINT32)sizeof(g->UnknownNames) - 1U);
+    UINT32 nameLen = AdspStrLen(name, UKE_ADSP_GLINK_NAME_MAX - 1U);
+    UINT32 pos = 0U;
     UINT32 i;
+
+    if (nameLen == 0U) {
+        return;
+    }
+    /* Deduplicate repeated unknown channel opens so UnknownNames[64] is never saturated by duplicates. */
+    while (pos < cur) {
+        UINT32 segStart = pos;
+        while (pos < cur && g->UnknownNames[pos] != ',') {
+            pos++;
+        }
+        if ((pos - segStart) == nameLen) {
+            UINT32 match = 1U;
+            for (i = 0U; i < nameLen; ++i) {
+                if (g->UnknownNames[segStart + i] != name[i]) {
+                    match = 0U;
+                    break;
+                }
+            }
+            if (match != 0U) {
+                return;
+            }
+        }
+        if (pos < cur && g->UnknownNames[pos] == ',') {
+            pos++;
+        }
+    }
     if (cur > 0U && cur + 1U < (UINT32)sizeof(g->UnknownNames)) {
         g->UnknownNames[cur++] = ',';
     }
@@ -1351,6 +1448,17 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
     }
     g->InPollRx = 1U;
 
+    GlinkDrainCtrlQueue(g);
+    {
+        UINT32 ci;
+        for (ci = 0U; ci < UKE_ADSP_MAX_CHANNELS; ++ci) {
+            UKE_ADSP_GLINK_CH *ch = &g->Channels[ci];
+            if (ch->Registered != 0U && ch->LocalOpenAcked != 0U && ch->IntentsPosted == 0U) {
+                GlinkPostLocalIntents(g, ch);
+            }
+        }
+    }
+
     for (processed = 0U; processed < 64U; ++processed) {
         UINT32 avail = GlinkRxAvail(g);
         UINT8 hdr[8];
@@ -1370,7 +1478,7 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
         case UKE_ADSP_GLINK_CMD_VERSION:
             GlinkRxAdvance(g, 8U);
             g->NegotiatedFeatures = p2 & UKE_ADSP_GLINK_LOCAL_FEATS;
-            (void)GlinkSendCmd(g, (UINT16)UKE_ADSP_GLINK_CMD_VERSION_ACK, (UINT16)UKE_ADSP_GLINK_VER_1, g->NegotiatedFeatures);
+            GlinkSendCmdReliable(g, (UINT16)UKE_ADSP_GLINK_CMD_VERSION_ACK, (UINT16)UKE_ADSP_GLINK_VER_1, g->NegotiatedFeatures);
             g->VersionAgreed = 1U;
             GlinkStartInitiators(g);
             break;
@@ -1410,7 +1518,7 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
                 if (ch->Registered != 0U && AdspStrEq(ch->Name, nameBuf) != 0) {
                     ch->RemoteCid  = (UINT32)p1;
                     ch->RemoteOpen = 1U;
-                    (void)GlinkSendCmd(g, (UINT16)UKE_ADSP_GLINK_CMD_OPEN_ACK, p1, 0U);
+                    GlinkSendCmdReliable(g, (UINT16)UKE_ADSP_GLINK_CMD_OPEN_ACK, p1, 0U);
                     if (ch->LocalOpenSent == 0U) {
                         (void)GlinkSendOpen(g, ch);
                     }
@@ -1443,15 +1551,14 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
             UKE_ADSP_GLINK_CH *ch = GlinkFindByRemoteCid(g, (UINT32)p1, &idx);
             GlinkRxAdvance(g, 8U);
             if (ch != 0) {
-                ch->RemoteOpen = 0U;
-                if (ch->Up != 0U) {
-                    ch->Up = 0U;
-                    if (ch->OnState != 0) {
-                        ch->OnState(ch->ClientCtx, idx, 0U);
-                    }
+                UINT32 wasUp = ch->Up;
+                /* ADSP-G8: Full per-channel state reset on CMD_CLOSE for clean reopen & SSR. */
+                GlinkResetChannelState(ch);
+                if (wasUp != 0U && ch->OnState != 0) {
+                    ch->OnState(ch->ClientCtx, idx, 0U);
                 }
             }
-            (void)GlinkSendCmd(g, (UINT16)UKE_ADSP_GLINK_CMD_CLOSE_ACK, p1, 0U);
+            GlinkSendCmdReliable(g, (UINT16)UKE_ADSP_GLINK_CMD_CLOSE_ACK, p1, 0U);
             break;
         }
 
@@ -1499,25 +1606,28 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
             GlinkRxAdvance(g, 8U);
             if (ch != 0) {
                 UINT32 granted = 0U, k;
-                if (ch->IntentsPosted == 0U) {
-                    for (k = 0U; k < ch->LocalIntentCount; ++k) {
-                        if (ch->LocalIntents[k].Size >= p2) {
-                            granted = 1U;
-                            break;
-                        }
-                    }
-                    if (granted != 0U) {
-                        GlinkPostLocalIntents(g, ch);
+                /* ADSP-G7: Inspect per-channel local intent pool even after initial IntentsPosted=1. */
+                for (k = 0U; k < ch->LocalIntentCount; ++k) {
+                    if (ch->LocalIntents[k].Size >= p2 && ch->LocalIntents[k].ReceivedLen == 0U) {
+                        granted = 1U;
+                        break;
                     }
                 }
+                if (granted != 0U && ch->IntentsPosted == 0U) {
+                    GlinkPostLocalIntents(g, ch);
+                }
                 /* Linux qcom_glink_native.c: RX_INTENT_REQ_ACK param1 MUST be channel->lcid! */
-                (void)GlinkSendCmd(g, (UINT16)UKE_ADSP_GLINK_CMD_RX_INTENT_ACK, (UINT16)ch->LocalCid, granted);
+                GlinkSendCmdReliable(g, (UINT16)UKE_ADSP_GLINK_CMD_RX_INTENT_ACK, (UINT16)ch->LocalCid, granted);
             }
             break;
         }
 
         case UKE_ADSP_GLINK_CMD_RX_INTENT_ACK: {
-            UKE_ADSP_GLINK_CH *ch = GlinkFindByLocalCid(g, (UINT32)p1, 0);
+            /* Remote puts its own lcid (our RemoteCid) in param1; fall back to LocalCid for peer quirks. */
+            UKE_ADSP_GLINK_CH *ch = GlinkFindByRemoteCid(g, (UINT32)p1, 0);
+            if (ch == 0) {
+                ch = GlinkFindByLocalCid(g, (UINT32)p1, 0);
+            }
             GlinkRxAdvance(g, 8U);
             if (ch != 0) {
                 ch->IntentReqPending = 0U;
@@ -1578,10 +1688,12 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
 
                 intent->ReceivedLen = 0U;
                 intent->Overflowed  = 0U;
-                if (overflowed == 0U && ch->OnRx != 0 && pktLen > 0U) {
+                if (overflowed != 0U) {
+                    g->RxOverflowDrops++;
+                } else if (ch->OnRx != 0 && pktLen > 0U) {
                     ch->OnRx(ch->ClientCtx, idx, intent->Buffer, pktLen);
                 }
-                (void)GlinkSendCmd(g, doneCmd, (UINT16)ch->LocalCid, intent->Liid);
+                GlinkSendCmdReliable(g, doneCmd, (UINT16)ch->LocalCid, intent->Liid);
                 if (reuse == 0U) {
                     UINT8 imsg[16];
                     WrLe16(imsg + 0U, (UINT16)UKE_ADSP_GLINK_CMD_RX_INTENT);
@@ -1605,9 +1717,26 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
             AdspKickIpcc(g->IpccBase, g->IpccSize, &g->Ops, UKE_ADSP_IPCC_CLIENT_LPASS, UKE_ADSP_IPCC_SIG_GLINK);
             break;
 
-        case UKE_ADSP_GLINK_CMD_CLOSE_ACK:
+        case UKE_ADSP_GLINK_CMD_CLOSE_ACK: {
+            UINT32 idx = 0U;
+            UKE_ADSP_GLINK_CH *ch = GlinkFindByLocalCid(g, (UINT32)p1, &idx);
+            GlinkRxAdvance(g, 8U);
+            if (ch != 0) {
+                UINT32 wasUp = ch->Up;
+                GlinkResetChannelState(ch);
+                if (wasUp != 0U && ch->OnState != 0) {
+                    ch->OnState(ch->ClientCtx, idx, 0U);
+                }
+            }
+            break;
+        }
+
         case UKE_ADSP_GLINK_CMD_SIGNALS:
+            GlinkRxAdvance(g, 8U);
+            break;
+
         default:
+            g->UnknownCmdCount++;
             GlinkRxAdvance(g, 8U);
             break;
         }
@@ -1654,10 +1783,22 @@ UINT32 UkeAdspGlinkTrySend(
         return UKE_ADSP_ERR_AGAIN;
     }
 
-    /* Check FIFO room for single-chunk messages upfront so we don't partially write */
-    if (payloadLen <= UKE_ADSP_GLINK_MAX_CHUNK) {
-        UINT32 needed = (16U + payloadLen + 7U) & ~7U;
-        if (GlinkTxAvail(g) < needed) {
+    GlinkDrainCtrlQueue(g);
+
+    /* ADSP-G9: Upfront FIFO space reservation across ALL chunks so multi-chunk TX
+     * never writes chunk 0 and then leaks best->InUse=1 on chunk 1 ERR_AGAIN. */
+    {
+        UINT32 remCheck = payloadLen;
+        UINT32 totalNeeded = 0U;
+        while (remCheck > 0U) {
+            UINT32 c = (remCheck > UKE_ADSP_GLINK_MAX_CHUNK) ? UKE_ADSP_GLINK_MAX_CHUNK : remCheck;
+            totalNeeded += (16U + c + 7U) & ~7U;
+            remCheck -= c;
+        }
+        if (totalNeeded >= g->TxFifoSize) {
+            return UKE_ADSP_ERR_INVALID;
+        }
+        if (GlinkTxAvail(g) < totalNeeded) {
             return UKE_ADSP_ERR_AGAIN;
         }
     }
@@ -2084,7 +2225,7 @@ UINT32 UkeAdspQrtrReceive(
         hdr.DstNode   = RdLe32(wire + 0x18U);
         hdr.DstPort   = RdLe32(wire + 0x1CU);
         if (hdr.Version != UKE_ADSP_QRTR_VER_1 || hdr.Size == 0U ||
-            (UKE_ADSP_QRTR_HDR_V1_BYTES + ((hdr.Size + 3U) & ~3U)) > wireLen) {
+            ((UINT64)UKE_ADSP_QRTR_HDR_V1_BYTES + (((UINT64)hdr.Size + 3ULL) & ~3ULL)) > (UINT64)wireLen) {
             return UKE_ADSP_ERR_CORRUPT;
         }
         body    = wire + UKE_ADSP_QRTR_HDR_V1_BYTES;
@@ -2099,7 +2240,8 @@ UINT32 UkeAdspQrtrReceive(
         hdr.SrcPort   = QrtrSignExt16(RdLe16(wire + 10U));
         hdr.DstNode   = QrtrSignExt16(RdLe16(wire + 12U));
         hdr.DstPort   = QrtrSignExt16(RdLe16(wire + 14U));
-        if (hdr.Size == 0U || (hdrLen + ((hdr.Size + 3U) & ~3U)) > wireLen) {
+        if (hdrLen > wireLen || hdr.Size == 0U ||
+            ((UINT64)hdrLen + (((UINT64)hdr.Size + 3ULL) & ~3ULL)) > (UINT64)wireLen) {
             return UKE_ADSP_ERR_CORRUPT;
         }
         body    = wire + hdrLen;

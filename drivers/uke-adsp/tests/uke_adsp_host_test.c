@@ -7,6 +7,7 @@
 #include <string.h>
 #include "uke_adsp_proto.h"
 #include "uke_adsp_fastrpc.h"
+#include "uke_adsp_recovery.h"
 
 static int gPass = 0;
 static int gFail = 0;
@@ -555,6 +556,166 @@ static void TestP1W2Hardening(void)
     }
 }
 
+static void TestP3W2Maturation(void)
+{
+    /* 1. FastRPC per-client quotas (ADSP-F4), DspEpoch (ADSP-F5), flags/dup checks (ADSP-F6) */
+    {
+        UKE_FASTRPC_SLOT slots[UKE_FASTRPC_SLOT_COUNT];
+        UKE_FASTRPC_ALLOC_STATS stats;
+        UKE_FASTRPC_SMQ_RSP rsp;
+        int s0, s1, s2, wasAb = 0;
+
+        memset(slots, 0, sizeof(slots));
+        memset(&stats, 0, sizeof(stats));
+
+        s0 = UkeFastRpcReserveEx(slots, 4096U, 1U, 2U, 1U, 42U, 2U, 8192U, &stats);
+        s1 = UkeFastRpcReserveEx(slots, 4096U, 2U, 2U, 1U, 42U, 2U, 8192U, &stats);
+        s2 = UkeFastRpcReserveEx(slots, 4096U, 3U, 2U, 1U, 42U, 2U, 8192U, &stats);
+        CHECK(s0 >= 0 && s1 >= 0 && s2 == -2 && stats.QuotaRejects == 1U,
+              "ADSP-F4 enforces per-client slot/DMA quota");
+
+        /* Different client handle (99) still gets a slot cleanly */
+        s2 = UkeFastRpcReserveEx(slots, 4096U, 4U, 2U, 1U, 99U, 2U, 8192U, &stats);
+        CHECK(s2 >= 0 && stats.ActiveSlots == 3U && stats.PeakActiveSlots == 3U,
+              "ADSP-F4 isolates quotas across clients");
+
+        /* Early/non-final Flags != 0 && != 3 matches slot without setting Done */
+        memset(&rsp, 0, sizeof(rsp));
+        rsp.Ctx = slots[s0].Ctx;
+        rsp.Retval = 0;
+        rsp.Flags = 1U;
+        CHECK(UkeFastRpcDeliverEx(slots, &rsp, 1U, &stats, &wasAb) == s0 && slots[s0].Done == 0U,
+              "ADSP-F6 early response preserves DSP ownership without setting Done");
+
+        /* Stale DspEpoch (current=2, slot=1) must be dropped */
+        rsp.Flags = 0U;
+        CHECK(UkeFastRpcDeliverEx(slots, &rsp, 2U, &stats, &wasAb) == -1 && stats.StaleEpochDrops == 1U,
+              "ADSP-F5 drops stale-epoch replies");
+
+        /* Valid epoch delivers once; duplicate reply dropped */
+        CHECK(UkeFastRpcDeliverEx(slots, &rsp, 1U, &stats, &wasAb) == s0 && slots[s0].Done == 1U,
+              "ADSP-F5 delivers matching-epoch reply");
+        CHECK(UkeFastRpcDeliverEx(slots, &rsp, 1U, &stats, &wasAb) == -1 && stats.DuplicateReplies == 1U,
+              "ADSP-F6 drops duplicate reply");
+    }
+
+    /* 2. 4-Tier ADSP Recovery State Machine & Zero DMA-UAF Invariant */
+    {
+        UKE_ADSP_RECOVERY_CTX rec;
+        UKE_FASTRPC_SLOT slots[UKE_FASTRPC_SLOT_COUNT];
+        UKE_FASTRPC_ALLOC_STATS stats;
+        UKE_FASTRPC_SMQ_RSP rsp;
+        int s0, wasAb = 0;
+
+        memset(slots, 0, sizeof(slots));
+        memset(&stats, 0, sizeof(stats));
+        UkeAdspRecoveryInit(&rec);
+        CHECK(rec.State == UKE_ADSP_REC_HEALTHY && rec.DspEpoch == 1U && UkeAdspRecoveryAllowsNewIoctl(&rec) == 1,
+              "Recovery starts HEALTHY epoch 1");
+
+        /* Tier 1: Abandon slot -> DMA stays quarantined -> late reply reclaims -> HEALTHY */
+        s0 = UkeFastRpcReserveEx(slots, 4096U, 10U, 2U, rec.DspEpoch, 7U, 4U, 65536U, &stats);
+        UkeFastRpcReleaseEx(&slots[s0], 1, 1000ULL);
+        UkeAdspRecoveryOnInvokeAbandoned(&rec, slots, 1050ULL);
+        CHECK(rec.State == UKE_ADSP_REC_TIER1_REQ_RECOVER && rec.ActiveAbandoned == 1U && rec.OldestAbandonedMs == 50ULL,
+              "Tier 1 tracks abandoned slot & age");
+        CHECK(slots[s0].Ctx != 0ULL && slots[s0].Abandoned == 1U, "Zero DMA-UAF: abandoned slot stays reserved");
+
+        memset(&rsp, 0, sizeof(rsp));
+        rsp.Ctx = slots[s0].Ctx;
+        rsp.Retval = 0;
+        CHECK(UkeFastRpcDeliverEx(slots, &rsp, rec.DspEpoch, &stats, &wasAb) == s0 && wasAb == 1 && slots[s0].Ctx == 0ULL,
+              "Late DSP reply safely reclaims abandoned slot");
+        UkeAdspRecoveryOnLateReplyReclaimed(&rec, slots, 1100ULL);
+        CHECK(rec.State == UKE_ADSP_REC_HEALTHY && rec.ActiveAbandoned == 0U, "Reclaimed late reply restores HEALTHY");
+
+        /* Tier 3 PD crash blocks new IOCTLs; Tier 4 SSR without DMA isolation -> DEGRADED_SAFE (slots NOT freed!) */
+        s0 = UkeFastRpcReserveEx(slots, 4096U, 11U, 2U, rec.DspEpoch, 7U, 4U, 65536U, &stats);
+        UkeFastRpcReleaseEx(&slots[s0], 1, 2000ULL);
+        UkeAdspRecoveryOnGlinkDisconnect(&rec, 1U);
+        CHECK(rec.State == UKE_ADSP_REC_TIER3_GLINK_RECOVER && UkeAdspRecoveryAllowsNewIoctl(&rec) == 0,
+              "Tier 3 PD crash blocks new IOCTLs");
+
+        UkeAdspRecoveryBeginSsr(&rec);
+        CHECK(UkeAdspRecoveryCompleteSsr(&rec, slots, 0U) == 0 && rec.State == UKE_ADSP_REC_DEGRADED_SAFE &&
+              slots[s0].Ctx != 0ULL,
+              "Zero DMA-UAF: SSR without DMA isolation enters DEGRADED_SAFE and retains quarantined slot");
+
+        CHECK(UkeAdspRecoveryCompleteSsr(&rec, slots, 1U) == 1 && rec.State == UKE_ADSP_REC_HEALTHY &&
+              slots[s0].Ctx == 0ULL && rec.DspEpoch == 2U,
+              "SSR with confirmed SMMU/DSP isolation reclaims slots and bumps DspEpoch");
+    }
+
+    /* 3. GLINK ADSP-G7 (RX_INTENT_REQ after IntentsPosted), ADSP-G8 (CMD_CLOSE full reset), ADSP-G11 (dedup) */
+    {
+        static UINT8 smem[0x40000];
+        UINT8 tcsr[16];
+        static UINT8 pool[4 * 64];
+        UKE_ADSP_GLINK_CTX glink;
+        UKE_ADSP_PROTO_OPS ops = { 0, MockIpccKick, 0 };
+        UINT32 rxOff = 0U, rxSz = 0U, existed = 0U, pos = 0U;
+
+        memset(tcsr, 0, sizeof(tcsr));
+        InitMockSmem(smem, sizeof(smem));
+        CHECK(UkeAdspGlinkInit(&glink, smem, sizeof(smem), tcsr, sizeof(tcsr), 0, 0, &ops) == UKE_ADSP_OK,
+              "P3W2 GlinkInit");
+        CHECK(UkeAdspSmemAllocUncached(smem, sizeof(smem), tcsr, sizeof(tcsr), &ops,
+                                       UKE_ADSP_SMEM_HOST_ADSP, UKE_ADSP_SMEM_ITEM_GLINK_RX,
+                                       0x4000U, &rxOff, &rxSz, &existed) == UKE_ADSP_OK, "P3W2 alloc RX 480");
+        CHECK(UkeAdspGlinkInit(&glink, smem, sizeof(smem), tcsr, sizeof(tcsr), 0, 0, &ops) == UKE_ADSP_OK,
+              "P3W2 GlinkInit with RX");
+        CHECK(UkeAdspGlinkRegisterChannel(&glink, 0U, "testch", 1U, 64U, 4U, pool, OnChState, OnChRx, 0) == UKE_ADSP_OK,
+              "P3W2 RegisterChannel");
+
+        rxOff = glink.RxFifoOffset;
+        pos = 0U;
+        Wr32(smem, glink.DescOffset + 0x08U, 0U);
+        /* Open channel (RemoteCid=9, LocalCid=1) + OPEN_ACK -> posts local intents */
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_VERSION_ACK | (1U << 16U));
+        Wr32(smem, rxOff + pos + 4U, UKE_ADSP_GLINK_LOCAL_FEATS);
+        pos += 8U;
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_OPEN | (9U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 7U);
+        memcpy(smem + rxOff + pos + 8U, "testch\0", 7);
+        pos += 16U;
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_OPEN_ACK | (1U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 0U);
+        pos += 8U;
+        /* Duplicate unknown opens should dedup in UnknownNames */
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_OPEN | (12U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 4U);
+        memcpy(smem + rxOff + pos + 8U, "PMI\0", 4);
+        pos += 16U;
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_OPEN | (13U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 4U);
+        memcpy(smem + rxOff + pos + 8U, "PMI\0", 4);
+        pos += 16U;
+        Wr32(smem, glink.DescOffset + 0x0CU, pos);
+        CHECK(UkeAdspGlinkPollRx(&glink) == UKE_ADSP_OK, "P3W2 PollRx open+dedup");
+        CHECK(glink.Channels[0].Up == 1U && glink.Channels[0].IntentsPosted == 1U, "P3W2 channel UP");
+        CHECK(strcmp(glink.UnknownNames, "PMI") == 0, "ADSP-G11 deduplicates repeated unknown names");
+
+        /* ADSP-G7: RX_INTENT_ACK matches RemoteCid */
+        glink.Channels[0].IntentReqPending = 1U;
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_RX_INTENT_ACK | (9U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 1U);
+        pos += 8U;
+        Wr32(smem, glink.DescOffset + 0x0CU, pos);
+        CHECK(UkeAdspGlinkPollRx(&glink) == UKE_ADSP_OK && glink.Channels[0].IntentReqPending == 0U,
+              "ADSP-G7 RX_INTENT_ACK matches RemoteCid");
+
+        /* ADSP-G8: CMD_CLOSE resets full channel state so clean reopen works */
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_CLOSE | (9U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 0U);
+        pos += 8U;
+        Wr32(smem, glink.DescOffset + 0x0CU, pos);
+        CHECK(UkeAdspGlinkPollRx(&glink) == UKE_ADSP_OK, "ADSP-G8 PollRx CMD_CLOSE");
+        CHECK(glink.Channels[0].Up == 0U && glink.Channels[0].LocalOpenSent == 0U &&
+              glink.Channels[0].IntentsPosted == 0U && glink.Channels[0].RemoteCid == 0U,
+              "ADSP-G8 CMD_CLOSE resets full per-channel state");
+    }
+}
+
 int main(void)
 {
     TestRealMdtFiles();
@@ -563,6 +724,7 @@ int main(void)
     TestFastRpcSmq();
     TestFastRpcConcurrentListener();
     TestP1W2Hardening();
+    TestP3W2Maturation();
     if (gFail == 0) {
         printf("UKE_ADSP_HOST_TEST=PASS (%d assertions passed)\n", gPass);
         return 0;

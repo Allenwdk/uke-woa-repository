@@ -236,6 +236,7 @@ typedef struct _UKE_ADSP_GLINK_CH {
     UINT32 LocalOpenAcked;
     UINT32 RemoteOpen;
     UINT32 IntentsPosted;
+    UINT32 IntentsPostedCount;
     UINT32 Up;
     UINT32 LocalIntentCount;
     UINT32 IntentReqPending;
@@ -245,6 +246,14 @@ typedef struct _UKE_ADSP_GLINK_CH {
     UKE_ADSP_GLINK_RX_FN    OnRx;
     void                   *ClientCtx;
 } UKE_ADSP_GLINK_CH;
+
+#define UKE_ADSP_GLINK_CTRL_Q_DEPTH 32U
+
+typedef struct _UKE_ADSP_GLINK_CTRL_ITEM {
+    UINT16 Cmd;
+    UINT16 P1;
+    UINT32 P2;
+} UKE_ADSP_GLINK_CTRL_ITEM;
 
 typedef struct _UKE_ADSP_GLINK_CTX {
     volatile UINT8 *SmemBase;
@@ -268,7 +277,14 @@ typedef struct _UKE_ADSP_GLINK_CTX {
     UINT32 RxMsgs;
     UINT32 InPollRx;
     UINT32 UnknownOpenCount;
+    UINT32 UnknownCmdCount;
+    UINT32 RxOverflowDrops;
+    UINT32 CtrlRetryDrops;
     char   UnknownNames[64];
+
+    UKE_ADSP_GLINK_CTRL_ITEM CtrlQ[UKE_ADSP_GLINK_CTRL_Q_DEPTH];
+    UINT32 CtrlQHead;
+    UINT32 CtrlQCount;
 
     UKE_ADSP_GLINK_CH Channels[UKE_ADSP_MAX_CHANNELS];
 } UKE_ADSP_GLINK_CTX;

@@ -126,13 +126,79 @@ int UkeFastRpcValidateOutbufs(
 }
 
 /* Slot allocation, response delivery and release share the receive spin lock. */
-int UkeFastRpcReserve(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
-                      UINT32 Bytes, UINT32 Seq, UINT32 PdType)
+static void FrRefreshStats(
+    const UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
+    UKE_FASTRPC_ALLOC_STATS *Stats
+)
+{
+    UINT32 i, active = 0U, aban = 0U, used = 0U, abanBytes = 0U;
+    if (Stats == 0) {
+        return;
+    }
+    for (i = 0U; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
+        if (Slots[i].Ctx != 0ULL) {
+            active++;
+            used += Slots[i].Bytes;
+            if (Slots[i].Abandoned != 0U) {
+                aban++;
+                abanBytes += Slots[i].Bytes;
+            }
+        }
+    }
+    Stats->ActiveSlots = active;
+    Stats->AbandonedSlots = aban;
+    Stats->UsedDmaBytes = used;
+    Stats->AbandonedDmaBytes = abanBytes;
+    if (active > Stats->PeakActiveSlots) {
+        Stats->PeakActiveSlots = active;
+    }
+    if (used > Stats->PeakDmaBytes) {
+        Stats->PeakDmaBytes = used;
+    }
+}
+
+int UkeFastRpcReserveEx(
+    UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
+    UINT32 Bytes,
+    UINT32 Seq,
+    UINT32 PdType,
+    UINT32 Epoch,
+    UINT32 ClientHandleId,
+    UINT32 MaxClientSlots,
+    UINT32 MaxClientBytes,
+    UKE_FASTRPC_ALLOC_STATS *Stats
+)
 {
     UINT32 i, offset = 0U, freeSlot;
-    if (Bytes == 0U || Bytes > UKE_FASTRPC_DMA_BYTES || Bytes % UKE_FASTRPC_PAGE_SIZE != 0U) return -1;
-    for (freeSlot = 0; freeSlot < UKE_FASTRPC_SLOT_COUNT && Slots[freeSlot].Ctx != 0ULL; ++freeSlot) {}
-    if (freeSlot == UKE_FASTRPC_SLOT_COUNT) return -1;
+    UINT32 clientSlots = 0U, clientBytes = 0U, totalUsed = 0U;
+
+    if (Bytes == 0U || Bytes > UKE_FASTRPC_DMA_BYTES || Bytes % UKE_FASTRPC_PAGE_SIZE != 0U) {
+        return -1;
+    }
+
+    for (i = 0U; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
+        if (Slots[i].Ctx != 0ULL) {
+            totalUsed += Slots[i].Bytes;
+            if (ClientHandleId != 0U && Slots[i].ClientHandleId == ClientHandleId) {
+                clientSlots++;
+                clientBytes += Slots[i].Bytes;
+            }
+        }
+    }
+    if (ClientHandleId != 0U) {
+        if ((MaxClientSlots != 0U && clientSlots >= MaxClientSlots) ||
+            (MaxClientBytes != 0U && (clientBytes + Bytes) > MaxClientBytes)) {
+            if (Stats != 0) {
+                Stats->QuotaRejects++;
+            }
+            return -2;
+        }
+    }
+
+    for (freeSlot = 0U; freeSlot < UKE_FASTRPC_SLOT_COUNT && Slots[freeSlot].Ctx != 0ULL; ++freeSlot) {}
+    if (freeSlot == UKE_FASTRPC_SLOT_COUNT) {
+        return -1;
+    }
     while (offset <= UKE_FASTRPC_DMA_BYTES - Bytes) {
         for (i = 0U; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
             const UKE_FASTRPC_SLOT *s = &Slots[i];
@@ -147,7 +213,70 @@ int UkeFastRpcReserve(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
             s->Ctx = UkeFastRpcMakeCtx(Seq, freeSlot + 1U, PdType);
             s->Offset = offset;
             s->Bytes = Bytes;
+            s->Epoch = Epoch;
+            s->ClientHandleId = ClientHandleId;
+            FrRefreshStats(Slots, Stats);
             return (int)freeSlot;
+        }
+    }
+    if (Stats != 0 && (UKE_FASTRPC_DMA_BYTES - totalUsed) >= Bytes) {
+        Stats->FragmentationRejects++;
+    }
+    return -1;
+}
+
+int UkeFastRpcReserve(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
+                      UINT32 Bytes, UINT32 Seq, UINT32 PdType)
+{
+    int rc = UkeFastRpcReserveEx(Slots, Bytes, Seq, PdType, 0U, 0U, 0U, 0U, 0);
+    return (rc < 0) ? -1 : rc;
+}
+
+int UkeFastRpcDeliverEx(
+    UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
+    const UKE_FASTRPC_SMQ_RSP *Rsp,
+    UINT32 CurrentEpoch,
+    UKE_FASTRPC_ALLOC_STATS *Stats,
+    int *OutWasAbandoned
+)
+{
+    UINT32 i;
+    if (OutWasAbandoned != 0) {
+        *OutWasAbandoned = 0;
+    }
+    if (Rsp->IsPdNotify || Rsp->Ctx == 0ULL) {
+        return -1;
+    }
+    for (i = 0U; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
+        UKE_FASTRPC_SLOT *s = &Slots[i];
+        if (s->Ctx == Rsp->Ctx) {
+            if (CurrentEpoch != 0U && s->Epoch != 0U && s->Epoch != CurrentEpoch) {
+                if (Stats != 0) {
+                    Stats->StaleEpochDrops++;
+                }
+                return -1;
+            }
+            if (Rsp->Flags != 0U && Rsp->Flags != 3U) {
+                /* Early-response (e.g. Flags=1) matches slot without completing DSP ownership (Done stays 0). */
+                return (int)i;
+            }
+            if (s->Done) {
+                if (Stats != 0) {
+                    Stats->DuplicateReplies++;
+                }
+                return -1;
+            }
+            s->Retval = Rsp->Retval;
+            s->Done = 1U;
+            if (s->Abandoned) {
+                if (OutWasAbandoned != 0) {
+                    *OutWasAbandoned = 1;
+                }
+                s->Ctx = 0ULL;
+                s->Abandoned = 0U;
+                FrRefreshStats(Slots, Stats);
+            }
+            return (int)i;
         }
     }
     return -1;
@@ -155,27 +284,25 @@ int UkeFastRpcReserve(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
 
 int UkeFastRpcDeliver(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT], const UKE_FASTRPC_SMQ_RSP *Rsp)
 {
-    UINT32 i;
-    if (Rsp->IsPdNotify || Rsp->Ctx == 0ULL) return -1;
-    for (i = 0U; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
-        UKE_FASTRPC_SLOT *s = &Slots[i];
-        if (s->Ctx == Rsp->Ctx) {
-            if (Rsp->Flags != 0U && Rsp->Flags != 3U) return (int)i;
-            if (s->Done) return (int)i;
-            s->Retval = Rsp->Retval;
-            s->Done = 1U;
-            if (s->Abandoned) s->Ctx = 0ULL;
-            return (int)i;
-        }
+    return UkeFastRpcDeliverEx(Slots, Rsp, 0U, 0, 0);
+}
+
+void UkeFastRpcReleaseEx(UKE_FASTRPC_SLOT *Slot, int Submitted, UINT64 NowMs)
+{
+    /* A timeout doesn't revoke DSP access to an already submitted DMA range. */
+    if (!Submitted || Slot->Done) {
+        Slot->Ctx = 0ULL;
+        Slot->Abandoned = 0U;
+        Slot->AbandonedAtMs = 0ULL;
+    } else {
+        Slot->Abandoned = 1U;
+        Slot->AbandonedAtMs = NowMs;
     }
-    return -1;
 }
 
 void UkeFastRpcRelease(UKE_FASTRPC_SLOT *Slot, int Submitted)
 {
-    /* A timeout doesn't revoke DSP access to an already submitted DMA range. */
-    if (!Submitted || Slot->Done) Slot->Ctx = 0ULL;
-    else Slot->Abandoned = 1U;
+    UkeFastRpcReleaseEx(Slot, Submitted, 0ULL);
 }
 
 /*
