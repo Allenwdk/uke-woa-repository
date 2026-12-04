@@ -31,7 +31,7 @@ ExcludeFromSelect = *
 [UkeQupI2cModels.NTarm64.10.0...16299]
 %UkeQupI2c.DeviceDesc% = UkeQupI2c_Inst, ACPI\UKEI0000
 %UkeQupI2c.DeviceDesc% = UkeQupI2c_Inst, ACPI\UKEI0003
-%UkeQupI2c.DeviceDesc% = UkeQupI2c_Inst, ACPI\UKEI0009
+; I2C9 (0x0088C000) is exclusively owned by uke-audio per ADR-001
 %UkeQupI2c.DeviceDesc% = UkeQupI2c_Inst, ACPI\UKEI000A
 
 [UkeQupI2c_Inst.NT]

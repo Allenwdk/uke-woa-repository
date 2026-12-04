@@ -7,6 +7,7 @@
 #pragma warning(pop)
 
 #include "uke_ir_proto.h"
+#include "../../uke-wpss/src/uke_soc_lock_p1.h"
 
 #define UKE_IR_POOL_TAG             'rIKU'
 #define UKE_IR_QUP0_SE1_PHYS        0x00A84000ULL
@@ -146,7 +147,12 @@ static NTSTATUS UkeIrInitHardware(_Inout_ PUKE_IR_CTX Ctx)
             KeStallExecutionProcessor(25U);
         }
     }
-    st = MapMod32(UKE_IR_GCC_BASE + UKE_IR_GCC_VOTE_OFF, 0U, UKE_IR_GCC_VOTE_MASK);
+    {
+        UKE_SOC_LOCK_GUARD clkLock;
+        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
+        st = MapMod32(UKE_IR_GCC_BASE + UKE_IR_GCC_VOTE_OFF, 0U, UKE_IR_GCC_VOTE_MASK);
+        UkeSocLockRelease(&clkLock);
+    }
     if (!NT_SUCCESS(st)) return st;
 
     for (tries = 0U; tries < 200U; ++tries) {

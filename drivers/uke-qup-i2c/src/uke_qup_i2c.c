@@ -8,6 +8,7 @@
 #include <spbcx.h>
 #pragma warning(pop)
 #include "uke_qup_i2c_hw.h"
+#include "../../uke-wpss/src/uke_soc_lock_p1.h"
 
 #define UKE_I2C_POOL_TAG        '2iSU'
 #define UKE_I2C_MAX_SEGMENTS    16U
@@ -294,7 +295,12 @@ static NTSTATUS UkeI2cEnableClocksAndPins(PUKE_I2C_DEV_CTX Ctx)
             }
         }
 
-        status = UkeMapModifyPage32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, 0U, cfg.VoteMask);
+        {
+            UKE_SOC_LOCK_GUARD clkLock;
+            (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
+            status = UkeMapModifyPage32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, 0U, cfg.VoteMask);
+            UkeSocLockRelease(&clkLock);
+        }
         if (!NT_SUCCESS(status)) {
             return status;
         }

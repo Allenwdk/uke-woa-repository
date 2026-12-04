@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "uke_wpss_pil.h"
+#include "uke_soc_lock_p1.h"
 
 static void UkePilZeroMem(void *ptr, UINT32 size)
 {
@@ -501,7 +502,7 @@ static UINT32 UkeSmemScanPartitionForItem(
     return UKE_PIL_ERR_SMEM_NOT_FOUND;
 }
 
-UINT32 UkeSmemAllocUncached(
+static UINT32 UkeSmemAllocUncachedLocked(
     volatile UINT8 *smemBase,
     UINT32 smemSize,
     volatile UINT8 *tcsrLockBase,
@@ -602,6 +603,30 @@ UINT32 UkeSmemAllocUncached(
         *outDataSize = reqSize;
     }
     return UKE_PIL_OK;
+}
+
+UINT32 UkeSmemAllocUncached(
+    volatile UINT8 *smemBase,
+    UINT32 smemSize,
+    volatile UINT8 *tcsrLockBase,
+    UINT32 tcsrLockSize,
+    UINT16 itemId,
+    UINT32 reqSize,
+    const UKE_PIL_OPS *ops,
+    UINT32 *outSmemOffset,
+    UINT32 *outDataSize,
+    UINT32 *outExisted
+)
+{
+    UKE_SOC_LOCK_GUARD lock;
+    UINT32 err;
+    (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_TCSR3_W, UKE_SOC_LOCK_TIMEOUT_MS);
+    err = UkeSmemAllocUncachedLocked(
+        smemBase, smemSize, tcsrLockBase, tcsrLockSize, itemId, reqSize, ops,
+        outSmemOffset, outDataSize, outExisted
+    );
+    UkeSocLockRelease(&lock);
+    return err;
 }
 
 UINT32 UkeSmemGetItem(

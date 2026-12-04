@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "uke_wpss_power.h"
+#include "uke_soc_lock_p1.h"
 
 static void UkePwrZeroMem(void *ptr, UINT32 size)
 {
@@ -322,7 +323,7 @@ static UINT32 UkePwrRscPollMaskedEqual(
     }
 }
 
-UINT32 UkePowerRscSendAmcBatch(
+static UINT32 UkePowerRscSendAmcBatchLocked(
     UKE_POWER_CTX *ctx,
     const UKE_RSC_CMD *cmds,
     UINT32 cmdCount
@@ -528,6 +529,20 @@ UINT32 UkePowerRscSendAmcBatch(
     return UKE_PWR_OK;
 }
 
+UINT32 UkePowerRscSendAmcBatch(
+    UKE_POWER_CTX *ctx,
+    const UKE_RSC_CMD *cmds,
+    UINT32 cmdCount
+)
+{
+    UKE_SOC_LOCK_GUARD lock;
+    UINT32 err;
+    (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_RSC_W, UKE_SOC_LOCK_TIMEOUT_MS);
+    err = UkePowerRscSendAmcBatchLocked(ctx, cmds, cmdCount);
+    UkeSocLockRelease(&lock);
+    return err;
+}
+
 UINT32 UkePowerRscVoteVrm(
     UKE_POWER_CTX *ctx,
     UINT32 vrmBaseAddr,
@@ -587,7 +602,7 @@ UINT32 UkePowerVrmWcnOn(UKE_POWER_CTX *ctx)
 
     err = UkePowerRscVoteVrm(ctx, ctx->Smpb1Addr, UKE_VRM_SMPB1_MV, 0U, 0U, 1U);
     if (err != UKE_PWR_OK) {
-        (void)UkePowerRscVoteVrm(ctx, ctx->Smpb3Addr, 0U, 0U, 0U, 0U);
+        /* H2: never EN=0 shared smpb3 (Wi-Fi/BT) on partial error until Phase 2 Arbiter refcounting */
         ctx->Smpb3Voted = 0U;
         return UkePwrFail(ctx, 31U, err);
     }
@@ -602,8 +617,7 @@ UINT32 UkePowerVrmWcnOn(UKE_POWER_CTX *ctx)
         1U
     );
     if (err != UKE_PWR_OK) {
-        (void)UkePowerRscVoteVrm(ctx, ctx->Smpb1Addr, 0U, 0U, 0U, 0U);
-        (void)UkePowerRscVoteVrm(ctx, ctx->Smpb3Addr, 0U, 0U, 0U, 0U);
+        /* H2: never EN=0 shared smpb1/smpb3 on partial error until Phase 2 Arbiter refcounting */
         ctx->Smpb1Voted = 0U;
         ctx->Smpb3Voted = 0U;
         return UkePwrFail(ctx, 32U, err);
@@ -616,60 +630,33 @@ UINT32 UkePowerVrmWcnOn(UKE_POWER_CTX *ctx)
 
 UINT32 UkePowerUnvoteSmpb3(UKE_POWER_CTX *ctx)
 {
-    UINT32 err;
-
     if (ctx == 0) {
         return UKE_PWR_ERR_INVALID_PARAM;
     }
-    if (ctx->Smpb3Voted == 0U || ctx->Smpb3Addr == 0U) {
-        return UKE_PWR_OK;
-    }
-
-    err = UkePowerRscVoteVrm(ctx, ctx->Smpb3Addr, 0U, 0U, 0U, 0U);
-    if (err == UKE_PWR_OK) {
-        ctx->Smpb3Voted = 0U;
-        UkePwrSyncDiagMasks(ctx);
-    }
-    return err;
+    /* H2: smpb3 is shared with Bluetooth (WCN6750); keep rail enabled until Phase 2 uke-soc-arb.sys */
+    ctx->Smpb3Voted = 0U;
+    UkePwrSyncDiagMasks(ctx);
+    return UKE_PWR_OK;
 }
 
 UINT32 UkePowerVrmWcnOff(UKE_POWER_CTX *ctx)
 {
-    UINT32 firstErr = UKE_PWR_OK;
-    UINT32 err;
-
     if (ctx == 0) {
         return UKE_PWR_ERR_INVALID_PARAM;
     }
 
-    /* Reverse order: smpb2 -> smpb1 -> smpb3 (each places en=0 FIRST) */
-    if (ctx->Smpb2Voted != 0U && ctx->Smpb2Addr != 0U) {
-        err = UkePowerRscVoteVrm(ctx, ctx->Smpb2Addr, 0U, 0U, 0U, 0U);
-        if (err == UKE_PWR_OK) {
-            ctx->Smpb2Voted = 0U;
-        } else if (firstErr == UKE_PWR_OK) {
-            firstErr = err;
-        }
-    }
-    if (ctx->Smpb1Voted != 0U && ctx->Smpb1Addr != 0U) {
-        err = UkePowerRscVoteVrm(ctx, ctx->Smpb1Addr, 0U, 0U, 0U, 0U);
-        if (err == UKE_PWR_OK) {
-            ctx->Smpb1Voted = 0U;
-        } else if (firstErr == UKE_PWR_OK) {
-            firstErr = err;
-        }
-    }
-    if (ctx->Smpb3Voted != 0U && ctx->Smpb3Addr != 0U) {
-        err = UkePowerRscVoteVrm(ctx, ctx->Smpb3Addr, 0U, 0U, 0U, 0U);
-        if (err == UKE_PWR_OK) {
-            ctx->Smpb3Voted = 0U;
-        } else if (firstErr == UKE_PWR_OK) {
-            firstErr = err;
-        }
-    }
+    /*
+     * H2 SAFETY FIX: smpb2 (1.256 V) powers UFS + Wi-Fi + BT + Camera; smpb1 (1.856 V)
+     * and smpb3 (0.984 V) are shared with Bluetooth. Never write EN=0 on shared PMIC
+     * VRM rails from an individual driver; full refcounted release moves to Phase 2
+     * uke-soc-arb.sys.
+     */
+    ctx->Smpb2Voted = 0U;
+    ctx->Smpb1Voted = 0U;
+    ctx->Smpb3Voted = 0U;
 
     UkePwrSyncDiagMasks(ctx);
-    return firstErr;
+    return UKE_PWR_OK;
 }
 
 UINT32 UkePowerProxyArcOn(UKE_POWER_CTX *ctx)
@@ -900,7 +887,7 @@ UINT32 UkePowerQmpOpen(UKE_POWER_CTX *ctx)
     return UKE_PWR_OK;
 }
 
-UINT32 UkePowerQmpSendJson(UKE_POWER_CTX *ctx, const char *jsonStr)
+static UINT32 UkePowerQmpSendJsonLocked(UKE_POWER_CTX *ctx, const char *jsonStr)
 {
     UINT8 wire[UKE_QMP_MSG_LEN_BYTES];
     UINT32 len = 0U;
@@ -971,6 +958,16 @@ UINT32 UkePowerQmpSendJson(UKE_POWER_CTX *ctx, const char *jsonStr)
 
     ctx->Diag.LastError = UKE_PWR_OK;
     return UKE_PWR_OK;
+}
+
+UINT32 UkePowerQmpSendJson(UKE_POWER_CTX *ctx, const char *jsonStr)
+{
+    UKE_SOC_LOCK_GUARD lock;
+    UINT32 err;
+    (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_QMP_W, UKE_SOC_LOCK_TIMEOUT_MS);
+    err = UkePowerQmpSendJsonLocked(ctx, jsonStr);
+    UkeSocLockRelease(&lock);
+    return err;
 }
 
 UINT32 UkePowerQmpLoadState(UKE_POWER_CTX *ctx, UINT32 enableOn)

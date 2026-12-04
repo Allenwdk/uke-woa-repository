@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "uke_camera_hw.h"
 #include "uke_camera_stage1_tables.h"
+#include "../../uke-wpss/src/uke_soc_lock_p1.h"
 
 #if defined(_M_ARM64) && (defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD))
 #include <intrin.h>
@@ -363,7 +364,7 @@ static uke_u32 UkeCamRscPollEq(
     }
 }
 
-static uke_u32 UkeCamRscSendAmcBatch(
+static uke_u32 UkeCamRscSendAmcBatchLocked(
     UKE_CAM_HW_CTX *ctx,
     const UKE_CAM_RSC_CMD *cmds,
     uke_u32 cmdCount
@@ -520,6 +521,20 @@ static uke_u32 UkeCamRscSendAmcBatch(
     UkeCamWr32(ctx->Mmio.RscBase, UKE_CAM_RSC_REG_IRQ_CLEAR, tcsBit);
     UkeCamBarrier();
     return UKE_CAM_HW_OK;
+}
+
+static uke_u32 UkeCamRscSendAmcBatch(
+    UKE_CAM_HW_CTX *ctx,
+    const UKE_CAM_RSC_CMD *cmds,
+    uke_u32 cmdCount
+)
+{
+    UKE_SOC_LOCK_GUARD lock;
+    uke_u32 err;
+    (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_RSC_W, UKE_SOC_LOCK_TIMEOUT_MS);
+    err = UkeCamRscSendAmcBatchLocked(ctx, cmds, cmdCount);
+    UkeSocLockRelease(&lock);
+    return err;
 }
 
 uke_u32 UkeCamHwVoteVrmRail(UKE_CAM_HW_CTX *ctx, uke_u32 railIdx, uke_u32 enable)
@@ -1598,7 +1613,7 @@ typedef struct _UKE_CAM_SMMU_BYPASS {
     uke_u32 GlobalSize;
 } UKE_CAM_SMMU_BYPASS;
 
-static uke_u32 UkeCamSmmuConfigureBypassEx(
+static uke_u32 UkeCamSmmuConfigureBypassExLocked(
     UKE_CAM_HW_CTX *ctx,
     uke_u32 sid,
     uke_u32 sidMask,
@@ -1749,6 +1764,21 @@ static uke_u32 UkeCamSmmuConfigureBypassEx(
     return UKE_CAM_HW_OK;
 }
 
+static uke_u32 UkeCamSmmuConfigureBypassEx(
+    UKE_CAM_HW_CTX *ctx,
+    uke_u32 sid,
+    uke_u32 sidMask,
+    UKE_CAM_SMMU_BYPASS *outCtx
+)
+{
+    UKE_SOC_LOCK_GUARD lock;
+    uke_u32 err;
+    (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
+    err = UkeCamSmmuConfigureBypassExLocked(ctx, sid, sidMask, outCtx);
+    UkeSocLockRelease(&lock);
+    return err;
+}
+
 static uke_u32 UkeCamSmmuConfigureBypass(
     UKE_CAM_HW_CTX *ctx,
     uke_u32 sid,
@@ -1762,7 +1792,9 @@ static void UkeCamSmmuReleaseBypass(UKE_CAM_HW_CTX *ctx, UKE_CAM_SMMU_BYPASS *sm
 {
     if (smmuCtx != 0 && smmuCtx->Configured != 0U && smmuCtx->OwnedSlot != 0U &&
         ctx != 0 && ctx->Mmio.SmmuBase != 0 && smmuCtx->Slot < 128U) {
+        UKE_SOC_LOCK_GUARD lock;
         volatile uke_u8 *smmu = ctx->Mmio.SmmuBase;
+        (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
         /*
          * Clean EL2-safe teardown (matching uke_wpss_smmu):
          *   S2CR=TYPE=2 FAULT -> SMR=0 -> CBA2R=0.
@@ -1778,6 +1810,7 @@ static void UkeCamSmmuReleaseBypass(UKE_CAM_HW_CTX *ctx, UKE_CAM_SMMU_BYPASS *sm
             UkeCamWr32(gr1, UKE_CAM_SMMU_GR1_CBA2R_BASE + (smmuCtx->Bank * 4U), 0U);
         }
         UkeCamDsbSy();
+        UkeSocLockRelease(&lock);
     }
     if (smmuCtx != 0) {
         smmuCtx->Configured = 0U;
@@ -1815,7 +1848,6 @@ static uke_u32 UkeCamQup1ClocksEnable(
     volatile uke_u8 *gccS0   = ctx->Mmio.GccQup1S0PageBase;
     volatile uke_u8 *gccWrap = ctx->Mmio.GccQup1WrapPageBase;
     volatile uke_u8 *gccVote = ctx->Mmio.GccVotePageBase;
-    uke_u32 voteBefore;
     uke_u32 dfsCtrl;
     uke_u64 fallbackUs = 0ULL;
     uke_u64 deadlineUs;
@@ -1827,10 +1859,6 @@ static uke_u32 UkeCamQup1ClocksEnable(
         ctx->Mmio.GccVotePageSize < UKE_CAM_GCC_VOTE_PAGE_SIZE) {
         return UKE_CAM_HW_ERR_NOT_MAPPED;
     }
-
-    voteBefore = UkeCamRd32(gccVote, UKE_GCC_APCS_VOTE2_OFF);
-    st->VoteBefore  = voteBefore;
-    st->WeVotedBits = UKE_GCC_QUP1_SE0_VOTE_MASK & ~voteBefore;
 
     /* Configure gcc_qupv3_wrap1_s0_clk_src to 19.2 MHz bi_tcxo when DFS is disabled */
     dfsCtrl = UkeCamRd32(gccS0, UKE_GCC_QUP1_S0_DFS_CTRL_OFF);
@@ -1862,10 +1890,19 @@ static uke_u32 UkeCamQup1ClocksEnable(
         }
     }
 
-    /* Vote wrap1 + S0 bits in GCC_APCS_CLOCK_BRANCH_ENA_VOTE_2 (0x00152010) */
-    if (st->WeVotedBits != 0U) {
-        UkeCamWr32(gccVote, UKE_GCC_APCS_VOTE2_OFF, voteBefore | UKE_GCC_QUP1_SE0_VOTE_MASK);
-        UkeCamBarrier();
+    /* Vote wrap1 + S0 bits in GCC_APCS_CLOCK_BRANCH_ENA_VOTE_2 (0x00152010) under cross-driver lock */
+    {
+        UKE_SOC_LOCK_GUARD clkLock;
+        uke_u32 voteNow;
+        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
+        voteNow = UkeCamRd32(gccVote, UKE_GCC_APCS_VOTE2_OFF);
+        st->VoteBefore  = voteNow;
+        st->WeVotedBits = UKE_GCC_QUP1_SE0_VOTE_MASK & ~voteNow;
+        if (st->WeVotedBits != 0U) {
+            UkeCamWr32(gccVote, UKE_GCC_APCS_VOTE2_OFF, voteNow | UKE_GCC_QUP1_SE0_VOTE_MASK);
+            UkeCamBarrier();
+        }
+        UkeSocLockRelease(&clkLock);
     }
     st->Voted = 1U;
 
@@ -1914,23 +1951,28 @@ static void UkeCamQup1ClocksUnwind(
         return;
     }
 
-    voteCur = UkeCamRd32(gccVote, UKE_GCC_APCS_VOTE2_OFF);
-    if (st->Voted != 0U && st->WeVotedBits != 0U) {
-        clearMask = st->WeVotedBits;
-        /*
-         * HARD QUP1 CONCURRENCY GUARD:
-         *   1. Never clear any bit that was already set in VoteBefore (wasOn preservation).
-         *   2. If ANY other QUP1 SE (S1..S7, e.g., I2C9/I2CA/UART) is currently voted ON,
-         *      NEVER clear shared wrapper bits 0..3 (core/s_ahb/m_ahb/core_2x)!
-         */
-        if ((voteCur & UKE_GCC_QUP1_OTHER_SE_MASK) != 0U) {
-            clearMask &= ~UKE_GCC_QUP1_WRAP_VOTE_MASK;
+    {
+        UKE_SOC_LOCK_GUARD clkLock;
+        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
+        voteCur = UkeCamRd32(gccVote, UKE_GCC_APCS_VOTE2_OFF);
+        if (st->Voted != 0U && st->WeVotedBits != 0U) {
+            clearMask = st->WeVotedBits;
+            /*
+             * HARD QUP1 CONCURRENCY GUARD:
+             *   1. Never clear any bit that was already set in VoteBefore (wasOn preservation).
+             *   2. If ANY other QUP1 SE (S1..S7, e.g., I2C9/I2CA/UART) is currently voted ON,
+             *      NEVER clear shared wrapper bits 0..3 (core/s_ahb/m_ahb/core_2x)!
+             */
+            if ((voteCur & UKE_GCC_QUP1_OTHER_SE_MASK) != 0U) {
+                clearMask &= ~UKE_GCC_QUP1_WRAP_VOTE_MASK;
+            }
+            if (clearMask != 0U) {
+                UkeCamWr32(gccVote, UKE_GCC_APCS_VOTE2_OFF, voteCur & ~clearMask);
+                voteCur = UkeCamRd32(gccVote, UKE_GCC_APCS_VOTE2_OFF);
+                UkeCamBarrier();
+            }
         }
-        if (clearMask != 0U) {
-            UkeCamWr32(gccVote, UKE_GCC_APCS_VOTE2_OFF, voteCur & ~clearMask);
-            voteCur = UkeCamRd32(gccVote, UKE_GCC_APCS_VOTE2_OFF);
-            UkeCamBarrier();
-        }
+        UkeSocLockRelease(&clkLock);
     }
     if (outVoteAfter != 0) {
         *outVoteAfter = voteCur;

@@ -1083,15 +1083,24 @@ void UkeSmmuAnalyzeSlots(UKE_WPSS_SMMU_RO_REPORT *report)
         for (cb = 0U; cb < cbCount; ++cb) {
             if (report->Cbar[cb] != 0U) {
                 report->NonZeroCbarCount++;
-                cbUsed[cb] = 1U;
             }
         }
     }
 
+    /* Pass 1: prefer untouched CB (no valid S2CR AND CBAR == 0) */
     for (cb = 0U; cb < cbCount; ++cb) {
-        if (cbUsed[cb] == 0U) {
+        if (cbUsed[cb] == 0U && (report->CbarReadable == 0U || report->Cbar[cb] == 0U)) {
             report->FirstFreeCb = cb;
             break;
+        }
+    }
+    /* Pass 2 (H3 EL2 reclamation): if all CBARs are sticky non-zero, reclaim unused non-display CB > 0 */
+    if (report->FirstFreeCb == UKE_SMMU_INVALID_IDX) {
+        for (cb = 1U; cb < cbCount; ++cb) {
+            if (cbUsed[cb] == 0U && cb != report->DisplayHandoffCbIdx) {
+                report->FirstFreeCb = cb;
+                break;
+            }
         }
     }
 

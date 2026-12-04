@@ -6628,6 +6628,37 @@ int main(void)
     TestStage7Wpa3EapAndBssAging();
     TestStage8DfsCsaAndAntiDisconnect();
 
+    /* 12. P1-W4: Shared VRM rail protection (H2) & EL2 sticky CBAR reclamation (H3) */
+    {
+        UKE_POWER_CTX pwr;
+        UKE_WPSS_SMMU_RO_REPORT ro;
+        UINT32 i;
+        memset(&pwr, 0, sizeof(pwr));
+        pwr.Smpb1Addr = 0x30100U; pwr.Smpb1Voted = 1U;
+        pwr.Smpb2Addr = 0x30200U; pwr.Smpb2Voted = 1U;
+        pwr.Smpb3Addr = 0x30300U; pwr.Smpb3Voted = 1U;
+        /* RscBase is NULL: if UkePowerVrmWcnOff or UkePowerUnvoteSmpb3 tried to write EN=0 via RSC, it would fail! */
+        CHECK(UkePowerUnvoteSmpb3(&pwr) == UKE_PWR_OK && pwr.Smpb3Voted == 0U,
+              "P1-W4 H2: UkePowerUnvoteSmpb3 never issues EN=0 on shared smpb3");
+        pwr.Smpb3Voted = 1U;
+        CHECK(UkePowerVrmWcnOff(&pwr) == UKE_PWR_OK &&
+              pwr.Smpb1Voted == 0U && pwr.Smpb2Voted == 0U && pwr.Smpb3Voted == 0U,
+              "P1-W4 H2: UkePowerVrmWcnOff never issues EN=0 on shared smpb2/smpb1/smpb3");
+
+        memset(&ro, 0, sizeof(ro));
+        ro.SmmuValid = 1U;
+        ro.NumSmrg = 4U; ro.SmrCount = 4U;
+        ro.NumCb = 4U;   ro.CbCount = 4U;
+        ro.PageSizeBytes = 4096U;
+        ro.CbarReadable = 1U;
+        /* SMR 0 points to Display CB 0; SMR 1 points to CB 1; all CBARs are EL2-sticky non-zero */
+        ro.Smr[0]  = 0x80000400U; ro.S2cr[0] = 0U; /* CB 0 */
+        ro.Smr[1]  = 0x80001400U; ro.S2cr[1] = 1U; /* CB 1 */
+        for (i = 0U; i < 4U; ++i) { ro.Cbar[i] = 0x00030000U; }
+        UkeSmmuAnalyzeSlots(&ro);
+        CHECK(ro.FirstFreeCb == 2U, "P1-W4 H3: EL2 sticky CBAR fallback reclaims unused CB 2");
+    }
+
     free(smem);
     printf("UKE_WPSS_HOST_TEST=PASS (%d assertions passed)\n", g_AssertCount);
     return 0;

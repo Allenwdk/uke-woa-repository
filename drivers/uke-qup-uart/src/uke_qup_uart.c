@@ -10,6 +10,7 @@
 #pragma warning(pop)
 
 #include "uke_qup_uart_hw.h"
+#include "../../uke-wpss/src/uke_soc_lock_p1.h"
 
 #define UKE_UART_POOL_TAG          'rUaU'
 #define UKE_UART_RX_RING_SIZE      4096U
@@ -295,10 +296,13 @@ static VOID UkeUartEnsureSourcePllVote(_In_ PUKE_UART_DEV_CTX Ctx, _In_ uke_u32 
     uke_u32 srcSel = (CfgRcgrVal >> 8) & 0x7U;
 
     if ((srcSel == 1U || srcSel == 6U) && Ctx->GccVotePageVa != NULL) {
+        UKE_SOC_LOCK_GUARD clkLock;
+        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
         if ((UkePageRead32(Ctx->GccVotePageVa, UKE_GCC_APCS_PLL_ENA_VOTE) & UKE_GCC_GPLL0_VOTE_BIT) == 0U) {
             UkePageSetBits32(Ctx->GccVotePageVa, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT);
             KeStallExecutionProcessor(50U);
         }
+        UkeSocLockRelease(&clkLock);
     }
 }
 
@@ -458,7 +462,12 @@ static NTSTATUS UkeUartEnableClocksAndPins(_In_ PUKE_UART_DEV_CTX Ctx)
     }
 
     /* Vote wrapper & SE branches first so HW_CLK_CTRL_MODE RCG updates never stall on gated roots */
-    UkePageSetBits32(Ctx->GccVotePageVa, Ctx->HwCfg.WrapVoteRegOffset, Ctx->HwCfg.WrapVoteMask);
+    {
+        UKE_SOC_LOCK_GUARD clkLock;
+        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
+        UkePageSetBits32(Ctx->GccVotePageVa, Ctx->HwCfg.WrapVoteRegOffset, Ctx->HwCfg.WrapVoteMask);
+        UkeSocLockRelease(&clkLock);
+    }
 
     for (i = 0U; i < 200U; ++i) {
         uke_u32 seCbcr = UkePageRead32(Ctx->GccHaltPageVa, Ctx->HwCfg.SeBranchHaltOffset);
@@ -2119,6 +2128,7 @@ NTSTATUS UkeUartEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Devi
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttrs, UKE_UART_DEV_CTX);
+    devAttrs.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfDeviceCreate(&DeviceInit, &devAttrs, &device);
     if (!NT_SUCCESS(status)) {
         return status;

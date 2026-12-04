@@ -12,6 +12,7 @@
 
 #include "uke_usb_phy_hw.h"
 #include "uke_usb_phy_ioctl.h"
+#include "../../uke-wpss/src/uke_soc_lock_p1.h"
 
 #define UKE_USB_PHY_POOL_TAG        'puKU'
 #define UKE_USB_PHY_REG_MAX_CHARS   191U
@@ -255,7 +256,12 @@ static NTSTATUS UkeUsbEnsureSmmuBypass(_Inout_ PUKE_USB_PHY_CTX Ctx)
     uke_u32 bank = 0xFFFFFFFFU;
     uke_u32 i;
     uke_u32 smrWant = UkeUsbSmmuBuildSmr(UKE_USB_SMMU_SID);
+    uke_u8  usedCb[128];
+    UKE_SOC_LOCK_GUARD smmuLock;
     NTSTATUS status = STATUS_UNSUCCESSFUL;
+
+    RtlZeroMemory(usedCb, sizeof(usedCb));
+    (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
 
     pa.QuadPart = (LONGLONG)UKE_USB_APPS_SMMU_BASE;
     gr0 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
@@ -281,6 +287,13 @@ static NTSTATUS UkeUsbEnsureSmmuBypass(_Inout_ PUKE_USB_PHY_CTX Ctx)
     for (i = 0U; i < numSmrg; ++i) {
         uke_u32 smr = READ_REGISTER_ULONG(&gr0[(UKE_USB_SMMU_GR0_SMR_BASE / 4U) + i]);
         if ((smr & UKE_USB_SMMU_SMR_VALID) != 0U) {
+            uke_u32 s2cr = READ_REGISTER_ULONG(&gr0[(UKE_USB_SMMU_GR0_S2CR_BASE / 4U) + i]);
+            if (((s2cr >> 16U) & 0x3U) == 0U) {
+                uke_u32 cbNdx = s2cr & 0xFFU;
+                if (cbNdx < 128U) {
+                    usedCb[cbNdx] = 1U;
+                }
+            }
             if ((smr & UKE_USB_SMMU_SMR_ID_MASK) == UKE_USB_SMMU_SID &&
                 ((smr >> 16U) & UKE_USB_SMMU_SMR_ID_MASK) == 0U) {
                 existingSlot = i;
@@ -322,26 +335,34 @@ static NTSTATUS UkeUsbEnsureSmmuBypass(_Inout_ PUKE_USB_PHY_CTX Ctx)
     }
 
     UkeUsbWriteParamDword(L"SmmuAlreadyConfigured", 0U);
-    for (i = 1U; i < numCb; ++i) {
-        uke_u32 cand = i;
-        volatile ULONG *candCb;
-        uke_u32 sctlr;
-        uke_u32 cbar = READ_REGISTER_ULONG(&gr1[(UKE_USB_SMMU_GR1_CBAR_BASE / 4U) + cand]);
-        if (cbar != 0U) {
-            continue;
+    /* Pass 1: prefer untouched CB (unused by any valid S2CR AND CBAR == 0); Pass 2: EL2-reclaimable unused CB */
+    {
+        uke_u32 pass;
+        for (pass = 0U; pass < 2U && cb == NULL; ++pass) {
+            for (i = 1U; i < numCb; ++i) {
+                uke_u32 cand = i;
+                volatile ULONG *candCb;
+                uke_u32 sctlr;
+                if (cand < 128U && usedCb[cand] != 0U) {
+                    continue;
+                }
+                if (pass == 0U && READ_REGISTER_ULONG(&gr1[(UKE_USB_SMMU_GR1_CBAR_BASE / 4U) + cand]) != 0U) {
+                    continue;
+                }
+                pa.QuadPart = (LONGLONG)(UKE_USB_APPS_SMMU_BASE + (uke_u64)globalSize + ((uke_u64)cand * (uke_u64)pageSize));
+                candCb = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
+                if (candCb == NULL) {
+                    continue;
+                }
+                sctlr = READ_REGISTER_ULONG(&candCb[UKE_USB_SMMU_CB_SCTLR / 4U]);
+                if ((sctlr & 1U) == 0U) {
+                    bank = cand;
+                    cb = candCb;
+                    break;
+                }
+                MmUnmapIoSpace((PVOID)candCb, 0x1000U);
+            }
         }
-        pa.QuadPart = (LONGLONG)(UKE_USB_APPS_SMMU_BASE + (uke_u64)globalSize + ((uke_u64)cand * (uke_u64)pageSize));
-        candCb = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-        if (candCb == NULL) {
-            continue;
-        }
-        sctlr = READ_REGISTER_ULONG(&candCb[UKE_USB_SMMU_CB_SCTLR / 4U]);
-        if ((sctlr & 1U) == 0U) {
-            bank = cand;
-            cb = candCb;
-            break;
-        }
-        MmUnmapIoSpace((PVOID)candCb, 0x1000U);
     }
 
     if (cb == NULL || bank == 0xFFFFFFFFU) {
@@ -379,6 +400,7 @@ done:
     if (gr0 != NULL) {
         MmUnmapIoSpace((PVOID)gr0, 0x1000U);
     }
+    UkeSocLockRelease(&smmuLock);
     Ctx->Status.SmmuStatus = (unsigned int)status;
     return status;
 }

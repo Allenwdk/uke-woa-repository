@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "uke_adsp_proto.h"
+#include "../../uke-wpss/src/uke_soc_lock_p1.h"
 
 /* =========================================================================
  * Low-Level Memory, Barrier & MMIO Helpers (Zero CRT Dependencies)
@@ -569,7 +570,7 @@ UINT32 UkeAdspSmemGetItem(
     return SmemScanPartition(smemBase, &part, itemId, outOffset, outSize);
 }
 
-UINT32 UkeAdspSmemAllocUncached(
+static UINT32 UkeAdspSmemAllocUncachedLocked(
     volatile UINT8 *smemBase,
     UINT32 smemSize,
     volatile UINT8 *tcsrLockBase,
@@ -645,6 +646,31 @@ UINT32 UkeAdspSmemAllocUncached(
     if (outOffset != 0) { *outOffset = payloadOff; }
     if (outSize != 0) { *outSize = reqSize; }
     return UKE_ADSP_OK;
+}
+
+UINT32 UkeAdspSmemAllocUncached(
+    volatile UINT8 *smemBase,
+    UINT32 smemSize,
+    volatile UINT8 *tcsrLockBase,
+    UINT32 tcsrLockSize,
+    const UKE_ADSP_PROTO_OPS *ops,
+    UINT16 remoteHost,
+    UINT16 itemId,
+    UINT32 reqSize,
+    UINT32 *outOffset,
+    UINT32 *outSize,
+    UINT32 *outExisted
+)
+{
+    UKE_SOC_LOCK_GUARD lock;
+    UINT32 err;
+    (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_TCSR3_W, UKE_SOC_LOCK_TIMEOUT_MS);
+    err = UkeAdspSmemAllocUncachedLocked(
+        smemBase, smemSize, tcsrLockBase, tcsrLockSize, ops,
+        remoteHost, itemId, reqSize, outOffset, outSize, outExisted
+    );
+    UkeSocLockRelease(&lock);
+    return err;
 }
 
 UINT32 UkeAdspReadCrashReason(

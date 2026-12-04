@@ -8,6 +8,7 @@
 #include <spbcx.h>
 #pragma warning(pop)
 #include "uke_qup_spi_hw.h"
+#include "../../uke-wpss/src/uke_soc_lock_p1.h"
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSYSAPI
@@ -1493,16 +1494,22 @@ static NTSTATUS UkeSpiConfigureSmmuBypass(PUKE_SPI_DEV_CTX Ctx)
     uke_u32 i;
     uke_u32 smrWant = UkeSmmuBuildSmr(UKE_SM7675_QUP0_SMMU_SID);
     uke_u32 smrAfter = 0U, s2crAfter = 0U, cbarAfter = 0U, cba2rAfter = 0U, sctlrAfter = 0U;
+    uke_u8  usedCb[128];
+    UKE_SOC_LOCK_GUARD smmuLock;
     NTSTATUS status = STATUS_UNSUCCESSFUL;
 
     Ctx->SmmuBypassConfigured = FALSE;
     Ctx->SmmuOwnedSlot = FALSE;
     Ctx->SmmuSlot = 0xFFFFFFFFU;
     Ctx->SmmuBank = 0xFFFFFFFFU;
+    RtlZeroMemory(usedCb, sizeof(usedCb));
+
+    (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
 
     pa.QuadPart = (LONGLONG)UKE_SM7675_APPS_SMMU_BASE;
     gr0 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
     if (gr0 == NULL) {
+        UkeSocLockRelease(&smmuLock);
         UkeSpiWriteParamDword(L"SpiSmmuStatus", (ULONG)STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1524,10 +1531,17 @@ static NTSTATUS UkeSpiConfigureSmmuBypass(PUKE_SPI_DEV_CTX Ctx)
         goto cleanup;
     }
 
-    /* Check for an existing SID 0xA3 entry or pick the highest free SMR slot */
+    /* Check for an existing SID 0xA3 entry, record ALL CBs bound by valid S2CRs (H3), or pick highest free SMR slot */
     for (i = 0U; i < numSmrg; ++i) {
         uke_u32 smr = READ_REGISTER_ULONG(&gr0[(UKE_SMMU_GR0_SMR_BASE / 4U) + i]);
         if ((smr & UKE_SMMU_SMR_VALID) != 0U) {
+            uke_u32 s2cr = READ_REGISTER_ULONG(&gr0[(UKE_SMMU_GR0_S2CR_BASE / 4U) + i]);
+            if (((s2cr >> 16U) & 0x3U) == 0U) {
+                uke_u32 cbNdx = s2cr & 0xFFU;
+                if (cbNdx < 128U) {
+                    usedCb[cbNdx] = 1U;
+                }
+            }
             if ((smr & UKE_SMMU_SMR_ID_MASK) == UKE_SM7675_QUP0_SMMU_SID &&
                 ((smr >> 16) & UKE_SMMU_SMR_ID_MASK) == 0U) {
                 existingSlot = i;
@@ -1547,12 +1561,15 @@ static NTSTATUS UkeSpiConfigureSmmuBypass(PUKE_SPI_DEV_CTX Ctx)
         goto cleanup;
     }
 
-    /* Pick the highest non-translating context bank (default bank = numCb - 1) for Stage-1-off identity pass-through */
+    /* H3: Pick highest free context bank (unused by any valid S2CR AND SCTLR.M == 0; never steal Camera/USB CB!) */
     for (i = numCb; i > 1U; --i) {
         uke_u32 cand = i - 1U;
         volatile ULONG *candCb;
         uke_u32 sctlr;
 
+        if (cand < 128U && usedCb[cand] != 0U) {
+            continue;
+        }
         pa.QuadPart = (LONGLONG)(UKE_SM7675_APPS_SMMU_BASE + (uke_u64)globalSize + ((uke_u64)cand * (uke_u64)pageSize));
         candCb = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
         if (candCb == NULL) {
@@ -1626,6 +1643,7 @@ cleanup:
     if (gr0 != NULL) {
         MmUnmapIoSpace((PVOID)gr0, 0x1000U);
     }
+    UkeSocLockRelease(&smmuLock);
     UkeSpiWriteParamDword(L"SpiSmmuStatus", (ULONG)status);
     return status;
 }
@@ -1635,14 +1653,30 @@ static VOID UkeSpiReleaseSmmuBypass(PUKE_SPI_DEV_CTX Ctx)
     if (Ctx->SmmuBypassConfigured && Ctx->SmmuOwnedSlot && Ctx->SmmuSlot < 128U) {
         PHYSICAL_ADDRESS pa;
         volatile ULONG *gr0;
+        volatile ULONG *gr1 = NULL;
+        UKE_SOC_LOCK_GUARD smmuLock;
 
+        (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
         pa.QuadPart = (LONGLONG)UKE_SM7675_APPS_SMMU_BASE;
         gr0 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
         if (gr0 != NULL) {
+            /* H3: EL2-safe teardown: S2CR=TYPE=2(FAULT) -> SMR=0 -> CBA2R=0 */
+            WRITE_REGISTER_ULONG(&gr0[(UKE_SMMU_GR0_S2CR_BASE / 4U) + Ctx->SmmuSlot], (2U << 16U));
+            UkeDmaBarrier();
             WRITE_REGISTER_ULONG(&gr0[(UKE_SMMU_GR0_SMR_BASE / 4U) + Ctx->SmmuSlot], 0U);
             UkeDmaBarrier();
             MmUnmapIoSpace((PVOID)gr0, 0x1000U);
         }
+        if (Ctx->SmmuBank < 128U && Ctx->SmmuPageSize != 0U) {
+            pa.QuadPart = (LONGLONG)(UKE_SM7675_APPS_SMMU_BASE + (uke_u64)Ctx->SmmuPageSize);
+            gr1 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
+            if (gr1 != NULL) {
+                WRITE_REGISTER_ULONG(&gr1[(UKE_SMMU_GR1_CBA2R_BASE / 4U) + Ctx->SmmuBank], 0U);
+                UkeDmaBarrier();
+                MmUnmapIoSpace((PVOID)gr1, 0x1000U);
+            }
+        }
+        UkeSocLockRelease(&smmuLock);
     }
     Ctx->SmmuBypassConfigured = FALSE;
     Ctx->SmmuOwnedSlot = FALSE;
@@ -2143,6 +2177,8 @@ static NTSTATUS UkeSpiEnableClocksAndPins(PUKE_SPI_DEV_CTX Ctx)
         }
 
         if (needGpll0 || Ctx->DfsEnabled) {
+            UKE_SOC_LOCK_GUARD clkLock;
+            (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
             (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + UKE_GCC_APCS_PLL_ENA_VOTE, &Ctx->ClkPllVoteBefore);
             Ctx->ClkPllVoteAfter = Ctx->ClkPllVoteBefore;
             if ((Ctx->ClkPllVoteBefore & UKE_GCC_GPLL0_VOTE_BIT) == 0U) {
@@ -2152,14 +2188,20 @@ static NTSTATUS UkeSpiEnableClocksAndPins(PUKE_SPI_DEV_CTX Ctx)
                     UKE_GCC_GPLL0_VOTE_BIT,
                     &Ctx->ClkPllVoteAfter
                 );
-                if (!NT_SUCCESS(status)) {
-                    return status;
-                }
+            }
+            UkeSocLockRelease(&clkLock);
+            if (!NT_SUCCESS(status)) {
+                return status;
             }
         }
         UkeSpiFlushStepFile("2_CLK_PLL_DONE");
 
-        status = UkeMapModifyPage32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, 0U, cfg.VoteMask, &voteAfter);
+        {
+            UKE_SOC_LOCK_GUARD clkLock;
+            (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
+            status = UkeMapModifyPage32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, 0U, cfg.VoteMask, &voteAfter);
+            UkeSocLockRelease(&clkLock);
+        }
         if (!NT_SUCCESS(status)) {
             return status;
         }

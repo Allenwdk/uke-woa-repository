@@ -13,6 +13,7 @@
 #include "uke_qup_uart_hw.h"
 #include "uke_wpss_hw.h"
 #include "uke_wpss_power.h"
+#include "uke_soc_lock_p1.h"
 
 #define UKE_BT_POOL_TAG          'tBkU'
 #define UKE_BT_REG_MAX_CHARS     200U
@@ -306,10 +307,10 @@ static VOID UkeBtVotePowerRails(_In_ PUKE_BT_CTX Ctx)
         UINT32      Mode;
         ULONG       Bit;
     } kRails[] = {
-        { "ldob7", 1800U, 1U, 4U, (1U << 0) },
+        { "ldob7", 1800U, 1U, 7U, (1U << 0) },
         { "smpb3",  984U, 0U, 0U, (1U << 1) },
         { "smpb1", 1856U, 0U, 0U, (1U << 2) },
-        { "smpb2", 1256U, 1U, 1U, (1U << 3) },
+        { "smpb2", 1256U, 1U, 7U, (1U << 3) },
         { "smpe3", 2200U, 0U, 0U, (1U << 4) }
     };
     UKE_POWER_CTX pwr;
@@ -346,10 +347,13 @@ static VOID UkeBtEnsureGpll0(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 CfgRcgr)
 {
     uke_u32 srcSel = (CfgRcgr >> 8U) & 0x7U;
     if ((srcSel == 1U || srcSel == 6U) && Ctx->GccVotePage != NULL) {
+        UKE_SOC_LOCK_GUARD clkLock;
+        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
         if ((UkePageRd32(Ctx->GccVotePage, UKE_GCC_APCS_PLL_ENA_VOTE) & UKE_GCC_GPLL0_VOTE_BIT) == 0U) {
             UkePageSet32(Ctx->GccVotePage, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT);
             KeStallExecutionProcessor(50U);
         }
+        UkeSocLockRelease(&clkLock);
     }
 }
 
@@ -528,7 +532,12 @@ static NTSTATUS UkeBtUartInitHw(_In_ PUKE_BT_CTX Ctx)
     NTSTATUS st;
 
     /* 1. Vote WRAP1 + SE2 GCC clocks */
-    UkePageSet32(Ctx->GccVotePage, Ctx->HwCfg.WrapVoteRegOffset, Ctx->HwCfg.WrapVoteMask);
+    {
+        UKE_SOC_LOCK_GUARD clkLock;
+        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
+        UkePageSet32(Ctx->GccVotePage, Ctx->HwCfg.WrapVoteRegOffset, Ctx->HwCfg.WrapVoteMask);
+        UkeSocLockRelease(&clkLock);
+    }
     for (i = 0U; i < 200U; ++i) {
         uke_u32 seCbcr   = UkePageRd32(Ctx->GccHaltPage, Ctx->HwCfg.SeBranchHaltOffset);
         uke_u32 coreCbcr = UkePageRd32(Ctx->GccWrapPage, Ctx->WrapSpec.CoreCbcrOffset);

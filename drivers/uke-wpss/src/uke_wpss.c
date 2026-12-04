@@ -12,6 +12,7 @@
 #include "uke_wpss_pil.h"
 #include "uke_wpss_qmi.h"
 #include "uke_wpss_smmu.h"
+#include "uke_soc_lock_p1.h"
 #include "uke_wpss_ce.h"
 #include "uke_wpss_dp.h"
 #include "uke_wpss_wmi.h"
@@ -2194,83 +2195,94 @@ static VOID UkeWpssExecuteF2bSmmuInitLocked(
     }
     Ctx->SmmuGrSpan = UKE_WPSS_SMMU_RO_MAP_SPAN;
 
-    err = UkeSmmuDiscover(
-        (volatile UINT8 *)Ctx->SmmuGrVa,
-        Ctx->SmmuGrSpan,
-        (UINT64)Ctx->SmmuRes.Start.QuadPart,
-        Ctx->SmmuRes.Length,
-        &Ctx->SmmuState
-    );
-
-    Report->NumSmrg       = Ctx->SmmuState.NumSmrg;
-    Report->NumCb         = Ctx->SmmuState.NumCb;
-    Report->PageSizeBytes = Ctx->SmmuState.PageSizeBytes;
-    Report->NumPageNdxb   = Ctx->SmmuState.NumPageNdxb;
-    Report->CbBaseOffset  = Ctx->SmmuState.CbBaseOffset;
-    Report->SmrIdx        = Ctx->SmmuState.SmrIdx;
-    Report->CbIdx         = Ctx->SmmuState.CbIdx;
-    Report->CbPhysAddr    = Ctx->SmmuState.CbPhysAddr;
-
-    if (err != UKE_SMMU_OK) {
-        Report->ErrorCode = err;
-        return;
-    }
-    Report->Flags |= UKE_F2B_SMMU_FLAG_DISCOVERED;
-
-    /* 2. Map ONLY our allocated Context Bank page (e.g. 0x15085000, 4 KiB MmNonCached) */
+    /* Hold UKE_SOC_LOCK_SMMU_W atomically across UkeSmmuDiscover + UkeSmmuProgram */
     {
-        PHYSICAL_ADDRESS cbPa;
-        cbPa.QuadPart = (LONGLONG)Ctx->SmmuState.CbPhysAddr;
-        Ctx->SmmuCbVa = (PUCHAR)MmMapIoSpace(cbPa, UKE_SMMU_PAGE_SIZE, MmNonCached);
-        if (Ctx->SmmuCbVa == NULL) {
-            Report->ErrorCode = UKE_SMMU_ERR_CB_OUT_OF_WINDOW;
+        UKE_SOC_LOCK_GUARD smmuLock;
+        (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
+
+        err = UkeSmmuDiscover(
+            (volatile UINT8 *)Ctx->SmmuGrVa,
+            Ctx->SmmuGrSpan,
+            (UINT64)Ctx->SmmuRes.Start.QuadPart,
+            Ctx->SmmuRes.Length,
+            &Ctx->SmmuState
+        );
+
+        Report->NumSmrg       = Ctx->SmmuState.NumSmrg;
+        Report->NumCb         = Ctx->SmmuState.NumCb;
+        Report->PageSizeBytes = Ctx->SmmuState.PageSizeBytes;
+        Report->NumPageNdxb   = Ctx->SmmuState.NumPageNdxb;
+        Report->CbBaseOffset  = Ctx->SmmuState.CbBaseOffset;
+        Report->SmrIdx        = Ctx->SmmuState.SmrIdx;
+        Report->CbIdx         = Ctx->SmmuState.CbIdx;
+        Report->CbPhysAddr    = Ctx->SmmuState.CbPhysAddr;
+
+        if (err != UKE_SMMU_OK) {
+            UkeSocLockRelease(&smmuLock);
+            Report->ErrorCode = err;
             return;
         }
-        Ctx->SmmuCbSpan = UKE_SMMU_PAGE_SIZE;
-    }
-    Report->Flags |= UKE_F2B_SMMU_FLAG_CB_MAPPED;
+        Report->Flags |= UKE_F2B_SMMU_FLAG_DISCOVERED;
 
-    /* 3. Allocate contiguous 3-level LPAE page-table pool (64 KiB) and CE DMA pool (1 MiB) */
-    if (Ctx->SmmuPtPoolVa == NULL) {
-        Ctx->SmmuPtPoolVa = (PUCHAR)UkeAllocContigSpecify(
-            UKE_SMMU_PT_POOL_DEFAULT_BYTES,
-            MmCached,
-            TRUE,
-            &Ctx->SmmuPtPoolPa
-        );
+        /* 2. Map ONLY our allocated Context Bank page (e.g. 0x15085000, 4 KiB MmNonCached) */
+        {
+            PHYSICAL_ADDRESS cbPa;
+            cbPa.QuadPart = (LONGLONG)Ctx->SmmuState.CbPhysAddr;
+            Ctx->SmmuCbVa = (PUCHAR)MmMapIoSpace(cbPa, UKE_SMMU_PAGE_SIZE, MmNonCached);
+            if (Ctx->SmmuCbVa == NULL) {
+                UkeSocLockRelease(&smmuLock);
+                Report->ErrorCode = UKE_SMMU_ERR_CB_OUT_OF_WINDOW;
+                return;
+            }
+            Ctx->SmmuCbSpan = UKE_SMMU_PAGE_SIZE;
+        }
+        Report->Flags |= UKE_F2B_SMMU_FLAG_CB_MAPPED;
+
+        /* 3. Allocate contiguous 3-level LPAE page-table pool (64 KiB) and CE DMA pool (1 MiB) */
         if (Ctx->SmmuPtPoolVa == NULL) {
-            Report->ErrorCode = UKE_SMMU_ERR_PT_OOM;
-            return;
+            Ctx->SmmuPtPoolVa = (PUCHAR)UkeAllocContigSpecify(
+                UKE_SMMU_PT_POOL_DEFAULT_BYTES,
+                MmCached,
+                TRUE,
+                &Ctx->SmmuPtPoolPa
+            );
+            if (Ctx->SmmuPtPoolVa == NULL) {
+                UkeSocLockRelease(&smmuLock);
+                Report->ErrorCode = UKE_SMMU_ERR_PT_OOM;
+                return;
+            }
+            Ctx->SmmuPtPoolBytes = UKE_SMMU_PT_POOL_DEFAULT_BYTES;
         }
-        Ctx->SmmuPtPoolBytes = UKE_SMMU_PT_POOL_DEFAULT_BYTES;
-    }
 
-    if (Ctx->DmaPoolVa == NULL) {
-        Ctx->DmaPoolVa = (PUCHAR)UkeAllocContigSpecify(
-            UKE_CE_DMA_POOL_MIN_SIZE,
-            MmCached,
-            TRUE,
-            &Ctx->DmaPoolPa
-        );
         if (Ctx->DmaPoolVa == NULL) {
-            Report->ErrorCode = UKE_SMMU_ERR_PT_OOM;
-            return;
+            Ctx->DmaPoolVa = (PUCHAR)UkeAllocContigSpecify(
+                UKE_CE_DMA_POOL_MIN_SIZE,
+                MmCached,
+                TRUE,
+                &Ctx->DmaPoolPa
+            );
+            if (Ctx->DmaPoolVa == NULL) {
+                UkeSocLockRelease(&smmuLock);
+                Report->ErrorCode = UKE_SMMU_ERR_PT_OOM;
+                return;
+            }
+            Ctx->DmaPoolBytes = UKE_CE_DMA_POOL_MIN_SIZE;
         }
-        Ctx->DmaPoolBytes = UKE_CE_DMA_POOL_MIN_SIZE;
-    }
 
-    /* 4. Build 3-level LPAE tables & program GR1/GR0/CB[cb] */
-    err = UkeSmmuProgram(
-        &Ctx->SmmuState,
-        (volatile UINT8 *)Ctx->SmmuCbVa,
-        Ctx->SmmuCbSpan,
-        Ctx->SmmuPtPoolVa,
-        Ctx->SmmuPtPoolPa,
-        Ctx->SmmuPtPoolBytes,
-        Ctx->DmaPoolPa,
-        Ctx->DmaPoolBytes,
-        UKE_SMMU_MSI_DOORBELL_PA
-    );
+        /* 4. Build 3-level LPAE tables & program GR1/GR0/CB[cb] */
+        err = UkeSmmuProgram(
+            &Ctx->SmmuState,
+            (volatile UINT8 *)Ctx->SmmuCbVa,
+            Ctx->SmmuCbSpan,
+            Ctx->SmmuPtPoolVa,
+            Ctx->SmmuPtPoolPa,
+            Ctx->SmmuPtPoolBytes,
+            Ctx->DmaPoolPa,
+            Ctx->DmaPoolBytes,
+            UKE_SMMU_MSI_DOORBELL_PA
+        );
+        UkeSocLockRelease(&smmuLock);
+    }
 
     /* Belt-and-suspenders PoC flush on ARM64 in addition to dma-coherent */
     UkeKernelDcCivacRange(Ctx, Ctx->SmmuPtPoolVa, Ctx->SmmuPtPoolBytes);
