@@ -1112,14 +1112,14 @@
     {
       "path": "drivers/uke-pen/bridge/UkePanelCapture.c",
       "source": "woa:drivers/uke-pen/bridge/UkePanelCapture.c",
-      "bytes": 6011,
-      "sha256": "46f7acaaeb09ffa579663ddddce69ec3876279d66e447350f454847f8b01d586"
+      "bytes": 6142,
+      "sha256": "0f7789d915ceb224a340bfe13c8d2cff7ecbd01125a9b0369c54c9214a5d77f3"
     },
     {
       "path": "drivers/uke-pen/bridge/UkePenBridge.c",
       "source": "woa:drivers/uke-pen/bridge/UkePenBridge.c",
-      "bytes": 51764,
-      "sha256": "5be19b06a815a917c57d3a30f8cd447bce2e6e43a53136d52f8473eda0a9005d"
+      "bytes": 51842,
+      "sha256": "e17f5e37d8e07b93f9fc8c9ea54acdfdc753fd7d6b9da468ef5e0aef02106e5b"
     },
     {
       "path": "drivers/uke-pen/build.py",
@@ -1569,8 +1569,8 @@
     {
       "path": "drivers/uke-touch-hid/src/uke_touch_hid.c",
       "source": "woa:drivers/uke-touch-hid/src/uke_touch_hid.c",
-      "bytes": 89443,
-      "sha256": "46a1b8df006cc87be0c60b436d2a9f4d9fdb77c230c78c693c263e37e789eda3"
+      "bytes": 89722,
+      "sha256": "91e80db9f5354eef715a53fd9a43de2173e0571ce73ed17b85f586681d783c87"
     },
     {
       "path": "drivers/uke-touch-hid/src/uke_touch_pen_abi.h",
@@ -2098,8 +2098,8 @@
     {
       "path": "tools/codeql_build.py",
       "source": "scaffold:tools/codeql_build.py",
-      "bytes": 15782,
-      "sha256": "bad302102e3ab5cf072aa9a8caf3435920a55b8fc08e11a497a73cec1ef09f2c"
+      "bytes": 16772,
+      "sha256": "45b6ddd617e8bd5ec9ec9867472bda1414925c07cf9dd503b3433ed2e9a5e674"
     },
     {
       "path": "tools/manifest/drivers.json",
@@ -2122,8 +2122,8 @@
     {
       "path": "tools/uke_build.py",
       "source": "generated",
-      "bytes": 15643,
-      "sha256": "846dabf8f8b9364b11dd4f4e332b2cdc12e2b9ad643178e2cb1114fd8c9f91a1"
+      "bytes": 16835,
+      "sha256": "6a7cd5d1d94c8014c786a0cf935968f5a6a310504feec91e54ae123519d55965"
     },
     {
       "path": "tools/verify_repo.py",

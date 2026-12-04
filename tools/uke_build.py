@@ -46,6 +46,22 @@ PINNED_WDK_PACKAGES = (
 ARTIFACT_SUFFIXES = {".sys", ".dll", ".exe", ".inf", ".cat", ".pdb"}
 
 
+def _validate_output_path(raw_path: str) -> Path:
+    resolved = os.path.realpath(raw_path)
+    repo_root = os.path.realpath(str(REPO))
+    cwd_root = os.path.realpath(os.getcwd())
+    tmp_root = os.path.realpath(tempfile.gettempdir())
+    runner_env = os.environ.get("RUNNER_TEMP", "").strip()
+    runner_root = os.path.realpath(runner_env) if runner_env else ""
+    in_repo = resolved == repo_root or resolved.startswith(repo_root + os.sep)
+    in_cwd = resolved == cwd_root or resolved.startswith(cwd_root + os.sep)
+    in_tmp = resolved == tmp_root or resolved.startswith(tmp_root + os.sep)
+    in_runner = bool(runner_root) and (resolved == runner_root or resolved.startswith(runner_root + os.sep))
+    if not (in_repo or in_cwd or in_tmp or in_runner):
+        raise SystemExit(f"Path {raw_path!r} is outside allowed workspace/temp directories")
+    return Path(resolved)
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -125,7 +141,7 @@ def find_wdk(fetch_dir: str = "") -> Path:
         ).is_dir():
             return cand
     if fetch_dir:
-        return fetch_pinned_wdk(Path(fetch_dir).resolve())
+        return fetch_pinned_wdk(_validate_output_path(fetch_dir))
     raise SystemExit("Unable to locate WDK root (set UKE_WDK_ROOT or pass --fetch-wdk <dir>)")
 
 
@@ -345,28 +361,32 @@ def main() -> int:
             overall_ok = False
 
     if args.export_compile_commands:
-        out_db = Path(args.export_compile_commands).resolve()
+        out_db = _validate_output_path(args.export_compile_commands)
+        out_db_str = str(out_db)
+        if out_db_str.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_.:/\\!+\- ]+", out_db_str):
+            raise SystemExit(f"Invalid compile_commands output path: {args.export_compile_commands!r}")
+        compdb_arch = "arm64" if args.compdb_arch == "arm64" else "x64"
         cmd = [
             sys.executable,
             str(REPO / "tools/codeql_build.py"),
             "--arch",
-            args.compdb_arch,
+            compdb_arch,
             "--export-compile-commands",
-            str(out_db),
+            out_db_str,
         ]
         if not args.compdb_compile:
             cmd.append("--no-compile")
         res = subprocess.run(cmd, cwd=str(REPO), env=env, capture_output=True, text=True, check=False)
         ok = res.returncode == 0 and out_db.is_file()
-        print(f"[uke_build] CompileDB ({args.compdb_arch}): {'PASS' if ok else 'FAIL'} -> {out_db}")
+        print(f"[uke_build] CompileDB ({compdb_arch}): {'PASS' if ok else 'FAIL'} -> {out_db}")
         if not ok:
             print(res.stdout + res.stderr)
             overall_ok = False
         report["compile_commands"] = {
             "ok": ok,
-            "arch": args.compdb_arch,
+            "arch": compdb_arch,
             "compiled": args.compdb_compile,
-            "path": str(out_db),
+            "path": out_db_str,
         }
 
     if args.clean_out:
@@ -379,7 +399,7 @@ def main() -> int:
         print("[uke_build] Cleaned temporary driver out/ and __pycache__/ directories")
 
     if args.report:
-        rp = Path(args.report).resolve()
+        rp = _validate_output_path(args.report)
         rp.parent.mkdir(parents=True, exist_ok=True)
         rp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"[uke_build] Wrote report to {rp}")

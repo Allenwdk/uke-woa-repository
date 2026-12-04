@@ -81,8 +81,12 @@ int wmain(int argc, wchar_t **argv)
     ULONG last, frames = 0, touch = 0, hand = 0, posture = 0;
     DWORD received, written, error = ERROR_SUCCESS;
     BOOL trial = (argc == 4 && wcscmp(argv[3], L"--trial-m80p") == 0);
-    if ((argc != 3 && !trial) || (seconds = wcstoul(argv[2], &end, 10)) < 1 || seconds > 60 ||
-        !end || *end) {
+    if (argc != 3 && !trial) {
+        fprintf(stderr, "Usage: UkePanelCapture NEW_OUTPUT.bin SECONDS(1..60) [--trial-m80p]\n");
+        return 2;
+    }
+    seconds = wcstoul(argv[2], &end, 10);
+    if (seconds < 1 || seconds > 60 || !end || *end) {
         fprintf(stderr, "Usage: UkePanelCapture NEW_OUTPUT.bin SECONDS(1..60) [--trial-m80p]\n");
         return 2;
     }

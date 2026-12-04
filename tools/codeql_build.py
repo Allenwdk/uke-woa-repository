@@ -36,6 +36,22 @@ NUGET_WDK_PACKAGES = [
 ]
 
 
+def _validate_output_path(raw_path: str) -> Path:
+    resolved = os.path.realpath(raw_path)
+    repo_root = os.path.realpath(str(REPO))
+    cwd_root = os.path.realpath(os.getcwd())
+    tmp_root = os.path.realpath(tempfile.gettempdir())
+    runner_env = os.environ.get("RUNNER_TEMP", "").strip()
+    runner_root = os.path.realpath(runner_env) if runner_env else ""
+    in_repo = resolved == repo_root or resolved.startswith(repo_root + os.sep)
+    in_cwd = resolved == cwd_root or resolved.startswith(cwd_root + os.sep)
+    in_tmp = resolved == tmp_root or resolved.startswith(tmp_root + os.sep)
+    in_runner = bool(runner_root) and (resolved == runner_root or resolved.startswith(runner_root + os.sep))
+    if not (in_repo or in_cwd or in_tmp or in_runner):
+        raise SystemExit(f"Output path {raw_path!r} is outside allowed workspace/temp directories")
+    return Path(resolved)
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -170,12 +186,13 @@ def main() -> int:
 
     vc = find_msvc()
     sdk, sdk_ver = find_sdk()
-    temp_root = Path(tempfile.gettempdir()) / f"uke-codeql-build-{args.arch}"
+    temp_root = Path(tempfile.gettempdir()) / ("uke-codeql-build-arm64" if args.arch == "arm64" else "uke-codeql-build-x64")
+    arch = "arm64" if args.arch == "arm64" else "x64"
     obj_root = temp_root / "obj"
     obj_root.mkdir(parents=True, exist_ok=True)
     wdk, wdk_ver = ensure_wdk(temp_root)
 
-    cl_exe = vc / ("bin/Hostx64/arm64/cl.exe" if args.arch == "arm64" else "bin/Hostx64/x64/cl.exe")
+    cl_exe = vc / ("bin/Hostx64/arm64/cl.exe" if arch == "arm64" else "bin/Hostx64/x64/cl.exe")
     if not cl_exe.is_file():
         raise SystemExit(f"cl.exe not found at {cl_exe}")
 
@@ -239,7 +256,7 @@ def main() -> int:
     skipped = 0
     failed: list[tuple[str, str]] = []
     compdb: list[dict[str, object]] = []
-    arch_defs = ["/D_ARM64_", "/DARM64"] if args.arch == "arm64" else ["/D_AMD64_", "/DAMD64"]
+    arch_defs = ["/D_ARM64_", "/DARM64"] if arch == "arm64" else ["/D_AMD64_", "/DAMD64"]
 
     for src in sources:
         rel = src.relative_to(REPO).as_posix()
@@ -363,12 +380,12 @@ def main() -> int:
             failed.append((rel, out.splitlines()[-1] if out else f"rc={res.returncode}"))
 
     if args.export_compile_commands:
-        out_db = Path(args.export_compile_commands)
+        out_db = _validate_output_path(args.export_compile_commands)
         out_db.parent.mkdir(parents=True, exist_ok=True)
         out_db.write_text(json.dumps(compdb, indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"[codeql_build] wrote {len(compdb)} entries to {out_db}")
 
-    print(f"[codeql_build] arch={args.arch} compiled={compiled} skipped={skipped} failed={len(failed)} total={len(sources)}")
+    print(f"[codeql_build] arch={arch} compiled={compiled} skipped={skipped} failed={len(failed)} total={len(sources)}")
     for rel, msg in failed:
         print(f"  FAIL {rel}: {msg}")
     return 0 if compiled > 0 and not failed else 1
