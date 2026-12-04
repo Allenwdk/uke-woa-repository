@@ -687,10 +687,11 @@ static NTSTATUS UkeCamPinProcess(PKSPIN Pin)
         return STATUS_PENDING;
     }
 
+    hdr = sp->StreamHeader;
     devExt->DiagSpRemaining = (LONG)sp->OffsetOut.Remaining;
-    devExt->DiagHdrExtent   = (sp->StreamHeader != NULL) ? (LONG)sp->StreamHeader->FrameExtent : 0L;
+    devExt->DiagHdrExtent   = (hdr != NULL) ? (LONG)hdr->FrameExtent : 0L;
 
-    if (sp->OffsetOut.Data == NULL || sp->OffsetOut.Remaining < pinCtx->OutFrameBytes) {
+    if (hdr == NULL || sp->OffsetOut.Data == NULL || sp->OffsetOut.Remaining < pinCtx->OutFrameBytes) {
         InterlockedIncrement(&devExt->DiagSpShort);
         KsStreamPointerUnlock(sp, FALSE);
         return STATUS_PENDING;
@@ -712,7 +713,6 @@ static NTSTATUS UkeCamPinProcess(PKSPIN Pin)
         return STATUS_PENDING;
     }
 
-    hdr = sp->StreamHeader;
     /* Set exact DataUsed and eject via KsStreamPointerUnlock(sp, TRUE) - zero ambiguity.
      * Omit TIMEVALID when no IKsReferenceClock is bound so FrameServer stamps with its QPC clock. */
     hdr->DataUsed                     = pinCtx->OutFrameBytes;

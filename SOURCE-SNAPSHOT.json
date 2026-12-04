@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04T12:43:19",
+  "generated_at": "2026-12-04T13:02:37",
   "woa_root": "E:\\!PROJECT_MIPAD7_WINARM\\WoA",
   "repo_root": "E:\\!PROJECT_MIPAD7_WINARM\\opensource\\uke-woa-repository",
   "file_count": 268,
@@ -385,14 +385,14 @@
     {
       "path": "drivers/uke-camera/src/uke_camera_avstream.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\uke_camera_avstream.c",
-      "bytes": 56200,
-      "sha256": "90cb2a80ca6a04bdbe9348c2cf0087ae7b0fa19f4e89e9092214233b8673f263"
+      "bytes": 56189,
+      "sha256": "d2d1e4131857704cdd930c9428f80146c43ee681f9940451e850095bdb2b6c5a"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_hw.c",
       "source": "woa:E:\\!PROJECT_MIPAD7_WINARM\\WoA\\drivers\\uke-camera\\src\\uke_camera_hw.c",
-      "bytes": 221931,
-      "sha256": "9fcba835148b405ece6dc6c76a392971ecd05ac8a2f90633769503c2fe509068"
+      "bytes": 156389,
+      "sha256": "266f05f80ac9cb67606ce8fa9541fd0dbf6a59d4eca1b11d49bc6f877b5dbf82"
     },
     {
       "path": "drivers/uke-camera/src/uke_camera_hw.h",
