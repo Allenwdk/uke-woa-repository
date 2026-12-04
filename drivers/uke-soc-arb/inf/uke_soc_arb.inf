@@ -47,9 +47,10 @@ AddService = uke_soc_arb,%SPSVCINST_ASSOCSERVICE%,UkeSocArb_Service_Inst
 [UkeSocArb_Service_Inst]
 DisplayName    = %UkeSocArb.SVCDESC%
 ServiceType    = 1
-StartType      = 3
+StartType      = 1 ; SERVICE_SYSTEM_START (must initialize before StartType=3 ROOT clients uke_adsp/uke_audio)
 ErrorControl   = 1
 ServiceBinary  = %13%\uke_soc_arb.sys
+LoadOrderGroup = System Bus Extender
 
 [UkeSocArb_Inst.NT.Wdf]
 KmdfService = uke_soc_arb, UkeSocArb_WdfSect

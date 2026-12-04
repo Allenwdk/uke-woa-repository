@@ -1437,8 +1437,8 @@
     {
       "path": "drivers/uke-soc-arb/inf/uke_soc_arb.inf",
       "source": "generated",
-      "bytes": 1612,
-      "sha256": "13facb667174713f8536b306d43b081e88d32383607851f819723d5e48a00ef5"
+      "bytes": 1741,
+      "sha256": "3a41f1e65d46582bddef7b9ef5cb1ce82e4435d4d79b34cb2ff7af78b3eb1997"
     },
     {
       "path": "drivers/uke-soc-arb/src/uke_soc_arb.c",
