@@ -2414,10 +2414,11 @@ static VOID UkeWpssExecuteF2bQmiMissionLocked(
     UkeWpssConfigureIpccF2bLocked(Ctx, TRUE);
 
     RtlZeroMemory(&glinkOps, sizeof(glinkOps));
-    glinkOps.DelayUs   = UkeKernelDelayUs;
-    glinkOps.GetTimeUs = UkeKernelGetTimeUs;
-    glinkOps.IpccKick  = NULL;
-    glinkOps.UserCtx   = Ctx;
+    glinkOps.DelayUs    = UkeKernelDelayUs;
+    glinkOps.GetTimeUs  = UkeKernelGetTimeUs;
+    glinkOps.IpccKick   = NULL;
+    glinkOps.UserCtx    = Ctx;
+    glinkOps.ArbSession = Ctx->Arb.Connected ? (void *)&Ctx->Arb : NULL;
 
     err = UkeQmiInit(
         Ctx->QmiCtx,

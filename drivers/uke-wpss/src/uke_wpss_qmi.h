@@ -200,6 +200,7 @@ typedef struct _UKE_GLINK_OPS {
     UINT64 (*GetTimeUs)(void *UserCtx);
     void   (*IpccKick)(void *UserCtx, UINT16 ClientId, UINT16 SignalId);
     void   *UserCtx;
+    void   *ArbSession;
 } UKE_GLINK_OPS;
 
 typedef struct _UKE_GLINK_CTX {

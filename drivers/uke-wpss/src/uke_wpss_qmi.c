@@ -453,9 +453,10 @@ UINT32 UkeGlinkInit(
     }
 
     UkeQmiZeroMem(&pilOps, (UINT32)sizeof(pilOps));
-    pilOps.DelayUs   = glink->Ops.DelayUs;
-    pilOps.GetTimeUs = glink->Ops.GetTimeUs;
-    pilOps.UserCtx   = glink->Ops.UserCtx;
+    pilOps.DelayUs    = glink->Ops.DelayUs;
+    pilOps.GetTimeUs  = glink->Ops.GetTimeUs;
+    pilOps.UserCtx    = glink->Ops.UserCtx;
+    pilOps.ArbSession = glink->Ops.ArbSession;
 
     /* Allocate or reuse pre-existing SMEM 0x1DE (32 B descriptor) */
     err = UkeSmemAllocUncached(

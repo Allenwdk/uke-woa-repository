@@ -1102,6 +1102,16 @@ static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
     PVOID waitObjs[2];
     LARGE_INTEGER timeout;
 
+    if (!ctx->Arb.Connected) {
+        NTSTATUS arbSt = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_ADSP, "uke-adsp", 15000U);
+        if (!NT_SUCCESS(arbSt)) {
+            ctx->LastError = (UINT32)arbSt;
+            UkeAdspFlushTelemetry(ctx);
+            PsTerminateSystemThread(arbSt);
+            return;
+        }
+    }
+
     UkeAdspBootSequence(ctx);
 
     waitObjs[0] = &ctx->StopEvent;
@@ -2117,15 +2127,7 @@ static NTSTATUS EvtDevicePrepareHardware(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    {
-        NTSTATUS arbSt = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_ADSP, "uke-adsp", 5000U);
-        if (!NT_SUCCESS(arbSt)) {
-            ctx->LastError = (UINT32)arbSt;
-            UkeAdspFlushTelemetry(ctx);
-            return arbSt;
-        }
-    }
-
+    /* Connect to uke-soc-arb asynchronously in UkeAdspWorkerThread (off PnP ROOT start thread). */
     return STATUS_SUCCESS;
 }
 

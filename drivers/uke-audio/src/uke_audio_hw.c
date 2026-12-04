@@ -3042,6 +3042,39 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
     ULONGLONG playIdleSince = 0ULL;
     BOOLEAN wasPlaying = FALSE, wasCapturing = FALSE;
 
+    /* Connect to uke-soc-arb & finish SMMU/I2C9/amp bringup off the PnP ROOT start thread
+     * so ROOT\MEDIA\0000 never deadlocks waiting for ROOT\UKE_SOC_ARB\0000 during cold boot. */
+    (void)KeWaitForSingleObject(&ctx->HwMutex, Executive, KernelMode, FALSE, NULL);
+    if (!ctx->Arb.Connected) {
+        NTSTATUS arbSt = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_AUDIO, "uke-audio", 15000U);
+        if (!NT_SUCCESS(arbSt)) {
+            ctx->LastError = (UINT32)arbSt;
+            UkeAudioHwFlushTelemetry(ctx);
+            (void)KeReleaseMutex(&ctx->HwMutex, FALSE);
+            PsTerminateSystemThread(arbSt);
+            return;
+        }
+        {
+            NTSTATUS sst = UkeAudioInitSmmuAndDma(ctx);
+            if (!NT_SUCCESS(sst)) {
+                ctx->LastError = (UINT32)sst;
+            }
+            ctx->HwInitStage = 3U;
+            sst = UkeAudioInitI2c9(ctx);
+            if (NT_SUCCESS(sst)) {
+                ctx->HwInitStage = 4U;
+                (void)Fs19xxProbeAll(ctx);
+                ctx->HwInitStage = 5U;
+            } else {
+                ctx->LastError = (UINT32)sst;
+            }
+            (void)UkeAudioEnsureAdspConnected(ctx);
+            ctx->HwInitStage = 7U;
+            UkeAudioHwFlushTelemetry(ctx);
+        }
+    }
+    (void)KeReleaseMutex(&ctx->HwMutex, FALSE);
+
     /* Real-time kernel thread priority so UI/browser/SSH load never preempts audio DMA pumping */
     (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
@@ -3206,13 +3239,6 @@ NTSTATUS UkeAudioHwInit(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_opt_ PUNICODE_STRING 
 
     Ctx->HwInitStage = 1U;
 
-    st = UkeArbClientConnectWithRetry(&Ctx->Arb, &GUID_UKE_ARB_CLIENT_AUDIO, "uke-audio", 5000U);
-    if (!NT_SUCCESS(st)) {
-        Ctx->LastError = (UINT32)st;
-        UkeAudioHwFlushTelemetry(Ctx);
-        return st;
-    }
-
     /* Map TLMM for FS19xx reset GPIOs (30, 149, 124, 123) */
     pa.QuadPart = (LONGLONG)UKE_AUDIO_TLMM_PHYS;
     Ctx->TlmmBase = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_AUDIO_TLMM_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
@@ -3223,40 +3249,18 @@ NTSTATUS UkeAudioHwInit(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_opt_ PUNICODE_STRING 
     }
     Ctx->HwInitStage = 2U;
 
-    /* Program EL2-safe Audio SMMU Stage-1 CB (SID 0x1001/0x1061) + contiguous DMA rings */
-    st = UkeAudioInitSmmuAndDma(Ctx);
-    if (!NT_SUCCESS(st)) {
-        Ctx->LastError = (UINT32)st;
-    }
-
     /* Load fs19xx.fsm preset (non-fatal if not staged yet) */
     st = UkeAudioLoadFs19xxPreset(Ctx);
     if (!NT_SUCCESS(st)) {
         Ctx->LastError = (UINT32)st;
     }
-    Ctx->HwInitStage = 3U;
 
-    /* Initialize I2C9 & probe all 4 FS19xx amplifiers (non-fatal so PortCls still registers) */
-    st = UkeAudioInitI2c9(Ctx);
-    if (NT_SUCCESS(st)) {
-        Ctx->HwInitStage = 4U;
-        (void)Fs19xxProbeAll(Ctx);
-        Ctx->HwInitStage = 5U;
-    } else {
-        Ctx->LastError = (UINT32)st;
-    }
-
-    /* Try initial connection to \DosDevices\UkeAdsp (non-fatal; retried on stream start) */
-    (void)UkeAudioEnsureAdspConnected(Ctx);
-    Ctx->HwInitStage = 6U;
-
-    /* Start background audio streaming thread */
+    /* Start background audio thread (completes arbiter/SMMU/I2C9/amp bringup off PnP ROOT thread) */
     st = PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL, UkeAudioWorkerThread, Ctx);
     if (NT_SUCCESS(st)) {
         (void)ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
                                         (PVOID *)&Ctx->WorkerThread, NULL);
         ZwClose(hThread);
-        Ctx->HwInitStage = 7U;
     } else {
         Ctx->LastError = (UINT32)st;
     }
