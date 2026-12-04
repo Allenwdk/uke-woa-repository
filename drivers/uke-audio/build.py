@@ -103,7 +103,7 @@ def main() -> None:
 
     common_flags = [
         str(VC / "bin/Hostx64/arm64/cl.exe"),
-        "/nologo", "/c", "/W4", "/WX", "/O2", "/Zi", "/Brepro", "/kernel", "/GS-", "/Zl",
+        "/nologo", "/c", "/W4", "/WX", "/O2", "/Zi", "/Brepro", "/kernel", "/GS", "/Zl",
         "/D_ARM64_", "/DARM64", "/DUKE_KERNEL_BUILD=1",
         "/DWINNT=1", "/DNTDDI_VERSION=0x0A00000C", "/D_WIN32_WINNT=0x0A00",
         "/I" + str(ROOT / "src"),

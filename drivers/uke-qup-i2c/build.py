@@ -145,7 +145,7 @@ def main() -> None:
     run_step(
         [
             str(VC / "bin/Hostx64/arm64/cl.exe"),
-            "/nologo", "/TC", "/W4", "/WX", "/O2", "/kernel", "/GS-", "/Zl",
+            "/nologo", "/TC", "/W4", "/WX", "/O2", "/kernel", "/GS", "/Zl",
             "/D_ARM64_", "/DARM64", "/DUKE_KERNEL_BUILD=1",
             "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33",
             "/DKMDF_MINIMUM_VERSION_REQUIRED=33",
@@ -156,7 +156,7 @@ def main() -> None:
             "/Fe" + str(sys_unsigned),
             "/link", "/driver", "/subsystem:native", "/entry:FxDriverEntry",
             "/nodefaultlib", "/incremental:no", "/integritycheck",
-            "bufferoverflowfastfailk.lib",
+            "bufferoverflowfastfailk.lib", "libcntpr.lib",
             "wdfdriverentry.lib", "wdfldr.lib", "SpbCxStubs.lib",
             "ntoskrnl.lib", "hal.lib",
         ],

@@ -3,6 +3,7 @@
 #pragma warning(disable: 4201 4214 4324)
 #include <ntddk.h>
 #include <wdf.h>
+#include <wdmsec.h>
 #include <reshub.h>
 #include <spb.h>
 #include <gpio.h>
@@ -1347,6 +1348,11 @@ static NTSTATUS UkeUsbEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     UNREFERENCED_PARAMETER(Driver);
     UkeUsbWriteParamDword(L"DiagStep", UKE_USB_STEP_DEVICE_ADD);
 
+    status = WdfDeviceInitAssignSDDLString(DeviceInit, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
     pnpCallbacks.EvtDevicePrepareHardware = UkeUsbEvtPrepareHardware;
     pnpCallbacks.EvtDeviceReleaseHardware = UkeUsbEvtReleaseHardware;
@@ -1383,7 +1389,9 @@ static NTSTATUS UkeUsbEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchSequential);
     queueCfg.EvtIoDeviceControl = UkeUsbEvtIoDeviceControl;
-    status = WdfIoQueueCreate(device, &queueCfg, WDF_NO_OBJECT_ATTRIBUTES, &queue);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfIoQueueCreate(device, &queueCfg, &attrs, &queue);
     if (!NT_SUCCESS(status)) {
         return status;
     }

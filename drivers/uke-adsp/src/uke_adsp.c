@@ -2169,6 +2169,8 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     WDF_IO_QUEUE_CONFIG qCfg;
     DECLARE_CONST_UNICODE_STRING(devName, UKE_ADSP_DEVICE_NAME_W);
     DECLARE_CONST_UNICODE_STRING(symName, UKE_ADSP_SYMLINK_NAME_W);
+    /* SYSTEM + Administrators full control; LocalService (S-1-5-19, WUDFHost for uke-sensors) RW; no WORLD access */
+    DECLARE_CONST_UNICODE_STRING(sddlAdsp, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;LS)");
     WDFDEVICE device;
     PUKE_ADSP_CTX ctx;
     NTSTATUS st;
@@ -2179,7 +2181,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     if (!NT_SUCCESS(st)) {
         return st;
     }
-    st = WdfDeviceInitAssignSDDLString(DeviceInit, &SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_RW_RES_R);
+    st = WdfDeviceInitAssignSDDLString(DeviceInit, &sddlAdsp);
     if (!NT_SUCCESS(st)) {
         return st;
     }

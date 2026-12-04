@@ -146,7 +146,7 @@ def main() -> None:
 
     cflags = [
         str(VC / "bin/Hostx64/arm64/cl.exe"),
-        "/nologo", "/c", "/TC", "/W4", "/WX", "/O2", "/kernel", "/GS-", "/Zl",
+        "/nologo", "/c", "/TC", "/W4", "/WX", "/O2", "/kernel", "/GS", "/Zl",
         "/D_ARM64_", "/DARM64", "/DUKE_KERNEL_BUILD=1",
         "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33",
         "/DKMDF_MINIMUM_VERSION_REQUIRED=33",

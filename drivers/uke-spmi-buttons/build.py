@@ -211,7 +211,7 @@ def main() -> None:
             "/nologo",
             "/c",
             "/kernel",
-            "/GS-",
+            "/GS",
             "/Zl",
             "/O2",
             "/W4",

@@ -3,6 +3,7 @@
 #pragma warning(disable: 4201 4214 4324)
 #include <ntddk.h>
 #include <wdf.h>
+#include <wdmsec.h>
 #include <initguid.h>
 #pragma warning(pop)
 
@@ -1077,9 +1078,8 @@ static NTSTATUS UkeOpenFirmwareFile(
     _Out_ ULONG *OutFileSize
 )
 {
-    static PCWSTR const kPrefixes[3] = {
-        L"\\??\\X:\\UkeDrivers\\uke_wpss\\firmware\\",
-        L"\\??\\C:\\UkeDrivers\\uke_wpss\\firmware\\",
+    /* Load firmware exclusively from trusted System32\drivers\firmware\ to prevent user-creatable C:\ shadowing. */
+    static PCWSTR const kPrefixes[1] = {
         L"\\SystemRoot\\System32\\drivers\\firmware\\"
     };
     WCHAR pathBuf[260];
@@ -1114,7 +1114,7 @@ static NTSTATUS UkeOpenFirmwareFile(
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ,
             FILE_OPEN,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
             NULL,
             0U
         );
@@ -3103,71 +3103,9 @@ static VOID UkeWpssDumpDbglogToFileLocked(
     _In_ PCWSTR NtPath
 )
 {
-    UNICODE_STRING uPath;
-    OBJECT_ATTRIBUTES oa;
-    IO_STATUS_BLOCK iosb;
-    HANDLE hFile = NULL;
-    LARGE_INTEGER byteOff;
-    UINT32 hdr[6];
-    UINT32 payloadBytes;
-    NTSTATUS st;
-
-    if (WmiCtx == NULL || NtPath == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return;
-    }
-
-    hdr[0] = 0x474C4244U; /* "DBLG" */
-    hdr[1] = WmiCtx->DbgLogEventCount;
-    hdr[2] = WmiCtx->DiagEventCount;
-    hdr[3] = WmiCtx->Ce7CapturedCount;
-    hdr[4] = WmiCtx->DbgLogDropCount;
-    hdr[5] = WmiCtx->DbgLogBytesCaptured;
-
-    payloadBytes = (WmiCtx->DbgLogBytesCaptured <= UKE_WMI_DBGLOG_BUF_BYTES)
-        ? WmiCtx->DbgLogBytesCaptured
-        : UKE_WMI_DBGLOG_BUF_BYTES;
-
-    RtlInitUnicodeString(&uPath, NtPath);
-    InitializeObjectAttributes(&oa, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    RtlZeroMemory(&iosb, sizeof(iosb));
-
-    st = ZwCreateFile(
-        &hFile,
-        FILE_GENERIC_WRITE,
-        &oa,
-        &iosb,
-        NULL,
-        FILE_ATTRIBUTE_NORMAL,
-        FILE_SHARE_READ,
-        FILE_OVERWRITE_IF,
-        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
-        NULL,
-        0U
-    );
-    if (!NT_SUCCESS(st)) {
-        return;
-    }
-
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    byteOff.QuadPart = 0LL;
-    st = ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, (PVOID)hdr, (ULONG)sizeof(hdr), &byteOff, NULL);
-    if (NT_SUCCESS(st) && payloadBytes > 0U) {
-        RtlZeroMemory(&iosb, sizeof(iosb));
-        byteOff.QuadPart = (LONGLONG)sizeof(hdr);
-        (VOID)ZwWriteFile(
-            hFile,
-            NULL,
-            NULL,
-            NULL,
-            &iosb,
-            (PVOID)(ULONG_PTR)WmiCtx->DbgLogBuf,
-            (ULONG)payloadBytes,
-            &byteOff,
-            NULL
-        );
-    }
-
-    ZwClose(hFile);
+    /* Kernel-mode diagnostic file writes to user-creatable drive paths are disabled (S3). */
+    UNREFERENCED_PARAMETER(WmiCtx);
+    UNREFERENCED_PARAMETER(NtPath);
 }
 
 static VOID UkeWpssExecuteF3WmiInitLocked(
@@ -4345,6 +4283,12 @@ static NTSTATUS UkeWpssEvtDeviceAdd(
 
     RtlInitUnicodeString(&uSymLink, UKE_WPSS_DOS_DEVICE_NAME_W);
 
+    /* Restrict privileged hardware/PIL control interface to SYSTEM + Administrators (S2). */
+    status = WdfDeviceInitAssignSDDLString(DeviceInit, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     /* Configure NetAdapterCx 2.5 + WiFiCx 1.2 device init BEFORE WdfDeviceCreate */
     status = UkeWifiOnDeviceInit(DeviceInit);
     if (!NT_SUCCESS(status)) {
@@ -5208,27 +5152,13 @@ NTSTATUS UkeWpssWifiDumpDiagLog(
     }
     pos = UkeAppendStr(lineBuf, pos, 1534U, "\r\n");
 
-    RtlInitUnicodeString(&uPath, L"\\??\\C:\\UkeDrivers\\wpss_diag.txt");
-    InitializeObjectAttributes(&oa, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    st = ZwCreateFile(
-        &hFile,
-        FILE_APPEND_DATA | SYNCHRONIZE,
-        &oa,
-        &iosb,
-        NULL,
-        FILE_ATTRIBUTE_NORMAL,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        FILE_OPEN_IF,
-        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
-        NULL,
-        0U
-    );
-    if (NT_SUCCESS(st) && hFile != NULL) {
-        RtlZeroMemory(&iosb, sizeof(iosb));
-        (VOID)ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, lineBuf, pos, NULL, NULL);
-        ZwClose(hFile);
-    }
+    /* Raw kernel ZwCreateFile writes to C:\UkeDrivers\wpss_diag.txt disabled to prevent symlink EoP (S3). */
+    UNREFERENCED_PARAMETER(uPath);
+    UNREFERENCED_PARAMETER(oa);
+    UNREFERENCED_PARAMETER(iosb);
+    UNREFERENCED_PARAMETER(hFile);
+    UNREFERENCED_PARAMETER(st);
+    UNREFERENCED_PARAMETER(pos);
 
     ExFreePoolWithTag(crashBuf, UKE_WPSS_POOL_TAG);
     ExFreePoolWithTag(lineBuf, UKE_WPSS_POOL_TAG);

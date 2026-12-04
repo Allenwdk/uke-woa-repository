@@ -552,7 +552,7 @@ def main() -> None:
     run_step(
         [
             cl_arm64,
-            "/nologo", "/c", "/kernel", "/GS-", "/Zl", "/O2", "/W4", "/WX",
+            "/nologo", "/c", "/kernel", "/GS", "/Zl", "/O2", "/W4", "/WX",
             "/DUKE_KERNEL_BUILD=1", "/D_ARM64_=1", "/DUNICODE", "/D_UNICODE",
             "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33", "/DKMDF_MINIMUM_VERSION_REQUIRED=33",
             f"/Fo:{OUT_ARM64}/",
@@ -567,7 +567,7 @@ def main() -> None:
     run_step(
         [
             cl_arm64,
-            "/nologo", "/c", "/kernel", "/GS-", "/Zl", "/EHs-c-", "/GR-", "/Zc:sizedDealloc-", "/O2", "/W4", "/WX",
+            "/nologo", "/c", "/kernel", "/GS", "/Zl", "/EHs-c-", "/GR-", "/Zc:sizedDealloc-", "/O2", "/W4", "/WX",
             "/DUKE_KERNEL_BUILD=1", "/D_ARM64_=1", "/DUNICODE", "/D_UNICODE",
             "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33", "/DKMDF_MINIMUM_VERSION_REQUIRED=33",
             "/DNET_VERSION_MAJOR=2", "/DNET_VERSION_MINOR=5",

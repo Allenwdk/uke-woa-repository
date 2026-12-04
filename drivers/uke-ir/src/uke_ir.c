@@ -3,6 +3,7 @@
 #pragma warning(disable: 4324)
 #include <ntddk.h>
 #include <wdf.h>
+#include <wdmsec.h>
 #pragma warning(pop)
 
 #include "uke_ir_proto.h"
@@ -400,6 +401,8 @@ static NTSTATUS EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Devi
     RtlInitUnicodeString(&devName, UKE_IR_DEVICE_NAME_W);
     st = WdfDeviceInitAssignName(DeviceInit, &devName);
     if (!NT_SUCCESS(st)) return st;
+    st = WdfDeviceInitAssignSDDLString(DeviceInit, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
+    if (!NT_SUCCESS(st)) return st;
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = EvtPrepareHardware;
@@ -422,7 +425,9 @@ static NTSTATUS EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Devi
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchSequential);
     qCfg.EvtIoDeviceControl = EvtIoDeviceControl;
-    return WdfIoQueueCreate(dev, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ExecutionLevel = WdfExecutionLevelPassive;
+    return WdfIoQueueCreate(dev, &qCfg, &attrs, WDF_NO_HANDLE);
 }
 
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)

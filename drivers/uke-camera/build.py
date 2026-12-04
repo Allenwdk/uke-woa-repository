@@ -124,7 +124,7 @@ def main() -> None:
     sys_unsigned = OUT_ARM64 / "uke_camera_unsigned.sys"
     run_step([
         str(VC / "bin/Hostx64/arm64/cl.exe"),
-        "/nologo", "/TC", "/W4", "/WX", "/wd4324", "/O2", "/Brepro", "/Zi", "/kernel", "/GS-", "/Zl",
+        "/nologo", "/TC", "/W4", "/WX", "/wd4324", "/O2", "/Brepro", "/Zi", "/kernel", "/GS", "/Zl",
         "/D_ARM64_", "/DARM64", "/DUKE_KERNEL_BUILD=1",
         "/DNTDDI_VERSION=0x0A00000C", "/D_WIN32_WINNT=0x0A00",
         "/I" + str(ROOT / "src"),

@@ -593,27 +593,61 @@ static VOID EnsureParentDirsW(_In_ PCWSTR FullPath)
 
 static BOOLEAN AppendRelPathW(_Out_writes_(Cap) WCHAR *Dst, _In_ size_t Cap, _In_ PCWSTR Base, _In_ const char *Rel)
 {
+    WCHAR raw[MAX_PATH];
+    WCHAR canonBase[MAX_PATH];
+    WCHAR canonDst[MAX_PATH];
+    DWORD baseLen, dstLen;
     size_t pos = 0U;
     size_t blen = wcslen(Base);
-    if (blen + 2U >= Cap) {
+
+    if (Rel == NULL || blen == 0U || blen + 2U >= ARRAYSIZE(raw)) {
         return FALSE;
     }
-    memcpy(Dst, Base, blen * sizeof(WCHAR));
+    if (*Rel != '\0' && !UkeTftpSanitizePath(Rel)) {
+        return FALSE;
+    }
+
+    memcpy(raw, Base, blen * sizeof(WCHAR));
     pos = blen;
     if (*Rel == '/') {
         Rel++;
     }
-    if (pos > 0U && Dst[pos - 1U] != L'\\') {
-        Dst[pos++] = L'\\';
-    }
-    while (*Rel != '\0') {
-        if (pos + 2U >= Cap) {
-            return FALSE;
+    if (*Rel != '\0') {
+        if (pos > 0U && raw[pos - 1U] != L'\\') {
+            raw[pos++] = L'\\';
         }
-        Dst[pos++] = (*Rel == '/') ? L'\\' : (WCHAR)(unsigned char)(*Rel);
-        Rel++;
+        while (*Rel != '\0') {
+            if (pos + 2U >= ARRAYSIZE(raw)) {
+                return FALSE;
+            }
+            raw[pos++] = (*Rel == '/') ? L'\\' : (WCHAR)(unsigned char)(*Rel);
+            Rel++;
+        }
+        while (pos > blen && raw[pos - 1U] == L'\\') {
+            pos--;
+        }
     }
-    Dst[pos] = L'\0';
+    raw[pos] = L'\0';
+
+    baseLen = GetFullPathNameW(Base, ARRAYSIZE(canonBase), canonBase, NULL);
+    dstLen  = GetFullPathNameW(raw, ARRAYSIZE(canonDst), canonDst, NULL);
+    if (baseLen == 0U || baseLen >= ARRAYSIZE(canonBase) ||
+        dstLen == 0U || dstLen >= ARRAYSIZE(canonDst)) {
+        return FALSE;
+    }
+    while (baseLen > 3U && canonBase[baseLen - 1U] == L'\\') {
+        canonBase[--baseLen] = L'\0';
+    }
+    if (dstLen < baseLen || _wcsnicmp(canonDst, canonBase, baseLen) != 0) {
+        return FALSE;
+    }
+    if (dstLen > baseLen && canonDst[baseLen] != L'\\') {
+        return FALSE;
+    }
+    if ((size_t)dstLen + 1U > Cap) {
+        return FALSE;
+    }
+    memcpy(Dst, canonDst, ((size_t)dstLen + 1U) * sizeof(WCHAR));
     return TRUE;
 }
 
@@ -681,11 +715,14 @@ static void *TftpOpenRead(void *UserCtx, const char *Path, uint32_t *OutFileSize
     LARGE_INTEGER sz;
     UNREFERENCED_PARAMETER(UserCtx);
 
+    if (Path == NULL || !UkeTftpSanitizePath(Path) || Path[strlen(Path) - 1U] == '/') {
+        return NULL;
+    }
     if (!ResolveTftpPathW(Path, FALSE, winPath, MAX_PATH)) {
         return NULL;
     }
     h = CreateFileW(winPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         return NULL;
     }
@@ -706,12 +743,15 @@ static void *TftpOpenWrite(void *UserCtx, const char *Path)
     HANDLE h;
     UNREFERENCED_PARAMETER(UserCtx);
 
+    if (Path == NULL || !UkeTftpSanitizePath(Path) || Path[strlen(Path) - 1U] == '/') {
+        return NULL;
+    }
     if (!ResolveTftpPathW(Path, TRUE, winPath, MAX_PATH)) {
         return NULL;
     }
     EnsureParentDirsW(winPath);
     h = CreateFileW(winPath, GENERIC_WRITE, FILE_SHARE_READ,
-                    NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                    NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     return (h == INVALID_HANDLE_VALUE) ? NULL : (void *)h;
 }
 
@@ -994,6 +1034,9 @@ static void *FrpcOpenFile(void *UserCtx, const char *Env, const char *Path, cons
     HANDLE h;
     UNREFERENCED_PARAMETER(UserCtx);
 
+    if (Path == NULL || !UkeTftpSanitizePath(Path) || Path[strlen(Path) - 1U] == '/') {
+        return NULL;
+    }
     if (!FrpcResolvePathW(Env, Path, isWrite, winPath, MAX_PATH)) {
         return NULL;
     }
@@ -1001,14 +1044,14 @@ static void *FrpcOpenFile(void *UserCtx, const char *Env, const char *Path, cons
         DWORD disp = (Mode != NULL && Mode[0] == 'a') ? OPEN_ALWAYS : CREATE_ALWAYS;
         EnsureParentDirsW(winPath);
         h = CreateFileW(winPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        NULL, disp, FILE_ATTRIBUTE_NORMAL, NULL);
+                        NULL, disp, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
         if (h != INVALID_HANDLE_VALUE && Mode != NULL && Mode[0] == 'a') {
             LARGE_INTEGER z = { 0 };
             (void)SetFilePointerEx(h, z, NULL, FILE_END);
         }
     } else {
         h = CreateFileW(winPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     }
     return (h == INVALID_HANDLE_VALUE) ? NULL : (void *)h;
 }

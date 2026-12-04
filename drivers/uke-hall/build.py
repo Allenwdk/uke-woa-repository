@@ -178,7 +178,7 @@ def main() -> None:
             "/WX",
             "/O2",
             "/kernel",
-            "/GS-",
+            "/GS",
             "/Zl",
             "/D_ARM64_",
             "/DARM64",

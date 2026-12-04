@@ -287,9 +287,25 @@ int main(void)
     {
         CHECK(UkeTftpSanitizePath("/readonly/vendor/etc/sensors/sns_reg_config") == 1, "tftp valid ro path");
         CHECK(UkeTftpSanitizePath("/readwrite/persist/sensors/registry/file1") == 1, "tftp valid rw path");
+        CHECK(UkeTftpSanitizePath("persist/sensors/file_1.dat") == 1, "tftp valid relative path");
+        CHECK(UkeTftpSanitizePath("/readonly/etc/sensors/") == 1, "tftp valid dir trailing slash");
+        CHECK(UkeTftpSanitizePath(NULL) == 0, "tftp reject NULL");
+        CHECK(UkeTftpSanitizePath("") == 0, "tftp reject empty");
+        CHECK(UkeTftpSanitizePath("/") == 0, "tftp reject bare root slash");
         CHECK(UkeTftpSanitizePath("/readonly/../etc/passwd") == 0, "tftp reject ..");
+        CHECK(UkeTftpSanitizePath("../escape") == 0, "tftp reject leading ..");
+        CHECK(UkeTftpSanitizePath("/readwrite/a/..") == 0, "tftp reject trailing ..");
+        CHECK(UkeTftpSanitizePath("/readwrite/./file") == 0, "tftp reject dot segment");
+        CHECK(UkeTftpSanitizePath("/readwrite/.. /file") == 0, "tftp reject trailing space dot bypass");
+        CHECK(UkeTftpSanitizePath("/readwrite/foo./bar") == 0, "tftp reject trailing dot bypass");
+        CHECK(UkeTftpSanitizePath("/readwrite/foo /bar") == 0, "tftp reject trailing space segment");
         CHECK(UkeTftpSanitizePath("/readwrite//escape") == 0, "tftp reject //");
         CHECK(UkeTftpSanitizePath("C:\\Windows\\win.ini") == 0, "tftp reject backslash/colon");
+        CHECK(UkeTftpSanitizePath("/readwrite/file.txt:ads") == 0, "tftp reject NTFS ADS colon");
+        CHECK(UkeTftpSanitizePath("\\\\server\\share\\file") == 0, "tftp reject UNC");
+        CHECK(UkeTftpSanitizePath("/readwrite/bad*wild") == 0, "tftp reject wildcard *");
+        CHECK(UkeTftpSanitizePath("/readwrite/bad?wild") == 0, "tftp reject wildcard ?");
+        CHECK(UkeTftpSanitizePath("/readwrite/bad\x01ctrl") == 0, "tftp reject control char");
     }
 
     /* 8. FastRPC sensorspd reverse-RPC (localctl + apps_std) tests */

@@ -119,30 +119,12 @@ static VOID UkeSpiFlushStepFile(_In_ PCSTR StepTag)
         return;
     }
 
-    RtlInitUnicodeString(&uPath, L"\\??\\C:\\UKE-DIAG\\GATE-D\\spi-prep.txt");
-    InitializeObjectAttributes(&oa, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    st = ZwCreateFile(
-        &hFile,
-        FILE_WRITE_DATA | SYNCHRONIZE,
-        &oa,
-        &iosb,
-        NULL,
-        FILE_ATTRIBUTE_NORMAL,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        FILE_OVERWRITE_IF,
-        FILE_WRITE_THROUGH | FILE_SYNCHRONOUS_IO_NONALERT,
-        NULL,
-        0U
-    );
-    if (!NT_SUCCESS(st)) {
-        return;
-    }
-
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    (void)ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, g_UkeSpiPrepLog, g_UkeSpiPrepLogLen, NULL, NULL);
-    (void)ZwFlushBuffersFile(hFile, &iosb);
-    ZwClose(hFile);
+    /* Raw kernel ZwCreateFile writes to C:\UKE-DIAG\ disabled to prevent symlink EoP (S3); keep in-memory ring. */
+    UNREFERENCED_PARAMETER(uPath);
+    UNREFERENCED_PARAMETER(oa);
+    UNREFERENCED_PARAMETER(iosb);
+    UNREFERENCED_PARAMETER(hFile);
+    UNREFERENCED_PARAMETER(st);
 }
 
 static VOID UkeSpiFlushHex5(

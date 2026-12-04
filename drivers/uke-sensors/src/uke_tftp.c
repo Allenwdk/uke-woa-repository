@@ -76,30 +76,63 @@ static uint32_t FormatU32(char *dst, uint32_t cap, uint32_t val)
 int UkeTftpSanitizePath(const char *Path)
 {
     const char *p = Path;
+    size_t totalLen = 0U;
+    int sawSegment = 0;
+
     if (p == NULL || *p == '\0') {
         return 0;
     }
     if (*p == '/') {
         p++;
+        totalLen++;
+    }
+    if (*p == '\0') {
+        return 0;
     }
     while (*p != '\0') {
-        if (*p == '/' || *p == '\\' || *p == ':') {
-            return 0;
-        }
-        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) {
+        const char *segStart = p;
+        size_t segLen = 0U;
+        char lastCh = '\0';
+
+        if (*p == '/') {
             return 0;
         }
         while (*p != '\0' && *p != '/') {
-            if (*p == '\\' || *p == ':') {
+            unsigned char uc = (unsigned char)(*p);
+            if (uc < 0x20U || uc > 0x7EU ||
+                *p == '\\' || *p == ':' || *p == '*' || *p == '?' ||
+                *p == '"' || *p == '<' || *p == '>' || *p == '|') {
+                return 0;
+            }
+            lastCh = *p;
+            segLen++;
+            totalLen++;
+            if (totalLen >= 200U) {
                 return 0;
             }
             p++;
         }
+        if (segLen == 0U) {
+            return 0;
+        }
+        if ((segLen == 1U && segStart[0] == '.') ||
+            (segLen == 2U && segStart[0] == '.' && segStart[1] == '.') ||
+            lastCh == '.' || lastCh == ' ') {
+            return 0;
+        }
+        sawSegment = 1;
         if (*p == '/') {
             p++;
+            totalLen++;
+            if (totalLen >= 200U) {
+                return 0;
+            }
+            if (*p == '\0') {
+                break;
+            }
         }
     }
-    return 1;
+    return sawSegment ? 1 : 0;
 }
 
 static void SendError(
