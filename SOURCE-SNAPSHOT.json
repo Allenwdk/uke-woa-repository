@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04T10:34:06",
+  "generated_at": "2026-12-04T10:38:53",
   "woa_root": "E:\\!PROJECT_MIPAD7_WINARM\\WoA",
   "repo_root": "E:\\!PROJECT_MIPAD7_WINARM\\opensource\\uke-woa-repository",
   "file_count": 263,
@@ -14,13 +14,13 @@
       "path": ".github/workflows/codeql.yml",
       "source": "scaffold:.github/workflows/codeql.yml",
       "bytes": 1303,
-      "sha256": "c0d309d4b664b93fa8c1e0e35479091dd2d0ecd7d99af275daa4ea4b8f9c1dfc"
+      "sha256": "b6a4cb3dcc36356ee64b6ed698fb66355506c9e12fe91b25776ec4ef0b6f730a"
     },
     {
       "path": ".github/workflows/sonarcloud.yml",
       "source": "scaffold:.github/workflows/sonarcloud.yml",
       "bytes": 1954,
-      "sha256": "b4b84ff650644f8b315a339bcfe39a37c9b6583f04444fa2c2ebc16cfdf2a12c"
+      "sha256": "e493ac233161af2a96d66bd604c70d81a7cbc8eb6debcb7fc539eca15f9eaea0"
     },
     {
       "path": ".gitignore",
