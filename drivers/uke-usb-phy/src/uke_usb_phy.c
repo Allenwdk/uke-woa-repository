@@ -1234,6 +1234,13 @@ static VOID UkeUsbEvtIoDeviceControl(
 
     UNREFERENCED_PARAMETER(InputBufferLength);
 
+    /* Enforce SYSTEM / elevated Administrator access on USB PHY control IOCTLs (S2). */
+    if (WdfRequestGetRequestorMode(Request) != KernelMode &&
+        !SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), UserMode)) {
+        WdfRequestComplete(Request, STATUS_ACCESS_DENIED);
+        return;
+    }
+
     if (IoControlCode == IOCTL_UKE_USB_PHY_GET_STATUS ||
         IoControlCode == IOCTL_UKE_USB_PHY_REAPPLY_HOST) {
         UKE_USB_PHY_STATUS *outBuf = NULL;
@@ -1369,11 +1376,6 @@ static NTSTATUS UkeUsbEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
 
     UNREFERENCED_PARAMETER(Driver);
     UkeUsbWriteParamDword(L"DiagStep", UKE_USB_STEP_DEVICE_ADD);
-
-    status = WdfDeviceInitAssignSDDLString(DeviceInit, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
     pnpCallbacks.EvtDevicePrepareHardware = UkeUsbEvtPrepareHardware;

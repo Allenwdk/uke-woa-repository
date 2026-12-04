@@ -1079,9 +1079,13 @@ static NTSTATUS UkeOpenFirmwareFile(
     _Out_ ULONG *OutFileSize
 )
 {
-    /* Load firmware exclusively from trusted System32\drivers\firmware\ to prevent user-creatable C:\ shadowing. */
-    static PCWSTR const kPrefixes[1] = {
-        L"\\SystemRoot\\System32\\drivers\\firmware\\"
+    /*
+     * Load firmware exclusively from trusted System32\drivers\ directories
+     * (never from user-creatable C:\ or X:\ paths, preventing S3 shadowing).
+     */
+    static PCWSTR const kPrefixes[2] = {
+        L"\\SystemRoot\\System32\\drivers\\firmware\\",
+        L"\\SystemRoot\\System32\\drivers\\uke_wpss\\"
     };
     WCHAR pathBuf[260];
     NTSTATUS lastStatus = STATUS_OBJECT_NAME_NOT_FOUND;
@@ -3975,6 +3979,13 @@ static VOID UkeWpssEvtIoDeviceControl(
     UNREFERENCED_PARAMETER(OutputBufferLength);
     UNREFERENCED_PARAMETER(InputBufferLength);
 
+    /* Enforce SYSTEM / elevated Administrator access on all privileged WPSS diagnostic IOCTLs (S2). */
+    if (WdfRequestGetRequestorMode(Request) != KernelMode &&
+        !SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), UserMode)) {
+        WdfRequestComplete(Request, STATUS_ACCESS_DENIED);
+        return;
+    }
+
     if (IoControlCode == IOCTL_UKE_WPSS_GET_INFO) {
         UKE_WPSS_INFO *outInfo = NULL;
         UKE_WPSS_INFO snap;
@@ -4294,12 +4305,6 @@ static NTSTATUS UkeWpssEvtDeviceAdd(
     UNREFERENCED_PARAMETER(Driver);
 
     RtlInitUnicodeString(&uSymLink, UKE_WPSS_DOS_DEVICE_NAME_W);
-
-    /* Restrict privileged hardware/PIL control interface to SYSTEM + Administrators (S2). */
-    status = WdfDeviceInitAssignSDDLString(DeviceInit, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
 
     /* Configure NetAdapterCx 2.5 + WiFiCx 1.2 device init BEFORE WdfDeviceCreate */
     status = UkeWifiOnDeviceInit(DeviceInit);

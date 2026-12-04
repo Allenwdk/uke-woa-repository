@@ -38,6 +38,12 @@ CopyFiles = UkeUsbPhy_CopyFiles
 [UkeUsbPhy_CopyFiles]
 uke_usb_phy.sys,,,0x00000100
 
+[UkeUsbPhy_Inst.NT.HW]
+AddReg = UkeUsbPhy_Security_AddReg
+
+[UkeUsbPhy_Security_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
 [UkeUsbPhy_Inst.NT.Services]
 AddService = uke_usb_phy, 0x00000002, UkeUsbPhy_Service_Inst
 
