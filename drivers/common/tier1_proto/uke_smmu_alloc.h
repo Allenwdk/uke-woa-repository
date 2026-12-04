@@ -42,6 +42,7 @@ extern "C" {
 
 /* Context Bank register offsets */
 #define UKE_SMMU_CB_SCTLR     0x0000U
+#define UKE_SMMU_CB_FSR       0x0058U
 #define UKE_SMMU_CB_TLBIALL   0x0618U
 #define UKE_SMMU_CB_TLBSYNC   0x07F0U
 #define UKE_SMMU_CB_TLBSTATUS 0x07F4U
@@ -81,7 +82,8 @@ typedef struct _UKE_SMMU_ALLOC_REQ {
     uke_u32             TlbDomain;
     uke_u8              AllowShare;
     uke_u8              PreferCbHint; /* 0xFF = auto */
-    uke_u16             Reserved;
+    uke_u8              AllowReuseExisting; /* 1 to adopt pre-existing UEFI SMR/CB for same SID */
+    uke_u8              Reserved;
 } UKE_SMMU_ALLOC_REQ;
 
 typedef struct _UKE_SMMU_HANDLE_REC {
@@ -89,10 +91,12 @@ typedef struct _UKE_SMMU_HANDLE_REC {
     uke_u8              Shared;
     uke_u16             Sid;
     uke_u16             SidMask;
-    uke_u16             Reserved;
+    uke_u8              ExternalOwned; /* Adopted UEFI CB; never torn down */
+    uke_u8              ExtraSmrCount;
     uke_u32             HandleId;
     uke_u32             ClientId;
     uke_u32             SmrIdx;
+    uke_u32             ExtraSmrIdx[4];
     uke_u32             CbIdx;
     UKE_SMMU_ALLOC_MODE TransMode;
     uke_u64             IovaBase;
@@ -127,6 +131,15 @@ UKE_STATUS UkeSmmuAcquire(
     uke_u32 *outSmrIdx,
     uke_u32 *outCbIdx,
     uke_u8  *outShared
+);
+
+UKE_STATUS UkeSmmuBindExtraSid(
+    UKE_SMMU_ALLOC *alloc,
+    uke_u32 clientId,
+    uke_u32 primaryHandleId,
+    uke_u16 extraSid,
+    uke_u16 extraSidMask,
+    uke_u32 *outExtraSmrIdx
 );
 
 UKE_STATUS UkeSmmuRelease(

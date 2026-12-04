@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "uke_wpss_pil.h"
-#include "uke_soc_lock_p1.h"
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+#include "../../common/tier3_km/uke_km_arb_client.h"
+#endif
 
 static void UkePilZeroMem(void *ptr, UINT32 size)
 {
@@ -532,23 +534,33 @@ static UINT32 UkeSmemAllocUncachedLocked(
         *outExisted = 0U;
     }
 
-    /* Step 1: Acquire TCSR HW Spinlock 3 (Spec 02 Sec 2.2) */
+    /* Step 1: Acquire TCSR HW Spinlock 3 (Spec 02 Sec 2.2) -- arbiter owns TCSR3 in kernel mode */
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
     err = UkeTcsrLockAcquire(tcsrLockBase, tcsrLockSize, UKE_TCSR_LOCK_TIMEOUT_MS, ops);
     if (err != UKE_PIL_OK) {
         return err;
     }
+#else
+    (void)tcsrLockBase;
+    (void)tcsrLockSize;
+    (void)ops;
+#endif
 
     /* Step 2: Re-read WPSS partition header under hardware spinlock */
     err = UkeSmemFindPartition(smemBase, smemSize, UKE_SMEM_HOST_APPS, UKE_SMEM_HOST_WPSS, &part);
     if (err != UKE_PIL_OK) {
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
         UkeTcsrLockRelease(tcsrLockBase, tcsrLockSize);
+#endif
         return err;
     }
 
     /* Step 3: Check if item already exists (-EEXIST tolerance per Spec 02 Sec 2.3) */
     err = UkeSmemScanPartitionForItem(smemBase, &part, itemId, &existingOff, &existingSz, &existingCached);
     if (err == UKE_PIL_OK) {
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
         UkeTcsrLockRelease(tcsrLockBase, tcsrLockSize);
+#endif
         if (outSmemOffset != 0) {
             *outSmemOffset = existingOff;
         }
@@ -561,20 +573,26 @@ static UINT32 UkeSmemAllocUncachedLocked(
         return UKE_PIL_OK;
     }
     if (err != UKE_PIL_ERR_SMEM_NOT_FOUND) {
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
         UkeTcsrLockRelease(tcsrLockBase, tcsrLockSize);
+#endif
         return err;
     }
 
     /* Step 4: Compute 8-byte aligned payload size and verify free space */
     alignedSz = (reqSize + 7U) & ~7U;
     if (alignedSz < reqSize) {
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
         UkeTcsrLockRelease(tcsrLockBase, tcsrLockSize);
+#endif
         return UKE_PIL_ERR_SMEM_NO_SPACE;
     }
     total = (UINT64)UKE_SMEM_PRIV_ENTRY_SIZE + (UINT64)alignedSz;
     if (((UINT64)part.OffsetFreeUncached + total) > (UINT64)part.OffsetFreeCached ||
         ((UINT64)part.OffsetFreeUncached + total) > (UINT64)part.PartSize) {
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
         UkeTcsrLockRelease(tcsrLockBase, tcsrLockSize);
+#endif
         return UKE_PIL_ERR_SMEM_NO_SPACE;
     }
 
@@ -594,7 +612,9 @@ static UINT32 UkeSmemAllocUncachedLocked(
     UkePilBarrier();
 
     /* Step 7: Release TCSR HW Spinlock 3 */
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
     UkeTcsrLockRelease(tcsrLockBase, tcsrLockSize);
+#endif
 
     if (outSmemOffset != 0) {
         *outSmemOffset = payloadOff;
@@ -618,15 +638,29 @@ UINT32 UkeSmemAllocUncached(
     UINT32 *outExisted
 )
 {
-    UKE_SOC_LOCK_GUARD lock;
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    PUKE_ARB_CLIENT_SESSION arb;
+    UINT8 savedIrql = 0U;
     UINT32 err;
-    (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_TCSR3_W, UKE_SOC_LOCK_TIMEOUT_MS);
+    if (ops == 0 || ops->ArbSession == 0) {
+        return UKE_PIL_ERR_TCSR_NOT_MAPPED;
+    }
+    arb = (PUKE_ARB_CLIENT_SESSION)ops->ArbSession;
+    if (!NT_SUCCESS(UkeArbTcsr3Lock(arb, UKE_TCSR_LOCK_TIMEOUT_MS * 1000U, &savedIrql))) {
+        return UKE_PIL_ERR_TCSR_TIMEOUT;
+    }
     err = UkeSmemAllocUncachedLocked(
         smemBase, smemSize, tcsrLockBase, tcsrLockSize, itemId, reqSize, ops,
         outSmemOffset, outDataSize, outExisted
     );
-    UkeSocLockRelease(&lock);
+    UkeArbTcsr3Unlock(arb, savedIrql);
     return err;
+#else
+    return UkeSmemAllocUncachedLocked(
+        smemBase, smemSize, tcsrLockBase, tcsrLockSize, itemId, reqSize, ops,
+        outSmemOffset, outDataSize, outExisted
+    );
+#endif
 }
 
 UINT32 UkeSmemGetItem(

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "uke_camera_hw.h"
 #include "uke_camera_stage1_tables.h"
-#include "../../uke-wpss/src/uke_soc_lock_p1.h"
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+#include "../../common/tier3_km/uke_km_arb_client.h"
+#endif
 
 #if defined(_M_ARM64) && (defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD))
 #include <intrin.h>
@@ -364,6 +366,7 @@ static uke_u32 UkeCamRscPollEq(
     }
 }
 
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
 static uke_u32 UkeCamRscSendAmcBatchLocked(
     UKE_CAM_HW_CTX *ctx,
     const UKE_CAM_RSC_CMD *cmds,
@@ -529,17 +532,12 @@ static uke_u32 UkeCamRscSendAmcBatch(
     uke_u32 cmdCount
 )
 {
-    UKE_SOC_LOCK_GUARD lock;
-    uke_u32 err;
-    (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_RSC_W, UKE_SOC_LOCK_TIMEOUT_MS);
-    err = UkeCamRscSendAmcBatchLocked(ctx, cmds, cmdCount);
-    UkeSocLockRelease(&lock);
-    return err;
+    return UkeCamRscSendAmcBatchLocked(ctx, cmds, cmdCount);
 }
+#endif
 
 uke_u32 UkeCamHwVoteVrmRail(UKE_CAM_HW_CTX *ctx, uke_u32 railIdx, uke_u32 enable)
 {
-    UKE_CAM_RSC_CMD cmds[3];
     const UKE_CAM_VRM_RAIL_SPEC *spec;
     uke_u32 addr;
 
@@ -563,24 +561,60 @@ uke_u32 UkeCamHwVoteVrmRail(UKE_CAM_HW_CTX *ctx, uke_u32 railIdx, uke_u32 enable
         if (spec->Dedicated == 0U) {
             return UKE_CAM_HW_ERR_SHARED_RAIL_OFF;
         }
-        cmds[0].Addr = addr + UKE_CAM_VRM_REG_ENABLE;
-        cmds[0].Data = 0U;
-        return UkeCamRscSendAmcBatch(ctx, cmds, 1U);
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+        {
+            PUKE_ARB_CLIENT_SESSION arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+            UKE_ARB_VRM_VOTE vote;
+            if (arb == NULL || !arb->Connected) {
+                return UKE_CAM_HW_ERR_NOT_MAPPED;
+            }
+            RtlZeroMemory(&vote, sizeof(vote));
+            vote.RailName = spec->CmdDbName;
+            vote.Enable   = 0U;
+            return NT_SUCCESS(UkeArbVoteVrm(arb, &vote)) ? UKE_CAM_HW_OK : UKE_CAM_HW_ERR_RSC_TIMEOUT;
+        }
+#else
+        {
+            UKE_CAM_RSC_CMD cmds[1];
+            cmds[0].Addr = addr + UKE_CAM_VRM_REG_ENABLE;
+            cmds[0].Data = 0U;
+            return UkeCamRscSendAmcBatch(ctx, cmds, 1U);
+        }
+#endif
     }
 
-    /* Turning ON: VOLTAGE -> PMIC5 MODE -> ENABLE=1 strictly LAST */
-    cmds[0].Addr = addr + UKE_CAM_VRM_REG_VOLTAGE;
-    cmds[0].Data = spec->Millivolts;
-    cmds[1].Addr = addr + UKE_CAM_VRM_REG_MODE;
-    cmds[1].Data = spec->Pmic5Mode;
-    cmds[2].Addr = addr + UKE_CAM_VRM_REG_ENABLE;
-    cmds[2].Data = 1U;
-    return UkeCamRscSendAmcBatch(ctx, cmds, 3U);
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    {
+        PUKE_ARB_CLIENT_SESSION arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+        UKE_ARB_VRM_VOTE vote;
+        if (arb == NULL || !arb->Connected) {
+            return UKE_CAM_HW_ERR_NOT_MAPPED;
+        }
+        RtlZeroMemory(&vote, sizeof(vote));
+        vote.RailName  = spec->CmdDbName;
+        vote.VoltageMv = spec->Millivolts;
+        vote.HasMode   = 1U;
+        vote.Mode      = (UINT8)spec->Pmic5Mode;
+        vote.Enable    = 1U;
+        return NT_SUCCESS(UkeArbVoteVrm(arb, &vote)) ? UKE_CAM_HW_OK : UKE_CAM_HW_ERR_RSC_TIMEOUT;
+    }
+#else
+    {
+        UKE_CAM_RSC_CMD cmds[3];
+        /* Turning ON: VOLTAGE -> PMIC5 MODE -> ENABLE=1 strictly LAST */
+        cmds[0].Addr = addr + UKE_CAM_VRM_REG_VOLTAGE;
+        cmds[0].Data = spec->Millivolts;
+        cmds[1].Addr = addr + UKE_CAM_VRM_REG_MODE;
+        cmds[1].Data = spec->Pmic5Mode;
+        cmds[2].Addr = addr + UKE_CAM_VRM_REG_ENABLE;
+        cmds[2].Data = 1U;
+        return UkeCamRscSendAmcBatch(ctx, cmds, 3U);
+    }
+#endif
 }
 
 uke_u32 UkeCamHwVoteFrontVrmRail(UKE_CAM_HW_CTX *ctx, uke_u32 railIdx, uke_u32 enable)
 {
-    UKE_CAM_RSC_CMD cmds[3];
     const UKE_CAM_VRM_RAIL_SPEC *spec;
     uke_u32 addr;
 
@@ -604,24 +638,60 @@ uke_u32 UkeCamHwVoteFrontVrmRail(UKE_CAM_HW_CTX *ctx, uke_u32 railIdx, uke_u32 e
         if (spec->Dedicated == 0U) {
             return UKE_CAM_HW_ERR_SHARED_RAIL_OFF;
         }
-        cmds[0].Addr = addr + UKE_CAM_VRM_REG_ENABLE;
-        cmds[0].Data = 0U;
-        return UkeCamRscSendAmcBatch(ctx, cmds, 1U);
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+        {
+            PUKE_ARB_CLIENT_SESSION arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+            UKE_ARB_VRM_VOTE vote;
+            if (arb == NULL || !arb->Connected) {
+                return UKE_CAM_HW_ERR_NOT_MAPPED;
+            }
+            RtlZeroMemory(&vote, sizeof(vote));
+            vote.RailName = spec->CmdDbName;
+            vote.Enable   = 0U;
+            return NT_SUCCESS(UkeArbVoteVrm(arb, &vote)) ? UKE_CAM_HW_OK : UKE_CAM_HW_ERR_RSC_TIMEOUT;
+        }
+#else
+        {
+            UKE_CAM_RSC_CMD cmds[1];
+            cmds[0].Addr = addr + UKE_CAM_VRM_REG_ENABLE;
+            cmds[0].Data = 0U;
+            return UkeCamRscSendAmcBatch(ctx, cmds, 1U);
+        }
+#endif
     }
 
-    /* Turning ON: VOLTAGE -> PMIC5 MODE -> ENABLE=1 strictly LAST */
-    cmds[0].Addr = addr + UKE_CAM_VRM_REG_VOLTAGE;
-    cmds[0].Data = spec->Millivolts;
-    cmds[1].Addr = addr + UKE_CAM_VRM_REG_MODE;
-    cmds[1].Data = spec->Pmic5Mode;
-    cmds[2].Addr = addr + UKE_CAM_VRM_REG_ENABLE;
-    cmds[2].Data = 1U;
-    return UkeCamRscSendAmcBatch(ctx, cmds, 3U);
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    {
+        PUKE_ARB_CLIENT_SESSION arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+        UKE_ARB_VRM_VOTE vote;
+        if (arb == NULL || !arb->Connected) {
+            return UKE_CAM_HW_ERR_NOT_MAPPED;
+        }
+        RtlZeroMemory(&vote, sizeof(vote));
+        vote.RailName  = spec->CmdDbName;
+        vote.VoltageMv = spec->Millivolts;
+        vote.HasMode   = 1U;
+        vote.Mode      = (UINT8)spec->Pmic5Mode;
+        vote.Enable    = 1U;
+        return NT_SUCCESS(UkeArbVoteVrm(arb, &vote)) ? UKE_CAM_HW_OK : UKE_CAM_HW_ERR_RSC_TIMEOUT;
+    }
+#else
+    {
+        UKE_CAM_RSC_CMD cmds[3];
+        /* Turning ON: VOLTAGE -> PMIC5 MODE -> ENABLE=1 strictly LAST */
+        cmds[0].Addr = addr + UKE_CAM_VRM_REG_VOLTAGE;
+        cmds[0].Data = spec->Millivolts;
+        cmds[1].Addr = addr + UKE_CAM_VRM_REG_MODE;
+        cmds[1].Data = spec->Pmic5Mode;
+        cmds[2].Addr = addr + UKE_CAM_VRM_REG_ENABLE;
+        cmds[2].Data = 1U;
+        return UkeCamRscSendAmcBatch(ctx, cmds, 3U);
+    }
+#endif
 }
 
 uke_u32 UkeCamHwPinMmCxFloor(UKE_CAM_HW_CTX *ctx)
 {
-    UKE_CAM_RSC_CMD cmds[2];
     uke_u32 err;
 
     if (ctx == 0) {
@@ -641,18 +711,29 @@ uke_u32 UkeCamHwPinMmCxFloor(UKE_CAM_HW_CTX *ctx)
      * CRITICAL DISPLAY FLOOR: Pin mmcx.lvl and mxc.lvl to NOM (0x0100) BEFORE
      * enabling cam_cc_titan_top_gdsc, and NEVER drop them on unwind.
      */
-    cmds[0].Addr = ctx->MmCxAddr;
-    cmds[0].Data = ctx->MmCxNomHlvl;
-    cmds[1].Addr = ctx->MxcAddr;
-    cmds[1].Data = ctx->MxcNomHlvl;
-    err = UkeCamRscSendAmcBatch(ctx, cmds, 2U);
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    {
+        PUKE_ARB_CLIENT_SESSION arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+        if (arb == NULL || !arb->Connected) {
+            return UKE_CAM_HW_ERR_NOT_MAPPED;
+        }
+        if (!NT_SUCCESS(UkeArbVoteArcHlvlByAddr(arb, ctx->MmCxAddr, ctx->MmCxNomHlvl)) ||
+            !NT_SUCCESS(UkeArbVoteArcHlvlByAddr(arb, ctx->MxcAddr, ctx->MxcNomHlvl))) {
+            return UKE_CAM_HW_ERR_RSC_TIMEOUT;
+        }
+        err = UKE_CAM_HW_OK;
+    }
+#else
+    {
+        UKE_CAM_RSC_CMD cmds[2];
+        cmds[0].Addr = ctx->MmCxAddr;
+        cmds[0].Data = ctx->MmCxNomHlvl;
+        cmds[1].Addr = ctx->MxcAddr;
+        cmds[1].Data = ctx->MxcNomHlvl;
+        err = UkeCamRscSendAmcBatch(ctx, cmds, 2U);
+    }
+#endif
     if (err == UKE_CAM_HW_OK) {
-        /*
-         * Also pin MMNOC & DDR interconnect BCMs (qnoc-cliffs.ko: MM0/MM1, SH0/MC0/CN0/ACV)
-         * when present in CmdDb so cam_cc_titan_top_gdsc, CPAS Q-Channel & CAMNOC DMA work
-         * even when the display panel is idle/blanked. Vote 0x60000200 (COMMIT|VALID|vote_y=512)
-         * to satisfy camnoc-axi-min-ib-bw.
-         */
         static const struct {
             const char *Name;
             uke_u32     Vote;
@@ -669,10 +750,20 @@ uke_u32 UkeCamHwPinMmCxFloor(UKE_CAM_HW_CTX *ctx)
             UKE_CAM_CMDDB_ENTRY bcm;
             if (UkeCamCmdDbLookup(ctx->Mmio.CmdDbBase, ctx->Mmio.CmdDbSize, kCamBcms[bi].Name, &bcm) == UKE_CAM_HW_OK &&
                 bcm.SlvId == UKE_CAM_CMDDB_SLV_BCM && bcm.Addr != 0U) {
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+                PUKE_ARB_CLIENT_SESSION arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+                (void)UkeArbVoteBcmByAddr(
+                    arb,
+                    bcm.Addr,
+                    (kCamBcms[bi].Vote >> 14U) & 0x3FFFU,
+                    kCamBcms[bi].Vote & 0x3FFFU
+                );
+#else
                 UKE_CAM_RSC_CMD bcmCmd;
                 bcmCmd.Addr = bcm.Addr;
                 bcmCmd.Data = kCamBcms[bi].Vote;
                 (void)UkeCamRscSendAmcBatch(ctx, &bcmCmd, 1U);
+#endif
             }
         }
         ctx->MmCxPinned = 1U;
@@ -1611,8 +1702,10 @@ typedef struct _UKE_CAM_SMMU_BYPASS {
     uke_u32 Bank;
     uke_u32 PageSize;
     uke_u32 GlobalSize;
+    uke_u32 ArbHandle;
 } UKE_CAM_SMMU_BYPASS;
 
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
 static uke_u32 UkeCamSmmuConfigureBypassExLocked(
     UKE_CAM_HW_CTX *ctx,
     uke_u32 sid,
@@ -1763,6 +1856,7 @@ static uke_u32 UkeCamSmmuConfigureBypassExLocked(
     outCtx->GlobalSize = globalSize;
     return UKE_CAM_HW_OK;
 }
+#endif
 
 static uke_u32 UkeCamSmmuConfigureBypassEx(
     UKE_CAM_HW_CTX *ctx,
@@ -1771,12 +1865,41 @@ static uke_u32 UkeCamSmmuConfigureBypassEx(
     UKE_CAM_SMMU_BYPASS *outCtx
 )
 {
-    UKE_SOC_LOCK_GUARD lock;
-    uke_u32 err;
-    (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
-    err = UkeCamSmmuConfigureBypassExLocked(ctx, sid, sidMask, outCtx);
-    UkeSocLockRelease(&lock);
-    return err;
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    PUKE_ARB_CLIENT_SESSION arb;
+    UKE_ARB_SMMU_REQ req;
+    UKE_ARB_SMMU_GRANT grant;
+
+    UkeCamZeroMem(outCtx, (uke_u32)sizeof(*outCtx));
+    outCtx->Slot = UKE_CAM_SMMU_INVALID_IDX;
+    outCtx->Bank = UKE_CAM_SMMU_INVALID_IDX;
+    if (ctx == 0 || ctx->ArbSession == 0) {
+        return UKE_CAM_HW_ERR_NOT_MAPPED;
+    }
+    arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+    if (!arb->Connected) {
+        return UKE_CAM_HW_ERR_NOT_MAPPED;
+    }
+    RtlZeroMemory(&req, sizeof(req));
+    req.Sid = (UINT16)(sid & UKE_CAM_SMMU_SMR_ID_MASK);
+    req.SidMask = (UINT16)(sidMask & UKE_CAM_SMMU_SMR_ID_MASK);
+    req.TransMode = UKE_SMMU_MODE_BYPASS_S1_OFF;
+    req.CbarAttr = 0x00010000U; /* S1-bypass-S2 (TYPE=1) */
+    req.AllowShare = 0U;
+    req.PreferCbHint = 0xFFU;
+    req.AllowReuseExisting = 1U;
+    if (!NT_SUCCESS(UkeArbSmmuAcquire(arb, &req, &grant))) {
+        return UKE_CAM_HW_ERR_SMMU_CONFIG;
+    }
+    outCtx->Configured = 1U;
+    outCtx->OwnedSlot  = 1U;
+    outCtx->Slot       = grant.SmrIdx;
+    outCtx->Bank       = grant.CbIdx;
+    outCtx->ArbHandle  = grant.Handle;
+    return UKE_CAM_HW_OK;
+#else
+    return UkeCamSmmuConfigureBypassExLocked(ctx, sid, sidMask, outCtx);
+#endif
 }
 
 static uke_u32 UkeCamSmmuConfigureBypass(
@@ -1790,16 +1913,16 @@ static uke_u32 UkeCamSmmuConfigureBypass(
 
 static void UkeCamSmmuReleaseBypass(UKE_CAM_HW_CTX *ctx, UKE_CAM_SMMU_BYPASS *smmuCtx)
 {
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    if (smmuCtx != 0 && smmuCtx->Configured != 0U && smmuCtx->ArbHandle != 0U &&
+        ctx != 0 && ctx->ArbSession != 0) {
+        PUKE_ARB_CLIENT_SESSION arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+        (VOID)UkeArbSmmuRelease(arb, smmuCtx->ArbHandle, TRUE, 0ULL);
+    }
+#else
     if (smmuCtx != 0 && smmuCtx->Configured != 0U && smmuCtx->OwnedSlot != 0U &&
         ctx != 0 && ctx->Mmio.SmmuBase != 0 && smmuCtx->Slot < 128U) {
-        UKE_SOC_LOCK_GUARD lock;
         volatile uke_u8 *smmu = ctx->Mmio.SmmuBase;
-        (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
-        /*
-         * Clean EL2-safe teardown (matching uke_wpss_smmu):
-         *   S2CR=TYPE=2 FAULT -> SMR=0 -> CBA2R=0.
-         *   NEVER write CBAR=0 (EL2 rejects CBAR writes with TYPE != 1).
-         */
         UkeCamWr32(smmu, UKE_CAM_SMMU_GR0_S2CR_BASE + (smmuCtx->Slot * 4U),
                    UKE_CAM_SMMU_S2CR_TYPE_FAULT);
         UkeCamWr32(smmu, UKE_CAM_SMMU_GR0_SMR_BASE  + (smmuCtx->Slot * 4U), 0U);
@@ -1810,11 +1933,12 @@ static void UkeCamSmmuReleaseBypass(UKE_CAM_HW_CTX *ctx, UKE_CAM_SMMU_BYPASS *sm
             UkeCamWr32(gr1, UKE_CAM_SMMU_GR1_CBA2R_BASE + (smmuCtx->Bank * 4U), 0U);
         }
         UkeCamDsbSy();
-        UkeSocLockRelease(&lock);
     }
+#endif
     if (smmuCtx != 0) {
         smmuCtx->Configured = 0U;
         smmuCtx->OwnedSlot  = 0U;
+        smmuCtx->ArbHandle  = 0U;
     }
 }
 
@@ -1890,20 +2014,30 @@ static uke_u32 UkeCamQup1ClocksEnable(
         }
     }
 
-    /* Vote wrap1 + S0 bits in GCC_APCS_CLOCK_BRANCH_ENA_VOTE_2 (0x00152010) under cross-driver lock */
+    /* Vote wrap1 + S0 bits in GCC_APCS_CLOCK_BRANCH_ENA_VOTE_2 (0x00152010) via uke-soc-arb */
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
     {
-        UKE_SOC_LOCK_GUARD clkLock;
-        uke_u32 voteNow;
-        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
-        voteNow = UkeCamRd32(gccVote, UKE_GCC_APCS_VOTE2_OFF);
+        PUKE_ARB_CLIENT_SESSION arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+        if (arb == NULL || !arb->Connected) {
+            return UKE_CAM_HW_ERR_NOT_MAPPED;
+        }
+        st->VoteBefore = UkeCamRd32(gccVote, UKE_GCC_APCS_VOTE2_OFF);
+        st->WeVotedBits = UKE_GCC_QUP1_SE0_VOTE_MASK & ~st->VoteBefore;
+        if (!NT_SUCCESS(UkeArbClkVote(arb, UKE_GCC_VOTE_REG_BRANCH_2, UKE_GCC_QUP1_SE0_VOTE_MASK, TRUE))) {
+            return UKE_CAM_HW_ERR_CLK_TIMEOUT;
+        }
+    }
+#else
+    {
+        uke_u32 voteNow = UkeCamRd32(gccVote, UKE_GCC_APCS_VOTE2_OFF);
         st->VoteBefore  = voteNow;
         st->WeVotedBits = UKE_GCC_QUP1_SE0_VOTE_MASK & ~voteNow;
         if (st->WeVotedBits != 0U) {
             UkeCamWr32(gccVote, UKE_GCC_APCS_VOTE2_OFF, voteNow | UKE_GCC_QUP1_SE0_VOTE_MASK);
             UkeCamBarrier();
         }
-        UkeSocLockRelease(&clkLock);
     }
+#endif
     st->Voted = 1U;
 
     /* Poll all 5 QUPv3_1 CBCRs until ready */
@@ -1951,18 +2085,18 @@ static void UkeCamQup1ClocksUnwind(
         return;
     }
 
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    (void)clearMask;
+    if (st->Voted != 0U && ctx->ArbSession != 0) {
+        PUKE_ARB_CLIENT_SESSION arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+        (VOID)UkeArbClkVote(arb, UKE_GCC_VOTE_REG_BRANCH_2, UKE_GCC_QUP1_SE0_VOTE_MASK, FALSE);
+    }
+    voteCur = UkeCamRd32(gccVote, UKE_GCC_APCS_VOTE2_OFF);
+#else
     {
-        UKE_SOC_LOCK_GUARD clkLock;
-        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
         voteCur = UkeCamRd32(gccVote, UKE_GCC_APCS_VOTE2_OFF);
         if (st->Voted != 0U && st->WeVotedBits != 0U) {
             clearMask = st->WeVotedBits;
-            /*
-             * HARD QUP1 CONCURRENCY GUARD:
-             *   1. Never clear any bit that was already set in VoteBefore (wasOn preservation).
-             *   2. If ANY other QUP1 SE (S1..S7, e.g., I2C9/I2CA/UART) is currently voted ON,
-             *      NEVER clear shared wrapper bits 0..3 (core/s_ahb/m_ahb/core_2x)!
-             */
             if ((voteCur & UKE_GCC_QUP1_OTHER_SE_MASK) != 0U) {
                 clearMask &= ~UKE_GCC_QUP1_WRAP_VOTE_MASK;
             }
@@ -1972,8 +2106,8 @@ static void UkeCamQup1ClocksUnwind(
                 UkeCamBarrier();
             }
         }
-        UkeSocLockRelease(&clkLock);
     }
+#endif
     if (outVoteAfter != 0) {
         *outVoteAfter = voteCur;
     }
@@ -2760,6 +2894,20 @@ static uke_u32 UkeCamCciRead1OnM1Q1(
 
 static uke_u32 UkeCamVoteSharedRailOn(UKE_CAM_HW_CTX *ctx, const char *cmdDbName, uke_u32 mv, uke_u32 mode)
 {
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    PUKE_ARB_CLIENT_SESSION arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+    UKE_ARB_VRM_VOTE vote;
+    if (arb == NULL || !arb->Connected) {
+        return UKE_CAM_HW_ERR_NOT_MAPPED;
+    }
+    RtlZeroMemory(&vote, sizeof(vote));
+    vote.RailName  = cmdDbName;
+    vote.VoltageMv = mv;
+    vote.HasMode   = 1U;
+    vote.Mode      = (UINT8)mode;
+    vote.Enable    = 1U;
+    return NT_SUCCESS(UkeArbVoteVrm(arb, &vote)) ? UKE_CAM_HW_OK : UKE_CAM_HW_ERR_RSC_TIMEOUT;
+#else
     UKE_CAM_CMDDB_ENTRY ent;
     UKE_CAM_RSC_CMD cmds[3];
     uke_u32 err;
@@ -2776,6 +2924,7 @@ static uke_u32 UkeCamVoteSharedRailOn(UKE_CAM_HW_CTX *ctx, const char *cmdDbName
     cmds[2].Addr = ent.Addr + UKE_CAM_VRM_REG_ENABLE;
     cmds[2].Data = 1U;
     return UkeCamRscSendAmcBatch(ctx, cmds, 3U);
+#endif
 }
 
 static void UkeCamCsiphyProgram2Ph(

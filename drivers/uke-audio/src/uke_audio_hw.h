@@ -4,6 +4,7 @@
 #include <ntddk.h>
 #include "uke_audio_proto.h"
 #include <uke/adsp_ioctl.h>
+#include "../../common/tier3_km/uke_km_arb_client.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -69,6 +70,8 @@ typedef struct _UKE_AUDIO_HW_CTX {
     volatile UINT8 *SmmuCbBase;
 
     /* Audio SMMU Stage-1 LPAE state (SID 0x1001 mask 0x80 + SID 0x1061 on apps-smmu@15000000) */
+    UKE_ARB_CLIENT_SESSION  Arb;
+    UKE_ARB_SMMU_HANDLE     SmmuHandle;
     UINT8                  *SmmuPtVa;
     PHYSICAL_ADDRESS        SmmuPtPa;
     UINT32                  SmmuAudioOk;

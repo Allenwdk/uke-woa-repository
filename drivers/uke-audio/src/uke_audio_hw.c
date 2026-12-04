@@ -7,9 +7,12 @@
 #include "uke_audio_hw.h"
 #include <uke/adsp_ioctl.h>
 #include "uke_qup_i2c_hw.h"
-#include "uke_wpss_power.h"
 #include "uke_wpss_smmu.h"
-#include "uke_soc_lock_p1.h"
+
+/* {554B4502-4155-4449-0000-00000000000A} */
+static const GUID GUID_UKE_ARB_CLIENT_AUDIO = {
+    0x554B4502U, 0x4155U, 0x4449U, { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x0AU }
+};
 
 extern VOID UkeArmDcCivacRange(PVOID Va, SIZE_T Len);
 
@@ -443,7 +446,7 @@ static NTSTATUS UkeAudioInitI2c9(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
             KeStallExecutionProcessor(25U);
         }
     }
-    st = MapModify32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, 0U, cfg.VoteMask);
+    st = UkeArbClkVoteByGccOffset(&Ctx->Arb, cfg.VoteRegOffset, cfg.VoteMask, TRUE);
     if (!NT_SUCCESS(st)) {
         return st;
     }
@@ -1325,61 +1328,63 @@ static NTSTATUS UkeAudioInitSmmuAndDma(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* Hold UKE_SOC_LOCK_SMMU_W across scan + programming; exact SMR mask+SID match; S2CR BEFORE SMR */
     {
-        UKE_SOC_LOCK_GUARD smmuLock;
-        (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
+        UKE_ARB_SMMU_REQ arbReq;
+        UKE_ARB_SMMU_GRANT arbGrant;
+        NTSTATUS arbSt;
 
         RtlZeroMemory(&ro, sizeof(ro));
         UkeSmmuReadRo((const volatile UINT8 *)Ctx->SmmuGrBase, UKE_WPSS_SMMU_RO_MAP_SPAN, &ro);
         Ctx->SmmuAudioSmr0 = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_SMR_BASE));
 
-        if (ro.SmmuValid == 0U || ro.PageSizeBytes != UKE_SMMU_PAGE_SIZE ||
-            ro.CbarReadable == 0U || ro.FirstFreeCb == UKE_SMMU_INVALID_IDX || ro.FirstFreeCb >= ro.NumCb) {
-            UkeSocLockRelease(&smmuLock);
+        if (ro.SmmuValid == 0U || ro.PageSizeBytes != UKE_SMMU_PAGE_SIZE) {
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
 
-        exidEn = (ro.Cr0 & (1U << 3U)) ? 1U : 0U;
-        /* Dynamically locate two free SMRs (or reuse exact existing audio SIDs) without touching Display or Wi-Fi */
-        for (i = 0U; i < ro.NumSmrg; ++i) {
-            UINT32 smr = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_SMR_BASE + (i * 4U)));
-            UINT32 s2  = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_S2CR_BASE + (i * 4U)));
-            UINT32 valid = exidEn ? ((s2 >> 10U) & 1U) : ((smr >> 31U) & 1U);
-            if (valid != 0U) {
-                if ((smr & 0x7FFFFFFFU) == (UKE_AUDIO_SMMU_SMR_VAL0 & 0x7FFFFFFFU) && smr0 == UKE_SMMU_INVALID_IDX) {
-                    smr0 = i;
-                } else if ((smr & 0x7FFFFFFFU) == (UKE_AUDIO_SMMU_SMR_VAL1 & 0x7FFFFFFFU) && smr1 == UKE_SMMU_INVALID_IDX) {
-                    smr1 = i;
-                }
-            }
-        }
-        for (i = 0U; i < ro.NumSmrg && (smr0 == UKE_SMMU_INVALID_IDX || smr1 == UKE_SMMU_INVALID_IDX); ++i) {
-            UINT32 smr = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_SMR_BASE + (i * 4U)));
-            UINT32 s2  = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_S2CR_BASE + (i * 4U)));
-            UINT32 valid = exidEn ? ((s2 >> 10U) & 1U) : ((smr >> 31U) & 1U);
-            if (valid == 0U) {
-                if (smr0 == UKE_SMMU_INVALID_IDX) {
-                    smr0 = i;
-                } else if (i != smr0) {
-                    smr1 = i;
-                }
-            }
-        }
-        if (smr0 == UKE_SMMU_INVALID_IDX || smr1 == UKE_SMMU_INVALID_IDX) {
-            UkeSocLockRelease(&smmuLock);
-            return STATUS_INSUFFICIENT_RESOURCES;
+        /* Acquire exclusive Stage-1 LPAE CB + primary/extra audio SIDs via uke-soc-arb.sys */
+        RtlZeroMemory(&arbReq, sizeof(arbReq));
+        arbReq.Sid = (UINT16)(UKE_AUDIO_SMMU_SMR_VAL0 & 0x7FFFU);
+        arbReq.SidMask = (UINT16)((UKE_AUDIO_SMMU_SMR_VAL0 >> 16U) & 0x7FFFU);
+        arbReq.TransMode = UKE_SMMU_MODE_STAGE1_LPAE;
+        arbReq.IovaBase = UKE_AUDIO_IOVA_PLAY;
+        arbReq.IovaSize = UKE_AUDIO_DMA_MAP_BYTES * 2ULL;
+        arbReq.CbarAttr = UKE_SMMU_CBAR_TYPE_S1;
+        arbReq.MairAttr = UKE_SMMU_MAIR0_DEFAULT;
+        arbReq.TlbDomain = 3U;
+        arbReq.AllowShare = 0U;
+        arbReq.PreferCbHint = 0xFFU;
+        arbReq.AllowReuseExisting = 0U;
+
+        arbSt = UkeArbSmmuAcquire(&Ctx->Arb, &arbReq, &arbGrant);
+        if (!NT_SUCCESS(arbSt)) {
+            return arbSt;
         }
 
-        cbIdx = ro.FirstFreeCb;
+        arbSt = UkeArbSmmuBindExtraSid(
+            &Ctx->Arb,
+            arbGrant.Handle,
+            (UINT16)(UKE_AUDIO_SMMU_SMR_VAL1 & 0x7FFFU),
+            (UINT16)((UKE_AUDIO_SMMU_SMR_VAL1 >> 16U) & 0x7FFFU),
+            &smr1
+        );
+        if (!NT_SUCCESS(arbSt)) {
+            (VOID)UkeArbSmmuRelease(&Ctx->Arb, arbGrant.Handle, TRUE, 0ULL);
+            return arbSt;
+        }
+
+        smr0  = arbGrant.SmrIdx;
+        cbIdx = arbGrant.CbIdx;
+        Ctx->SmmuHandle = arbGrant.Handle;
+
         if (Ctx->SmmuCbBase != NULL) {
             MmUnmapIoSpace((PVOID)Ctx->SmmuCbBase, UKE_SMMU_PAGE_SIZE);
             Ctx->SmmuCbBase = NULL;
         }
-        pa.QuadPart = (LONGLONG)(UKE_AUDIO_APPS_SMMU_PHYS + ro.CbBaseOffset + ((UINT64)cbIdx * UKE_SMMU_PAGE_SIZE));
+        pa.QuadPart = (LONGLONG)arbGrant.CbPhysBase;
         Ctx->SmmuCbBase = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_SMMU_PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
         if (Ctx->SmmuCbBase == NULL) {
-            UkeSocLockRelease(&smmuLock);
+            (VOID)UkeArbSmmuRelease(&Ctx->Arb, arbGrant.Handle, TRUE, 0ULL);
+            Ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
@@ -1406,7 +1411,8 @@ static NTSTATUS UkeAudioInitSmmuAndDma(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         if (rc != UKE_SMMU_OK) {
             MmUnmapIoSpace((PVOID)Ctx->SmmuCbBase, UKE_SMMU_PAGE_SIZE);
             Ctx->SmmuCbBase = NULL;
-            UkeSocLockRelease(&smmuLock);
+            (VOID)UkeArbSmmuRelease(&Ctx->Arb, arbGrant.Handle, TRUE, 0ULL);
+            Ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         (void)UkeSmmuPtMapRange(&ptPool, (UINT64)Ctx->CapDmaPa.QuadPart, (UINT64)Ctx->CapDmaPa.QuadPart,
@@ -1414,20 +1420,10 @@ static NTSTATUS UkeAudioInitSmmuAndDma(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 
         UkeArmDcCivacRange(Ctx->SmmuPtVa, UKE_AUDIO_SMMU_PT_BYTES);
         KeMemoryBarrier();
-
-        /* Program GR1/GR0 in hyp.img EL2-safe order: S2CR BEFORE SMR (NEVER S2CR.TYPE=1 Bypass!) */
-        s2crVal = UKE_SMMU_S2CR_TYPE_TRANS | (cbIdx & 0xFFU);
         tcr2Val = (ro.Oas & 0x7U) | UKE_SMMU_TCR2_SEP_UPSTREAM;
-
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR1_CBA2R_BASE + (cbIdx * 4U)), UKE_SMMU_CBA2R_VA64);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR1_CBAR_BASE  + (cbIdx * 4U)), UKE_SMMU_CBAR_TYPE_S1);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_S2CR_BASE  + (smr0 * 4U)),  s2crVal);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_S2CR_BASE  + (smr1 * 4U)),  s2crVal);
-        KeMemoryBarrier();
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_SMR_BASE   + (smr0 * 4U)),  UKE_AUDIO_SMMU_SMR_VAL0);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_SMR_BASE   + (smr1 * 4U)),  UKE_AUDIO_SMMU_SMR_VAL1);
-        KeMemoryBarrier();
-        UkeSocLockRelease(&smmuLock);
+        (void)i;
+        (void)exidEn;
+        (void)s2crVal;
     }
 
     /* Program Context Bank CB[cbIdx] */
@@ -1468,6 +1464,15 @@ static VOID UkeAudioTeardownSmmu(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
      * wedges ADSP audio until full reboot.
      */
     if (Ctx->GraphCloseFailed) {
+        if (Ctx->SmmuHandle != UKE_ARB_INVALID_SMMU) {
+            (VOID)UkeArbSmmuRelease(
+                &Ctx->Arb,
+                Ctx->SmmuHandle,
+                FALSE,
+                (UINT64)UKE_AUDIO_SMMU_PT_BYTES + (2ULL * (UINT64)UKE_AUDIO_DMA_MAP_BYTES)
+            );
+            Ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
+        }
         if (Ctx->SmmuCbBase != NULL) {
             MmUnmapIoSpace((PVOID)Ctx->SmmuCbBase, UKE_SMMU_PAGE_SIZE);
             Ctx->SmmuCbBase = NULL;
@@ -1489,22 +1494,9 @@ static VOID UkeAudioTeardownSmmu(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
             WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_TTBR0_HI), 0U);
             WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_FSR), UKE_SMMU_CB_FSR_FAULT_MASK);
         }
-        if (Ctx->SmmuGrBase != NULL) {
-            UKE_SOC_LOCK_GUARD smmuLock;
-            (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
-            if (Ctx->SmmuSmrIdx0 != UKE_SMMU_INVALID_IDX) {
-                WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_S2CR_BASE + (Ctx->SmmuSmrIdx0 * 4U)), UKE_SMMU_S2CR_TYPE_FAULT);
-                WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_SMR_BASE  + (Ctx->SmmuSmrIdx0 * 4U)), 0U);
-            }
-            if (Ctx->SmmuSmrIdx1 != UKE_SMMU_INVALID_IDX) {
-                WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_S2CR_BASE + (Ctx->SmmuSmrIdx1 * 4U)), UKE_SMMU_S2CR_TYPE_FAULT);
-                WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_SMR_BASE  + (Ctx->SmmuSmrIdx1 * 4U)), 0U);
-            }
-            if (Ctx->SmmuCbIdx != UKE_SMMU_INVALID_IDX) {
-                WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR1_CBA2R_BASE + (Ctx->SmmuCbIdx * 4U)), 0U);
-            }
-            KeMemoryBarrier();
-            UkeSocLockRelease(&smmuLock);
+        if (Ctx->SmmuHandle != UKE_ARB_INVALID_SMMU) {
+            (VOID)UkeArbSmmuRelease(&Ctx->Arb, Ctx->SmmuHandle, TRUE, 0ULL);
+            Ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
         }
         Ctx->SmmuAudioOk = 0U;
     }
@@ -2141,49 +2133,29 @@ static void UkeAudioPowerDelayUs(void *Opaque, UINT32 Microseconds)
     }
 }
 
-/* Vote WCD939x PMIC rails via RPMh VRM (bobb1 = 3.296V MICBIAS AUTO, ldob7 = 1.8V VDD_RX/TX/BUCK/PX NPM) */
+/* Vote WCD939x PMIC rails via uke-soc-arb.sys (bobb1 = 3.296V MICBIAS AUTO, ldob7 = 1.8V NPM) */
 static VOID UkeAudioVoteWcdRails(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 {
     UINT32 railCount = 0U;
     const UKE_AUDIO_WCD_RAIL *kWcdRails = UkeAudioGetWcdRails(&railCount);
-    PHYSICAL_ADDRESS pa;
-    PVOID cmdDbVa = NULL, rscVa = NULL;
-    UKE_POWER_CTX pwr;
-    UKE_POWER_OPS ops;
     UINT32 i;
 
-    if (Ctx->MicVrmVoteMask == 3U) {
+    if (Ctx->MicVrmVoteMask == 3U || !Ctx->Arb.Connected) {
         return;
     }
-    pa.QuadPart = (LONGLONG)UKE_AUDIO_CMDDB_PHYS;
-    cmdDbVa = MmMapIoSpaceEx(pa, UKE_AUDIO_CMDDB_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-    pa.QuadPart = (LONGLONG)UKE_AUDIO_RSC_PHYS;
-    rscVa = MmMapIoSpaceEx(pa, UKE_AUDIO_RSC_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-    if (cmdDbVa != NULL && rscVa != NULL) {
-        RtlZeroMemory(&ops, sizeof(ops));
-        ops.GetTimeUs = UkeAudioPowerGetTimeUs;
-        ops.DelayUs   = UkeAudioPowerDelayUs;
-        UkePowerCtxInit(&pwr, cmdDbVa, UKE_AUDIO_CMDDB_SIZE, rscVa, UKE_AUDIO_RSC_SIZE,
-                        NULL, 0U, NULL, 0U, &ops);
-        pwr.PreferredTcsIdx = UKE_RSC_ACTIVE_TCS_SECOND;
-        for (i = 0U; i < railCount; ++i) {
-            UKE_CMDDB_ENTRY ent;
-            if (UkeCmdDbLookup(cmdDbVa, UKE_AUDIO_CMDDB_SIZE, kWcdRails[i].Name, &ent) == UKE_CMDDB_ERR_NONE &&
-                ent.Found != 0U && ent.SlvId == UKE_CMDDB_SLV_VRM) {
-                if (UkePowerRscVoteVrm(&pwr, ent.Addr, kWcdRails[i].Mv,
-                                       kWcdRails[i].HasMode, kWcdRails[i].Mode, 1U) == UKE_PWR_OK) {
-                    Ctx->MicVrmVoteMask |= kWcdRails[i].Bit;
-                }
-            }
+    for (i = 0U; i < railCount; ++i) {
+        UKE_ARB_VRM_VOTE vote;
+        RtlZeroMemory(&vote, sizeof(vote));
+        vote.RailName  = kWcdRails[i].Name;
+        vote.VoltageMv = kWcdRails[i].Mv;
+        vote.HasMode   = (UINT8)(kWcdRails[i].HasMode ? 1U : 0U);
+        vote.Mode      = (UINT8)kWcdRails[i].Mode;
+        vote.Enable    = 1U;
+        if (NT_SUCCESS(UkeArbVoteVrm(&Ctx->Arb, &vote))) {
+            Ctx->MicVrmVoteMask |= kWcdRails[i].Bit;
         }
-        UkeAudioSleepMs(10U);
     }
-    if (rscVa != NULL) {
-        MmUnmapIoSpace(rscVa, UKE_AUDIO_RSC_SIZE);
-    }
-    if (cmdDbVa != NULL) {
-        MmUnmapIoSpace(cmdDbVa, UKE_AUDIO_CMDDB_SIZE);
-    }
+    UkeAudioSleepMs(10U);
 }
 
 static VOID UkeAudioInitMicCodec(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
@@ -3234,6 +3206,13 @@ NTSTATUS UkeAudioHwInit(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_opt_ PUNICODE_STRING 
 
     Ctx->HwInitStage = 1U;
 
+    st = UkeArbClientConnectWithRetry(&Ctx->Arb, &GUID_UKE_ARB_CLIENT_AUDIO, "uke-audio", 5000U);
+    if (!NT_SUCCESS(st)) {
+        Ctx->LastError = (UINT32)st;
+        UkeAudioHwFlushTelemetry(Ctx);
+        return st;
+    }
+
     /* Map TLMM for FS19xx reset GPIOs (30, 149, 124, 123) */
     pa.QuadPart = (LONGLONG)UKE_AUDIO_TLMM_PHYS;
     Ctx->TlmmBase = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_AUDIO_TLMM_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
@@ -3351,6 +3330,7 @@ VOID UkeAudioHwCleanup(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         MmUnmapIoSpace((PVOID)Ctx->TlmmBase, UKE_AUDIO_TLMM_SPAN);
         Ctx->TlmmBase = NULL;
     }
+    UkeArbClientDisconnect(&Ctx->Arb, Ctx->GraphCloseFailed ? FALSE : TRUE);
 }
 
 VOID UkeAudioHwAttachStreamBuffer(

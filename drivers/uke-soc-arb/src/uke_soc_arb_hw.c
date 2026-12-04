@@ -349,20 +349,39 @@ UKE_STATUS UkeArbQmpSendJson(
         return UKE_STATUS_HW_FAULT;
     }
 
-    /* Ensure link & channel are connected */
-    if (qmpOps->Read32(qmpOps->Ctx, 0x10U) != UKE_ARB_QMP_CONNECTED) {
-        qmpOps->Write32(qmpOps->Ctx, 0x10U, UKE_ARB_QMP_CONNECTED);
-        ArbBarrier(qmpOps);
-        ipccOps->Write32(ipccOps->Ctx, UKE_ARB_IPCC_SEND_ID, 0U);
-        err = PollMaskEq(qmpOps, 0x24U, 0xFFFFFFFFU, UKE_ARB_QMP_CONNECTED, timeoutUs);
-        if (err != UKE_STATUS_OK) return err;
-    }
-    if (qmpOps->Read32(qmpOps->Ctx, 0x18U) != UKE_ARB_QMP_CONNECTED) {
-        qmpOps->Write32(qmpOps->Ctx, 0x18U, UKE_ARB_QMP_CONNECTED);
-        ArbBarrier(qmpOps);
-        ipccOps->Write32(ipccOps->Ctx, UKE_ARB_IPCC_SEND_ID, 0U);
-        err = PollMaskEq(qmpOps, 0x2CU, 0xFFFFFFFFU, UKE_ARB_QMP_CONNECTED, timeoutUs);
-        if (err != UKE_STATUS_OK) return err;
+    /*
+     * Exact qcom_aoss.ko::qmp_open handshake (live-verified on SM7675 Pad 7):
+     *   0x0C=UCORE_LINK, 0x10=MCORE_LINK, 0x14=UCORE_CH, 0x18=MCORE_CH,
+     *   0x24=MCORE_LINK_ACK, 0x28=UCORE_LINK_ACK, 0x2C=MCORE_CH_ACK, 0x30=UCORE_CH_ACK.
+     */
+    {
+        uke_u32 ucoreLink = qmpOps->Read32(qmpOps->Ctx, 0x0CU);
+        if (qmpOps->Read32(qmpOps->Ctx, 0x10U) != ucoreLink ||
+            qmpOps->Read32(qmpOps->Ctx, 0x24U) != UKE_ARB_QMP_CONNECTED ||
+            qmpOps->Read32(qmpOps->Ctx, 0x28U) != UKE_ARB_QMP_CONNECTED) {
+            qmpOps->Write32(qmpOps->Ctx, 0x10U, ucoreLink);
+            qmpOps->Write32(qmpOps->Ctx, 0x24U, UKE_ARB_QMP_CONNECTED);
+            ArbBarrier(qmpOps);
+            ipccOps->Write32(ipccOps->Ctx, UKE_ARB_IPCC_SEND_ID, 0U);
+            err = PollMaskEq(qmpOps, 0x28U, 0xFFFFFFFFU, UKE_ARB_QMP_CONNECTED, timeoutUs);
+            if (err != UKE_STATUS_OK) return err;
+        }
+        if (qmpOps->Read32(qmpOps->Ctx, 0x2CU) != UKE_ARB_QMP_CONNECTED ||
+            qmpOps->Read32(qmpOps->Ctx, 0x14U) != UKE_ARB_QMP_CONNECTED ||
+            qmpOps->Read32(qmpOps->Ctx, 0x18U) != UKE_ARB_QMP_CONNECTED ||
+            qmpOps->Read32(qmpOps->Ctx, 0x30U) != UKE_ARB_QMP_CONNECTED) {
+            qmpOps->Write32(qmpOps->Ctx, 0x2CU, UKE_ARB_QMP_CONNECTED);
+            ArbBarrier(qmpOps);
+            ipccOps->Write32(ipccOps->Ctx, UKE_ARB_IPCC_SEND_ID, 0U);
+            err = PollMaskEq(qmpOps, 0x14U, 0xFFFFFFFFU, UKE_ARB_QMP_CONNECTED, timeoutUs);
+            if (err != UKE_STATUS_OK) return err;
+
+            qmpOps->Write32(qmpOps->Ctx, 0x18U, UKE_ARB_QMP_CONNECTED);
+            ArbBarrier(qmpOps);
+            ipccOps->Write32(ipccOps->Ctx, UKE_ARB_IPCC_SEND_ID, 0U);
+            err = PollMaskEq(qmpOps, 0x30U, 0xFFFFFFFFU, UKE_ARB_QMP_CONNECTED, timeoutUs);
+            if (err != UKE_STATUS_OK) return err;
+        }
     }
 
     mboxSize = qmpOps->Read32(qmpOps->Ctx, 0x34U);

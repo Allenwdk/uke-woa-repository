@@ -592,6 +592,7 @@ typedef struct _UKE_CAM_HW_CTX {
     uke_u32         MxcNomHlvl;
     uke_u32         MmCxPinned;             /* Sticky: NEVER dropped once voted ON */
     uke_u32         RscId;
+    void           *ArbSession;             /* Kernel-mode PUKE_ARB_CLIENT_SESSION */
 } UKE_CAM_HW_CTX;
 
 typedef struct _UKE_CAM_REAR_PROBE_RESULT {

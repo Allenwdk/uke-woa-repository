@@ -28,7 +28,9 @@ static const UKE_RPMH_ARC_SPEC kSm7675ArcSpecs[UKE_RPMH_MAX_ARC_RAILS] = {
     { "cx.lvl",   0x0040U, 0x0040U },
     { "mx.lvl",   0x0040U, 0x0040U },
     { "mmcx.lvl", 0x0000U, 0x0100U }, /* Sticky NOM floor once Camera/Display active */
-    { "mxc.lvl",  0x0000U, 0x0100U }
+    { "mxc.lvl",  0x0000U, 0x0100U },
+    { "lcx.lvl",  0x0000U, 0x0000U }, /* LPASS ADSP proxy rail (dropped on handover) */
+    { "lmx.lvl",  0x0000U, 0x0000U }  /* LPASS ADSP proxy rail (dropped on handover) */
 };
 
 static const UKE_RPMH_BCM_SPEC kSm7675BcmSpecs[UKE_RPMH_MAX_BCM_NODES] = {
@@ -470,6 +472,76 @@ UKE_STATUS UkeRpmhVoteArc(
     }
     agg->ArcVoteOps++;
     return UKE_STATUS_OK;
+}
+
+const char *UkeRpmhFindVrmNameByAddr(const UKE_RPMH_AGG *agg, uke_u32 cmdDbAddr)
+{
+    uke_u32 i;
+    if (agg == NULL || cmdDbAddr == 0U) {
+        return NULL;
+    }
+    for (i = 0U; i < UKE_RPMH_MAX_VRM_RAILS; ++i) {
+        if (agg->Vrm[i].Resolved != 0U && agg->Vrm[i].CmdDbAddr == cmdDbAddr) {
+            return kSm7675VrmSpecs[i].Name;
+        }
+    }
+    return NULL;
+}
+
+const char *UkeRpmhFindArcNameByAddr(const UKE_RPMH_AGG *agg, uke_u32 cmdDbAddr)
+{
+    uke_u32 i;
+    if (agg == NULL || cmdDbAddr == 0U) {
+        return NULL;
+    }
+    for (i = 0U; i < UKE_RPMH_MAX_ARC_RAILS; ++i) {
+        if (agg->Arc[i].Resolved != 0U && agg->Arc[i].CmdDbAddr == cmdDbAddr) {
+            return kSm7675ArcSpecs[i].Name;
+        }
+    }
+    return NULL;
+}
+
+const char *UkeRpmhFindBcmNameByAddr(const UKE_RPMH_AGG *agg, uke_u32 cmdDbAddr)
+{
+    uke_u32 i;
+    if (agg == NULL || cmdDbAddr == 0U) {
+        return NULL;
+    }
+    for (i = 0U; i < UKE_RPMH_MAX_BCM_NODES; ++i) {
+        if (agg->Bcm[i].Resolved != 0U && agg->Bcm[i].CmdDbAddr == cmdDbAddr) {
+            return kSm7675BcmSpecs[i].Name;
+        }
+    }
+    return NULL;
+}
+
+UKE_STATUS UkeRpmhVoteArcHlvl(
+    UKE_RPMH_AGG *agg,
+    uke_u32 clientId,
+    const char *arcName,
+    uke_u32 minHlvl
+)
+{
+    uke_i32 idx;
+    uke_u32 vlvl;
+
+    if (agg == NULL || arcName == NULL || clientId >= UKE_RPMH_MAX_CLIENTS ||
+        agg->ClientUsed[clientId] == 0U) {
+        return UKE_STATUS_INVALID_PARAM;
+    }
+    idx = FindArcIndex(arcName);
+    if (idx < 0) {
+        return UKE_STATUS_NOT_FOUND;
+    }
+    if (agg->Arc[idx].Resolved == 0U || agg->Arc[idx].AuxLevelCount == 0U) {
+        return UKE_STATUS_NOT_READY;
+    }
+    if (minHlvl >= agg->Arc[idx].AuxLevelCount) {
+        minHlvl = agg->Arc[idx].AuxLevelCount - 1U;
+    }
+    vlvl = (uke_u32)agg->Arc[idx].AuxVlvlLut[minHlvl];
+    return UkeRpmhVoteArc(agg, clientId, arcName, vlvl);
 }
 
 UKE_STATUS UkeRpmhVoteBcm(

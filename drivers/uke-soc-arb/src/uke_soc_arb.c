@@ -249,6 +249,10 @@ static NTSTATUS ArbIfRegisterClient(
     }
     ExReleaseFastMutex(&dev->ClientTableLock);
 
+    if (st == UKE_STATUS_OK) {
+        WriteDiagDword(L"ActiveClients", (ULONG)dev->ActiveClients);
+    }
+
     return MapStatusToNt(st);
 }
 
@@ -293,6 +297,9 @@ static NTSTATUS ArbIfUnregisterClient(
     dev->Clients[cid].Active = FALSE;
     InterlockedDecrement(&dev->ActiveClients);
     ExReleaseFastMutex(&dev->ClientTableLock);
+
+    WriteDiagDword(L"ActiveClients", (ULONG)dev->ActiveClients);
+    WriteDiagDword(L"SmmuQuarantinedCbs", (ULONG)dev->SmmuAlloc.QuarantinedRegions);
 
     if (stSmmu == UKE_STATUS_QUARANTINED) {
         return MapStatusToNt(stSmmu);
@@ -414,6 +421,109 @@ static NTSTATUS ArbIfCmdDbLookup(
     return MapStatusToNt(st);
 }
 
+static NTSTATUS ArbIfVoteVrmByAddr(
+    _In_ PVOID Context,
+    _In_ UKE_ARB_CLIENT_HANDLE Client,
+    _In_ UINT32 CmdDbAddr,
+    _In_ UINT32 VoltageMv,
+    _In_ UINT8 HasMode,
+    _In_ UINT8 Mode,
+    _In_ UINT8 Enable
+)
+{
+    PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)Context;
+    const char *name;
+    UKE_STATUS st;
+
+    if (dev == NULL || CmdDbAddr == 0U ||
+        Client == UKE_ARB_INVALID_CLIENT || Client > UKE_RPMH_MAX_CLIENTS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!dev->HwReady) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
+    name = UkeRpmhFindVrmNameByAddr(&dev->RpmhAgg, CmdDbAddr);
+    if (name == NULL) {
+        KeReleaseMutex(&dev->RscLock, FALSE);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    st = UkeRpmhVoteVrm(&dev->RpmhAgg, (uke_u32)(Client - 1U), name, VoltageMv, HasMode, Mode, Enable);
+    KeReleaseMutex(&dev->RscLock, FALSE);
+    return MapStatusToNt(st);
+}
+
+static NTSTATUS ArbIfVoteArcHlvlByAddr(
+    _In_ PVOID Context,
+    _In_ UKE_ARB_CLIENT_HANDLE Client,
+    _In_ UINT32 CmdDbAddr,
+    _In_ UINT32 MinHlvl
+)
+{
+    PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)Context;
+    const char *name;
+    UKE_STATUS st;
+
+    if (dev == NULL || CmdDbAddr == 0U ||
+        Client == UKE_ARB_INVALID_CLIENT || Client > UKE_RPMH_MAX_CLIENTS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!dev->HwReady) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
+    name = UkeRpmhFindArcNameByAddr(&dev->RpmhAgg, CmdDbAddr);
+    if (name == NULL) {
+        KeReleaseMutex(&dev->RscLock, FALSE);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    st = UkeRpmhVoteArcHlvl(&dev->RpmhAgg, (uke_u32)(Client - 1U), name, MinHlvl);
+    KeReleaseMutex(&dev->RscLock, FALSE);
+    return MapStatusToNt(st);
+}
+
+static NTSTATUS ArbIfVoteBcmByAddr(
+    _In_ PVOID Context,
+    _In_ UKE_ARB_CLIENT_HANDLE Client,
+    _In_ UINT32 CmdDbAddr,
+    _In_ UINT32 VoteX,
+    _In_ UINT32 VoteY
+)
+{
+    PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)Context;
+    const char *name;
+    UKE_STATUS st;
+
+    if (dev == NULL || CmdDbAddr == 0U ||
+        Client == UKE_ARB_INVALID_CLIENT || Client > UKE_RPMH_MAX_CLIENTS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!dev->HwReady) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
+    name = UkeRpmhFindBcmNameByAddr(&dev->RpmhAgg, CmdDbAddr);
+    if (name == NULL) {
+        KeReleaseMutex(&dev->RscLock, FALSE);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    st = UkeRpmhVoteBcm(&dev->RpmhAgg, (uke_u32)(Client - 1U), name, VoteX, VoteY);
+    KeReleaseMutex(&dev->RscLock, FALSE);
+    return MapStatusToNt(st);
+}
+
 static NTSTATUS ArbIfSmmuAcquire(
     _In_ PVOID Context,
     _In_ UKE_ARB_CLIENT_HANDLE Client,
@@ -452,6 +562,7 @@ static NTSTATUS ArbIfSmmuAcquire(
     aReq.TlbDomain = Req->TlbDomain;
     aReq.AllowShare = Req->AllowShare;
     aReq.PreferCbHint = Req->PreferCbHint;
+    aReq.AllowReuseExisting = Req->AllowReuseExisting;
 
     KeWaitForSingleObject(&dev->SmmuLock, Executive, KernelMode, FALSE, NULL);
     st = UkeSmmuAcquire(&dev->SmmuAlloc, &aReq, &hid, &smr, &cb, &shared);
@@ -465,6 +576,40 @@ static NTSTATUS ArbIfSmmuAcquire(
         OutGrant->CbPhysBase = UKE_ARB_SMMU_PHYS + (UINT64)dev->SmmuCbBaseOff +
                                ((UINT64)cb * (UINT64)dev->SmmuPageSize);
         OutGrant->Shared = shared;
+        WriteDiagDword(L"SmmuActiveHandles", (ULONG)dev->SmmuAlloc.ActiveHandleCount);
+    }
+    return MapStatusToNt(st);
+}
+
+static NTSTATUS ArbIfSmmuBindExtraSid(
+    _In_ PVOID Context,
+    _In_ UKE_ARB_CLIENT_HANDLE Client,
+    _In_ UKE_ARB_SMMU_HANDLE PrimaryHandle,
+    _In_ UINT16 ExtraSid,
+    _In_ UINT16 ExtraSidMask,
+    _Out_ PUINT32 OutExtraSmrIdx
+)
+{
+    PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)Context;
+    uke_u32 smrIdx = 0U;
+    UKE_STATUS st;
+
+    if (dev == NULL || OutExtraSmrIdx == NULL ||
+        Client == UKE_ARB_INVALID_CLIENT || Client > UKE_RPMH_MAX_CLIENTS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!dev->HwReady) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    KeWaitForSingleObject(&dev->SmmuLock, Executive, KernelMode, FALSE, NULL);
+    st = UkeSmmuBindExtraSid(&dev->SmmuAlloc, (uke_u32)(Client - 1U), PrimaryHandle, ExtraSid, ExtraSidMask, &smrIdx);
+    KeReleaseMutex(&dev->SmmuLock, FALSE);
+    if (st == UKE_STATUS_OK) {
+        *OutExtraSmrIdx = smrIdx;
     }
     return MapStatusToNt(st);
 }
@@ -496,6 +641,8 @@ static NTSTATUS ArbIfSmmuRelease(
         QuarantinedBytesIfUnstopped
     );
     KeReleaseMutex(&dev->SmmuLock, FALSE);
+    WriteDiagDword(L"SmmuActiveHandles", (ULONG)dev->SmmuAlloc.ActiveHandleCount);
+    WriteDiagDword(L"SmmuQuarantinedCbs", (ULONG)dev->SmmuAlloc.QuarantinedRegions);
     return MapStatusToNt(st);
 }
 
@@ -518,6 +665,8 @@ static NTSTATUS ArbIfSmmuTlbiSync(
     KeWaitForSingleObject(&dev->SmmuLock, Executive, KernelMode, FALSE, NULL);
     st = UkeSmmuTlbiSync(&dev->SmmuAlloc, (uke_u32)(Client - 1U), SmmuHandle);
     KeReleaseMutex(&dev->SmmuLock, FALSE);
+    WriteDiagDword(L"SmmuActiveHandles", (ULONG)dev->SmmuAlloc.ActiveHandleCount);
+    WriteDiagDword(L"SmmuQuarantinedCbs", (ULONG)dev->SmmuAlloc.QuarantinedRegions);
     return MapStatusToNt(st);
 }
 
@@ -849,7 +998,11 @@ static NTSTATUS EvtDeviceAdd(
     arbIf.VoteArc = ArbIfVoteArc;
     arbIf.VoteBcm = ArbIfVoteBcm;
     arbIf.CmdDbLookup = ArbIfCmdDbLookup;
+    arbIf.VoteVrmByAddr = ArbIfVoteVrmByAddr;
+    arbIf.VoteArcHlvlByAddr = ArbIfVoteArcHlvlByAddr;
+    arbIf.VoteBcmByAddr = ArbIfVoteBcmByAddr;
     arbIf.SmmuAcquire = ArbIfSmmuAcquire;
+    arbIf.SmmuBindExtraSid = ArbIfSmmuBindExtraSid;
     arbIf.SmmuRelease = ArbIfSmmuRelease;
     arbIf.SmmuTlbiSync = ArbIfSmmuTlbiSync;
     arbIf.ClkVote = ArbIfClkVote;

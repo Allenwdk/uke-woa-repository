@@ -217,6 +217,10 @@ typedef struct _UKE_SMMU_STATE {
     UINT32          DmaPoolSize;
     UINT32          Initialized;
 
+    void           *ArbSession; /* Kernel-mode PUKE_ARB_CLIENT_SESSION */
+    UINT32          ArbHandle;  /* Kernel-mode UKE_ARB_SMMU_HANDLE */
+    UINT32          ArbReserved;
+
     UKE_SMMU_PT_POOL PtPool;
 } UKE_SMMU_STATE;
 

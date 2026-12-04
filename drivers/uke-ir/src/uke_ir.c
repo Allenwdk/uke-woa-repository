@@ -7,7 +7,12 @@
 #pragma warning(pop)
 
 #include "uke_ir_proto.h"
-#include "../../uke-wpss/src/uke_soc_lock_p1.h"
+#include "../../common/tier3_km/uke_km_arb_client.h"
+
+/* {554B4502-4952-0000-0000-000000000003} */
+static const GUID GUID_UKE_ARB_CLIENT_IR = {
+    0x554B4502U, 0x4952U, 0x0000U, { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x03U }
+};
 
 #define UKE_IR_POOL_TAG             'rIKU'
 #define UKE_IR_QUP0_SE1_PHYS        0x00A84000ULL
@@ -67,6 +72,7 @@ typedef struct _UKE_IR_CTX {
     UINT32          LastWords;
     UINT32          LastError;
     UINT16         *WordBuf;
+    UKE_ARB_CLIENT_SESSION Arb;
 } UKE_IR_CTX, *PUKE_IR_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_IR_CTX, UkeIrGetCtx);
@@ -147,12 +153,10 @@ static NTSTATUS UkeIrInitHardware(_Inout_ PUKE_IR_CTX Ctx)
             KeStallExecutionProcessor(25U);
         }
     }
-    {
-        UKE_SOC_LOCK_GUARD clkLock;
-        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
-        st = MapMod32(UKE_IR_GCC_BASE + UKE_IR_GCC_VOTE_OFF, 0U, UKE_IR_GCC_VOTE_MASK);
-        UkeSocLockRelease(&clkLock);
-    }
+    st = UkeArbClientConnectWithRetry(&Ctx->Arb, &GUID_UKE_ARB_CLIENT_IR, "uke-ir", 5000U);
+    if (!NT_SUCCESS(st)) return st;
+
+    st = UkeArbClkVoteByGccOffset(&Ctx->Arb, UKE_IR_GCC_VOTE_OFF, UKE_IR_GCC_VOTE_MASK, TRUE);
     if (!NT_SUCCESS(st)) return st;
 
     for (tries = 0U; tries < 200U; ++tries) {
@@ -389,6 +393,7 @@ static NTSTATUS EvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Tran
         ExFreePoolWithTag(ctx->WordBuf, UKE_IR_POOL_TAG);
         ctx->WordBuf = NULL;
     }
+    UkeArbClientDisconnect(&ctx->Arb, TRUE);
     return STATUS_SUCCESS;
 }
 

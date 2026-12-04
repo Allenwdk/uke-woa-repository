@@ -12,12 +12,17 @@
 #include "uke_wpss_pil.h"
 #include "uke_wpss_qmi.h"
 #include "uke_wpss_smmu.h"
-#include "uke_soc_lock_p1.h"
 #include "uke_wpss_ce.h"
 #include "uke_wpss_dp.h"
 #include "uke_wpss_wmi.h"
 #include "uke_wpss_internal.h"
+#include "../../common/tier3_km/uke_km_arb_client.h"
 #include "../../common/tier3_km/uke_km_spmi_client.h"
+
+/* {554B4502-5750-5353-0000-000000000008} */
+static const GUID GUID_UKE_ARB_CLIENT_WPSS = {
+    0x554B4502U, 0x5750U, 0x5353U, { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x08U }
+};
 
 #define UKE_WPSS_POOL_TAG                   'WekU'
 #define UKE_WPSS_QMI_POOL_TAG               'QekU'
@@ -224,6 +229,7 @@ typedef struct _UKE_WPSS_CTX {
     UKE_POWER_CTX           PowerCtx;
     UKE_PIL_CTX             PilCtx;
     UKE_SMMU_STATE          SmmuState;
+    UKE_ARB_CLIENT_SESSION  Arb;
     UKE_CE_STATE            CeState;
     UKE_QMI_CTX            *QmiCtx;         /* NonPagedPool (87,528 B; NEVER on stack!) */
     UKE_WMI_CTX            *WmiCtx;         /* NonPagedPool (~16 KiB; NEVER on stack!) */
@@ -1725,6 +1731,7 @@ static VOID UkeWpssExecuteF2bPowerOnLocked(
         (volatile UINT8 *)Ctx->IpccVa,        Ctx->IpccSpan,
         &ops
     );
+    Ctx->PowerCtx.ArbSession = Ctx->Arb.Connected ? (void *)&Ctx->Arb : NULL;
 
     err = UkePowerWpssOn(&Ctx->PowerCtx);
     if (err == UKE_PWR_OK) {
@@ -1953,6 +1960,7 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
     pilOps.OnHandover     = UkeKernelOnPilHandover;
     pilOps.CheckWdogFired = UkeKernelCheckWdogFired;
     pilOps.UserCtx        = Ctx;
+    pilOps.ArbSession     = Ctx->Arb.Connected ? (void *)&Ctx->Arb : NULL;
 
     UkePilCtxInit(
         &Ctx->PilCtx,
@@ -2116,10 +2124,11 @@ static VOID UkeWpssExecuteF2bSmmuInitLocked(
     }
     Ctx->SmmuGrSpan = UKE_WPSS_SMMU_RO_MAP_SPAN;
 
-    /* Hold UKE_SOC_LOCK_SMMU_W atomically across UkeSmmuDiscover + UkeSmmuProgram */
+    /* Acquire exclusive Stage-1 LPAE CB/SMR from uke-soc-arb.sys (atomic GR1/GR0 programming) */
     {
-        UKE_SOC_LOCK_GUARD smmuLock;
-        (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
+        UKE_ARB_SMMU_REQ arbReq;
+        UKE_ARB_SMMU_GRANT arbGrant;
+        NTSTATUS arbSt;
 
         err = UkeSmmuDiscover(
             (volatile UINT8 *)Ctx->SmmuGrVa,
@@ -2128,6 +2137,35 @@ static VOID UkeWpssExecuteF2bSmmuInitLocked(
             Ctx->SmmuRes.Length,
             &Ctx->SmmuState
         );
+        if (err != UKE_SMMU_OK) {
+            Report->ErrorCode = err;
+            return;
+        }
+
+        RtlZeroMemory(&arbReq, sizeof(arbReq));
+        arbReq.Sid = (UINT16)(UKE_SMMU_WCN6750_SMR_VAL & 0x7FFFU);
+        arbReq.SidMask = (UINT16)((UKE_SMMU_WCN6750_SMR_VAL >> 16U) & 0x7FFFU);
+        arbReq.TransMode = UKE_SMMU_MODE_STAGE1_LPAE;
+        arbReq.IovaBase = UKE_SMMU_IOVA_DMA_BASE;
+        arbReq.IovaSize = 0x20000000ULL;
+        arbReq.CbarAttr = UKE_SMMU_CBAR_TYPE_S1;
+        arbReq.MairAttr = UKE_SMMU_MAIR0_DEFAULT;
+        arbReq.TlbDomain = 1U;
+        arbReq.AllowShare = 0U;
+        arbReq.PreferCbHint = 0xFFU;
+        arbReq.AllowReuseExisting = 0U;
+
+        arbSt = UkeArbSmmuAcquire(&Ctx->Arb, &arbReq, &arbGrant);
+        if (!NT_SUCCESS(arbSt)) {
+            Report->ErrorCode = UKE_SMMU_ERR_NO_FREE_CB;
+            return;
+        }
+
+        Ctx->SmmuState.SmrIdx      = arbGrant.SmrIdx;
+        Ctx->SmmuState.CbIdx       = arbGrant.CbIdx;
+        Ctx->SmmuState.CbPhysAddr  = arbGrant.CbPhysBase;
+        Ctx->SmmuState.ArbSession  = (void *)&Ctx->Arb;
+        Ctx->SmmuState.ArbHandle   = arbGrant.Handle;
 
         Report->NumSmrg       = Ctx->SmmuState.NumSmrg;
         Report->NumCb         = Ctx->SmmuState.NumCb;
@@ -2137,21 +2175,16 @@ static VOID UkeWpssExecuteF2bSmmuInitLocked(
         Report->SmrIdx        = Ctx->SmmuState.SmrIdx;
         Report->CbIdx         = Ctx->SmmuState.CbIdx;
         Report->CbPhysAddr    = Ctx->SmmuState.CbPhysAddr;
-
-        if (err != UKE_SMMU_OK) {
-            UkeSocLockRelease(&smmuLock);
-            Report->ErrorCode = err;
-            return;
-        }
         Report->Flags |= UKE_F2B_SMMU_FLAG_DISCOVERED;
 
-        /* 2. Map ONLY our allocated Context Bank page (e.g. 0x15085000, 4 KiB MmNonCached) */
+        /* 2. Map ONLY our exclusively-granted Context Bank page (4 KiB MmNonCached) */
         {
             PHYSICAL_ADDRESS cbPa;
             cbPa.QuadPart = (LONGLONG)Ctx->SmmuState.CbPhysAddr;
             Ctx->SmmuCbVa = (PUCHAR)MmMapIoSpace(cbPa, UKE_SMMU_PAGE_SIZE, MmNonCached);
             if (Ctx->SmmuCbVa == NULL) {
-                UkeSocLockRelease(&smmuLock);
+                (VOID)UkeArbSmmuRelease(&Ctx->Arb, arbGrant.Handle, TRUE, 0ULL);
+                Ctx->SmmuState.ArbHandle = 0U;
                 Report->ErrorCode = UKE_SMMU_ERR_CB_OUT_OF_WINDOW;
                 return;
             }
@@ -2168,7 +2201,8 @@ static VOID UkeWpssExecuteF2bSmmuInitLocked(
                 &Ctx->SmmuPtPoolPa
             );
             if (Ctx->SmmuPtPoolVa == NULL) {
-                UkeSocLockRelease(&smmuLock);
+                (VOID)UkeArbSmmuRelease(&Ctx->Arb, arbGrant.Handle, TRUE, 0ULL);
+                Ctx->SmmuState.ArbHandle = 0U;
                 Report->ErrorCode = UKE_SMMU_ERR_PT_OOM;
                 return;
             }
@@ -2183,14 +2217,15 @@ static VOID UkeWpssExecuteF2bSmmuInitLocked(
                 &Ctx->DmaPoolPa
             );
             if (Ctx->DmaPoolVa == NULL) {
-                UkeSocLockRelease(&smmuLock);
+                (VOID)UkeArbSmmuRelease(&Ctx->Arb, arbGrant.Handle, TRUE, 0ULL);
+                Ctx->SmmuState.ArbHandle = 0U;
                 Report->ErrorCode = UKE_SMMU_ERR_PT_OOM;
                 return;
             }
             Ctx->DmaPoolBytes = UKE_CE_DMA_POOL_MIN_SIZE;
         }
 
-        /* 4. Build 3-level LPAE tables & program GR1/GR0/CB[cb] */
+        /* 4. Build 3-level LPAE tables & program exclusively-owned CB[cb] */
         err = UkeSmmuProgram(
             &Ctx->SmmuState,
             (volatile UINT8 *)Ctx->SmmuCbVa,
@@ -2202,7 +2237,6 @@ static VOID UkeWpssExecuteF2bSmmuInitLocked(
             Ctx->DmaPoolBytes,
             UKE_SMMU_MSI_DOORBELL_PA
         );
-        UkeSocLockRelease(&smmuLock);
     }
 
     /* Belt-and-suspenders PoC flush on ARM64 in addition to dma-coherent */
@@ -3733,6 +3767,13 @@ static NTSTATUS UkeWpssEvtPrepareHardware(
 
     WdfWaitLockRelease(ctx->Lock);
 
+    {
+        NTSTATUS arbSt = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_WPSS, "uke-wpss", 5000U);
+        if (!NT_SUCCESS(arbSt)) {
+            return arbSt;
+        }
+    }
+
     UkeWpssPublishInfoDiag(&diagCopy, &resSummary);
     return UkeWifiOnPrepareHardware(Device);
 }
@@ -3828,6 +3869,7 @@ static NTSTATUS UkeWpssEvtReleaseHardware(
     }
 
     UkeWpssUnmapCoreResources(ctx);
+    UkeArbClientDisconnect(&ctx->Arb, TRUE);
     ctx->Info.Flags &= ~(UKE_WPSS_INFO_FLAG_IPCC_MAPPED | UKE_WPSS_INFO_FLAG_SMEM_MAPPED);
     ctx->Info.DiagStep = UKE_WPSS_DIAG_STEP_RELEASE_HW;
     ctx->Info.IrqCount = (UINT32)InterlockedCompareExchange(&ctx->IrqCount, 0L, 0L);

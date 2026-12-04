@@ -118,7 +118,6 @@ def main() -> None:
         ROOT / "src/uke_audio_hw.c",
         I2C_SRC / "uke_qup_i2c_hw.c",
         WPSS_SRC / "uke_wpss_hw.c",
-        WPSS_SRC / "uke_wpss_power.c",
         WPSS_SRC / "uke_wpss_smmu.c",
     ]:
         obj = OUT_ARM64 / (c_src.stem + ".obj")

@@ -33,6 +33,12 @@
 #include "uke_camera_model.h"
 #include "uke_camera_hw.h"
 #include "uke_camera_abi.h"
+#include "../../common/tier3_km/uke_km_arb_client.h"
+
+/* {554B4502-4341-4D00-0000-000000000007} */
+static const GUID GUID_UKE_ARB_CLIENT_CAMERA = {
+    0x554B4502U, 0x4341U, 0x4D00U, { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x07U }
+};
 
 /* {0b7a4c11-2f6e-4a8e-9b3c-7d1e5f0a6c92} */
 DEFINE_GUID(GUID_DEVINTERFACE_UKE_CAMERA,
@@ -67,6 +73,7 @@ typedef struct _UKE_CAM_CTX {
     PVOID IfeLite0Base;
     PVOID CpasTopBase;
     PVOID CamCestaBase;
+    UKE_ARB_CLIENT_SESSION Arb;
     UKE_CAM_HW_CTX HwCtx;
 
     /* Front camera SPB I2C state (legacy PlatformPreInit=1 fallback) */
@@ -431,6 +438,15 @@ static VOID UkeCamInitSelfPower(PUKE_CAM_CTX ctx)
     mmio.CamCestaSize        = (ctx->CamCestaBase != NULL) ? UKE_CAM_CESTA_SIZE : 0U;
 
     UkeCamHwInit(&ctx->HwCtx, &mmio, &ops);
+    if (!ctx->Arb.Connected) {
+        (VOID)UkeArbClientConnectWithRetry(
+            &ctx->Arb,
+            &GUID_UKE_ARB_CLIENT_CAMERA,
+            ctx->IsFront ? "uke-camera-front" : "uke-camera-rear",
+            5000U
+        );
+    }
+    ctx->HwCtx.ArbSession = ctx->Arb.Connected ? (void *)&ctx->Arb : NULL;
 
     /* Rear OV13B10 self-power readiness (strictly isolated from Front-only MMIOs) */
     if (!ctx->IsFront) {
@@ -1185,6 +1201,8 @@ static NTSTATUS EvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translat
     ctx->BlockedPower = TRUE;
     ctx->CciVersion = 0;
     UkeCamUnmapSelfPowerMmio(ctx);
+    ctx->HwCtx.ArbSession = NULL;
+    UkeArbClientDisconnect(&ctx->Arb, TRUE);
     if (ctx->CciMapped && ctx->CciBase != NULL) {
         MmUnmapIoSpace(ctx->CciBase, ctx->CciLength);
         ctx->CciBase = NULL;

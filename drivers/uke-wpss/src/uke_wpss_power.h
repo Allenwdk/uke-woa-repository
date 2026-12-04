@@ -165,6 +165,8 @@ typedef struct _UKE_POWER_CTX {
     UINT32                ProxyArcVoted;
     UINT32                QmpLoadStateOn;
 
+    void                 *ArbSession; /* Kernel-mode PUKE_ARB_CLIENT_SESSION */
+
     UKE_POWER_DIAG        Diag;
 } UKE_POWER_CTX;
 

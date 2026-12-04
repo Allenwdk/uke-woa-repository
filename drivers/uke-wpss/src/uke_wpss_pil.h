@@ -190,6 +190,7 @@ typedef struct _UKE_PIL_OPS {
     UINT32 (*CheckWdogFired)(void *UserCtx);      /* returns non-zero if GSI 0xE8 fired */
 
     void   *UserCtx;
+    void   *ArbSession; /* Kernel-mode PUKE_ARB_CLIENT_SESSION */
 } UKE_PIL_OPS;
 
 typedef struct _UKE_PIL_DIAG {

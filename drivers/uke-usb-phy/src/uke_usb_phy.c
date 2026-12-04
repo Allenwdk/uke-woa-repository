@@ -12,8 +12,13 @@
 
 #include "uke_usb_phy_hw.h"
 #include "uke_usb_phy_ioctl.h"
-#include "../../uke-wpss/src/uke_soc_lock_p1.h"
+#include "../../common/tier3_km/uke_km_arb_client.h"
 #include "../../common/tier3_km/uke_km_spmi_client.h"
+
+/* {554B4502-5553-4250-0000-000000000006} */
+static const GUID GUID_UKE_ARB_CLIENT_USB = {
+    0x554B4502U, 0x5553U, 0x4250U, { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x06U }
+};
 
 #define UKE_USB_PHY_POOL_TAG        'puKU'
 #define UKE_USB_PHY_REG_MAX_CHARS   191U
@@ -49,6 +54,9 @@ typedef struct _UKE_USB_PHY_CTX {
 
     uke_u8             WcdCurrentPage;
     BOOLEAN            WcdPageValid;
+
+    UKE_ARB_CLIENT_SESSION Arb;
+    UKE_ARB_SMMU_HANDLE    SmmuHandle;
 
     UKE_USB_PHY_STATUS Status;
 } UKE_USB_PHY_CTX, *PUKE_USB_PHY_CTX;
@@ -243,165 +251,45 @@ static VOID UkeUsbCloseTargets(_Inout_ PUKE_USB_PHY_CTX Ctx)
     Ctx->WcdPageValid = FALSE;
 }
 
-/* --- Step 1: Verify / Enforce APPS SMMU SID 0x40 Stage-1-off bypass --- */
+/* --- Step 1: Verify / Enforce APPS SMMU SID 0x40 Stage-1-off bypass via uke-soc-arb --- */
 static NTSTATUS UkeUsbEnsureSmmuBypass(_Inout_ PUKE_USB_PHY_CTX Ctx)
 {
-    PHYSICAL_ADDRESS pa;
-    volatile ULONG *gr0 = NULL;
-    volatile ULONG *gr1 = NULL;
-    volatile ULONG *cb = NULL;
-    uke_u32 idr0 = 0U, idr1 = 0U;
-    uke_u32 numSmrg = 0U, numCb = 0U, pageSize = 0U, globalSize = 0U;
-    uke_u32 slot = 0xFFFFFFFFU;
-    uke_u32 existingSlot = 0xFFFFFFFFU;
-    uke_u32 bank = 0xFFFFFFFFU;
-    uke_u32 i;
-    uke_u32 smrWant = UkeUsbSmmuBuildSmr(UKE_USB_SMMU_SID);
-    uke_u8  usedCb[128];
-    UKE_SOC_LOCK_GUARD smmuLock;
-    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    UKE_ARB_SMMU_REQ req;
+    UKE_ARB_SMMU_GRANT grant;
+    NTSTATUS status;
 
-    RtlZeroMemory(usedCb, sizeof(usedCb));
-    (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
-
-    pa.QuadPart = (LONGLONG)UKE_USB_APPS_SMMU_BASE;
-    gr0 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-    if (gr0 == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto done;
-    }
-
-    idr0 = READ_REGISTER_ULONG(&gr0[UKE_USB_SMMU_GR0_IDR0 / 4U]);
-    idr1 = READ_REGISTER_ULONG(&gr0[UKE_USB_SMMU_GR0_IDR1 / 4U]);
-    if (!UkeUsbSmmuDecodeGeometry(idr0, idr1, &numSmrg, &numCb, &pageSize, &globalSize)) {
-        status = STATUS_DEVICE_CONFIGURATION_ERROR;
-        goto done;
-    }
-
-    pa.QuadPart = (LONGLONG)(UKE_USB_APPS_SMMU_BASE + (uke_u64)pageSize);
-    gr1 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-    if (gr1 == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto done;
-    }
-
-    for (i = 0U; i < numSmrg; ++i) {
-        uke_u32 smr = READ_REGISTER_ULONG(&gr0[(UKE_USB_SMMU_GR0_SMR_BASE / 4U) + i]);
-        if ((smr & UKE_USB_SMMU_SMR_VALID) != 0U) {
-            uke_u32 s2cr = READ_REGISTER_ULONG(&gr0[(UKE_USB_SMMU_GR0_S2CR_BASE / 4U) + i]);
-            if (((s2cr >> 16U) & 0x3U) == 0U) {
-                uke_u32 cbNdx = s2cr & 0xFFU;
-                if (cbNdx < 128U) {
-                    usedCb[cbNdx] = 1U;
-                }
-            }
-            if ((smr & UKE_USB_SMMU_SMR_ID_MASK) == UKE_USB_SMMU_SID &&
-                ((smr >> 16U) & UKE_USB_SMMU_SMR_ID_MASK) == 0U) {
-                existingSlot = i;
-            }
-        } else {
-            slot = i;
+    if (!Ctx->Arb.Connected) {
+        status = UkeArbClientConnectWithRetry(&Ctx->Arb, &GUID_UKE_ARB_CLIENT_USB, "uke-usb-phy", 5000U);
+        if (!NT_SUCCESS(status)) {
+            Ctx->Status.SmmuStatus = (unsigned int)status;
+            return status;
         }
     }
 
-    if (existingSlot != 0xFFFFFFFFU) {
-        uke_u32 curS2cr = READ_REGISTER_ULONG(&gr0[(UKE_USB_SMMU_GR0_S2CR_BASE / 4U) + existingSlot]);
-        uke_u32 curBank = curS2cr & 0xFFU;
-        slot = existingSlot;
-        if (((curS2cr & (3U << 16U)) == 0U) && curBank > 0U && curBank < numCb) {
-            volatile ULONG *curCb;
-            pa.QuadPart = (LONGLONG)(UKE_USB_APPS_SMMU_BASE + (uke_u64)globalSize + ((uke_u64)curBank * (uke_u64)pageSize));
-            curCb = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-            if (curCb != NULL) {
-                uke_u32 sctlr = READ_REGISTER_ULONG(&curCb[UKE_USB_SMMU_CB_SCTLR / 4U]);
-                uke_u32 cbFsr = READ_REGISTER_ULONG(&curCb[UKE_USB_SMMU_CB_FSR / 4U]);
-                uke_u32 gfsr  = READ_REGISTER_ULONG(&gr0[0x48U / 4U]);
-                UkeUsbWriteParamDword(L"SmmuGfsr", gfsr);
-                UkeUsbWriteParamDword(L"SmmuCbFsr", cbFsr);
-                MmUnmapIoSpace((PVOID)curCb, 0x1000U);
-                if ((sctlr & 1U) == 0U) {
-                    UkeUsbWriteParamDword(L"SmmuAlreadyConfigured", 1U);
-                    Ctx->Status.SmmuSlot = slot;
-                    Ctx->Status.SmmuBank = curBank;
-                    Ctx->Status.SmmuSmr  = READ_REGISTER_ULONG(&gr0[(UKE_USB_SMMU_GR0_SMR_BASE / 4U) + slot]);
-                    Ctx->Status.SmmuS2cr = curS2cr;
-                    status = STATUS_SUCCESS;
-                    goto done;
-                }
-            }
-        }
-    } else if (slot == 0xFFFFFFFFU) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto done;
+    if (Ctx->SmmuHandle != UKE_ARB_INVALID_SMMU) {
+        Ctx->Status.SmmuStatus = (unsigned int)STATUS_SUCCESS;
+        return STATUS_SUCCESS;
     }
 
-    UkeUsbWriteParamDword(L"SmmuAlreadyConfigured", 0U);
-    /* Pass 1: prefer untouched CB (unused by any valid S2CR AND CBAR == 0); Pass 2: EL2-reclaimable unused CB */
-    {
-        uke_u32 pass;
-        for (pass = 0U; pass < 2U && cb == NULL; ++pass) {
-            for (i = 1U; i < numCb; ++i) {
-                uke_u32 cand = i;
-                volatile ULONG *candCb;
-                uke_u32 sctlr;
-                if (cand < 128U && usedCb[cand] != 0U) {
-                    continue;
-                }
-                if (pass == 0U && READ_REGISTER_ULONG(&gr1[(UKE_USB_SMMU_GR1_CBAR_BASE / 4U) + cand]) != 0U) {
-                    continue;
-                }
-                pa.QuadPart = (LONGLONG)(UKE_USB_APPS_SMMU_BASE + (uke_u64)globalSize + ((uke_u64)cand * (uke_u64)pageSize));
-                candCb = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-                if (candCb == NULL) {
-                    continue;
-                }
-                sctlr = READ_REGISTER_ULONG(&candCb[UKE_USB_SMMU_CB_SCTLR / 4U]);
-                if ((sctlr & 1U) == 0U) {
-                    bank = cand;
-                    cb = candCb;
-                    break;
-                }
-                MmUnmapIoSpace((PVOID)candCb, 0x1000U);
-            }
-        }
+    RtlZeroMemory(&req, sizeof(req));
+    req.Sid = UKE_USB_SMMU_SID;
+    req.SidMask = 0U;
+    req.TransMode = UKE_SMMU_MODE_BYPASS_S1_OFF;
+    req.CbarAttr = UKE_USB_SMMU_CBAR_TYPE_S1_BYPASS_S2;
+    req.AllowShare = 0U;
+    req.PreferCbHint = 0xFFU;
+    req.AllowReuseExisting = 1U;
+
+    status = UkeArbSmmuAcquire(&Ctx->Arb, &req, &grant);
+    if (NT_SUCCESS(status)) {
+        Ctx->SmmuHandle      = grant.Handle;
+        Ctx->Status.SmmuSlot = grant.SmrIdx;
+        Ctx->Status.SmmuBank = grant.CbIdx;
+        Ctx->Status.SmmuSmr  = UkeUsbSmmuBuildSmr(UKE_USB_SMMU_SID);
+        Ctx->Status.SmmuS2cr = UkeUsbSmmuBuildS2crTranslate(grant.CbIdx);
+        UkeUsbWriteParamDword(L"SmmuAlreadyConfigured", grant.Shared ? 1U : 0U);
     }
 
-    if (cb == NULL || bank == 0xFFFFFFFFU) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto done;
-    }
-
-    WRITE_REGISTER_ULONG(&cb[UKE_USB_SMMU_CB_SCTLR / 4U], 0U);
-    WRITE_REGISTER_ULONG(&cb[UKE_USB_SMMU_CB_FSR / 4U], 0xFFFFFFFFU);
-    UkeUsbBarrier();
-
-    WRITE_REGISTER_ULONG(&gr1[(UKE_USB_SMMU_GR1_CBA2R_BASE / 4U) + bank], UKE_USB_SMMU_CBA2R_VA64);
-    WRITE_REGISTER_ULONG(&gr1[(UKE_USB_SMMU_GR1_CBAR_BASE / 4U) + bank], UKE_USB_SMMU_CBAR_TYPE_S1_BYPASS_S2);
-    UkeUsbBarrier();
-
-    WRITE_REGISTER_ULONG(&gr0[(UKE_USB_SMMU_GR0_S2CR_BASE / 4U) + slot], UkeUsbSmmuBuildS2crTranslate(bank));
-    UkeUsbBarrier();
-
-    WRITE_REGISTER_ULONG(&gr0[(UKE_USB_SMMU_GR0_SMR_BASE / 4U) + slot], smrWant);
-    UkeUsbBarrier();
-
-    Ctx->Status.SmmuSlot = slot;
-    Ctx->Status.SmmuBank = bank;
-    Ctx->Status.SmmuSmr  = READ_REGISTER_ULONG(&gr0[(UKE_USB_SMMU_GR0_SMR_BASE / 4U) + slot]);
-    Ctx->Status.SmmuS2cr = READ_REGISTER_ULONG(&gr0[(UKE_USB_SMMU_GR0_S2CR_BASE / 4U) + slot]);
-    status = ((Ctx->Status.SmmuSmr & UKE_USB_SMMU_SMR_VALID) != 0U) ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
-
-done:
-    if (cb != NULL) {
-        MmUnmapIoSpace((PVOID)cb, 0x1000U);
-    }
-    if (gr1 != NULL) {
-        MmUnmapIoSpace((PVOID)gr1, 0x1000U);
-    }
-    if (gr0 != NULL) {
-        MmUnmapIoSpace((PVOID)gr0, 0x1000U);
-    }
-    UkeSocLockRelease(&smmuLock);
     Ctx->Status.SmmuStatus = (unsigned int)status;
     return status;
 }
@@ -1103,6 +991,8 @@ static NTSTATUS UkeUsbEvtReleaseHardware(
 
     WdfWaitLockAcquire(ctx->IoLock, NULL);
     UkeUsbCloseTargets(ctx);
+    ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
+    UkeArbClientDisconnect(&ctx->Arb, TRUE);
     WdfWaitLockRelease(ctx->IoLock);
     return STATUS_SUCCESS;
 }

@@ -10,7 +10,12 @@
 #pragma warning(pop)
 
 #include "uke_qup_uart_hw.h"
-#include "../../uke-wpss/src/uke_soc_lock_p1.h"
+#include "../../common/tier3_km/uke_km_arb_client.h"
+
+/* {554B4502-5541-5254-0000-000000000002} */
+static const GUID GUID_UKE_ARB_CLIENT_UART = {
+    0x554B4502U, 0x5541U, 0x5254U, { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x02U }
+};
 
 #define UKE_UART_POOL_TAG          'rUaU'
 #define UKE_UART_RX_RING_SIZE      4096U
@@ -49,6 +54,7 @@ typedef struct _UKE_UART_DEV_CTX {
     PVOID            GccRcgPageVa;
     PVOID            GccHaltPageVa;
     BOOLEAN          GccHaltDistinct;
+    UKE_ARB_CLIENT_SESSION Arb;
 
     UKE_UART_HW_CONFIG HwCfg;
     UKE_UART_WRAP_CLOCK_SPEC WrapSpec;
@@ -295,14 +301,10 @@ static VOID UkeUartEnsureSourcePllVote(_In_ PUKE_UART_DEV_CTX Ctx, _In_ uke_u32 
 {
     uke_u32 srcSel = (CfgRcgrVal >> 8) & 0x7U;
 
-    if ((srcSel == 1U || srcSel == 6U) && Ctx->GccVotePageVa != NULL) {
-        UKE_SOC_LOCK_GUARD clkLock;
-        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
-        if ((UkePageRead32(Ctx->GccVotePageVa, UKE_GCC_APCS_PLL_ENA_VOTE) & UKE_GCC_GPLL0_VOTE_BIT) == 0U) {
-            UkePageSetBits32(Ctx->GccVotePageVa, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT);
+    if (srcSel == 1U || srcSel == 6U) {
+        if (NT_SUCCESS(UkeArbClkVoteByGccOffset(&Ctx->Arb, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT, TRUE))) {
             KeStallExecutionProcessor(50U);
         }
-        UkeSocLockRelease(&clkLock);
     }
 }
 
@@ -462,11 +464,10 @@ static NTSTATUS UkeUartEnableClocksAndPins(_In_ PUKE_UART_DEV_CTX Ctx)
     }
 
     /* Vote wrapper & SE branches first so HW_CLK_CTRL_MODE RCG updates never stall on gated roots */
-    {
-        UKE_SOC_LOCK_GUARD clkLock;
-        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
-        UkePageSetBits32(Ctx->GccVotePageVa, Ctx->HwCfg.WrapVoteRegOffset, Ctx->HwCfg.WrapVoteMask);
-        UkeSocLockRelease(&clkLock);
+    status = UkeArbClkVoteByGccOffset(&Ctx->Arb, Ctx->HwCfg.WrapVoteRegOffset, Ctx->HwCfg.WrapVoteMask, TRUE);
+    if (!NT_SUCCESS(status)) {
+        Ctx->ClockStatus = status;
+        return status;
     }
 
     for (i = 0U; i < 200U; ++i) {
@@ -1240,6 +1241,12 @@ NTSTATUS UkeUartEvtPrepareHardware(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
+    status = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_UART, "uke-qup-uart", 5000U);
+    if (!NT_SUCCESS(status)) {
+        UkeUartUnmapAll(ctx);
+        return status;
+    }
+
     ctx->HasHwCfg = UkeUartLookupConfig((uke_u64)ctx->SePhysBase.QuadPart, &ctx->HwCfg);
     ctx->HasWrapSpec = UkeUartGetWrapClockSpec((uke_u64)ctx->SePhysBase.QuadPart, &ctx->WrapSpec);
     status = UkeUartEnableClocksAndPins(ctx);
@@ -1309,6 +1316,7 @@ NTSTATUS UkeUartEvtReleaseHardware(
     }
 
     UkeUartUnmapAll(ctx);
+    UkeArbClientDisconnect(&ctx->Arb, TRUE);
 
     return STATUS_SUCCESS;
 }

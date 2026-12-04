@@ -161,6 +161,7 @@ typedef struct _UKE_ADSP_PROTO_OPS {
     void (*DelayUs)(void *UserCtx, UINT32 Microseconds);
     void (*IpccKick)(void *UserCtx, UINT16 ClientId, UINT16 SignalId);
     void *UserCtx;
+    void *ArbSession; /* Kernel-mode PUKE_ARB_CLIENT_SESSION */
 } UKE_ADSP_PROTO_OPS;
 
 typedef struct _UKE_ADSP_ELF_SEG {

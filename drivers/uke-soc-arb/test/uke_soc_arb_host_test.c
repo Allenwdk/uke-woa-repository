@@ -82,9 +82,10 @@ static void MockWrite(void *ctx, uke_u32 off, uke_u32 val)
         val == (UKE_ARB_RSC_AMC_EN | UKE_ARB_RSC_AMC_TRIG)) {
         m->Regs[UKE_ARB_RSC_IRQ_STATUS / 4U] |= (1U << 3);
     }
-    /* Simulate QMP AOP acks and message consumption */
-    if (off == 0x10U && val == UKE_ARB_QMP_CONNECTED) m->Regs[0x24U / 4U] = UKE_ARB_QMP_CONNECTED;
-    if (off == 0x18U && val == UKE_ARB_QMP_CONNECTED) m->Regs[0x2CU / 4U] = UKE_ARB_QMP_CONNECTED;
+    /* Simulate exact SM7675 QMP AOP acks on MCORE_LINK_ACK(0x24), MCORE_CH_ACK(0x2C), MCORE_CH_STATE(0x18) */
+    if (off == 0x24U && val == UKE_ARB_QMP_CONNECTED) m->Regs[0x28U / 4U] = UKE_ARB_QMP_CONNECTED;
+    if (off == 0x2CU && val == UKE_ARB_QMP_CONNECTED) m->Regs[0x14U / 4U] = UKE_ARB_QMP_CONNECTED;
+    if (off == 0x18U && val == UKE_ARB_QMP_CONNECTED) m->Regs[0x30U / 4U] = UKE_ARB_QMP_CONNECTED;
     if (off == UKE_ARB_IPCC_SEND_ID) {
         m->Kicks++;
     }
@@ -121,11 +122,19 @@ static void TestRscQmpTcsr(void)
 
     memset(&qmp, 0, sizeof(qmp));
     qmp.Regs[0x00U / 4U] = UKE_ARB_QMP_MAGIC;
+    qmp.Regs[0x0CU / 4U] = UKE_ARB_QMP_CONNECTED; /* UCORE_LINK_STATE */
+    qmp.Regs[0x10U / 4U] = UKE_ARB_QMP_CONNECTED; /* MCORE_LINK_STATE */
+    qmp.Regs[0x14U / 4U] = UKE_ARB_QMP_CONNECTED; /* UCORE_CH_STATE */
+    qmp.Regs[0x18U / 4U] = UKE_ARB_QMP_CONNECTED; /* MCORE_CH_STATE */
+    qmp.Regs[0x24U / 4U] = 0xFFFF0000U;           /* MCORE_LINK_ACK (unacked) */
+    qmp.Regs[0x28U / 4U] = 0xFFFF0000U;           /* UCORE_LINK_ACK (unacked) */
+    qmp.Regs[0x2CU / 4U] = 0xFFFF0000U;           /* MCORE_CH_ACK (Pad 7 cold boot) */
+    qmp.Regs[0x30U / 4U] = 0xFFFF0000U;           /* UCORE_CH_ACK (Pad 7 cold boot) */
     qmp.Regs[0x34U / 4U] = 0x60U;
     qmp.Regs[0x38U / 4U] = 0x80U;
     CHECK(UkeArbQmpSendJson(&qmpOps, &ipccOps, msg, (uke_u32)strlen(msg), 10000U) == UKE_STATUS_OK,
           "QMP handshake + JSON TX OK");
-    CHECK(qmp.Kicks >= 3U, "QMP rang IPCC doorbell for link, channel, and TX");
+    CHECK(qmp.Kicks == 4U, "QMP rang IPCC doorbell for link, ch_ack, ch_state, and TX");
 
     memset(&tcsr, 0, sizeof(tcsr));
     CHECK(UkeArbTcsr3AcquireHw(&tcsrOps, 1000U) == UKE_STATUS_OK, "TCSR3 acquire OK");

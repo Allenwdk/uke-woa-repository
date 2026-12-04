@@ -165,6 +165,18 @@ static void TestRpmhAggregator(void)
     CHECK(UkeRpmhVoteBcm(&agg, cWifi, "MM0", 40U, 200U) == UKE_STATUS_OK, "MM0 client2");
     CHECK(hw.Log[0].Data == ((1U << 30) | (1U << 29) | (100U << 14) | 200U), "BCM component-wise MAX(x,y)");
 
+    /* Reverse address lookup + direct hlvl ARC vote (used by Vote*ByAddr arbiter methods) */
+    CHECK(UkeRpmhFindVrmNameByAddr(&agg, 0x30200U) != NULL &&
+          strcmp(UkeRpmhFindVrmNameByAddr(&agg, 0x30200U), "smpb3") == 0, "FindVrmNameByAddr smpb3");
+    CHECK(UkeRpmhFindArcNameByAddr(&agg, 0x31000U) != NULL &&
+          strcmp(UkeRpmhFindArcNameByAddr(&agg, 0x31000U), "xo.lvl") == 0, "FindArcNameByAddr xo.lvl");
+    CHECK(UkeRpmhFindBcmNameByAddr(&agg, 0x32000U) != NULL &&
+          strcmp(UkeRpmhFindBcmNameByAddr(&agg, 0x32000U), "MM0") == 0, "FindBcmNameByAddr MM0");
+    CHECK(UkeRpmhFindVrmNameByAddr(&agg, 0x99990U) == NULL, "FindVrmNameByAddr miss returns NULL");
+    hw.LogCount = 0U;
+    CHECK(UkeRpmhVoteArcHlvl(&agg, cWifi, "xo.lvl", 3U) == UKE_STATUS_OK, "VoteArcHlvl xo.lvl hlvl=3");
+    CHECK(hw.LogCount == 1U && hw.Log[0].Data == 3U, "VoteArcHlvl emitted hlvl 3");
+
     /* Abnormal client unregister unwinds without breaking other clients */
     CHECK(UkeRpmhUnregisterClient(&agg, cBt) == UKE_STATUS_OK, "Unregister BT");
     CHECK(UkeRpmhUnregisterClient(&agg, cWifi) == UKE_STATUS_OK, "Unregister Wi-Fi");
@@ -300,9 +312,41 @@ static void TestSmmuAllocator(void)
     req.PreferCbHint = (uke_u8)cb1;
     CHECK(UkeSmmuAcquire(&alloc, &req, &h3, &smr3, &cb3, &sh3) == UKE_STATUS_OK, "Acquire h3");
     CHECK(cb3 != cb1, "Quarantined CB never reallocated");
-    CHECK(UkeSmmuRelease(&alloc, 3U, h3, UKE_TRUE, 0U) == UKE_STATUS_OK, "Clean EL2 teardown h3");
-    CHECK(hw.Gr0[UKE_SMMU_GR0_SMR(smr3) / 4U] == 0U && hw.Gr1[UKE_SMMU_GR1_CBA2R(cb3) / 4U] == 0U,
-          "EL2 teardown cleared SMR and CBA2R");
+
+    /* Multi-SID binding onto h3 (ADSP/Audio/WPSS pattern) */
+    {
+        uke_u32 extraSmr = 0U;
+        CHECK(UkeSmmuBindExtraSid(&alloc, 3U, h3, 0x0082U, 0x0000U, &extraSmr) == UKE_STATUS_OK,
+              "BindExtraSid 0x0082 onto h3");
+        CHECK(extraSmr != smr3 &&
+              (hw.Gr0[UKE_SMMU_GR0_SMR(extraSmr) / 4U] & UKE_SMMU_SMR_VALID) != 0U &&
+              (hw.Gr0[UKE_SMMU_GR0_S2CR(extraSmr) / 4U] & 0xFFU) == cb3,
+              "Extra SMR points to same CB");
+        CHECK(UkeSmmuRelease(&alloc, 3U, h3, UKE_TRUE, 0U) == UKE_STATUS_OK, "Clean EL2 teardown h3 + extra");
+        CHECK(hw.Gr0[UKE_SMMU_GR0_SMR(smr3) / 4U] == 0U &&
+              hw.Gr0[UKE_SMMU_GR0_SMR(extraSmr) / 4U] == 0U &&
+              hw.Gr1[UKE_SMMU_GR1_CBA2R(cb3) / 4U] == 0U,
+              "EL2 teardown cleared primary SMR, extra SMR, and CBA2R");
+    }
+
+    /* AllowReuseExisting adopts pre-existing UEFI bypass SMR/CB (USB-PHY pattern) without mutating HW */
+    {
+        UKE_SMMU_ALLOC_REQ usbReq;
+        uke_u32 hUsb = 0U, smrUsb = 0U, cbUsb = 0U;
+        uke_u8 shUsb = 0U;
+        memset(&usbReq, 0, sizeof(usbReq));
+        usbReq.ClientId = 4U;
+        usbReq.Sid = 0x1800U;
+        usbReq.TransMode = UKE_SMMU_ALLOC_BYPASS_S1_OFF;
+        usbReq.AllowReuseExisting = 1U;
+        hw.WriteSeqCnt = 0U;
+        CHECK(UkeSmmuAcquire(&alloc, &usbReq, &hUsb, &smrUsb, &cbUsb, &shUsb) == UKE_STATUS_OK,
+              "AllowReuseExisting adopts pre-existing UEFI SMR/CB");
+        CHECK(smrUsb == 0U && cbUsb == 3U && hw.WriteSeqCnt == 0U,
+              "Adopted UEFI SMR 0 / CB 3 with zero HW mutations");
+        CHECK(UkeSmmuRelease(&alloc, 4U, hUsb, UKE_TRUE, 0U) == UKE_STATUS_OK,
+              "Release adopted UEFI handle cleanly");
+    }
 }
 
 /* ==================== Mock GCC Clock Aggregator ==================== */

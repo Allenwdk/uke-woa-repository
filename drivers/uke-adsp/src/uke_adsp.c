@@ -11,7 +11,12 @@
 #include "uke_wpss_hw.h"
 #include "uke_wpss_power.h"
 #include "uke_wpss_smmu.h"
-#include "uke_soc_lock_p1.h"
+#include "../../common/tier3_km/uke_km_arb_client.h"
+
+/* {554B4502-4144-5350-0000-000000000009} */
+static const GUID GUID_UKE_ARB_CLIENT_ADSP = {
+    0x554B4502U, 0x4144U, 0x5350U, { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x09U }
+};
 
 #define UKE_ADSP_POOL_TAG           'psDA'
 #define UKE_ADSP_FW_DIR_W           L"\\SystemRoot\\System32\\drivers\\uke_adsp\\"
@@ -128,6 +133,8 @@ typedef struct _UKE_ADSP_CTX {
     UINT32           ApmSpfStatus;
 
     /* FastRPC cb11 SMMU + contiguous DMA transport */
+    UKE_ARB_CLIENT_SESSION Arb;
+    UKE_ARB_SMMU_HANDLE    FastRpcSmmuHandle;
     UINT32           FastRpcSmmuOk;
     UINT32           FastRpcSmrIdx0;
     UINT32           FastRpcSmrIdx1;
@@ -832,6 +839,7 @@ static VOID UkeAdspStartGlink(_In_ PUKE_ADSP_CTX Ctx)
 
     RtlZeroMemory(&pOps, sizeof(pOps));
     pOps.DelayUs = UkeAdspDelayUs;
+    pOps.ArbSession = Ctx->Arb.Connected ? (void *)&Ctx->Arb : NULL;
 
     WdfWaitLockAcquire(Ctx->GlinkLock, NULL);
     err = UkeAdspGlinkInit(&Ctx->Glink, Ctx->SmemBase, UKE_ADSP_SMEM_SPAN,
@@ -908,9 +916,11 @@ static VOID UkeAdspBootSequence(_In_ PUKE_ADSP_CTX Ctx)
                     Ctx->IpccBase, UKE_ADSP_IPCC_SPAN, &pwrOps);
     /* Strictly use ACTIVE TCS 4 on APPS RSC drv-2 so disjoint from uke-wpss TCS 3! */
     Ctx->PwrCtx.PreferredTcsIdx = UKE_RSC_ACTIVE_TCS_SECOND;
+    Ctx->PwrCtx.ArbSession = Ctx->Arb.Connected ? (void *)&Ctx->Arb : NULL;
 
     RtlZeroMemory(&protoOps, sizeof(protoOps));
     protoOps.DelayUs = UkeAdspDelayUs;
+    protoOps.ArbSession = Ctx->Arb.Connected ? (void *)&Ctx->Arb : NULL;
 
     /* Survey SMEM (APPS=0, ADSP=2) READ-ONLY first -- UEFI UkeUsbHostDxe already boots ADSP (DTB=0, ADSP=0)! */
     {
@@ -1283,22 +1293,9 @@ static VOID UkeAdspFastRpcTeardownSmmu(_Inout_ PUKE_ADSP_CTX Ctx)
             WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuCbBase + UKE_SMMU_CB_FSR), UKE_SMMU_CB_FSR_FAULT_MASK);
             KeMemoryBarrier();
         }
-        if (Ctx->FastRpcSmmuGrBase != NULL) {
-            UKE_SOC_LOCK_GUARD smmuLock;
-            (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
-            if (Ctx->FastRpcSmrIdx0 < Ctx->FastRpcNumSmrg) {
-                WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR0_S2CR_BASE + (Ctx->FastRpcSmrIdx0 * 4U)), UKE_SMMU_S2CR_TYPE_FAULT);
-                WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR0_SMR_BASE  + (Ctx->FastRpcSmrIdx0 * 4U)), 0U);
-            }
-            if (Ctx->FastRpcSmrIdx1 < Ctx->FastRpcNumSmrg) {
-                WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR0_S2CR_BASE + (Ctx->FastRpcSmrIdx1 * 4U)), UKE_SMMU_S2CR_TYPE_FAULT);
-                WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR0_SMR_BASE  + (Ctx->FastRpcSmrIdx1 * 4U)), 0U);
-            }
-            if (Ctx->FastRpcCbIdx < Ctx->FastRpcNumCb) {
-                WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR1_CBA2R_BASE + (Ctx->FastRpcCbIdx * 4U)), 0U);
-            }
-            KeMemoryBarrier();
-            UkeSocLockRelease(&smmuLock);
+        if (Ctx->FastRpcSmmuHandle != UKE_ARB_INVALID_SMMU) {
+            (VOID)UkeArbSmmuRelease(&Ctx->Arb, Ctx->FastRpcSmmuHandle, TRUE, 0ULL);
+            Ctx->FastRpcSmmuHandle = UKE_ARB_INVALID_SMMU;
         }
         Ctx->FastRpcSmmuOk = 0U;
     }
@@ -1326,8 +1323,11 @@ static NTSTATUS UkeAdspFastRpcEnsureSmmu(_Inout_ PUKE_ADSP_CTX Ctx)
     PHYSICAL_ADDRESS lo, hi, bd, pa;
     UKE_WPSS_SMMU_RO_REPORT ro;
     UKE_SMMU_PT_POOL ptPool;
+    UKE_ARB_SMMU_REQ arbReq;
+    UKE_ARB_SMMU_GRANT arbGrant;
     UINT32 smr0 = UKE_SMMU_INVALID_IDX, smr1 = UKE_SMMU_INVALID_IDX, cbIdx;
-    UINT32 i, exidEn, s2crVal, tcr2Val, rc;
+    UINT32 tcr2Val, rc;
+    NTSTATUS arbSt;
 
     if (Ctx->FastRpcSmmuOk != 0U && Ctx->FastRpcDmaVa != NULL) {
         return STATUS_SUCCESS;
@@ -1366,90 +1366,76 @@ static NTSTATUS UkeAdspFastRpcEnsureSmmu(_Inout_ PUKE_ADSP_CTX Ctx)
         }
     }
 
-    /* Hold UKE_SOC_LOCK_SMMU_W across scan + programming; write S2CR BEFORE SMR */
-    {
-        UKE_SOC_LOCK_GUARD smmuLock;
-        (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
-
-        RtlZeroMemory(&ro, sizeof(ro));
-        UkeSmmuReadRo((const volatile UINT8 *)Ctx->FastRpcSmmuGrBase, UKE_WPSS_SMMU_RO_MAP_SPAN, &ro);
-        if (ro.SmmuValid == 0U || ro.PageSizeBytes != UKE_SMMU_PAGE_SIZE ||
-            ro.CbarReadable == 0U || ro.FirstFreeCb == UKE_SMMU_INVALID_IDX || ro.FirstFreeCb >= ro.NumCb) {
-            UkeSocLockRelease(&smmuLock);
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
-        }
-
-        exidEn = (ro.Cr0 & (1U << 3U)) ? 1U : 0U;
-        for (i = 0U; i < ro.NumSmrg; ++i) {
-            UINT32 smr = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR0_SMR_BASE + (i * 4U)));
-            UINT32 s2  = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR0_S2CR_BASE + (i * 4U)));
-            UINT32 valid = exidEn ? ((s2 >> 10U) & 1U) : ((smr >> 31U) & 1U);
-            if (valid != 0U) {
-                if ((smr & 0x7FFFFFFFU) == (UKE_FASTRPC_SMMU_SMR_VAL0 & 0x7FFFFFFFU) && smr0 == UKE_SMMU_INVALID_IDX) {
-                    smr0 = i;
-                } else if ((smr & 0x7FFFFFFFU) == (UKE_FASTRPC_SMMU_SMR_VAL1 & 0x7FFFFFFFU) && smr1 == UKE_SMMU_INVALID_IDX) {
-                    smr1 = i;
-                }
-            }
-        }
-        for (i = 0U; i < ro.NumSmrg && (smr0 == UKE_SMMU_INVALID_IDX || smr1 == UKE_SMMU_INVALID_IDX); ++i) {
-            UINT32 smr = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR0_SMR_BASE + (i * 4U)));
-            UINT32 s2  = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR0_S2CR_BASE + (i * 4U)));
-            UINT32 valid = exidEn ? ((s2 >> 10U) & 1U) : ((smr >> 31U) & 1U);
-            if (valid == 0U) {
-                if (smr0 == UKE_SMMU_INVALID_IDX) {
-                    smr0 = i;
-                } else if (i != smr0) {
-                    smr1 = i;
-                }
-            }
-        }
-        if (smr0 == UKE_SMMU_INVALID_IDX || smr1 == UKE_SMMU_INVALID_IDX) {
-            UkeSocLockRelease(&smmuLock);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        cbIdx = ro.FirstFreeCb;
-        if (Ctx->FastRpcSmmuCbBase != NULL) {
-            MmUnmapIoSpace((PVOID)Ctx->FastRpcSmmuCbBase, UKE_SMMU_PAGE_SIZE);
-            Ctx->FastRpcSmmuCbBase = NULL;
-        }
-        pa.QuadPart = (LONGLONG)(UKE_FASTRPC_APPS_SMMU_PHYS + ro.CbBaseOffset + ((UINT64)cbIdx * UKE_SMMU_PAGE_SIZE));
-        Ctx->FastRpcSmmuCbBase = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_SMMU_PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-        if (Ctx->FastRpcSmmuCbBase == NULL) {
-            UkeSocLockRelease(&smmuLock);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        rc = UkeSmmuPtInit(&ptPool, Ctx->FastRpcSmmuPtVa, (UINT64)Ctx->FastRpcSmmuPtPa.QuadPart, UKE_FASTRPC_SMMU_PT_BYTES);
-        if (rc != UKE_SMMU_OK) { UkeSocLockRelease(&smmuLock); goto fail_cb_unmap; }
-
-        /* Map 32-bit IOVA, SID-prefixed 36-bit IOVA (0x4_10000000), and PA identity */
-        rc = UkeSmmuPtMapRange(&ptPool, UKE_FASTRPC_IOVA_BASE, (UINT64)Ctx->FastRpcDmaPa.QuadPart,
-                               UKE_FASTRPC_DMA_BYTES, UKE_SMMU_PTE_ATTR_NORMAL_WBWA);
-        if (rc != UKE_SMMU_OK) { UkeSocLockRelease(&smmuLock); goto fail_cb_unmap; }
-        rc = UkeSmmuPtMapRange(&ptPool, UKE_FASTRPC_SMMU_SID_PREFIX | UKE_FASTRPC_IOVA_BASE, (UINT64)Ctx->FastRpcDmaPa.QuadPart,
-                               UKE_FASTRPC_DMA_BYTES, UKE_SMMU_PTE_ATTR_NORMAL_WBWA);
-        if (rc != UKE_SMMU_OK) { UkeSocLockRelease(&smmuLock); goto fail_cb_unmap; }
-        (void)UkeSmmuPtMapRange(&ptPool, (UINT64)Ctx->FastRpcDmaPa.QuadPart, (UINT64)Ctx->FastRpcDmaPa.QuadPart,
-                                UKE_FASTRPC_DMA_BYTES, UKE_SMMU_PTE_ATTR_NORMAL_WBWA);
-
-        UkeArmDcCivacRange(Ctx->FastRpcSmmuPtVa, UKE_FASTRPC_SMMU_PT_BYTES);
-        KeMemoryBarrier();
-
-        s2crVal = UKE_SMMU_S2CR_TYPE_TRANS | (cbIdx & 0xFFU);
-        tcr2Val = (ro.Oas & 0x7U) | UKE_SMMU_TCR2_SEP_UPSTREAM;
-
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR1_CBA2R_BASE + (cbIdx * 4U)), UKE_SMMU_CBA2R_VA64);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR1_CBAR_BASE  + (cbIdx * 4U)), UKE_SMMU_CBAR_TYPE_S1);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR0_S2CR_BASE  + (smr0 * 4U)),  s2crVal);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR0_S2CR_BASE  + (smr1 * 4U)),  s2crVal);
-        KeMemoryBarrier();
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR0_SMR_BASE   + (smr0 * 4U)),  UKE_FASTRPC_SMMU_SMR_VAL0);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuGrBase + UKE_SMMU_GR0_SMR_BASE   + (smr1 * 4U)),  UKE_FASTRPC_SMMU_SMR_VAL1);
-        KeMemoryBarrier();
-        UkeSocLockRelease(&smmuLock);
+    RtlZeroMemory(&ro, sizeof(ro));
+    UkeSmmuReadRo((const volatile UINT8 *)Ctx->FastRpcSmmuGrBase, UKE_WPSS_SMMU_RO_MAP_SPAN, &ro);
+    if (ro.SmmuValid == 0U || ro.PageSizeBytes != UKE_SMMU_PAGE_SIZE) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+
+    /* Acquire exclusive Stage-1 LPAE CB + primary/secondary SIDs via uke-soc-arb.sys */
+    RtlZeroMemory(&arbReq, sizeof(arbReq));
+    arbReq.Sid = (UINT16)(UKE_FASTRPC_SMMU_SMR_VAL0 & 0x7FFFU);
+    arbReq.SidMask = (UINT16)((UKE_FASTRPC_SMMU_SMR_VAL0 >> 16U) & 0x7FFFU);
+    arbReq.TransMode = UKE_SMMU_MODE_STAGE1_LPAE;
+    arbReq.IovaBase = UKE_FASTRPC_IOVA_BASE;
+    arbReq.IovaSize = UKE_FASTRPC_DMA_BYTES;
+    arbReq.CbarAttr = UKE_SMMU_CBAR_TYPE_S1;
+    arbReq.MairAttr = UKE_SMMU_MAIR0_DEFAULT;
+    arbReq.TlbDomain = 2U;
+    arbReq.AllowShare = 0U;
+    arbReq.PreferCbHint = 0xFFU;
+    arbReq.AllowReuseExisting = 0U;
+
+    arbSt = UkeArbSmmuAcquire(&Ctx->Arb, &arbReq, &arbGrant);
+    if (!NT_SUCCESS(arbSt)) {
+        return arbSt;
+    }
+
+    arbSt = UkeArbSmmuBindExtraSid(
+        &Ctx->Arb,
+        arbGrant.Handle,
+        (UINT16)(UKE_FASTRPC_SMMU_SMR_VAL1 & 0x7FFFU),
+        (UINT16)((UKE_FASTRPC_SMMU_SMR_VAL1 >> 16U) & 0x7FFFU),
+        &smr1
+    );
+    if (!NT_SUCCESS(arbSt)) {
+        (VOID)UkeArbSmmuRelease(&Ctx->Arb, arbGrant.Handle, TRUE, 0ULL);
+        return arbSt;
+    }
+
+    smr0  = arbGrant.SmrIdx;
+    cbIdx = arbGrant.CbIdx;
+    Ctx->FastRpcSmmuHandle = arbGrant.Handle;
+
+    if (Ctx->FastRpcSmmuCbBase != NULL) {
+        MmUnmapIoSpace((PVOID)Ctx->FastRpcSmmuCbBase, UKE_SMMU_PAGE_SIZE);
+        Ctx->FastRpcSmmuCbBase = NULL;
+    }
+    pa.QuadPart = (LONGLONG)arbGrant.CbPhysBase;
+    Ctx->FastRpcSmmuCbBase = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_SMMU_PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    if (Ctx->FastRpcSmmuCbBase == NULL) {
+        (VOID)UkeArbSmmuRelease(&Ctx->Arb, arbGrant.Handle, TRUE, 0ULL);
+        Ctx->FastRpcSmmuHandle = UKE_ARB_INVALID_SMMU;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    rc = UkeSmmuPtInit(&ptPool, Ctx->FastRpcSmmuPtVa, (UINT64)Ctx->FastRpcSmmuPtPa.QuadPart, UKE_FASTRPC_SMMU_PT_BYTES);
+    if (rc != UKE_SMMU_OK) { goto fail_cb_unmap; }
+
+    /* Map 32-bit IOVA, SID-prefixed 36-bit IOVA (0x4_10000000), and PA identity */
+    rc = UkeSmmuPtMapRange(&ptPool, UKE_FASTRPC_IOVA_BASE, (UINT64)Ctx->FastRpcDmaPa.QuadPart,
+                           UKE_FASTRPC_DMA_BYTES, UKE_SMMU_PTE_ATTR_NORMAL_WBWA);
+    if (rc != UKE_SMMU_OK) { goto fail_cb_unmap; }
+    rc = UkeSmmuPtMapRange(&ptPool, UKE_FASTRPC_SMMU_SID_PREFIX | UKE_FASTRPC_IOVA_BASE, (UINT64)Ctx->FastRpcDmaPa.QuadPart,
+                           UKE_FASTRPC_DMA_BYTES, UKE_SMMU_PTE_ATTR_NORMAL_WBWA);
+    if (rc != UKE_SMMU_OK) { goto fail_cb_unmap; }
+    (void)UkeSmmuPtMapRange(&ptPool, (UINT64)Ctx->FastRpcDmaPa.QuadPart, (UINT64)Ctx->FastRpcDmaPa.QuadPart,
+                            UKE_FASTRPC_DMA_BYTES, UKE_SMMU_PTE_ATTR_NORMAL_WBWA);
+
+    UkeArmDcCivacRange(Ctx->FastRpcSmmuPtVa, UKE_FASTRPC_SMMU_PT_BYTES);
+    KeMemoryBarrier();
+
+    tcr2Val = (ro.Oas & 0x7U) | UKE_SMMU_TCR2_SEP_UPSTREAM;
 
     WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuCbBase + UKE_SMMU_CB_SCTLR), 0U);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->FastRpcSmmuCbBase + UKE_SMMU_CB_FSR), UKE_SMMU_CB_FSR_FAULT_MASK);
@@ -2131,6 +2117,15 @@ static NTSTATUS EvtDevicePrepareHardware(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    {
+        NTSTATUS arbSt = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_ADSP, "uke-adsp", 5000U);
+        if (!NT_SUCCESS(arbSt)) {
+            ctx->LastError = (UINT32)arbSt;
+            UkeAdspFlushTelemetry(ctx);
+            return arbSt;
+        }
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -2225,6 +2220,7 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     if (ctx->QmpBase != NULL)   { MmUnmapIoSpace((PVOID)ctx->QmpBase, UKE_ADSP_AOSS_QMP_SPAN);        ctx->QmpBase = NULL; }
     if (ctx->TcsrBase != NULL)  { MmUnmapIoSpace((PVOID)ctx->TcsrBase, UKE_ADSP_TCSR_LOCK3_SPAN);     ctx->TcsrBase = NULL; }
     if (ctx->SmemBase != NULL)  { MmUnmapIoSpace((PVOID)ctx->SmemBase, UKE_ADSP_SMEM_SPAN);           ctx->SmemBase = NULL; }
+    UkeArbClientDisconnect(&ctx->Arb, TRUE);
     return STATUS_SUCCESS;
 }
 

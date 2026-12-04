@@ -71,7 +71,8 @@ typedef struct _UKE_ARB_SMMU_REQ {
     UINT32              TlbDomain;     /* Invariant 6: TLB invalidation domain */
     UINT8               AllowShare;    /* 1 to share CB if all 7 invariants match */
     UINT8               PreferCbHint;  /* 0xFF = auto; else hint (never steals active CB!) */
-    UINT16              Reserved;
+    UINT8               AllowReuseExisting; /* 1 to adopt pre-existing UEFI SMR/CB */
+    UINT8               Reserved;
 } UKE_ARB_SMMU_REQ;
 
 typedef struct _UKE_ARB_SMMU_GRANT {
@@ -140,12 +141,46 @@ typedef NTSTATUS (*PFN_UKE_ARB_CMDDB_LOOKUP)(
     _Out_ PUINT32 OutSlvId
 );
 
+typedef NTSTATUS (*PFN_UKE_ARB_VOTE_VRM_BY_ADDR)(
+    _In_ PVOID Context,
+    _In_ UKE_ARB_CLIENT_HANDLE Client,
+    _In_ UINT32 CmdDbAddr,
+    _In_ UINT32 VoltageMv,
+    _In_ UINT8 HasMode,
+    _In_ UINT8 Mode,
+    _In_ UINT8 Enable
+);
+
+typedef NTSTATUS (*PFN_UKE_ARB_VOTE_ARC_HLVL_BY_ADDR)(
+    _In_ PVOID Context,
+    _In_ UKE_ARB_CLIENT_HANDLE Client,
+    _In_ UINT32 CmdDbAddr,
+    _In_ UINT32 MinHlvl
+);
+
+typedef NTSTATUS (*PFN_UKE_ARB_VOTE_BCM_BY_ADDR)(
+    _In_ PVOID Context,
+    _In_ UKE_ARB_CLIENT_HANDLE Client,
+    _In_ UINT32 CmdDbAddr,
+    _In_ UINT32 VoteX,
+    _In_ UINT32 VoteY
+);
+
 /* --- apps_smmu (0x15000000) -- PASSIVE_LEVEL --- */
 typedef NTSTATUS (*PFN_UKE_ARB_SMMU_ACQUIRE)(
     _In_ PVOID Context,
     _In_ UKE_ARB_CLIENT_HANDLE Client,
     _In_ const UKE_ARB_SMMU_REQ *Req,
     _Out_ UKE_ARB_SMMU_GRANT *OutGrant
+);
+
+typedef NTSTATUS (*PFN_UKE_ARB_SMMU_BIND_EXTRA_SID)(
+    _In_ PVOID Context,
+    _In_ UKE_ARB_CLIENT_HANDLE Client,
+    _In_ UKE_ARB_SMMU_HANDLE PrimaryHandle,
+    _In_ UINT16 ExtraSid,
+    _In_ UINT16 ExtraSidMask,
+    _Out_ PUINT32 OutExtraSmrIdx
 );
 
 typedef NTSTATUS (*PFN_UKE_ARB_SMMU_RELEASE)(
@@ -205,9 +240,13 @@ typedef struct _UKE_SOC_ARB_INTERFACE {
     PFN_UKE_ARB_VOTE_VRM          VoteVrm;
     PFN_UKE_ARB_VOTE_ARC          VoteArc;
     PFN_UKE_ARB_VOTE_BCM          VoteBcm;
-    PFN_UKE_ARB_CMDDB_LOOKUP      CmdDbLookup;
-    PFN_UKE_ARB_SMMU_ACQUIRE      SmmuAcquire;
-    PFN_UKE_ARB_SMMU_RELEASE      SmmuRelease;
+    PFN_UKE_ARB_CMDDB_LOOKUP           CmdDbLookup;
+    PFN_UKE_ARB_VOTE_VRM_BY_ADDR       VoteVrmByAddr;
+    PFN_UKE_ARB_VOTE_ARC_HLVL_BY_ADDR  VoteArcHlvlByAddr;
+    PFN_UKE_ARB_VOTE_BCM_BY_ADDR       VoteBcmByAddr;
+    PFN_UKE_ARB_SMMU_ACQUIRE           SmmuAcquire;
+    PFN_UKE_ARB_SMMU_BIND_EXTRA_SID    SmmuBindExtraSid;
+    PFN_UKE_ARB_SMMU_RELEASE           SmmuRelease;
     PFN_UKE_ARB_SMMU_TLBI_SYNC    SmmuTlbiSync;
     PFN_UKE_ARB_CLK_VOTE          ClkVote;
     PFN_UKE_ARB_QMP_SEND          QmpSend;

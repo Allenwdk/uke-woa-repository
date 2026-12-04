@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "uke_wpss_smmu.h"
-#include "uke_soc_lock_p1.h"
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+#include "../../common/tier3_km/uke_km_arb_client.h"
+#endif
 
 #if defined(_M_ARM64) && (defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD))
 #include <intrin.h>
@@ -474,17 +476,17 @@ UINT32 UkeSmmuProgram(
     state->TlbSyncTimedOut = 0U;
 
     /*
-     * 2. Program GR1/GR0 in hyp.img EL2-safe order with S2CR BEFORE SMR
-     *    so no DMA transaction can match SMR before S2CR points to CB[cb]:
-     *    CBA2R[cb] = 1 -> CBAR[cb] = 0x00010000 -> S2CR[n] = cb (TYPE=0) -> SMR[n].
-     *    Caller holds UKE_SOC_LOCK_SMMU_W across UkeSmmuDiscover + UkeSmmuProgram.
+     * 2. In kernel builds, uke-soc-arb.sys already programmed GR1/GR0 atomically
+     *    (CBA2R -> CBAR -> S2CR -> SMR) under SmmuLock. Host tests write mock GR1/GR0 directly.
      */
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
     UkeSmmuWrite32(state->GrVa, UKE_SMMU_GR1_CBA2R_BASE + (cbIdx * 4U), state->ProgrammedCba2r);
     UkeSmmuWrite32(state->GrVa, UKE_SMMU_GR1_CBAR_BASE  + (cbIdx * 4U), state->ProgrammedCbar);
     UkeSmmuWrite32(state->GrVa, UKE_SMMU_GR0_S2CR_BASE  + (smrIdx * 4U), state->ProgrammedS2cr);
     UkeSmmuDsbSy();
     UkeSmmuWrite32(state->GrVa, UKE_SMMU_GR0_SMR_BASE   + (smrIdx * 4U), state->ProgrammedSmr);
     UkeSmmuDsbSy();
+#endif
 
     /* 3. Program directly-mapped Context Bank CB[cb] */
     UkeSmmuWrite32(cbVa, UKE_SMMU_CB_SCTLR, 0U);
@@ -652,9 +654,20 @@ void UkeSmmuTeardown(UKE_SMMU_STATE *state)
      *    - CBAR[cbIdx] is NOT written with 0 because hyp.img EL2 rejects any
      *      CBAR write with TYPE != 1.
      */
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    (void)smrIdx;
+    (void)cbIdx;
+    if (state->ArbSession != 0 && state->ArbHandle != 0U) {
+        (VOID)UkeArbSmmuRelease(
+            (PUKE_ARB_CLIENT_SESSION)state->ArbSession,
+            state->ArbHandle,
+            TRUE,
+            0ULL
+        );
+        state->ArbHandle = 0U;
+    }
+#else
     if (state->GrVa != 0 && state->GrSpan >= UKE_WPSS_SMMU_RO_MAP_SPAN) {
-        UKE_SOC_LOCK_GUARD smmuLock;
-        (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
         if (smrIdx < state->NumSmrg) {
             UkeSmmuWrite32(state->GrVa, UKE_SMMU_GR0_S2CR_BASE + (smrIdx * 4U), UKE_SMMU_S2CR_TYPE_FAULT);
             UkeSmmuWrite32(state->GrVa, UKE_SMMU_GR0_SMR_BASE  + (smrIdx * 4U), 0U);
@@ -663,8 +676,8 @@ void UkeSmmuTeardown(UKE_SMMU_STATE *state)
             UkeSmmuWrite32(state->GrVa, UKE_SMMU_GR1_CBA2R_BASE + (cbIdx * 4U), 0U);
         }
         UkeSmmuDsbSy();
-        UkeSocLockRelease(&smmuLock);
     }
+#endif
 
     state->Initialized = 0U;
 }

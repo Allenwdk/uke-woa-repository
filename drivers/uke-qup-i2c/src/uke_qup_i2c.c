@@ -8,7 +8,12 @@
 #include <spbcx.h>
 #pragma warning(pop)
 #include "uke_qup_i2c_hw.h"
-#include "../../uke-wpss/src/uke_soc_lock_p1.h"
+#include "../../common/tier3_km/uke_km_arb_client.h"
+
+/* {554B4502-4932-4300-0000-000000000001} */
+static const GUID GUID_UKE_ARB_CLIENT_I2C = {
+    0x554B4502U, 0x4932U, 0x4300U, { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U }
+};
 
 #define UKE_I2C_POOL_TAG        '2iSU'
 #define UKE_I2C_MAX_SEGMENTS    16U
@@ -99,6 +104,7 @@ typedef struct _UKE_I2C_DEV_CTX {
     WDFTIMER        WatchdogTimer;
     WDFWORKITEM     TelemetryWorkItem;
     WDFWORKITEM     PollWorkItem;
+    UKE_ARB_CLIENT_SESSION Arb;
 
     PHYSICAL_ADDRESS SePhysBase;
     ULONG           SeSpan;
@@ -295,12 +301,7 @@ static NTSTATUS UkeI2cEnableClocksAndPins(PUKE_I2C_DEV_CTX Ctx)
             }
         }
 
-        {
-            UKE_SOC_LOCK_GUARD clkLock;
-            (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
-            status = UkeMapModifyPage32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, 0U, cfg.VoteMask);
-            UkeSocLockRelease(&clkLock);
-        }
+        status = UkeArbClkVoteByGccOffset(&Ctx->Arb, cfg.VoteRegOffset, cfg.VoteMask, TRUE);
         if (!NT_SUCCESS(status)) {
             return status;
         }
@@ -1620,6 +1621,11 @@ static NTSTATUS EvtDevicePrepareHardware(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
+    status = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_I2C, "uke-qup-i2c", 5000U);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     status = UkeI2cEnableClocksAndPins(ctx);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -1730,6 +1736,7 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     }
     ctx->ClocksReady = FALSE;
     ctx->EngineUsable = FALSE;
+    UkeArbClientDisconnect(&ctx->Arb, TRUE);
 
     return STATUS_SUCCESS;
 }

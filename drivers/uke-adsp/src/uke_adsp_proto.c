@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "uke_adsp_proto.h"
-#include "../../uke-wpss/src/uke_soc_lock_p1.h"
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+#include "../../common/tier3_km/uke_km_arb_client.h"
+#endif
 
 /* =========================================================================
  * Low-Level Memory, Barrier & MMIO Helpers (Zero CRT Dependencies)
@@ -597,34 +599,48 @@ static UINT32 UkeAdspSmemAllocUncachedLocked(
         *outExisted = 0U;
     }
 
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
     err = TcsrAcquire(tcsrLockBase, tcsrLockSize, ops);
     if (err != UKE_ADSP_OK) {
         return err;
     }
+#else
+    (void)tcsrLockBase;
+    (void)tcsrLockSize;
+    (void)ops;
+#endif
 
     err = UkeAdspSmemFindPartition(smemBase, smemSize, UKE_ADSP_SMEM_HOST_APPS, remoteHost, &part);
     if (err != UKE_ADSP_OK) {
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
         TcsrRelease(tcsrLockBase, tcsrLockSize);
+#endif
         return err;
     }
 
     err = SmemScanPartition(smemBase, &part, itemId, &off, &sz);
     if (err == UKE_ADSP_OK) {
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
         TcsrRelease(tcsrLockBase, tcsrLockSize);
+#endif
         if (outOffset != 0) { *outOffset = off; }
         if (outSize != 0) { *outSize = sz; }
         if (outExisted != 0) { *outExisted = 1U; }
         return UKE_ADSP_OK;
     }
     if (err != UKE_ADSP_ERR_NOT_FOUND) {
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
         TcsrRelease(tcsrLockBase, tcsrLockSize);
+#endif
         return err;
     }
 
     alignedSz = (reqSize + 7U) & ~7U;
     total = (UINT64)SMEM_PRIV_HDR_SIZE + (UINT64)alignedSz;
     if (alignedSz < reqSize || ((UINT64)part.OffsetFreeUncached + total) > (UINT64)part.OffsetFreeCached) {
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
         TcsrRelease(tcsrLockBase, tcsrLockSize);
+#endif
         return UKE_ADSP_ERR_NO_SPACE;
     }
 
@@ -641,7 +657,9 @@ static UINT32 UkeAdspSmemAllocUncachedLocked(
     AdspWr32(smemBase, part.PartOffset + 12U, part.OffsetFreeUncached + (UINT32)total);
     AdspBarrier();
 
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
     TcsrRelease(tcsrLockBase, tcsrLockSize);
+#endif
 
     if (outOffset != 0) { *outOffset = payloadOff; }
     if (outSize != 0) { *outSize = reqSize; }
@@ -662,15 +680,29 @@ UINT32 UkeAdspSmemAllocUncached(
     UINT32 *outExisted
 )
 {
-    UKE_SOC_LOCK_GUARD lock;
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    PUKE_ARB_CLIENT_SESSION arb;
+    UINT8 savedIrql = 0U;
     UINT32 err;
-    (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_TCSR3_W, UKE_SOC_LOCK_TIMEOUT_MS);
+    if (ops == 0 || ops->ArbSession == 0) {
+        return UKE_ADSP_ERR_NOT_OPEN;
+    }
+    arb = (PUKE_ARB_CLIENT_SESSION)ops->ArbSession;
+    if (!NT_SUCCESS(UkeArbTcsr3Lock(arb, 50000U, &savedIrql))) {
+        return UKE_ADSP_ERR_TIMEOUT;
+    }
     err = UkeAdspSmemAllocUncachedLocked(
         smemBase, smemSize, tcsrLockBase, tcsrLockSize, ops,
         remoteHost, itemId, reqSize, outOffset, outSize, outExisted
     );
-    UkeSocLockRelease(&lock);
+    UkeArbTcsr3Unlock(arb, savedIrql);
     return err;
+#else
+    return UkeAdspSmemAllocUncachedLocked(
+        smemBase, smemSize, tcsrLockBase, tcsrLockSize, ops,
+        remoteHost, itemId, reqSize, outOffset, outSize, outExisted
+    );
+#endif
 }
 
 UINT32 UkeAdspReadCrashReason(

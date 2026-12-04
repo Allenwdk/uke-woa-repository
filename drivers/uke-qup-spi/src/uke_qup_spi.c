@@ -8,7 +8,12 @@
 #include <spbcx.h>
 #pragma warning(pop)
 #include "uke_qup_spi_hw.h"
-#include "../../uke-wpss/src/uke_soc_lock_p1.h"
+#include "../../common/tier3_km/uke_km_arb_client.h"
+
+/* {554B4502-5350-4900-0000-000000000005} */
+static const GUID GUID_UKE_ARB_CLIENT_SPI = {
+    0x554B4502U, 0x5350U, 0x4900U, { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x05U }
+};
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSYSAPI
@@ -232,10 +237,12 @@ typedef struct _UKE_SPI_DEV_CTX {
     UKE_SPI_TARGET_PARAMS SeDmaLastParams;
     BOOLEAN         SmmuBypassConfigured;
     BOOLEAN         SmmuOwnedSlot;
+    UKE_ARB_SMMU_HANDLE SmmuHandle;
     uke_u32         SmmuSlot;
     uke_u32         SmmuBank;
     uke_u32         SmmuPageSize;
     uke_u32         SmmuGlobalSize;
+    UKE_ARB_CLIENT_SESSION Arb;
     volatile ULONG  SeDmaXferCount;
     volatile ULONG  SeDmaErrCount;
     volatile ULONG  SeDmaTmoCount;
@@ -1482,204 +1489,51 @@ static BOOLEAN UkeSpiTargetParamsChanged(
 
 static NTSTATUS UkeSpiConfigureSmmuBypass(PUKE_SPI_DEV_CTX Ctx)
 {
-    PHYSICAL_ADDRESS pa;
-    volatile ULONG *gr0 = NULL;
-    volatile ULONG *gr1 = NULL;
-    volatile ULONG *cb = NULL;
-    uke_u32 idr0 = 0U, idr1 = 0U;
-    uke_u32 numSmrg = 0U, numCb = 0U, pageSize = 0U, globalSize = 0U;
-    uke_u32 slot = 0xFFFFFFFFU;
-    uke_u32 existingSlot = 0xFFFFFFFFU;
-    uke_u32 bank = 0xFFFFFFFFU;
-    uke_u32 i;
-    uke_u32 smrWant = UkeSmmuBuildSmr(UKE_SM7675_QUP0_SMMU_SID);
-    uke_u32 smrAfter = 0U, s2crAfter = 0U, cbarAfter = 0U, cba2rAfter = 0U, sctlrAfter = 0U;
-    uke_u8  usedCb[128];
-    UKE_SOC_LOCK_GUARD smmuLock;
-    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    UKE_ARB_SMMU_REQ req;
+    UKE_ARB_SMMU_GRANT grant;
+    NTSTATUS status;
 
     Ctx->SmmuBypassConfigured = FALSE;
     Ctx->SmmuOwnedSlot = FALSE;
+    Ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
     Ctx->SmmuSlot = 0xFFFFFFFFU;
     Ctx->SmmuBank = 0xFFFFFFFFU;
-    RtlZeroMemory(usedCb, sizeof(usedCb));
 
-    (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
+    RtlZeroMemory(&req, sizeof(req));
+    req.Sid = UKE_SM7675_QUP0_SMMU_SID;
+    req.SidMask = 0U;
+    req.TransMode = UKE_SMMU_MODE_BYPASS_S1_OFF;
+    req.CbarAttr = UKE_SMMU_CBAR_TYPE_S1_BYPASS_S2;
+    req.AllowShare = 0U;
+    req.PreferCbHint = 70U;
+    req.AllowReuseExisting = 1U;
 
-    pa.QuadPart = (LONGLONG)UKE_SM7675_APPS_SMMU_BASE;
-    gr0 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-    if (gr0 == NULL) {
-        UkeSocLockRelease(&smmuLock);
-        UkeSpiWriteParamDword(L"SpiSmmuStatus", (ULONG)STATUS_INSUFFICIENT_RESOURCES);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    idr0 = READ_REGISTER_ULONG(&gr0[UKE_SMMU_GR0_IDR0 / 4U]);
-    idr1 = READ_REGISTER_ULONG(&gr0[UKE_SMMU_GR0_IDR1 / 4U]);
-    UkeSpiWriteParamDword(L"SpiSmmuIdr0", idr0);
-    UkeSpiWriteParamDword(L"SpiSmmuIdr1", idr1);
-
-    if (!UkeSmmuDecodeGeometry(idr0, idr1, &numSmrg, &numCb, &pageSize, &globalSize)) {
-        status = STATUS_DEVICE_CONFIGURATION_ERROR;
-        goto cleanup;
-    }
-
-    pa.QuadPart = (LONGLONG)(UKE_SM7675_APPS_SMMU_BASE + (uke_u64)pageSize);
-    gr1 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-    if (gr1 == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto cleanup;
-    }
-
-    /* Check for an existing SID 0xA3 entry, record ALL CBs bound by valid S2CRs (H3), or pick highest free SMR slot */
-    for (i = 0U; i < numSmrg; ++i) {
-        uke_u32 smr = READ_REGISTER_ULONG(&gr0[(UKE_SMMU_GR0_SMR_BASE / 4U) + i]);
-        if ((smr & UKE_SMMU_SMR_VALID) != 0U) {
-            uke_u32 s2cr = READ_REGISTER_ULONG(&gr0[(UKE_SMMU_GR0_S2CR_BASE / 4U) + i]);
-            if (((s2cr >> 16U) & 0x3U) == 0U) {
-                uke_u32 cbNdx = s2cr & 0xFFU;
-                if (cbNdx < 128U) {
-                    usedCb[cbNdx] = 1U;
-                }
-            }
-            if ((smr & UKE_SMMU_SMR_ID_MASK) == UKE_SM7675_QUP0_SMMU_SID &&
-                ((smr >> 16) & UKE_SMMU_SMR_ID_MASK) == 0U) {
-                existingSlot = i;
-            }
-        } else {
-            slot = i;
-        }
-    }
-
-    if (existingSlot != 0xFFFFFFFFU) {
-        slot = existingSlot;
-        Ctx->SmmuOwnedSlot = FALSE;
-    } else if (slot != 0xFFFFFFFFU) {
-        Ctx->SmmuOwnedSlot = TRUE;
-    } else {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto cleanup;
-    }
-
-    /* H3: Pick highest free context bank (unused by any valid S2CR AND SCTLR.M == 0; never steal Camera/USB CB!) */
-    for (i = numCb; i > 1U; --i) {
-        uke_u32 cand = i - 1U;
-        volatile ULONG *candCb;
-        uke_u32 sctlr;
-
-        if (cand < 128U && usedCb[cand] != 0U) {
-            continue;
-        }
-        pa.QuadPart = (LONGLONG)(UKE_SM7675_APPS_SMMU_BASE + (uke_u64)globalSize + ((uke_u64)cand * (uke_u64)pageSize));
-        candCb = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-        if (candCb == NULL) {
-            continue;
-        }
-        sctlr = READ_REGISTER_ULONG(&candCb[UKE_SMMU_CB_SCTLR / 4U]);
-        if ((sctlr & 1U) == 0U) {
-            bank = cand;
-            cb = candCb;
-            break;
-        }
-        MmUnmapIoSpace((PVOID)candCb, 0x1000U);
-    }
-
-    if (cb == NULL || bank == 0xFFFFFFFFU) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto cleanup;
-    }
-
-    /* Program Stage-1-off bypass bank, then S2CR (TYPE=TRANSLATE -> bank), and SMR LAST */
-    WRITE_REGISTER_ULONG(&cb[UKE_SMMU_CB_SCTLR / 4U], 0U);
-    WRITE_REGISTER_ULONG(&cb[UKE_SMMU_CB_FSR / 4U], 0xFFFFFFFFU);
-    UkeDmaBarrier();
-
-    WRITE_REGISTER_ULONG(&gr1[(UKE_SMMU_GR1_CBA2R_BASE / 4U) + bank], UKE_SMMU_CBA2R_VA64);
-    WRITE_REGISTER_ULONG(&gr1[(UKE_SMMU_GR1_CBAR_BASE / 4U) + bank], UKE_SMMU_CBAR_TYPE_S1_BYPASS_S2);
-    UkeDmaBarrier();
-
-    WRITE_REGISTER_ULONG(&gr0[(UKE_SMMU_GR0_S2CR_BASE / 4U) + slot], UkeSmmuBuildS2crTranslate(bank));
-    UkeDmaBarrier();
-
-    WRITE_REGISTER_ULONG(&gr0[(UKE_SMMU_GR0_SMR_BASE / 4U) + slot], smrWant);
-    UkeDmaBarrier();
-
-    smrAfter = READ_REGISTER_ULONG(&gr0[(UKE_SMMU_GR0_SMR_BASE / 4U) + slot]);
-    s2crAfter = READ_REGISTER_ULONG(&gr0[(UKE_SMMU_GR0_S2CR_BASE / 4U) + slot]);
-    cbarAfter = READ_REGISTER_ULONG(&gr1[(UKE_SMMU_GR1_CBAR_BASE / 4U) + bank]);
-    cba2rAfter = READ_REGISTER_ULONG(&gr1[(UKE_SMMU_GR1_CBA2R_BASE / 4U) + bank]);
-    sctlrAfter = READ_REGISTER_ULONG(&cb[UKE_SMMU_CB_SCTLR / 4U]);
-
-    UkeSpiWriteParamDword(L"SpiSmmuSlot", slot);
-    UkeSpiWriteParamDword(L"SpiSmmuBank", bank);
-    UkeSpiWriteParamDword(L"SpiSmmuSmr", smrAfter);
-    UkeSpiWriteParamDword(L"SpiSmmuS2cr", s2crAfter);
-    UkeSpiWriteParamDword(L"SpiSmmuCbar", cbarAfter);
-    UkeSpiWriteParamDword(L"SpiSmmuCba2r", cba2rAfter);
-    UkeSpiWriteParamDword(L"SpiSmmuSctlr", sctlrAfter);
-
-    if (smrAfter == smrWant &&
-        (s2crAfter & 0x000300FFU) == UkeSmmuBuildS2crTranslate(bank) &&
-        (sctlrAfter & 1U) == 0U) {
+    status = UkeArbSmmuAcquire(&Ctx->Arb, &req, &grant);
+    if (NT_SUCCESS(status)) {
         Ctx->SmmuBypassConfigured = TRUE;
-        Ctx->SmmuSlot = slot;
-        Ctx->SmmuBank = bank;
-        Ctx->SmmuPageSize = pageSize;
-        Ctx->SmmuGlobalSize = globalSize;
-        status = STATUS_SUCCESS;
-        UkeSpiFlushHex5("6a_SMMU_OK", slot, bank, smrAfter, s2crAfter, cbarAfter);
+        Ctx->SmmuOwnedSlot = TRUE;
+        Ctx->SmmuHandle = grant.Handle;
+        Ctx->SmmuSlot = grant.SmrIdx;
+        Ctx->SmmuBank = grant.CbIdx;
+        UkeSpiWriteParamDword(L"SpiSmmuSlot", grant.SmrIdx);
+        UkeSpiWriteParamDword(L"SpiSmmuBank", grant.CbIdx);
+        UkeSpiFlushHex5("6a_SMMU_OK", grant.SmrIdx, grant.CbIdx, grant.Handle, grant.Shared, 0U);
     } else {
-        status = STATUS_IO_DEVICE_ERROR;
-        UkeSpiFlushHex5("6a_SMMU_FAIL", slot, bank, smrAfter, s2crAfter, sctlrAfter);
+        UkeSpiFlushHex5("6a_SMMU_FAIL", (ULONG)status, 0U, 0U, 0U, 0U);
     }
 
-cleanup:
-    if (cb != NULL) {
-        MmUnmapIoSpace((PVOID)cb, 0x1000U);
-    }
-    if (gr1 != NULL) {
-        MmUnmapIoSpace((PVOID)gr1, 0x1000U);
-    }
-    if (gr0 != NULL) {
-        MmUnmapIoSpace((PVOID)gr0, 0x1000U);
-    }
-    UkeSocLockRelease(&smmuLock);
     UkeSpiWriteParamDword(L"SpiSmmuStatus", (ULONG)status);
     return status;
 }
 
 static VOID UkeSpiReleaseSmmuBypass(PUKE_SPI_DEV_CTX Ctx)
 {
-    if (Ctx->SmmuBypassConfigured && Ctx->SmmuOwnedSlot && Ctx->SmmuSlot < 128U) {
-        PHYSICAL_ADDRESS pa;
-        volatile ULONG *gr0;
-        volatile ULONG *gr1 = NULL;
-        UKE_SOC_LOCK_GUARD smmuLock;
-
-        (void)UkeSocLockAcquire(&smmuLock, UKE_SOC_LOCK_SMMU_W, UKE_SOC_LOCK_TIMEOUT_MS);
-        pa.QuadPart = (LONGLONG)UKE_SM7675_APPS_SMMU_BASE;
-        gr0 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-        if (gr0 != NULL) {
-            /* H3: EL2-safe teardown: S2CR=TYPE=2(FAULT) -> SMR=0 -> CBA2R=0 */
-            WRITE_REGISTER_ULONG(&gr0[(UKE_SMMU_GR0_S2CR_BASE / 4U) + Ctx->SmmuSlot], (2U << 16U));
-            UkeDmaBarrier();
-            WRITE_REGISTER_ULONG(&gr0[(UKE_SMMU_GR0_SMR_BASE / 4U) + Ctx->SmmuSlot], 0U);
-            UkeDmaBarrier();
-            MmUnmapIoSpace((PVOID)gr0, 0x1000U);
-        }
-        if (Ctx->SmmuBank < 128U && Ctx->SmmuPageSize != 0U) {
-            pa.QuadPart = (LONGLONG)(UKE_SM7675_APPS_SMMU_BASE + (uke_u64)Ctx->SmmuPageSize);
-            gr1 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-            if (gr1 != NULL) {
-                WRITE_REGISTER_ULONG(&gr1[(UKE_SMMU_GR1_CBA2R_BASE / 4U) + Ctx->SmmuBank], 0U);
-                UkeDmaBarrier();
-                MmUnmapIoSpace((PVOID)gr1, 0x1000U);
-            }
-        }
-        UkeSocLockRelease(&smmuLock);
+    if (Ctx->SmmuBypassConfigured && Ctx->SmmuHandle != UKE_ARB_INVALID_SMMU) {
+        (VOID)UkeArbSmmuRelease(&Ctx->Arb, Ctx->SmmuHandle, TRUE, 0ULL);
     }
     Ctx->SmmuBypassConfigured = FALSE;
     Ctx->SmmuOwnedSlot = FALSE;
+    Ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
     Ctx->SmmuSlot = 0xFFFFFFFFU;
     Ctx->SmmuBank = 0xFFFFFFFFU;
 }
@@ -2177,34 +2031,20 @@ static NTSTATUS UkeSpiEnableClocksAndPins(PUKE_SPI_DEV_CTX Ctx)
         }
 
         if (needGpll0 || Ctx->DfsEnabled) {
-            UKE_SOC_LOCK_GUARD clkLock;
-            (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
             (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + UKE_GCC_APCS_PLL_ENA_VOTE, &Ctx->ClkPllVoteBefore);
-            Ctx->ClkPllVoteAfter = Ctx->ClkPllVoteBefore;
-            if ((Ctx->ClkPllVoteBefore & UKE_GCC_GPLL0_VOTE_BIT) == 0U) {
-                status = UkeMapModifyPage32(
-                    UKE_SM7675_GCC_BASE + UKE_GCC_APCS_PLL_ENA_VOTE,
-                    0U,
-                    UKE_GCC_GPLL0_VOTE_BIT,
-                    &Ctx->ClkPllVoteAfter
-                );
-            }
-            UkeSocLockRelease(&clkLock);
+            status = UkeArbClkVoteByGccOffset(&Ctx->Arb, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT, TRUE);
             if (!NT_SUCCESS(status)) {
                 return status;
             }
+            (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + UKE_GCC_APCS_PLL_ENA_VOTE, &Ctx->ClkPllVoteAfter);
         }
         UkeSpiFlushStepFile("2_CLK_PLL_DONE");
 
-        {
-            UKE_SOC_LOCK_GUARD clkLock;
-            (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
-            status = UkeMapModifyPage32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, 0U, cfg.VoteMask, &voteAfter);
-            UkeSocLockRelease(&clkLock);
-        }
+        status = UkeArbClkVoteByGccOffset(&Ctx->Arb, cfg.VoteRegOffset, cfg.VoteMask, TRUE);
         if (!NT_SUCCESS(status)) {
             return status;
         }
+        (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, &voteAfter);
 
         if ((dfsCtrl & 1U) == 0U) {
             /* Plain freq_tbl RCG (wrap0 S4 0x183C8): program exact F(19.2MHz, TCXO=0, div=1, M=0, N=0, D=0), then UPDATE */
@@ -3372,6 +3212,11 @@ static NTSTATUS EvtDevicePrepareHardware(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
+    status = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_SPI, "uke-qup-spi", 5000U);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     status = UkeSpiEnableClocksAndPins(ctx);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -3507,6 +3352,7 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     ctx->UseGpiDma = FALSE;
     ctx->ClocksReady = FALSE;
     ctx->EngineUsable = FALSE;
+    UkeArbClientDisconnect(&ctx->Arb, TRUE);
     return STATUS_SUCCESS;
 }
 

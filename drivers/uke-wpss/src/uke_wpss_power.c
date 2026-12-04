@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "uke_wpss_power.h"
-#include "uke_soc_lock_p1.h"
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+#include "../../common/tier3_km/uke_km_arb_client.h"
+#endif
 
 static void UkePwrZeroMem(void *ptr, UINT32 size)
 {
@@ -535,12 +537,14 @@ UINT32 UkePowerRscSendAmcBatch(
     UINT32 cmdCount
 )
 {
-    UKE_SOC_LOCK_GUARD lock;
-    UINT32 err;
-    (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_RSC_W, UKE_SOC_LOCK_TIMEOUT_MS);
-    err = UkePowerRscSendAmcBatchLocked(ctx, cmds, cmdCount);
-    UkeSocLockRelease(&lock);
-    return err;
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    (void)ctx;
+    (void)cmds;
+    (void)cmdCount;
+    return UKE_PWR_ERR_RSC_NOT_MAPPED;
+#else
+    return UkePowerRscSendAmcBatchLocked(ctx, cmds, cmdCount);
+#endif
 }
 
 UINT32 UkePowerRscVoteVrm(
@@ -552,6 +556,20 @@ UINT32 UkePowerRscVoteVrm(
     UINT32 enable
 )
 {
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    PUKE_ARB_CLIENT_SESSION arb;
+    NTSTATUS st;
+    if (ctx == 0 || ctx->ArbSession == 0 || vrmBaseAddr == 0U) {
+        return UkePwrFail(ctx, 20U, UKE_PWR_ERR_RSC_NOT_MAPPED);
+    }
+    arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+    st = UkeArbVoteVrmByAddr(arb, vrmBaseAddr, mv, (UINT8)(hasMode ? 1U : 0U), (UINT8)mode, (UINT8)(enable ? 1U : 0U));
+    if (!NT_SUCCESS(st)) {
+        return UkePwrFail(ctx, 20U, UKE_PWR_ERR_RSC_TIMEOUT);
+    }
+    ctx->Diag.LastError = UKE_PWR_OK;
+    return UKE_PWR_OK;
+#else
     UKE_RSC_CMD cmds[3];
     UINT32 count = 0U;
     UINT32 err;
@@ -561,6 +579,7 @@ UINT32 UkePowerRscVoteVrm(
         return UkePwrFail(ctx, 20U, err);
     }
     return UkePowerRscSendAmcBatch(ctx, cmds, count);
+#endif
 }
 
 UINT32 UkePowerRscVoteArc(
@@ -569,6 +588,20 @@ UINT32 UkePowerRscVoteArc(
     UINT32 hlvl
 )
 {
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    PUKE_ARB_CLIENT_SESSION arb;
+    NTSTATUS st;
+    if (ctx == 0 || ctx->ArbSession == 0 || arcBaseAddr == 0U) {
+        return UkePwrFail(ctx, 21U, UKE_PWR_ERR_RSC_NOT_MAPPED);
+    }
+    arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+    st = UkeArbVoteArcHlvlByAddr(arb, arcBaseAddr, hlvl);
+    if (!NT_SUCCESS(st)) {
+        return UkePwrFail(ctx, 21U, UKE_PWR_ERR_RSC_TIMEOUT);
+    }
+    ctx->Diag.LastError = UKE_PWR_OK;
+    return UKE_PWR_OK;
+#else
     UKE_RSC_CMD cmd;
 
     if (arcBaseAddr == 0U) {
@@ -577,6 +610,7 @@ UINT32 UkePowerRscVoteArc(
     cmd.Addr = arcBaseAddr;
     cmd.Data = hlvl;
     return UkePowerRscSendAmcBatch(ctx, &cmd, 1U);
+#endif
 }
 
 UINT32 UkePowerVrmWcnOn(UKE_POWER_CTX *ctx)
@@ -772,6 +806,14 @@ static UINT32 UkePwrQmpPollEq(
 
 UINT32 UkePowerQmpOpen(UKE_POWER_CTX *ctx)
 {
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    if (ctx == 0 || ctx->ArbSession == 0 || !((PUKE_ARB_CLIENT_SESSION)ctx->ArbSession)->Connected) {
+        return UkePwrFail(ctx, 50U, UKE_PWR_ERR_QMP_NOT_MAPPED);
+    }
+    ctx->QmpOpened = 1U;
+    ctx->Diag.LastError = UKE_PWR_OK;
+    return UKE_PWR_OK;
+#else
     UINT32 magic;
     UINT32 version;
     UINT32 mboxSize;
@@ -885,8 +927,10 @@ UINT32 UkePowerQmpOpen(UKE_POWER_CTX *ctx)
     ctx->QmpOpened = 1U;
     ctx->Diag.LastError = UKE_PWR_OK;
     return UKE_PWR_OK;
+#endif
 }
 
+#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
 static UINT32 UkePowerQmpSendJsonLocked(UKE_POWER_CTX *ctx, const char *jsonStr)
 {
     UINT8 wire[UKE_QMP_MSG_LEN_BYTES];
@@ -959,15 +1003,33 @@ static UINT32 UkePowerQmpSendJsonLocked(UKE_POWER_CTX *ctx, const char *jsonStr)
     ctx->Diag.LastError = UKE_PWR_OK;
     return UKE_PWR_OK;
 }
+#endif
 
 UINT32 UkePowerQmpSendJson(UKE_POWER_CTX *ctx, const char *jsonStr)
 {
-    UKE_SOC_LOCK_GUARD lock;
-    UINT32 err;
-    (void)UkeSocLockAcquire(&lock, UKE_SOC_LOCK_QMP_W, UKE_SOC_LOCK_TIMEOUT_MS);
-    err = UkePowerQmpSendJsonLocked(ctx, jsonStr);
-    UkeSocLockRelease(&lock);
-    return err;
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+    PUKE_ARB_CLIENT_SESSION arb;
+    UINT32 len = 0U;
+    NTSTATUS st;
+    if (ctx == 0 || ctx->ArbSession == 0 || jsonStr == 0) {
+        return UkePwrFail(ctx, 60U, UKE_PWR_ERR_QMP_NOT_MAPPED);
+    }
+    arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
+    while (jsonStr[len] != '\0' && len < UKE_QMP_MSG_LEN_BYTES) {
+        ++len;
+    }
+    if (len == 0U || len >= UKE_QMP_MSG_LEN_BYTES) {
+        return UkePwrFail(ctx, 61U, UKE_PWR_ERR_QMP_BAD_JSON);
+    }
+    st = UkeArbQmpSend(arb, jsonStr, len, (ctx->QmpTimeoutMs != 0U) ? ctx->QmpTimeoutMs : UKE_PWR_QMP_TIMEOUT_MS);
+    if (!NT_SUCCESS(st)) {
+        return UkePwrFail(ctx, 64U, UKE_PWR_ERR_QMP_TX_TIMEOUT);
+    }
+    ctx->Diag.LastError = UKE_PWR_OK;
+    return UKE_PWR_OK;
+#else
+    return UkePowerQmpSendJsonLocked(ctx, jsonStr);
+#endif
 }
 
 UINT32 UkePowerQmpLoadState(UKE_POWER_CTX *ctx, UINT32 enableOn)

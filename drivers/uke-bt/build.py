@@ -11,7 +11,6 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parent
 UART_SRC = ROOT.parent / "uke-qup-uart/src"
-WPSS_SRC = ROOT.parent / "uke-wpss/src"
 VC = Path(os.environ.get("UKE_MSVC_DIR", ""))
 if not VC.is_dir():
     raise SystemExit("UKE_MSVC_DIR must point to the MSVC toolset directory")
@@ -142,15 +141,12 @@ def main() -> None:
         "/DWINNT=1", "/DNTDDI_VERSION=0x0A00000C", "/D_WIN32_WINNT=0x0A00",
         "/I" + str(ROOT / "src"),
         "/I" + str(UART_SRC),
-        "/I" + str(WPSS_SRC),
     ]
     objs = []
     for src_path in [
         ROOT / "src/uke_bt.c",
         ROOT / "src/uke_bt_proto.c",
         UART_SRC / "uke_qup_uart_hw.c",
-        WPSS_SRC / "uke_wpss_hw.c",
-        WPSS_SRC / "uke_wpss_power.c",
     ]:
         obj = OUT_ARM64 / (src_path.stem + ".obj")
         run_step(cflags + [str(src_path), "/Fo" + str(obj)], OUT_ARM64, env_arm64, OUT_ARM64 / f"{src_path.stem}.log")

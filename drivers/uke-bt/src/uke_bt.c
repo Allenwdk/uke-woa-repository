@@ -11,19 +11,17 @@
 
 #include "uke_bt_proto.h"
 #include "uke_qup_uart_hw.h"
-#include "uke_wpss_hw.h"
-#include "uke_wpss_power.h"
-#include "uke_soc_lock_p1.h"
+#include "../../common/tier3_km/uke_km_arb_client.h"
+
+/* {554B4502-4254-0000-0000-000000000004} */
+static const GUID GUID_UKE_ARB_CLIENT_BT = {
+    0x554B4502U, 0x4254U, 0x0000U, { 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x04U }
+};
 
 #define UKE_BT_POOL_TAG          'tBkU'
 #define UKE_BT_REG_MAX_CHARS     200U
 #define UKE_BT_MAX_ACL_SIZE      1028U
 #define UKE_BT_MAX_QUEUED_PKTS   256L
-
-#define UKE_BT_CMDDB_PHYS        0x81C60000ULL
-#define UKE_BT_CMDDB_SIZE        0x00020000U
-#define UKE_BT_RSC_PHYS          0x17A20000ULL
-#define UKE_BT_RSC_SIZE          0x00010000U
 
 #define UKE_BT_GPIO_SW_CTRL      80U
 #define UKE_BT_GPIO_BT_EN        156U
@@ -71,13 +69,11 @@ typedef struct _UKE_BT_CTX {
 
     /* MMIO windows */
     volatile ULONG   *SeBase;
-    PVOID             GccVotePage;
     PVOID             GccWrapPage;
     PVOID             GccRcgPage;
     PVOID             GccHaltPage;
     BOOLEAN           GccHaltDistinct;
-    volatile UINT8   *CmdDbVa;
-    volatile UINT8   *RscVa;
+    UKE_ARB_CLIENT_SESSION Arb;
 
     UKE_UART_HW_CONFIG        HwCfg;
     UKE_UART_WRAP_CLOCK_SPEC  WrapSpec;
@@ -280,31 +276,13 @@ static ULONG UkeBtTlmmReadPinIn(_In_ ULONG Pin)
     return UkeBtTlmmReadPinReg(Pin, 1U) & 1U;
 }
 
-static UINT64 UkeBtPowerGetTimeUs(void *UserCtx)
-{
-    UNREFERENCED_PARAMETER(UserCtx);
-    return (UINT64)(KeQueryInterruptTime() / 10ULL);
-}
-
-static void UkeBtPowerDelayUs(void *UserCtx, UINT32 Microseconds)
-{
-    UNREFERENCED_PARAMETER(UserCtx);
-    if (Microseconds >= 1000U && KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        LARGE_INTEGER d;
-        d.QuadPart = -((LONGLONG)Microseconds * 10LL);
-        (void)KeDelayExecutionThread(KernelMode, FALSE, &d);
-    } else {
-        KeStallExecutionProcessor((ULONG)Microseconds);
-    }
-}
-
 static VOID UkeBtVotePowerRails(_In_ PUKE_BT_CTX Ctx)
 {
     static const struct {
         const char *Name;
         UINT32      Mv;
-        UINT32      HasMode;
-        UINT32      Mode;
+        UINT8       HasMode;
+        UINT8       Mode;
         ULONG       Bit;
     } kRails[] = {
         { "ldob7", 1800U, 1U, 7U, (1U << 0) },
@@ -313,30 +291,23 @@ static VOID UkeBtVotePowerRails(_In_ PUKE_BT_CTX Ctx)
         { "smpb2", 1256U, 1U, 7U, (1U << 3) },
         { "smpe3", 2200U, 0U, 0U, (1U << 4) }
     };
-    UKE_POWER_CTX pwr;
-    UKE_POWER_OPS ops;
     ULONG i;
 
     Ctx->VrmVoteMask = 0U;
-    if (Ctx->CmdDbVa == NULL || Ctx->RscVa == NULL) {
+    if (!Ctx->Arb.Connected) {
         return;
     }
 
-    RtlZeroMemory(&ops, sizeof(ops));
-    ops.GetTimeUs = UkeBtPowerGetTimeUs;
-    ops.DelayUs   = UkeBtPowerDelayUs;
-    UkePowerCtxInit(&pwr, Ctx->CmdDbVa, UKE_BT_CMDDB_SIZE, Ctx->RscVa, UKE_BT_RSC_SIZE,
-                    NULL, 0U, NULL, 0U, &ops);
-    /* Use TCS 4 to stay disjoint from uke_wpss primary TCS 3 */
-    pwr.PreferredTcsIdx = UKE_RSC_ACTIVE_TCS_SECOND;
-
     for (i = 0U; i < ARRAYSIZE(kRails); ++i) {
-        UKE_CMDDB_ENTRY ent;
-        if (UkeCmdDbLookup(Ctx->CmdDbVa, UKE_BT_CMDDB_SIZE, kRails[i].Name, &ent) == UKE_CMDDB_ERR_NONE &&
-            ent.Found != 0U && ent.SlvId == UKE_CMDDB_SLV_VRM) {
-            if (UkePowerRscVoteVrm(&pwr, ent.Addr, kRails[i].Mv, kRails[i].HasMode, kRails[i].Mode, 1U) == UKE_PWR_OK) {
-                Ctx->VrmVoteMask |= kRails[i].Bit;
-            }
+        UKE_ARB_VRM_VOTE vote;
+        RtlZeroMemory(&vote, sizeof(vote));
+        vote.RailName  = kRails[i].Name;
+        vote.VoltageMv = kRails[i].Mv;
+        vote.HasMode   = kRails[i].HasMode;
+        vote.Mode      = kRails[i].Mode;
+        vote.Enable    = 1U;
+        if (NT_SUCCESS(UkeArbVoteVrm(&Ctx->Arb, &vote))) {
+            Ctx->VrmVoteMask |= kRails[i].Bit;
         }
     }
     UkeBtWriteParamDword(L"BtVrmVoteMask", Ctx->VrmVoteMask);
@@ -346,14 +317,10 @@ static VOID UkeBtVotePowerRails(_In_ PUKE_BT_CTX Ctx)
 static VOID UkeBtEnsureGpll0(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 CfgRcgr)
 {
     uke_u32 srcSel = (CfgRcgr >> 8U) & 0x7U;
-    if ((srcSel == 1U || srcSel == 6U) && Ctx->GccVotePage != NULL) {
-        UKE_SOC_LOCK_GUARD clkLock;
-        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
-        if ((UkePageRd32(Ctx->GccVotePage, UKE_GCC_APCS_PLL_ENA_VOTE) & UKE_GCC_GPLL0_VOTE_BIT) == 0U) {
-            UkePageSet32(Ctx->GccVotePage, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT);
+    if (srcSel == 1U || srcSel == 6U) {
+        if (NT_SUCCESS(UkeArbClkVoteByGccOffset(&Ctx->Arb, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT, TRUE))) {
             KeStallExecutionProcessor(50U);
         }
-        UkeSocLockRelease(&clkLock);
     }
 }
 
@@ -531,12 +498,10 @@ static NTSTATUS UkeBtUartInitHw(_In_ PUKE_BT_CTX Ctx)
     BOOLEAN ready = FALSE;
     NTSTATUS st;
 
-    /* 1. Vote WRAP1 + SE2 GCC clocks */
-    {
-        UKE_SOC_LOCK_GUARD clkLock;
-        (void)UkeSocLockAcquire(&clkLock, UKE_SOC_LOCK_CLK_W, UKE_SOC_LOCK_TIMEOUT_MS);
-        UkePageSet32(Ctx->GccVotePage, Ctx->HwCfg.WrapVoteRegOffset, Ctx->HwCfg.WrapVoteMask);
-        UkeSocLockRelease(&clkLock);
+    /* 1. Vote WRAP1 + SE2 GCC clocks via uke-soc-arb */
+    st = UkeArbClkVoteByGccOffset(&Ctx->Arb, Ctx->HwCfg.WrapVoteRegOffset, Ctx->HwCfg.WrapVoteMask, TRUE);
+    if (!NT_SUCCESS(st)) {
+        return st;
     }
     for (i = 0U; i < 200U; ++i) {
         uke_u32 seCbcr   = UkePageRd32(Ctx->GccHaltPage, Ctx->HwCfg.SeBranchHaltOffset);
@@ -1788,10 +1753,7 @@ static VOID UkeBtUnmapAll(_In_ PUKE_BT_CTX Ctx)
     Ctx->GccHaltDistinct = FALSE;
     if (Ctx->GccRcgPage != NULL)  { MmUnmapIoSpace(Ctx->GccRcgPage, 0x1000U);  Ctx->GccRcgPage = NULL; }
     if (Ctx->GccWrapPage != NULL) { MmUnmapIoSpace(Ctx->GccWrapPage, 0x1000U); Ctx->GccWrapPage = NULL; }
-    if (Ctx->GccVotePage != NULL) { MmUnmapIoSpace(Ctx->GccVotePage, 0x1000U); Ctx->GccVotePage = NULL; }
     if (Ctx->SeBase != NULL)      { MmUnmapIoSpace((PVOID)Ctx->SeBase, UKE_UART_SE_SPAN); Ctx->SeBase = NULL; }
-    if (Ctx->CmdDbVa != NULL)     { MmUnmapIoSpace((PVOID)Ctx->CmdDbVa, UKE_BT_CMDDB_SIZE); Ctx->CmdDbVa = NULL; }
-    if (Ctx->RscVa != NULL)       { MmUnmapIoSpace((PVOID)Ctx->RscVa, UKE_BT_RSC_SIZE); Ctx->RscVa = NULL; }
 }
 
 static VOID UkeBtFreeQueuedPackets(_In_ PUKE_BT_CTX Ctx)
@@ -1831,7 +1793,6 @@ static NTSTATUS EvtDevicePrepareHardware(
 
     pa.QuadPart = (LONGLONG)UKE_UART_BT_BASE_PHYS;
     ctx->SeBase = (volatile ULONG *)MmMapIoSpaceEx(pa, UKE_UART_SE_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
-    ctx->GccVotePage = UkeMapPage(UKE_GCC_PHYS_BASE + (uke_u64)ctx->HwCfg.WrapVoteRegOffset);
     ctx->GccWrapPage = UkeMapPage(UKE_GCC_PHYS_BASE + (uke_u64)ctx->WrapSpec.CoreCbcrOffset);
     ctx->GccRcgPage  = UkeMapPage(UKE_GCC_PHYS_BASE + (uke_u64)ctx->HwCfg.SeCmdRcgrOffset);
     if ((ctx->HwCfg.SeBranchHaltOffset & ~0xFFFU) == (ctx->HwCfg.SeCmdRcgrOffset & ~0xFFFU)) {
@@ -1842,15 +1803,18 @@ static NTSTATUS EvtDevicePrepareHardware(
         ctx->GccHaltDistinct = TRUE;
     }
 
-    pa.QuadPart = (LONGLONG)UKE_BT_CMDDB_PHYS;
-    ctx->CmdDbVa = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_BT_CMDDB_SIZE, PAGE_READONLY | PAGE_NOCACHE);
-    pa.QuadPart = (LONGLONG)UKE_BT_RSC_PHYS;
-    ctx->RscVa = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_BT_RSC_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-
-    if (ctx->SeBase == NULL || ctx->GccVotePage == NULL || ctx->GccWrapPage == NULL ||
+    if (ctx->SeBase == NULL || ctx->GccWrapPage == NULL ||
         ctx->GccRcgPage == NULL || ctx->GccHaltPage == NULL) {
         UkeBtUnmapAll(ctx);
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    {
+        NTSTATUS arbSt = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_BT, "uke-bt", 5000U);
+        if (!NT_SUCCESS(arbSt)) {
+            UkeBtUnmapAll(ctx);
+            return arbSt;
+        }
     }
 
     if (ctx->HrRxTimer == NULL) {
@@ -1951,6 +1915,7 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     }
     UkeBtFreeQueuedPackets(ctx);
     UkeBtUnmapAll(ctx);
+    UkeArbClientDisconnect(&ctx->Arb, TRUE);
     return STATUS_SUCCESS;
 }
 

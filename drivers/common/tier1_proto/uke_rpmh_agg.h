@@ -23,7 +23,7 @@ extern "C" {
 
 #define UKE_RPMH_MAX_CLIENTS   16U
 #define UKE_RPMH_MAX_VRM_RAILS 12U
-#define UKE_RPMH_MAX_ARC_RAILS  5U
+#define UKE_RPMH_MAX_ARC_RAILS  7U
 #define UKE_RPMH_MAX_BCM_NODES  6U
 
 #define UKE_RPMH_VRM_OFF_VOLTAGE 0x00U
@@ -152,6 +152,11 @@ UKE_STATUS UkeRpmhUnregisterClient(UKE_RPMH_AGG *agg, uke_u32 clientId);
 /* Mode validation helper */
 uke_bool UkeRpmhIsValidMode(UKE_PMIC_CLASS pmicClass, uke_u8 hwMode);
 
+/* Reverse CmdDbAddr lookup for existing callers passing resolved CmdDb addresses */
+const char *UkeRpmhFindVrmNameByAddr(const UKE_RPMH_AGG *agg, uke_u32 cmdDbAddr);
+const char *UkeRpmhFindArcNameByAddr(const UKE_RPMH_AGG *agg, uke_u32 cmdDbAddr);
+const char *UkeRpmhFindBcmNameByAddr(const UKE_RPMH_AGG *agg, uke_u32 cmdDbAddr);
+
 /* Typed voting APIs */
 UKE_STATUS UkeRpmhVoteVrm(
     UKE_RPMH_AGG *agg,
@@ -168,6 +173,13 @@ UKE_STATUS UkeRpmhVoteArc(
     uke_u32 clientId,
     const char *arcName,
     uke_u32 minVlvl
+);
+
+UKE_STATUS UkeRpmhVoteArcHlvl(
+    UKE_RPMH_AGG *agg,
+    uke_u32 clientId,
+    const char *arcName,
+    uke_u32 minHlvl
 );
 
 UKE_STATUS UkeRpmhVoteBcm(
