@@ -1491,8 +1491,8 @@
     {
       "path": "drivers/uke-spmi/src/uke_spmi_hw.c",
       "source": "woa:drivers/uke-spmi/src/uke_spmi_hw.c",
-      "bytes": 13332,
-      "sha256": "3cd42995225db0faed5982d5522fd3514601d930aa77d1458d6870c1d88b082c"
+      "bytes": 13556,
+      "sha256": "17282e9c8dc63eee7be18127c158c15a9981027d30e83f049f9f5f1758683783"
     },
     {
       "path": "drivers/uke-spmi/src/uke_spmi_hw.h",
@@ -1503,8 +1503,8 @@
     {
       "path": "drivers/uke-spmi/tests/uke_spmi_bus_host_test.c",
       "source": "woa:drivers/uke-spmi/tests/uke_spmi_bus_host_test.c",
-      "bytes": 5102,
-      "sha256": "35233bfd46ce84e85a6cf7a50d2337666ea942e81fe6476e0e2d60366bf9a67c"
+      "bytes": 5777,
+      "sha256": "797b80af462537882d6eba1e49f5c59c0155f32e81093b89ec86168575225648"
     },
     {
       "path": "drivers/uke-spmi/uke_spmi.inf",

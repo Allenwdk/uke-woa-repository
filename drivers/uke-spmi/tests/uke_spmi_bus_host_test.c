@@ -96,6 +96,10 @@ int main(void)
     hw.CoreMap[503] = 0x00018D00U; hw.CnfgOwner[0][503] = 0U; hw.DevRegs[503][0x10] = 0x01U;
     hw.CoreMap[600] = 0x00074700U; hw.CnfgOwner[0][600] = 1U;
     hw.DevRegs[600][0x01] = 0x05U; hw.DevRegs[600][0x76] = 0x42U; hw.DevRegs[600][0x77] = 0x4EU;
+    /* Duplicate PPID regression (SM7675 PM7550BA DCDC 0x0727): primary APID 441 owned by ADSP (3),
+     * shadow/secondary APID 597 reads 0 in bus-0 CNFG and MUST NOT override primary ownership. */
+    hw.CoreMap[441] = 0x00072700U; hw.CnfgOwner[0][441] = 3U;
+    hw.CoreMap[597] = 0x00072700U; hw.CnfgOwner[0][597] = 0U;
 
     ASSERT_EQ_U32(
         UkeSpmiBusInit(&bus, 0U, UKE_SPMI_UEFI_MAX_APIDS, UKE_SPMI_SPAN_CORE, UKE_SPMI_SPAN_CNFG, UKE_SPMI_SPAN_OBSRVR_EE, 0U, &ops, &hw),
@@ -118,6 +122,13 @@ int main(void)
     ASSERT_EQ_U32(UkeSpmiReadBytes(&bus, 7U, 0x47U, 0x76U, buf, 2U), UKE_SPMI_OK);
     ASSERT_EQ_U32(buf[0], 0x42U);
     ASSERT_EQ_U32(buf[1], 0x4EU);
+
+    /* Primary non-HLOS APID 441 must win over shadow APID 597, and writes must be denied. */
+    ASSERT_EQ_U32(UkeSpmiFindApid(&bus, 7U, 0x27U, &apid, &owner), UKE_SPMI_OK);
+    ASSERT_EQ_U32(apid, 441U);
+    ASSERT_EQ_U32(owner, 3U);
+    buf[0] = 0x01U;
+    ASSERT_EQ_U32(UkeSpmiWriteBytes(&bus, 7U, 0x27U, 0x53U, buf, 1U), UKE_SPMI_ERR_NOT_OWNER);
 
     printf("UKE_SPMI_BUS_HOST_TEST=PASS (%d assertions passed)\n", g_Asserts);
     return 0;

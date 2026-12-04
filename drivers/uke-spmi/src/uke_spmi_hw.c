@@ -242,19 +242,18 @@ UKE_SPMI_STATUS UkeSpmiFindApid(
     }
 
     targetPpid = UkeSpmiBuildPpid(sid, periphId);
+    /* Return the primary (first) valid APID matching targetPpid.
+     * On SM7675 SPMI PMIC Arbiter v7, ADSP-owned peripherals (e.g. PM7550BA DCDC
+     * PPID 0x0727 at APID 441 Owner=3, TYPE_C PPID 0x072B at APID 444 Owner=3) can
+     * also have higher-numbered secondary/shadow entries (APID 597/601) whose bus-0
+     * CNFG slot reads 0 while CHNLS[apid] is XPU/Stage-2 blocked from HLOS. Skipping
+     * the primary non-HLOS APID would falsely grant HLOS write ownership and trigger
+     * an EL2/XPU SError hard reset. */
     for (apid = 0U; apid < bus->MaxApids; ++apid) {
         if (bus->Apids[apid].Valid != 0U && bus->Apids[apid].Ppid == targetPpid) {
-            if (bus->Apids[apid].Owner == bus->Ee) {
-                *outApid = apid;
-                if (outOwner != 0) {
-                    *outOwner = bus->Apids[apid].Owner;
-                }
-                return UKE_SPMI_OK;
-            }
-            if (firstMatch == UKE_SPMI_INVALID_APID) {
-                firstMatch = apid;
-                firstOwner = bus->Apids[apid].Owner;
-            }
+            firstMatch = apid;
+            firstOwner = bus->Apids[apid].Owner;
+            break;
         }
     }
 
