@@ -61,6 +61,12 @@ typedef struct _UKE_FASTRPC_SLOT {
 } UKE_FASTRPC_SLOT;
 
 UINT32 UkeFastRpcPacketBytes(UINT32 Sc, const UINT32 BufLen[UKE_FASTRPC_MAX_BUFS]);
+int UkeFastRpcValidateOutbufs(
+    UINT32 Sc,
+    const UINT32 BufLen[UKE_FASTRPC_MAX_BUFS],
+    const UINT32 BufOff[UKE_FASTRPC_MAX_BUFS],
+    UINT32 OutDataCap
+);
 int UkeFastRpcReserve(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
                       UINT32 Bytes, UINT32 Seq, UINT32 PdType);
 int UkeFastRpcDeliver(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT], const UKE_FASTRPC_SMQ_RSP *Rsp);

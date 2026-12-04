@@ -865,6 +865,9 @@ static UINT32 GlinkTxAvail(const UKE_ADSP_GLINK_CTX *g)
     }
     tail = AdspRd32(g->SmemBase, g->DescOffset + 0x00U);
     head = AdspRd32(g->SmemBase, g->DescOffset + 0x04U);
+    if (tail >= g->TxFifoSize || head >= g->TxFifoSize) {
+        return 0U;
+    }
     avail = (tail > head) ? (tail - head) : ((tail + g->TxFifoSize) - head);
     return (avail < UKE_ADSP_GLINK_FIFO_RESERVE) ? 0U : (avail - UKE_ADSP_GLINK_FIFO_RESERVE);
 }
@@ -1172,27 +1175,38 @@ UINT32 UkeAdspGlinkInit(
          * Otherwise initialize fresh pointers to 0.
          */
         if (curTxTail != 0U && curTxTail < fifoSz && (curTxTail & 7U) == 0U) {
+            UINT32 lcid;
             if (curTxHead != curTxTail) {
                 AdspWr32(smemBase, descOff + 0x04U, curTxTail);
             }
             /*
              * Live driver reload on an already-active GLINK session:
-             * close prior LocalCid 1..3 so ADSP cleanly tears down stale channels
-             * before we re-negotiate CMD_VERSION and re-open channels.
+             * close all prior LocalCid 1..UKE_ADSP_MAX_CHANNELS (including FastRPC ch 4)
+             * so ADSP cleanly tears down stale channels before CMD_VERSION re-negotiation.
              */
             AdspBarrier();
-            (void)GlinkSendCmd(g, (UINT16)UKE_ADSP_GLINK_CMD_CLOSE, 1U, 0U);
-            (void)GlinkSendCmd(g, (UINT16)UKE_ADSP_GLINK_CMD_CLOSE, 2U, 0U);
-            (void)GlinkSendCmd(g, (UINT16)UKE_ADSP_GLINK_CMD_CLOSE, 3U, 0U);
+            for (lcid = 1U; lcid <= UKE_ADSP_MAX_CHANNELS; ++lcid) {
+                (void)GlinkSendCmd(g, (UINT16)UKE_ADSP_GLINK_CMD_CLOSE, (UINT16)lcid, 0U);
+            }
             if (g->Ops.DelayUs != 0) {
                 g->Ops.DelayUs(g->Ops.UserCtx, 50000U);
             }
         } else {
             AdspWr32(smemBase, descOff + 0x04U, 0U);
         }
-        /* Keep rx_tail at 0 on fresh FIFO, or keep existing valid rx_tail so unread ADSP msgs are parsed */
-        if (curRxTail >= UKE_ADSP_GLINK_FIFO_SIZE || (curRxTail & 7U) != 0U) {
-            AdspWr32(smemBase, descOff + 0x08U, (curRxHead < UKE_ADSP_GLINK_FIFO_SIZE && (curRxHead & 7U) == 0U) ? curRxHead : 0U);
+        /* Query actual SMEM item 480 RX FIFO size before validating curRxTail/curRxHead */
+        {
+            UINT32 rxOff = 0U, rxSz = 0U;
+            UINT32 rxBound = UKE_ADSP_GLINK_FIFO_SIZE;
+            if (UkeAdspSmemGetItem(smemBase, smemSize, UKE_ADSP_SMEM_HOST_ADSP,
+                                   UKE_ADSP_SMEM_ITEM_GLINK_RX, &rxOff, &rxSz) == UKE_ADSP_OK && rxSz >= 64U) {
+                g->RxFifoOffset = rxOff;
+                g->RxFifoSize   = rxSz;
+                rxBound         = rxSz;
+            }
+            if (curRxTail >= rxBound || (curRxTail & 7U) != 0U) {
+                AdspWr32(smemBase, descOff + 0x08U, (curRxHead < rxBound && (curRxHead & 7U) == 0U) ? curRxHead : 0U);
+            }
         }
         AdspBarrier();
     }
@@ -1270,9 +1284,14 @@ static void AppendUnknownName(UKE_ADSP_GLINK_CTX *g, const char *name)
 UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
 {
     UINT32 processed;
+    UINT32 rc = UKE_ADSP_OK;
     if (g == 0) {
         return UKE_ADSP_ERR_INVALID;
     }
+    if (g->InPollRx != 0U) {
+        return UKE_ADSP_OK;
+    }
+    g->InPollRx = 1U;
 
     for (processed = 0U; processed < 64U; ++processed) {
         UINT32 avail = GlinkRxAvail(g);
@@ -1306,14 +1325,21 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
             break;
 
         case UKE_ADSP_GLINK_CMD_OPEN: {
-            UINT32 msgLen = (8U + p2 + 7U) & ~7U;
+            UINT32 msgLen;
             char nameBuf[68];
-            UINT32 readLen = (p2 > 64U) ? 64U : p2;
+            UINT32 readLen;
             UINT32 i, matched = 0U;
 
-            if (avail < msgLen) {
-                return UKE_ADSP_OK;
+            if (p2 > 256U || (UINT64)8ULL + (UINT64)p2 + 7ULL > (UINT64)g->RxFifoSize) {
+                GlinkRxAdvance(g, avail);
+                rc = UKE_ADSP_ERR_CORRUPT;
+                goto poll_exit;
             }
+            msgLen = (8U + p2 + 7U) & ~7U;
+            if (avail < msgLen) {
+                goto poll_exit;
+            }
+            readLen = (p2 > 64U) ? 64U : p2;
             AdspZeroMem(nameBuf, (UINT32)sizeof(nameBuf));
             if (readLen > 0U) {
                 GlinkRxPeek(g, (UINT8 *)nameBuf, 8U, readLen);
@@ -1373,23 +1399,27 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
 
         case UKE_ADSP_GLINK_CMD_RX_INTENT: {
             UINT32 count = p2;
-            UINT32 msgLen, k;
+            UINT32 msgLen, k, maxCount;
             UKE_ADSP_GLINK_CH *ch;
-            if (count > 64U) {
-                GlinkRxAdvance(g, 8U);
-                break;
+            maxCount = (g->RxFifoSize >= 8U) ? ((g->RxFifoSize - 8U) / 8U) : 0U;
+            if (count > maxCount) {
+                GlinkRxAdvance(g, avail);
+                rc = UKE_ADSP_ERR_CORRUPT;
+                goto poll_exit;
             }
             msgLen = 8U + (count * 8U);
             if (avail < msgLen) {
-                return UKE_ADSP_OK;
+                goto poll_exit;
             }
             ch = GlinkFindByRemoteCid(g, (UINT32)p1, 0);
-            for (k = 0U; k < count; ++k) {
-                UINT8 pair[8];
-                GlinkRxPeek(g, pair, 8U + (k * 8U), 8U);
-                if (ch != 0) {
-                    GlinkRecordRemoteIntent(ch, RdLe32(pair + 4U), RdLe32(pair + 0U));
-                    ch->IntentReqPending = 0U;
+            if (count <= 64U) {
+                for (k = 0U; k < count; ++k) {
+                    UINT8 pair[8];
+                    GlinkRxPeek(g, pair, 8U + (k * 8U), 8U);
+                    if (ch != 0) {
+                        GlinkRecordRemoteIntent(ch, RdLe32(pair + 4U), RdLe32(pair + 0U));
+                        ch->IntentReqPending = 0U;
+                    }
                 }
             }
             GlinkRxAdvance(g, msgLen);
@@ -1445,14 +1475,19 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
             UKE_ADSP_GLINK_LOCAL_INTENT *intent = 0;
 
             if (avail < 16U) {
-                return UKE_ADSP_OK;
+                goto poll_exit;
             }
             GlinkRxPeek(g, ext, 8U, 8U);
             chunkSz = RdLe32(ext + 0U);
             leftSz  = RdLe32(ext + 4U);
+            if ((UINT64)16ULL + (UINT64)chunkSz + 7ULL > (UINT64)g->RxFifoSize) {
+                GlinkRxAdvance(g, avail);
+                rc = UKE_ADSP_ERR_CORRUPT;
+                goto poll_exit;
+            }
             wireLen = (16U + chunkSz + 7U) & ~7U;
             if (avail < wireLen) {
-                return UKE_ADSP_OK;
+                goto poll_exit;
             }
 
             ch = GlinkFindByRemoteCid(g, (UINT32)p1, &idx);
@@ -1463,10 +1498,14 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
             if (intent != 0) {
                 if (cmd == UKE_ADSP_GLINK_CMD_TX_DATA) {
                     intent->ReceivedLen = 0U;
+                    intent->Overflowed  = 0U;
                 }
-                if (((UINT64)intent->ReceivedLen + (UINT64)chunkSz) <= (UINT64)intent->Size) {
+                if (intent->Overflowed == 0U &&
+                    ((UINT64)intent->ReceivedLen + (UINT64)chunkSz) <= (UINT64)intent->Size) {
                     GlinkRxPeek(g, intent->Buffer + intent->ReceivedLen, 16U, chunkSz);
                     intent->ReceivedLen += chunkSz;
+                } else {
+                    intent->Overflowed = 1U;
                 }
             }
 
@@ -1474,12 +1513,14 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
             g->RxMsgs++;
 
             if (ch != 0 && intent != 0 && leftSz == 0U) {
-                UINT32 pktLen = intent->ReceivedLen;
-                UINT32 reuse  = (g->NegotiatedFeatures & UKE_ADSP_GLINK_FEAT_REUSE) ? 1U : 0U;
-                UINT16 doneCmd = reuse ? (UINT16)UKE_ADSP_GLINK_CMD_RX_DONE_REUSE : (UINT16)UKE_ADSP_GLINK_CMD_RX_DONE;
+                UINT32 pktLen     = intent->ReceivedLen;
+                UINT32 overflowed = intent->Overflowed;
+                UINT32 reuse      = (g->NegotiatedFeatures & UKE_ADSP_GLINK_FEAT_REUSE) ? 1U : 0U;
+                UINT16 doneCmd    = reuse ? (UINT16)UKE_ADSP_GLINK_CMD_RX_DONE_REUSE : (UINT16)UKE_ADSP_GLINK_CMD_RX_DONE;
 
                 intent->ReceivedLen = 0U;
-                if (ch->OnRx != 0 && pktLen > 0U) {
+                intent->Overflowed  = 0U;
+                if (overflowed == 0U && ch->OnRx != 0 && pktLen > 0U) {
                     ch->OnRx(ch->ClientCtx, idx, intent->Buffer, pktLen);
                 }
                 (void)GlinkSendCmd(g, doneCmd, (UINT16)ch->LocalCid, intent->Liid);
@@ -1497,7 +1538,7 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
         }
 
         case UKE_ADSP_GLINK_CMD_TX_ZERO_COPY:
-            if (avail < 24U) { return UKE_ADSP_OK; }
+            if (avail < 24U) { goto poll_exit; }
             GlinkRxAdvance(g, 24U);
             break;
 
@@ -1514,7 +1555,9 @@ UINT32 UkeAdspGlinkPollRx(UKE_ADSP_GLINK_CTX *g)
         }
     }
 
-    return UKE_ADSP_OK;
+poll_exit:
+    g->InPollRx = 0U;
+    return rc;
 }
 
 UINT32 UkeAdspGlinkTrySend(
@@ -1850,7 +1893,7 @@ static UINT32 QrtrSendRaw(
     UINT32 payloadLen
 )
 {
-    UINT8 wire[UKE_ADSP_QRTR_HDR_V1_BYTES + UKE_ADSP_MAX_IOCTL_PAYLOAD + 4U];
+    UINT8 *wire;
     UINT32 paddedLen, totalLen, pad, err;
 
     if (q == 0 || q->TxFn == 0 || payload == 0 || payloadLen == 0U ||
@@ -1858,6 +1901,7 @@ static UINT32 QrtrSendRaw(
         return UKE_ADSP_ERR_INVALID;
     }
 
+    wire      = q->TxWireBuf;
     paddedLen = (payloadLen + 3U) & ~3U;
     totalLen  = UKE_ADSP_QRTR_HDR_V1_BYTES + paddedLen;
 

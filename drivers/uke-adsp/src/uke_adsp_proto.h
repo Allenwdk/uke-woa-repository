@@ -212,6 +212,7 @@ typedef struct _UKE_ADSP_GLINK_LOCAL_INTENT {
     UINT32 Size;
     UINT8 *Buffer;
     UINT32 ReceivedLen;
+    UINT32 Overflowed;
 } UKE_ADSP_GLINK_LOCAL_INTENT;
 
 typedef struct _UKE_ADSP_GLINK_REMOTE_INTENT {
@@ -264,6 +265,7 @@ typedef struct _UKE_ADSP_GLINK_CTX {
     UINT32 NegotiatedFeatures;
     UINT32 TxMsgs;
     UINT32 RxMsgs;
+    UINT32 InPollRx;
     UINT32 UnknownOpenCount;
     char   UnknownNames[64];
 
@@ -312,6 +314,7 @@ typedef struct _UKE_ADSP_QRTR_CTX {
     UKE_ADSP_QRTR_TX_FN   TxFn;
     UKE_ADSP_QRTR_DATA_FN OnData;
     void                 *UserCtx;
+    UINT8                 TxWireBuf[UKE_ADSP_QRTR_HDR_V1_BYTES + UKE_ADSP_MAX_IOCTL_PAYLOAD + 4U];
 } UKE_ADSP_QRTR_CTX;
 
 /* =========================================================================

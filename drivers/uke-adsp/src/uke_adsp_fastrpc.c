@@ -62,7 +62,7 @@ static UINT32 FrLayout(UINT32 Sc, const UINT32 BufLen[UKE_FASTRPC_MAX_BUFS],
 {
     UINT32 n = UKE_FASTRPC_SC_INBUFS(Sc) + UKE_FASTRPC_SC_OUTBUFS(Sc);
     UINT32 cursor, i;
-    if (n > UKE_FASTRPC_MAX_BUFS || (Sc & 0xFFU) != 0U) {
+    if (n > UKE_FASTRPC_MAX_BUFS || (Sc & 0xFFU) != 0U || (Sc >> 29U) != 0U) {
         return 0U;
     }
     if (plan != 0) {
@@ -94,6 +94,35 @@ static UINT32 FrLayout(UINT32 Sc, const UINT32 BufLen[UKE_FASTRPC_MAX_BUFS],
 UINT32 UkeFastRpcPacketBytes(UINT32 Sc, const UINT32 BufLen[UKE_FASTRPC_MAX_BUFS])
 {
     return FrLayout(Sc, BufLen, 0);
+}
+
+int UkeFastRpcValidateOutbufs(
+    UINT32 Sc,
+    const UINT32 BufLen[UKE_FASTRPC_MAX_BUFS],
+    const UINT32 BufOff[UKE_FASTRPC_MAX_BUFS],
+    UINT32 OutDataCap
+)
+{
+    UINT32 inBufs  = UKE_FASTRPC_SC_INBUFS(Sc);
+    UINT32 outBufs = UKE_FASTRPC_SC_OUTBUFS(Sc);
+    UINT32 total   = inBufs + outBufs;
+    UINT32 i;
+    if (total > UKE_FASTRPC_MAX_BUFS || (Sc & 0xFFU) != 0U || (Sc >> 29U) != 0U) {
+        return 0;
+    }
+    if (outBufs == 0U) {
+        return 1;
+    }
+    if (BufLen == 0 || BufOff == 0) {
+        return 0;
+    }
+    for (i = inBufs; i < total; ++i) {
+        UINT32 len = BufLen[i];
+        if (len != 0U && (BufOff[i] > OutDataCap || len > (OutDataCap - BufOff[i]))) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* Slot allocation, response delivery and release share the receive spin lock. */

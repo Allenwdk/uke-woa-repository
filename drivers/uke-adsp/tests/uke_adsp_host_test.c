@@ -433,6 +433,128 @@ static void TestFastRpcConcurrentListener(void)
           "Oversized packet cannot wrap the DMA range check");
 }
 
+static void TestP1W2Hardening(void)
+{
+    static UINT8 smem[0x40000];
+    UINT8 tcsr[16];
+    UKE_ADSP_PROTO_OPS ops = { 0, MockIpccKick, 0 };
+    UKE_ADSP_GLINK_CTX glink;
+    static UINT8 pool0[4 * 64];
+    UINT32 rxOff = 0U, rxSz = 0U, existed = 0U;
+
+    memset(tcsr, 0, sizeof(tcsr));
+    InitMockSmem(smem, sizeof(smem));
+
+    /* ADSP-F1: reject Sc >> 29 bits and pre-validate outBufs bounds */
+    {
+        UINT32 bufLen[UKE_FASTRPC_MAX_BUFS] = { 16U, 0U, 32U, 0U };
+        UINT32 bufOff[UKE_FASTRPC_MAX_BUFS] = { 0U, 0U, 64U, 0U };
+        UINT32 validSc = UKE_FASTRPC_SCALARS(1U, 1U, 1U);
+        UINT32 badTopSc = validSc | (1U << 29U);
+        CHECK(UkeFastRpcPacketBytes(badTopSc, bufLen) == 0U, "ADSP-F1 rejects Sc bits [31:29]");
+        CHECK(UkeFastRpcValidateOutbufs(badTopSc, bufLen, bufOff, 256U) == 0, "ADSP-F1 ValidateOutbufs rejects Sc[31:29]");
+        bufLen[1] = 32U; bufOff[1] = 64U; /* outbuf[0] is index 1 for 1in/1out */
+        CHECK(UkeFastRpcValidateOutbufs(validSc, bufLen, bufOff, 96U) == 1, "ADSP-F1 accepts valid outBufs");
+        CHECK(UkeFastRpcValidateOutbufs(validSc, bufLen, bufOff, 95U) == 0, "ADSP-F1 rejects outBufs exceeding cap");
+        bufOff[1] = 0xFFFFFFF0U;
+        CHECK(UkeFastRpcValidateOutbufs(validSc, bufLen, bufOff, 256U) == 0, "ADSP-F1 rejects wrapping outBufs offset");
+    }
+
+    /* Setup GLINK with RX FIFO 480 already present before init (tests ADSP-G6 + ADSP-G3 reload CLOSE ch 4) */
+    CHECK(UkeAdspGlinkInit(&glink, smem, sizeof(smem), tcsr, sizeof(tcsr), 0, 0, &ops) == UKE_ADSP_OK, "P1-W2 GLINK init");
+    CHECK(UkeAdspSmemAllocUncached(smem, sizeof(smem), tcsr, sizeof(tcsr), &ops,
+                                   UKE_ADSP_SMEM_HOST_ADSP, UKE_ADSP_SMEM_ITEM_GLINK_RX,
+                                   0x4000U, &rxOff, &rxSz, &existed) == UKE_ADSP_OK, "P1-W2 alloc RX 480");
+    /* Simulate live reload with tx_tail=8: should emit CMD_CLOSE for LocalCid 1..4 including FastRPC ch 4 */
+    Wr32(smem, glink.DescOffset + 0x00U, 8U);
+    Wr32(smem, glink.DescOffset + 0x04U, 8U);
+    CHECK(UkeAdspGlinkInit(&glink, smem, sizeof(smem), tcsr, sizeof(tcsr), 0, 0, &ops) == UKE_ADSP_OK, "P1-W2 GLINK live reload");
+    CHECK(glink.RxFifoSize == 0x4000U, "ADSP-G6 queries item 480 size during init");
+    CHECK(glink.TxMsgs >= 5U, "ADSP-G3 reload sends CMD_CLOSE(1..4) + CMD_VERSION");
+    {
+        /* 4th CMD_CLOSE starts at tx offset 8 + 3*8 = 32 */
+        UINT32 w0 = Rd32(smem, glink.TxFifoOffset + 32U);
+        CHECK((w0 & 0xFFFFU) == UKE_ADSP_GLINK_CMD_CLOSE && ((w0 >> 16U) & 0xFFFFU) == 4U,
+              "ADSP-G3 reload emits CMD_CLOSE for LocalCid 4 (FastRPC)");
+    }
+
+    /* ADSP-G6: GlinkTxAvail returns 0 when tx_tail >= TxFifoSize */
+    Wr32(smem, glink.DescOffset + 0x00U, 0xFFFF0000U);
+    CHECK(UkeAdspGlinkRegisterChannel(&glink, 0U, "testch", 0U, 64U, 4U, pool0, OnChState, OnChRx, 0) == UKE_ADSP_OK, "P1-W2 reg testch");
+    /* Restore tx_tail = tx_head so subsequent commands can transmit */
+    Wr32(smem, glink.DescOffset + 0x00U, Rd32(smem, glink.DescOffset + 0x04U));
+
+    /* Bring up channel 0, then send count=70 RX_INTENT followed by valid CMD_TX_DATA, then oversized TX_DATA */
+    {
+        UINT32 pos = 0U;
+        UINT32 k;
+        Wr32(smem, glink.DescOffset + 0x08U, 0U);
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_VERSION | (1U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 0x9U);
+        pos += 8U;
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_OPEN | (9U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 7U);
+        memcpy(smem + rxOff + pos + 8U, "testch\0", 7);
+        pos += 16U;
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_OPEN_ACK | (1U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 0U);
+        pos += 8U;
+        /* ADSP-G4: CMD_RX_INTENT with count=70 (> 64) must skip full 8 + 70*8 = 568 bytes */
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_RX_INTENT | (9U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 70U);
+        for (k = 0U; k < 70U; ++k) {
+            Wr32(smem, rxOff + pos + 8U + (k * 8U), 128U);
+            Wr32(smem, rxOff + pos + 12U + (k * 8U), 100U + k);
+        }
+        pos += 8U + (70U * 8U);
+        /* Immediately follow with valid TX_DATA "OK!" to verify FIFO stayed aligned */
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_TX_DATA | (9U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 1U);
+        Wr32(smem, rxOff + pos + 8U, 3U);
+        Wr32(smem, rxOff + pos + 12U, 0U);
+        memcpy(smem + rxOff + pos + 16U, "OK!", 3);
+        pos += 24U;
+        Wr32(smem, glink.DescOffset + 0x0CU, pos);
+
+        gLastRxLen = 0U;
+        CHECK(UkeAdspGlinkPollRx(&glink) == UKE_ADSP_OK, "ADSP-G4 PollRx after count=70 RX_INTENT");
+        CHECK(gLastRxLen == 3U && memcmp(gLastRxBuf, "OK!", 3) == 0,
+              "ADSP-G4 FIFO stayed aligned after count>64 RX_INTENT");
+    }
+
+    /* ADSP-G5: Oversized TX_DATA (80 B > 64 B intent) must NOT deliver truncated data to OnRx */
+    {
+        UINT32 pos = Rd32(smem, glink.DescOffset + 0x0CU);
+        UINT8 big[80];
+        memset(big, 0x5A, sizeof(big));
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_TX_DATA | (9U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 1U);
+        Wr32(smem, rxOff + pos + 8U, 80U);
+        Wr32(smem, rxOff + pos + 12U, 0U);
+        memcpy(smem + rxOff + pos + 16U, big, 80U);
+        pos += 16U + 80U;
+        Wr32(smem, glink.DescOffset + 0x0CU, pos);
+
+        gLastRxLen = 0U;
+        CHECK(UkeAdspGlinkPollRx(&glink) == UKE_ADSP_OK, "ADSP-G5 PollRx on oversized TX_DATA");
+        CHECK(gLastRxLen == 0U, "ADSP-G5 dropped oversized TX_DATA instead of delivering truncated payload");
+    }
+
+    /* ADSP-G2: Corrupt CMD_TX_DATA chunkSz=0xFFFFFFF0 must return ERR_CORRUPT (no 32-bit wrap) */
+    {
+        UINT32 pos = Rd32(smem, glink.DescOffset + 0x0CU);
+        Wr32(smem, rxOff + pos + 0U, (UINT32)UKE_ADSP_GLINK_CMD_TX_DATA | (9U << 16U));
+        Wr32(smem, rxOff + pos + 4U, 1U);
+        Wr32(smem, rxOff + pos + 8U, 0xFFFFFFF0U);
+        Wr32(smem, rxOff + pos + 12U, 0U);
+        pos += 16U;
+        Wr32(smem, glink.DescOffset + 0x0CU, pos);
+
+        CHECK(UkeAdspGlinkPollRx(&glink) == UKE_ADSP_ERR_CORRUPT, "ADSP-G2 rejects 32-bit wrapping chunkSz");
+        CHECK(glink.InPollRx == 0U, "ADSP-G1 clears InPollRx on error exit");
+    }
+}
+
 int main(void)
 {
     TestRealMdtFiles();
@@ -440,6 +562,7 @@ int main(void)
     TestGprAndQrtrServloc();
     TestFastRpcSmq();
     TestFastRpcConcurrentListener();
+    TestP1W2Hardening();
     if (gFail == 0) {
         printf("UKE_ADSP_HOST_TEST=PASS (%d assertions passed)\n", gPass);
         return 0;

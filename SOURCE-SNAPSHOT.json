@@ -134,20 +134,20 @@
     {
       "path": "drivers/uke-adsp/src/uke_adsp.c",
       "source": "woa:drivers/uke-adsp/src/uke_adsp.c",
-      "bytes": 91955,
-      "sha256": "e8c49678b6b6b0d8ee8aae43311e91dc35dfc1247e6b225cd2ed3bc264d3c192"
+      "bytes": 94292,
+      "sha256": "c1bfe7b2286580ef17e4d1d29fab6be0d5c38d6b0fca057f59fec05af24643d0"
     },
     {
       "path": "drivers/uke-adsp/src/uke_adsp_fastrpc.c",
       "source": "woa:drivers/uke-adsp/src/uke_adsp_fastrpc.c",
-      "bytes": 9309,
-      "sha256": "376e7ccef2821067b76d4f478ac67345b94b9e36d2c290de353b3dc6371a982d"
+      "bytes": 10077,
+      "sha256": "357d0589d338bb12fa1f1f71214e76e4d59c1a80ef7492fe7ab67ede83d77867"
     },
     {
       "path": "drivers/uke-adsp/src/uke_adsp_fastrpc.h",
       "source": "woa:drivers/uke-adsp/src/uke_adsp_fastrpc.h",
-      "bytes": 2648,
-      "sha256": "aeec10ff048af0cdfd3a0f974f32c3ec636106eafd1211b6e1aae3d6c8d0eb80"
+      "bytes": 2813,
+      "sha256": "175e6fb565fe2c013f21ffc2e5df5f4b4525c3e0a7601c4cea388469b6b76dd2"
     },
     {
       "path": "drivers/uke-adsp/src/uke_adsp_ioctl.h",
@@ -158,20 +158,20 @@
     {
       "path": "drivers/uke-adsp/src/uke_adsp_proto.c",
       "source": "woa:drivers/uke-adsp/src/uke_adsp_proto.c",
-      "bytes": 69604,
-      "sha256": "16b444e6e2c0a5008df19b386f36037189fcdbe88b7ccc4063f39e1bb67cc2f7"
+      "bytes": 71170,
+      "sha256": "97638dad8146d12c9e27fed4019ebc06a8a91f4cb8cff8d3216cedd726f72786"
     },
     {
       "path": "drivers/uke-adsp/src/uke_adsp_proto.h",
       "source": "woa:drivers/uke-adsp/src/uke_adsp_proto.h",
-      "bytes": 14627,
-      "sha256": "b98d7e3618b648278675c39809eac9416e5ba5b3917524f47671fcac3a9618a4"
+      "bytes": 14770,
+      "sha256": "bd019fa4280f32c62023423cfb6c50e16d0bf8eeb1c20ecf850775b5d3adf992"
     },
     {
       "path": "drivers/uke-adsp/tests/uke_adsp_host_test.c",
       "source": "woa:drivers/uke-adsp/tests/uke_adsp_host_test.c",
-      "bytes": 19778,
-      "sha256": "2c1ecab091c61c9432acc5b16c95fd56e20d7d58588a12f5802a50cf2d1e56a3"
+      "bytes": 26185,
+      "sha256": "778c2ffa34ea04be21a3962c9b48f6f2551bfeb76ad7509468ec3b7a3c87f327"
     },
     {
       "path": "drivers/uke-adsp/uke_adsp.inf",
