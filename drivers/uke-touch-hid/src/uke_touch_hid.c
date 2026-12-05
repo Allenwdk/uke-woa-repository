@@ -1705,7 +1705,12 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
      * have already been published above with HAND/POSTURE in UKE_PEN_FRAME.
      */
     if (!UkeTouchFrameIsTouch(ctx->ThpFrameBuf, UKE_TOUCH_THP_FRAME_SIZE)) {
-        if (ctx->ThpFramesRead == 1U || (++ctx->TelemetryFlushCounter & 63U) == 0U) {
+        BOOLEAN shouldFlush = (ctx->ThpFramesRead == 1U);
+        if (!shouldFlush) {
+            ++ctx->TelemetryFlushCounter;
+            shouldFlush = ((ctx->TelemetryFlushCounter & 63U) == 0U);
+        }
+        if (shouldFlush) {
             UkeTouchRecordTelemetry(ctx);
         }
         WdfWaitLockRelease(ctx->ReadLock);
@@ -1792,8 +1797,13 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
                     flushTelemetry = TRUE;
                 }
             }
-            if (ctx->ThpFramesValid == 1U || (++ctx->TelemetryFlushCounter & 63U) == 0U) {
+            if (ctx->ThpFramesValid == 1U) {
                 flushTelemetry = TRUE;
+            } else {
+                ++ctx->TelemetryFlushCounter;
+                if ((ctx->TelemetryFlushCounter & 63U) == 0U) {
+                    flushTelemetry = TRUE;
+                }
             }
         } else if (UkeTouchValidatePointChecksum(ctx->ThpFrameBuf, 65U)) {
             ctx->PointChecksumsOk++;
@@ -2361,6 +2371,8 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     UkeTouchRecordStep(UKE_TOUCH_STEP_DEVICE_ADD_OK);
     return STATUS_SUCCESS;
 }
+
+DRIVER_INITIALIZE DriverEntry;
 
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {

@@ -54,7 +54,7 @@ typedef struct _UKE_ARB_DEV_CTX {
     KMUTEX               SmmuLock;
     KSPIN_LOCK           ClkLock;
     KSPIN_LOCK           Tcsr3Lock;
-    FAST_MUTEX           ClientTableLock;
+    KMUTEX               ClientTableLock;
 
     UKE_RPMH_AGG         RpmhAgg;
     UKE_SMMU_ALLOC       SmmuAlloc;
@@ -255,7 +255,7 @@ static NTSTATUS ArbIfRegisterClient(
         return STATUS_INVALID_DEVICE_STATE;
     }
 
-    ExAcquireFastMutex(&dev->ClientTableLock);
+    KeWaitForSingleObject(&dev->ClientTableLock, Executive, KernelMode, FALSE, NULL);
     KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
     st = UkeRpmhRegisterClient(&dev->RpmhAgg, &cid);
     KeReleaseMutex(&dev->RscLock, FALSE);
@@ -270,7 +270,7 @@ static NTSTATUS ArbIfRegisterClient(
         InterlockedIncrement(&dev->ActiveClients);
         *OutClient = (UKE_ARB_CLIENT_HANDLE)(cid + 1U); /* 1-based handle; 0 = invalid */
     }
-    ExReleaseFastMutex(&dev->ClientTableLock);
+    KeReleaseMutex(&dev->ClientTableLock, FALSE);
 
     if (st == UKE_STATUS_OK) {
         WriteDiagDword(L"ActiveClients", (ULONG)dev->ActiveClients);
@@ -298,9 +298,9 @@ static NTSTATUS ArbIfUnregisterClient(
     }
     cid = (uke_u32)(Client - 1U);
 
-    ExAcquireFastMutex(&dev->ClientTableLock);
+    KeWaitForSingleObject(&dev->ClientTableLock, Executive, KernelMode, FALSE, NULL);
     if (!dev->Clients[cid].Active) {
-        ExReleaseFastMutex(&dev->ClientTableLock);
+        KeReleaseMutex(&dev->ClientTableLock, FALSE);
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
@@ -319,7 +319,7 @@ static NTSTATUS ArbIfUnregisterClient(
 
     dev->Clients[cid].Active = FALSE;
     InterlockedDecrement(&dev->ActiveClients);
-    ExReleaseFastMutex(&dev->ClientTableLock);
+    KeReleaseMutex(&dev->ClientTableLock, FALSE);
 
     WriteDiagDword(L"ActiveClients", (ULONG)dev->ActiveClients);
     WriteDiagDword(L"SmmuQuarantinedCbs", (ULONG)dev->SmmuAlloc.QuarantinedRegions);
@@ -1025,7 +1025,7 @@ static NTSTATUS EvtDeviceAdd(
     KeInitializeMutex(&dev->SmmuLock, 0U);
     KeInitializeSpinLock(&dev->ClkLock);
     KeInitializeSpinLock(&dev->Tcsr3Lock);
-    ExInitializeFastMutex(&dev->ClientTableLock);
+    KeInitializeMutex(&dev->ClientTableLock, 0U);
 
     RtlZeroMemory(&arbIf, sizeof(arbIf));
     arbIf.InterfaceHeader.Size = (USHORT)sizeof(arbIf);

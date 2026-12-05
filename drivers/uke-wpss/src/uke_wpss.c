@@ -3016,6 +3016,7 @@ static UINT32 UkeWpssOnWmiBeforeSetupComplete(
         if (ctx->DpState == NULL) {
             return UKE_WMI_ERR_HOST_MEM_ALLOC;
         }
+        RtlZeroMemory(ctx->DpState, sizeof(UKE_DP_STATE));
     }
 
     RtlZeroMemory(&dpOps, sizeof(dpOps));
@@ -5209,6 +5210,7 @@ NTSTATUS UkeWpssWifiDumpDiagLog(
     pos = UkeAppendStr(lineBuf, pos, 1534U, "\r\n");
 
     /* Raw kernel ZwCreateFile writes to C:\UkeDrivers\wpss_diag.txt disabled to prevent symlink EoP (S3). */
+    st = STATUS_SUCCESS;
     UNREFERENCED_PARAMETER(uPath);
     UNREFERENCED_PARAMETER(oa);
     UNREFERENCED_PARAMETER(iosb);

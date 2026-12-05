@@ -195,14 +195,22 @@ bool ParseOptions(int argc, char** argv, Options* options) {
         } else if (arg == "--probe-address-test") {
             options->probeAddressTest = true;
         } else if (arg == "--duration") {
-            if (i + 1 >= argc || !ParseUnsigned(argv[++i],
-                                                &options->durationSeconds)) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "invalid --duration\n");
+                return false;
+            }
+            ++i;
+            if (!ParseUnsigned(argv[i], &options->durationSeconds)) {
                 std::fprintf(stderr, "invalid --duration\n");
                 return false;
             }
         } else if (arg == "--poll-seconds") {
-            if (i + 1 >= argc || !ParseUnsigned(argv[++i],
-                                                &options->pollSeconds)) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "invalid --poll-seconds\n");
+                return false;
+            }
+            ++i;
+            if (!ParseUnsigned(argv[i], &options->pollSeconds)) {
                 std::fprintf(stderr, "invalid --poll-seconds\n");
                 return false;
             }
@@ -225,7 +233,7 @@ bool ParseOptions(int argc, char** argv, Options* options) {
                 return false;
             }
             const char* path = argv[++i];
-            options->logPath.assign(path, path + std::strlen(path));
+            options->logPath.assign(path, path + ::strnlen(path, 4096));
         } else {
             std::fprintf(stderr, "unknown option: %s\n", arg.c_str());
             return false;
@@ -249,8 +257,10 @@ std::string UtcTimestamp() {
     ticks.LowPart = fileTime.dwLowDateTime;
     ticks.HighPart = fileTime.dwHighDateTime;
 
-    SYSTEMTIME st;
-    FileTimeToSystemTime(&fileTime, &st);
+    SYSTEMTIME st{};
+    if (!FileTimeToSystemTime(&fileTime, &st)) {
+        GetSystemTime(&st);
+    }
     const unsigned milliseconds =
         static_cast<unsigned>((ticks.QuadPart / 10000ULL) % 1000ULL);
 
@@ -337,13 +347,25 @@ public:
 private:
     void Write(const char* level, const std::string& message) {
         const std::string timestamp = UtcTimestamp();
-        const std::string body = SanitizeLogText(message);
+        std::string safeLine;
+        safeLine.reserve(std::min<std::size_t>(message.size(), 2000) + 48);
+        safeLine += timestamp;
+        safeLine.push_back(' ');
+        safeLine += (level != nullptr) ? level : "INFO";
+        safeLine.push_back(' ');
+        std::size_t count = 0;
+        for (const char ch : message) {
+            if (count++ >= 2000) break;
+            const auto uc = static_cast<unsigned char>(ch);
+            safeLine.push_back((uc >= 0x20 && uc <= 0x7E) ? ch : ' ');
+        }
+        safeLine.push_back('\n');
         std::lock_guard<std::mutex> lock(mutex_);
         if (file_.is_open()) {
-            file_ << timestamp << ' ' << level << ' ' << body << '\n';
+            file_.write(safeLine.data(), static_cast<std::streamsize>(safeLine.size()));
             file_.flush();
         }
-        std::printf("%s %s %s\n", timestamp.c_str(), level, body.c_str());
+        std::fwrite(safeLine.data(), 1, safeLine.size(), stdout);
         std::fflush(stdout);
     }
 
@@ -1155,7 +1177,7 @@ bool PenAncestor(DEVINST node, std::uint64_t address) {
     swprintf_s(target, L"BTHLE\\DEV_%012llX\\", static_cast<unsigned long long>(address));
     for (unsigned depth = 0; depth < 32; ++depth) {
         if (CM_Get_Device_IDW(node, deviceId, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) break;
-        if (_wcsnicmp(deviceId, target, wcslen(target)) == 0) return true;
+        if (_wcsnicmp(deviceId, target, ::wcsnlen(target, _countof(target))) == 0) return true;
         DEVINST parent;
         if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS) break;
         node = parent;
@@ -1967,7 +1989,7 @@ int main(int argc, char** argv) {
     std::int64_t watcherRunningSinceMs = 0;
     try {
         app->watcher = BluetoothLEAdvertisementWatcher();
-        app->watcher.ScanningMode(BluetoothLEScanningMode::Active);
+        app->watcher.ScanningMode(BluetoothLEScanningMode::Passive);
         app->receivedToken = app->watcher.Received(
             [appPtr = app.get()](
                 const BluetoothLEAdvertisementWatcher&,
@@ -2032,11 +2054,27 @@ int main(int argc, char** argv) {
             }
         }
 
+        /* Pause continuous BLE advertisement scanning while the pen is already
+         * paired and healthy, avoiding unnecessary bthserv / 2.4 GHz radio churn. */
+        bool penPairedHealthy = false;
+        {
+            std::lock_guard<std::mutex> lk(app->coreMutex);
+            penPairedHealthy = (app->core.phase() == Phase::Paired) ||
+                               app->hidVerified.load();
+        }
+
         BluetoothLEAdvertisementWatcherStatus status;
         try {
             status = app->watcher.Status();
         } catch (...) {
             status = BluetoothLEAdvertisementWatcherStatus::Aborted;
+        }
+        if (penPairedHealthy) {
+            if (status == BluetoothLEAdvertisementWatcherStatus::Started) {
+                try { app->watcher.Stop(); } catch (...) {}
+                watcherRunningSinceMs = 0;
+            }
+            continue;
         }
         if (status == BluetoothLEAdvertisementWatcherStatus::Started) {
             if (watcherRunningSinceMs == 0) watcherRunningSinceMs = NowMs();

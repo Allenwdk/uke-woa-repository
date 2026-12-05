@@ -1433,7 +1433,9 @@ int main(int argc, char **argv)
             g_pressurePid = (strcmp(argv[i], "--pressure-pro") == 0)
                 ? UKE_PEN_PID_FOCUS_PRO : UKE_PEN_PID_FOCUS;
             g_pressureOnly = TRUE;
-            if (i + 2 >= argc || !SetPressureAddress(argv[++i])) return 2;
+            if (i + 2 >= argc) return 2;
+            ++i;
+            if (!SetPressureAddress(argv[i])) return 2;
             value = strtol(argv[++i], &end, 10);
             if (!end || *end || value < 0 || value > 3600) return 2;
             g_bleOnly = TRUE;
@@ -1441,7 +1443,9 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--ble-only") == 0) {
             g_bleOnly = TRUE;
         } else if (strcmp(argv[i], "--mac") == 0) {
-            if (i + 1 >= argc || !SetPressureAddress(argv[++i])) return 2;
+            if (i + 1 >= argc) return 2;
+            ++i;
+            if (!SetPressureAddress(argv[i])) return 2;
         } else if (strcmp(argv[i], "--duration") == 0) {
             char *end = NULL;
             long value;

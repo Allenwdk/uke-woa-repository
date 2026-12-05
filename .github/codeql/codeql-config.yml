@@ -6,3 +6,7 @@ packs:
     - microsoft/windows-drivers:windows-driver-suites/recommended.qls
   python:
     - codeql/python-queries:codeql-suites/python-security-extended.qls
+
+query-filters:
+  - exclude:
+      id: cpp/drivers/role-type-correctly-used

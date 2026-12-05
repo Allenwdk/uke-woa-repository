@@ -129,6 +129,7 @@ static VOID UkeSpiFlushStepFile(_In_ PCSTR StepTag)
     }
 
     /* Raw kernel ZwCreateFile writes to C:\UKE-DIAG\ disabled to prevent symlink EoP (S3); keep in-memory ring. */
+    st = STATUS_SUCCESS;
     UNREFERENCED_PARAMETER(uPath);
     UNREFERENCED_PARAMETER(oa);
     UNREFERENCED_PARAMETER(iosb);

@@ -1737,6 +1737,7 @@ static NTSTATUS UkeCamDeviceAdd(PKSDEVICE Device)
     if (devExt == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    RtlZeroMemory(devExt, sizeof(*devExt));
 
     devExt->Device = Device;
     KeInitializeMutex(&devExt->StreamLock, 0);
@@ -2023,6 +2024,8 @@ static const KSDEVICE_DESCRIPTOR g_UkeCamDeviceDescriptor = {
     g_UkeCamFilterDescriptors,
     KSDEVICE_DESCRIPTOR_VERSION
 };
+
+DRIVER_INITIALIZE DriverEntry;
 
 NTSTATUS DriverEntry(
     PDRIVER_OBJECT DriverObject,

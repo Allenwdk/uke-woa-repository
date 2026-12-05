@@ -74,6 +74,7 @@ struct FrameResult {
 struct MutualState {
     Matrix delta{};
     bool interference = false;
+    uint8_t reserved[3]{};
 };
 
 struct Geometry {

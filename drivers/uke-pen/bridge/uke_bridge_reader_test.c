@@ -25,7 +25,8 @@ static BOOL WINAPI DelayCancellation(HANDLE handle, LPOVERLAPPED overlapped)
     if (!(expr)) { \
         fprintf(stderr, "reader test line %d: %s (Win32 %lu)\n", \
                 __LINE__, #expr, (unsigned long)GetLastError()); \
-        return 1; \
+        rc = 1; \
+        goto cleanup; \
     } \
 } while (0)
 
@@ -35,10 +36,11 @@ int main(void)
     READER *pressure = &readers[0];
     READER *motion = &readers[1];
     WCHAR path[100];
-    HANDLE server;
+    HANDLE server = INVALID_HANDLE_VALUE;
     DWORD written;
     DWORD error;
     int count = 2;
+    int rc = 0;
 
     for (int i = 0; i < MAX_READERS; ++i) {
         readers[i].h = INVALID_HANDLE_VALUE;
@@ -85,7 +87,24 @@ int main(void)
     CloseReader(pressure);
     CHECK(pressure->h == INVALID_HANDLE_VALUE && pressure->ev == NULL);
     CHECK(AcquireReaderSlot(readers, &count) == pressure);
-    CloseHandle(server);
     puts("UKE_BRIDGE_READER_TEST=PASS");
-    return 0;
+
+cleanup:
+    if (pressure->h != INVALID_HANDLE_VALUE) {
+        CloseHandle(pressure->h);
+        pressure->h = INVALID_HANDLE_VALUE;
+    }
+    if (pressure->ev != NULL) {
+        CloseHandle(pressure->ev);
+        pressure->ev = NULL;
+    }
+    if (motion->h != INVALID_HANDLE_VALUE) {
+        CloseHandle(motion->h);
+        motion->h = INVALID_HANDLE_VALUE;
+    }
+    if (server != INVALID_HANDLE_VALUE) {
+        CloseHandle(server);
+        server = INVALID_HANDLE_VALUE;
+    }
+    return rc;
 }

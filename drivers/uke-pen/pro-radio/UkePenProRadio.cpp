@@ -103,10 +103,16 @@ struct PenLiveStatus {
     uint32_t     configAckMask  = 0;
 };
 
-static FILE *g_log = nullptr;
+static HANDLE g_logHandle = INVALID_HANDLE_VALUE;
 static std::mutex g_logMtx;
 static std::atomic<bool> g_running{true};
 static std::atomic<bool> g_proConnected{false};
+static std::atomic<HWND> g_rawHwnd{nullptr};
+static std::atomic<uint32_t> g_actMapEnabled{1};
+static std::atomic<uint32_t> g_actProSlots[4] = {
+    PEN_ACT_UNDO, PEN_ACT_ERASER, PEN_ACT_BRUSH_UP, PEN_ACT_BRUSH_DOWN
+};
+static constexpr UINT WM_APP_PEN_GESTURE = WM_APP + 10;
 static std::mutex g_fe11Mtx;
 static GattCharacteristic g_fe11{nullptr};
 static std::atomic<uint64_t> g_lastHapticMs{0};
@@ -128,18 +134,19 @@ static void Logf(const char *fmt, ...)
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
-    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
     va_end(ap);
-    if (g_log) {
-        std::fputs(ts, g_log);
-        std::fputs(buf, g_log);
-        std::fputc('\n', g_log);
-        std::fflush(g_log);
+    char line[1088];
+    int n = std::snprintf(line, sizeof(line), "%s%s\n", ts, buf);
+    if (n > 0) {
+        DWORD len = (DWORD)std::min<int>(n, (int)sizeof(line) - 1);
+        if (g_logHandle != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(g_logHandle, line, len, &written, nullptr);
+        }
+        std::fwrite(line, 1, len, stdout);
+        std::fflush(stdout);
     }
-    std::fputs(ts, stdout);
-    std::fputs(buf, stdout);
-    std::fputc('\n', stdout);
-    std::fflush(stdout);
 }
 
 static IBuffer MakeBuffer(const std::vector<uint8_t> &bytes)
@@ -198,8 +205,15 @@ static PenSettings LoadPenSettings()
         s.actM80pWrite      = rd(L"ActM80pWrite",      PEN_ACT_ERASER,     PEN_ACT_PASSTHROUGH);
         RegCloseKey(hKey);
     }
-    std::lock_guard<std::mutex> lk(g_cfgMtx);
-    g_cfg = s;
+    {
+        std::lock_guard<std::mutex> lk(g_cfgMtx);
+        g_cfg = s;
+    }
+    g_actMapEnabled.store(s.mappingEnabled, std::memory_order_relaxed);
+    g_actProSlots[0].store(s.actProSqueeze, std::memory_order_relaxed);
+    g_actProSlots[1].store(s.actProDoubleTap, std::memory_order_relaxed);
+    g_actProSlots[2].store(s.actProSlideUp, std::memory_order_relaxed);
+    g_actProSlots[3].store(s.actProSlideDown, std::memory_order_relaxed);
     return s;
 }
 
@@ -360,9 +374,11 @@ static void ExecutePenAction(uint32_t act, const wchar_t *gestureLabel)
  *   Slide Up   : HID 0x61 -> VK_NUMPAD9 or non-extended VK_PRIOR (Pogo PgUp is extended)
  *   Slide Down : HID 0x5B -> VK_NUMPAD3 or non-extended VK_NEXT  (Pogo PgDn is extended)
  */
+/* Lock-free, zero-I/O low-level keyboard hook: NEVER touches mutexes, WinRT,
+ * registry, or disk inside WH_KEYBOARD_LL so Windows Raw Input Thread never stalls. */
 static LRESULT CALLBACK PenKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
-    if (nCode == HC_ACTION && g_proConnected.load()) {
+    if (nCode == HC_ACTION && g_proConnected.load(std::memory_order_relaxed)) {
         const KBDLLHOOKSTRUCT *kb = reinterpret_cast<const KBDLLHOOKSTRUCT *>(lParam);
         if ((kb->flags & LLKHF_INJECTED) == 0) {
             const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
@@ -381,33 +397,18 @@ static LRESULT CALLBACK PenKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lPa
             }
 
             if (gestureKind != 0 && (isDown || isUp)) {
-                PenSettings s = GetPenSettingsSnapshot();
-                uint32_t act = PEN_ACT_PASSTHROUGH;
-                uint8_t hapType = 3;
-                const char *reason = "gesture";
-                const wchar_t *label = L"手势";
-                if (gestureKind == 1) {
-                    act = s.actProSqueeze; hapType = 1; reason = "squeeze"; label = L"轻捏";
-                } else if (gestureKind == 2) {
-                    act = s.actProDoubleTap; hapType = 3; reason = "double_tap"; label = L"双击";
-                } else if (gestureKind == 3) {
-                    act = s.actProSlideUp; hapType = 4; reason = "slide_up"; label = L"上滑";
-                } else if (gestureKind == 4) {
-                    act = s.actProSlideDown; hapType = 4; reason = "slide_down"; label = L"下滑";
-                }
-
+                const uint32_t mapEn = g_actMapEnabled.load(std::memory_order_relaxed);
+                const uint32_t act   = g_actProSlots[gestureKind - 1].load(std::memory_order_relaxed);
                 if (isDown) {
-                    uint64_t now = GetTickCount64();
+                    const uint64_t now = GetTickCount64();
                     if (now - g_lastGestureMs.exchange(now) >= 80ULL) {
-                        Logf("pro_gesture kind=%d vk=0x%02X ext=%d act=%u",
-                             gestureKind, (unsigned)kb->vkCode, isExt ? 1 : 0, act);
-                        SendHapticTick(hapType, reason);
-                        if (s.mappingEnabled && act != PEN_ACT_PASSTHROUGH) {
-                            ExecutePenAction(act, label);
+                        HWND target = g_rawHwnd.load(std::memory_order_relaxed);
+                        if (target != nullptr) {
+                            PostMessageW(target, WM_APP_PEN_GESTURE, (WPARAM)gestureKind, (LPARAM)act);
                         }
                     }
                 }
-                if (s.mappingEnabled && act != PEN_ACT_PASSTHROUGH) {
+                if (mapEn != 0 && act != PEN_ACT_PASSTHROUGH) {
                     return 1; /* Swallow raw key so Numpad Enter / KP9 / KP3 do not leak */
                 }
             }
@@ -437,6 +438,23 @@ static int IdentifyPenRawDevice(HANDLE hDevice)
 
 static LRESULT CALLBACK RawInputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == WM_APP_PEN_GESTURE) {
+        const int gestureKind = (int)wp;
+        const uint32_t act = (uint32_t)lp;
+        uint8_t hapType = 3;
+        const char *reason = "gesture";
+        const wchar_t *label = L"手势";
+        if (gestureKind == 1)      { hapType = 1; reason = "squeeze";    label = L"轻捏"; }
+        else if (gestureKind == 2) { hapType = 3; reason = "double_tap"; label = L"双击"; }
+        else if (gestureKind == 3) { hapType = 4; reason = "slide_up";   label = L"上滑"; }
+        else if (gestureKind == 4) { hapType = 4; reason = "slide_down"; label = L"下滑"; }
+        Logf("pro_gesture kind=%d act=%u", gestureKind, act);
+        SendHapticTick(hapType, reason);
+        if (g_actMapEnabled.load(std::memory_order_relaxed) != 0 && act != PEN_ACT_PASSTHROUGH) {
+            ExecutePenAction(act, label);
+        }
+        return 0;
+    }
     if (msg == WM_INPUT) {
         UINT sz = 0;
         if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER)) == 0 &&
@@ -492,6 +510,7 @@ static void InputThreadFunc()
         Logf("raw_input_window_failed err=%lu", (unsigned long)GetLastError());
         return;
     }
+    g_rawHwnd.store(hwnd, std::memory_order_relaxed);
 
     RAWINPUTDEVICE rid{};
     rid.usUsagePage = 0x01;
@@ -853,7 +872,8 @@ int main(int argc, char **argv)
         if (std::strcmp(argv[i], "--address") == 0 && i + 1 < argc) {
             targetAddr = ParseMac(argv[++i]);
         } else if (std::strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
-            g_log = std::fopen(argv[++i], "a");
+            g_logHandle = CreateFileA(argv[++i], FILE_APPEND_DATA, FILE_SHARE_READ,
+                                      nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         } else if (std::strcmp(argv[i], "--once") == 0) {
             runOnce = true;
         }
@@ -1025,6 +1045,9 @@ int main(int argc, char **argv)
         ReleaseMutex(hMutex);
         CloseHandle(hMutex);
     }
-    if (g_log) std::fclose(g_log);
+    if (g_logHandle != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_logHandle);
+        g_logHandle = INVALID_HANDLE_VALUE;
+    }
     return 0;
 }

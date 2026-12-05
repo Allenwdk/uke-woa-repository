@@ -229,6 +229,10 @@ static void TestHappyPipeline(void)
 
     /* second cycle reuses slots and keeps monotonic fences */
     A1 = MakeAlloc(&W);
+    if (A1 == NULL) {
+        CHECK(0, "pipeline: second MakeAlloc succeeded");
+        return;
+    }
     Res[0] = A1;
     CHECK(UkeSubmitEnqueue(&W.Q, 1, Res, 1, &id2) == UKE_STATUS_SUCCESS &&
           UkeSubmitRunNext(&W.Q, 50) == UKE_STATUS_SUCCESS &&
@@ -248,6 +252,10 @@ static void TestCancelReleasesRefs(void)
 
     WorldSetup(&W);
     A = MakeAlloc(&W);
+    if (A == NULL) {
+        CHECK(0, "cancel: MakeAlloc succeeded");
+        return;
+    }
     Res[0] = A;
     (void)UkeSubmitEnqueue(&W.Q, 1, Res, 1, &id);
     CHECK(A->FenceRefCount == 1, "cancel: ref held");
@@ -271,6 +279,10 @@ static void TestTimeoutTdrPipeline(void)
 
     WorldSetup(&W);
     A = MakeAlloc(&W);
+    if (A == NULL) {
+        CHECK(0, "timeout: MakeAlloc succeeded");
+        return;
+    }
     Res[0] = A;
     (void)UkeSubmitEnqueue(&W.Q, 1, Res, 1, &id);
     (void)UkeSubmitQuery(&W.Q, id, NULL, &oldSeq, NULL);
@@ -318,6 +330,10 @@ static void TestDeviceResetPath(void)
 
     WorldSetup(&W);
     A = MakeAlloc(&W);
+    if (A == NULL) {
+        CHECK(0, "reset: MakeAlloc succeeded");
+        return;
+    }
     Res[0] = A;
     (void)UkeSubmitEnqueue(&W.Q, 1, Res, 1, &id);
     (void)UkeSubmitQuery(&W.Q, id, NULL, &seq, NULL);
@@ -346,6 +362,10 @@ static void TestTeardownFailureRetry(void)
 
     WorldSetup(&W);
     A = MakeAlloc(&W);
+    if (A == NULL) {
+        CHECK(0, "teardown: MakeAlloc succeeded");
+        return;
+    }
     Res[0] = A;
     (void)UkeSubmitEnqueue(&W.Q, 1, Res, 1, &id);
     (void)UkeSubmitRunNext(&W.Q, 50);
@@ -366,9 +386,13 @@ static void TestRetryableFault(void)
 
     WorldSetup(&W);
     A = MakeAlloc(&W);
+    if (A == NULL) {
+        CHECK(0, "retry: MakeAlloc succeeded");
+        return;
+    }
     (void)UkeTdrSetActive(&W.Tdr);
     CHECK(UkeFaultRecord(&W.Tdr, UKE_FAULT_DUMMY_PARITY, 1, 0, 0, 0, 0, 0, 0, 0, &R) ==
-          UKE_STATUS_SUCCESS && R->Retryable == 1 &&
+          UKE_STATUS_SUCCESS && R != NULL && R->Retryable == 1 &&
           R->Action == UKE_TDR_ACTION_RETRY, "retry: dummy parity classified retryable");
     CHECK(UkeTdrOnFault(&W.Tdr) == UKE_STATUS_SUCCESS && W.Tdr.State == UKE_TDR_ACTIVE &&
           W.Tdr.RetryCount == 1, "retry: stays active, retry counted");
@@ -386,6 +410,10 @@ static void TestTdrFailureIntegration(void)
 
     WorldSetup(&W);
     A = MakeAlloc(&W);
+    if (A == NULL) {
+        CHECK(0, "tdr-fail: MakeAlloc succeeded");
+        return;
+    }
     (void)UkeTdrSetActive(&W.Tdr);
     (void)UkeFaultRecord(&W.Tdr, UKE_FAULT_HANG, 1, 0, 0, 0, 0, 0, 0, 0, NULL);
     (void)UkeTdrOnFault(&W.Tdr);
@@ -409,6 +437,10 @@ static void TestEvictResidentCycle(void)
 
     WorldSetup(&W);
     A = MakeAlloc(&W);
+    if (A == NULL) {
+        CHECK(0, "cycle: MakeAlloc succeeded");
+        return;
+    }
     PaBefore = A->Pa;
     Res[0] = A;
     (void)UkeSubmitEnqueue(&W.Q, 1, Res, 1, &id);

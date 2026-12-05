@@ -1214,29 +1214,38 @@ static VOID UkeBtEnqueueRxPacket(
     volatile LONG *listCnt = (PktType == UKE_BT_H4_EVT) ? &Ctx->EventListCount : &Ctx->AclListCount;
     PUKE_BT_PKT_ENTRY entry;
 
+    SIZE_T entryBytes = FIELD_OFFSET(UKE_BT_PKT_ENTRY, Payload) + (SIZE_T)PayloadLen;
+
     if (Payload == NULL || PayloadLen == 0U) {
         return;
     }
 
+    entry = (PUKE_BT_PKT_ENTRY)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        entryBytes,
+        UKE_BT_POOL_TAG);
+    if (entry == NULL) {
+        InterlockedIncrement(&Ctx->RxDrops);
+        return;
+    }
+    RtlZeroMemory(entry, entryBytes);
+    entry->PktType = PktType;
+    entry->PayloadLen = PayloadLen;
+    RtlCopyMemory(entry->Payload, Payload, PayloadLen);
+
     WdfSpinLockAcquire(Ctx->RxLock);
     if (*listCnt < UKE_BT_MAX_QUEUED_PKTS) {
-        entry = (PUKE_BT_PKT_ENTRY)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED,
-            FIELD_OFFSET(UKE_BT_PKT_ENTRY, Payload) + PayloadLen,
-            UKE_BT_POOL_TAG);
-        if (entry != NULL) {
-            entry->PktType = PktType;
-            entry->PayloadLen = PayloadLen;
-            RtlCopyMemory(entry->Payload, Payload, PayloadLen);
-            InsertTailList(listHead, &entry->ListEntry);
-            InterlockedIncrement(listCnt);
-        } else {
-            InterlockedIncrement(&Ctx->RxDrops);
-        }
+        InsertTailList(listHead, &entry->ListEntry);
+        InterlockedIncrement(listCnt);
+        entry = NULL;
     } else {
         InterlockedIncrement(&Ctx->RxDrops);
     }
     WdfSpinLockRelease(Ctx->RxLock);
+
+    if (entry != NULL) {
+        ExFreePoolWithTag(entry, UKE_BT_POOL_TAG);
+    }
 }
 
 static VOID UkeBtDispatchPendingReadsForType(_In_ PUKE_BT_CTX Ctx, _In_ UCHAR PktType)

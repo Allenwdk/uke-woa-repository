@@ -2554,13 +2554,14 @@ uke_u32 UkeCamHwProbeFrontOv08d10(
     clkEnMask |= UKE_CAM_FCLK_BIT_MCLK4;
 
     /* 6.4 QUPv3_1 wrap + SE0 clocks (GCC 0x00152010 vote2 + 0x0011E010 RCG2) */
+    UkeCamZeroMem(&qupClkState, (uke_u32)sizeof(qupClkState));
     err = UkeCamQup1ClocksEnable(ctx, &qupClkState, &clkEnMask);
-    res->QupVoteBefore = qupClkState.VoteBefore;
     if (err != UKE_CAM_HW_OK) {
         res->HwError  = err;
         res->LastStep = 43U;
         goto unwind;
     }
+    res->QupVoteBefore = qupClkState.VoteBefore;
 
     /* Stage 7: Configure MCLK4 (GPIO68), QUP1_SE0 SDA (GPIO0), SCL (GPIO1), deassert RESET (GPIO3) */
     err = UkeCamHwConfigTlmmPin(ctx, UKE_CAM_GPIO_MCLK4, 1U,
@@ -3986,11 +3987,11 @@ static uke_u32 UkeCamHwStreamStartEx(
         UkeCamDelay(ctx, UKE_CAM_DELAY_RST_SETTLE_US, &dummyUs);
 
         err = UkeCamHwCciResetAndReadOv13b10(ctx, &probeRes);
+        if (err != UKE_CAM_HW_OK) { sess->LastStep = 60U; goto fail; }
         if (diag != 0) {
             diag->SensId  = probeRes.SensId;
             diag->SidUsed = probeRes.SidUsed;
         }
-        if (err != UKE_CAM_HW_OK) { sess->LastStep = 60U; goto fail; }
         sess->Sid7 = (uke_u8)probeRes.SidUsed;
 
         for (i = 0U; i < UKE_OV13B10_INIT_REG_COUNT; ++i) {

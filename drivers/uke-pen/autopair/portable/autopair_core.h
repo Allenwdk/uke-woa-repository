@@ -99,11 +99,12 @@ MatchResult MatchAdvertisement(const PenIdentity& identity,
  * or the charger pen-property reader; it does not require an advertisement. */
 struct Presence {
     std::uint64_t address{0};
+    std::int64_t timestampMs{0};
     bool addressResolved{true};  /* Windows resolved the configured BLE address */
     bool trustedAttach{false};   /* charger hall + PEN_MAC confirmed this MAC */
     bool attachReported{false};  /* a charger pen source reported state */
     bool attached{false};        /* charger says the pen is docked/charging */
-    std::int64_t timestampMs{0};
+    std::uint32_t reserved{0};
 };
 
 MatchResult MatchPresence(const PenIdentity& identity, const Presence& presence);
@@ -144,14 +145,15 @@ struct CoreConfig {
 };
 
 struct Decision {
+    std::int64_t retryDueInMs{0};
+    std::uint32_t attempt{0};
     Action action{Action::None};
     MatchKind match{MatchKind::None};
-    std::uint32_t attempt{0};
-    std::int64_t retryDueInMs{0};
     bool firstSighting{false};
     bool rotatedAddress{false};
     bool accepted{false};
     bool degraded{false};  /* paired, awaiting security or HID qualification */
+    std::uint16_t reserved{0};
 };
 
 struct Counters {

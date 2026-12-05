@@ -1159,6 +1159,8 @@ static NTSTATUS UkeAudioAddDevice(_In_ PDRIVER_OBJECT DriverObject, _In_ PDEVICE
 
 static PDRIVER_UNLOAD g_OrigUnload = nullptr;
 
+static DRIVER_UNLOAD UkeAudioDriverUnload;
+
 static VOID UkeAudioDriverUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
     UKE_TRACE_UNREGISTER(g_UkeAudioTrace);
@@ -1166,6 +1168,8 @@ static VOID UkeAudioDriverUnload(_In_ PDRIVER_OBJECT DriverObject)
         g_OrigUnload(DriverObject);
     }
 }
+
+extern "C" DRIVER_INITIALIZE DriverEntry;
 
 extern "C" NTSTATUS DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,

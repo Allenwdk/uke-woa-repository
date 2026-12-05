@@ -581,19 +581,19 @@ static int Replay(const char *path)
         if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') {
             continue;
         }
-        if (sscanf(line, " %c %llu", &kind, &t) < 2) {
+        if (sscanf_s(line, " %c %llu", &kind, 1U, &t) < 2) {
             continue;
         }
         if (kind == 'P') {
             unsigned x = 0, y = 0, tip = 0, hover = 0;
-            if (sscanf(line, " P %llu %u %u %u %u", &t, &x, &y, &tip, &hover) == 5) {
+            if (sscanf_s(line, " P %llu %u %u %u %u", &t, &x, &y, &tip, &hover) == 5) {
                 (void)UkePenPanelSample(&st, (uke_u16)x, (uke_u16)y,
                                         (uke_u8)tip, (uke_u8)hover, t, &rep);
             }
         } else if (kind == 'B') {
             unsigned id = 0;
             char hex[128] = {0};
-            if (sscanf(line, " B %llu %u %120s", &t, &id, hex) == 3) {
+            if (sscanf_s(line, " B %llu %u %120s", &t, &id, hex, (unsigned)sizeof(hex)) == 3) {
                 uke_u8 body[32];
                 size_t n = strlen(hex) / 2;
                 size_t i;
@@ -602,7 +602,7 @@ static int Replay(const char *path)
                 }
                 for (i = 0; i < n; ++i) {
                     unsigned v = 0;
-                    if (sscanf(hex + i * 2, "%2x", &v) != 1) {
+                    if (sscanf_s(hex + i * 2, "%2x", &v) != 1) {
                         break;
                     }
                     body[i] = (uke_u8)v;

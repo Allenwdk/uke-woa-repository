@@ -1083,6 +1083,8 @@ static NTSTATUS EvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resource
     return STATUS_SUCCESS;
 }
 
+DRIVER_INITIALIZE DriverEntry;
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;

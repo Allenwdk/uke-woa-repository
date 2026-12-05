@@ -70,9 +70,16 @@ static void *MockOpenDir(void *Ctx, const char *Path)
 static int MockReadDir(void *Ctx, void *Dh, char *OutName, uint32_t Cap)
 {
     int *idx = (int *)Dh;
-    (void)Ctx; (void)Cap;
-    if (*idx == 0) { strcpy(OutName, "bmi323.json"); (*idx)++; return 1; }
-    OutName[0] = '\0';
+    (void)Ctx;
+    if (*idx == 0) {
+        if (OutName == NULL || Cap == 0U) { return 0; }
+        (void)strcpy_s(OutName, Cap, "bmi323.json");
+        (*idx)++;
+        return 1;
+    }
+    if (OutName != NULL && Cap > 0U) {
+        OutName[0] = '\0';
+    }
     return 0;
 }
 

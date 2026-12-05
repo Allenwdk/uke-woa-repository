@@ -533,19 +533,27 @@ static NTSTATUS UkeBattCallAdspIoctlBounded(
     return st;
 }
 
-static BOOLEAN UkeBattQueryPmicGlinkProp(
+static BOOLEAN UkeBattQueryPmicGlinkPropEx(
     _Inout_ UKE_BATT_CTX *Ctx,
     _In_ uke_u32 Opcode,
     _In_ uke_u32 PropId,
-    _Out_ uke_i32 *OutVal
+    _Out_ uke_i32 *OutVal,
+    _Out_opt_ BOOLEAN *OutTimedOut
 )
 {
     UKE_ADSP_GLINK_MSG *txMsg, *rxReq, *rxRsp;
     NTSTATUS st;
     BOOLEAN ok = FALSE;
+    BOOLEAN timedOut = FALSE;
     UINT32 tries;
 
+    if (OutTimedOut != NULL) {
+        *OutTimedOut = FALSE;
+    }
     if (!UkeBattEnsureAdspOpenLocked(Ctx)) {
+        if (OutTimedOut != NULL) {
+            *OutTimedOut = TRUE;
+        }
         return FALSE;
     }
 
@@ -565,14 +573,21 @@ static BOOLEAN UkeBattQueryPmicGlinkProp(
 
     st = UkeBattCallAdspIoctlBounded(Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_SEND,
                                      txMsg, sizeof(*txMsg), NULL, 0U, 500U);
-    if (NT_SUCCESS(st)) {
-        for (tries = 0U; tries < 3U && !ok; ++tries) {
+    if (!NT_SUCCESS(st)) {
+        timedOut = TRUE;
+    } else {
+        for (tries = 0U; tries < 6U && !ok; ++tries) {
             RtlZeroMemory(rxReq, sizeof(*rxReq));
             rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
             rxReq->TimeoutMs    = 150U;
             st = UkeBattCallAdspIoctlBounded(Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_RECV,
                                              rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), 500U);
-            if (!NT_SUCCESS(st)) break;
+            if (!NT_SUCCESS(st)) {
+                if (tries == 0U || st == STATUS_IO_TIMEOUT) {
+                    timedOut = TRUE;
+                }
+                break;
+            }
             if (UkePmicParsePropRsp(rxRsp->Data, rxRsp->Length, Opcode, PropId, OutVal) != 0) {
                 ok = TRUE;
             }
@@ -582,7 +597,20 @@ static BOOLEAN UkeBattQueryPmicGlinkProp(
     ExFreePoolWithTag(txMsg, UKE_BATT_POOL_TAG);
     ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
     ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
+    if (OutTimedOut != NULL) {
+        *OutTimedOut = timedOut;
+    }
     return ok;
+}
+
+static BOOLEAN UkeBattQueryPmicGlinkProp(
+    _Inout_ UKE_BATT_CTX *Ctx,
+    _In_ uke_u32 Opcode,
+    _In_ uke_u32 PropId,
+    _Out_ uke_i32 *OutVal
+)
+{
+    return UkeBattQueryPmicGlinkPropEx(Ctx, Opcode, PropId, OutVal, NULL);
 }
 
 static uke_u32 UkeBattGetEffectiveFullMwh(_In_ const UKE_BATT_CTX *Ctx)
@@ -746,14 +774,15 @@ static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
     sample.LastNonZeroSoc = Ctx->PmicData.LastNonZeroSoc;
     for (i = 0U; i < ARRAYSIZE(kProps); ++i) {
         uke_i32 v = 0;
-        if (UkeBattQueryPmicGlinkProp(Ctx, kProps[i].Op, kProps[i].Prop, &v)) {
+        BOOLEAN timedOut = FALSE;
+        if (UkeBattQueryPmicGlinkPropEx(Ctx, kProps[i].Op, kProps[i].Prop, &v, &timedOut)) {
             UkePmicApplyPropValue(&sample, kProps[i].Op, kProps[i].Prop, v);
             hits++;
             consecFail = 0U;
-        } else {
+        } else if (timedOut) {
             consecFail++;
             if (i == 0U || consecFail >= 2U) {
-                /* ADSP busy or not ready; abort remaining props immediately to keep DataLock bounded */
+                /* ADSP transport timed out; abort remaining props to keep DataLock bounded */
                 break;
             }
         }
@@ -1434,9 +1463,11 @@ static VOID UkeBattEvtIoDeviceControl(
                 ctx->ChargeSpeedMode = inPol->ChargeSpeedMode;
                 ctx->ChargeLimitPct = inPol->ChargeLimitPct;
                 ctx->LastAppliedThermalLevel = 0xFFFFFFFFU;
-                UkeBattSampleLocked(ctx);
                 WdfWaitLockRelease(ctx->DataLock);
                 UkeBattPublishTelemetry(ctx);
+                if (ctx->PollWorkItem != NULL) {
+                    WdfWorkItemEnqueue(ctx->PollWorkItem);
+                }
                 status = STATUS_SUCCESS;
             } else {
                 status = STATUS_INVALID_PARAMETER;

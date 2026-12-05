@@ -3626,6 +3626,7 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
         WifiRequestComplete(SendRequest, STATUS_INSUFFICIENT_RESOURCES, 0U);
         return;
     }
+    RtlZeroMemory(node, nodeBytes);
 
     node->MessageId  = msgId;
     node->IsTask     = isTask;

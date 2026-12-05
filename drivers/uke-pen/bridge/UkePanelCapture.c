@@ -38,7 +38,7 @@ static HANDLE OpenPanel(BOOL trial)
         error = ERROR_INVALID_DATA;
         goto done;
     }
-    detail = malloc(size);
+    detail = calloc(1, size);
     if (!detail) { error = ERROR_OUTOFMEMORY; goto done; }
     detail->cbSize = sizeof(*detail);
     if (!SetupDiGetDeviceInterfaceDetailW(set, &first, detail, size, NULL, NULL)) {
@@ -86,8 +86,12 @@ int wmain(int argc, wchar_t **argv)
     } else if (argc == 4 && wcscmp(argv[3], L"--trial-p81c") == 0) {
         trialIoctl = IOCTL_UKE_TOUCH_TRIAL_P81C;
     }
-    if ((argc != 3 && trialIoctl == 0) || (seconds = wcstoul(argv[2], &end, 10)) < 1 || seconds > 60 ||
-        !end || *end) {
+    if (argc != 3 && trialIoctl == 0) {
+        fprintf(stderr, "Usage: UkePanelCapture NEW_OUTPUT.bin SECONDS(1..60) [--trial-m80p | --trial-p81c]\n");
+        return 2;
+    }
+    seconds = wcstoul(argv[2], &end, 10);
+    if (seconds < 1 || seconds > 60 || !end || *end) {
         fprintf(stderr, "Usage: UkePanelCapture NEW_OUTPUT.bin SECONDS(1..60) [--trial-m80p | --trial-p81c]\n");
         return 2;
     }
