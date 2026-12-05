@@ -31,14 +31,14 @@
     {
       "path": ".github/workflows/codeql-drivers-scheduled.yml",
       "source": "generated",
-      "bytes": 1819,
-      "sha256": "2d340f239a21840066b360aa0c211f26592760413804e4a6dd43b93cf14ac492"
+      "bytes": 1849,
+      "sha256": "033128a5482a2ca43fa4e00f0da2dafb20af754737660e02e64795e8d13a38c2"
     },
     {
       "path": ".github/workflows/codeql.yml",
       "source": "scaffold:.github/workflows/codeql.yml",
-      "bytes": 2015,
-      "sha256": "bd71615795d66b5b99c66a797a9e65c7e2b0079a442c869800d6bc62bc1731fd"
+      "bytes": 2045,
+      "sha256": "db58eaccd5d611d5625ba35e0c1731564d793927cbb2d7e325a0ff283eb9a026"
     },
     {
       "path": ".github/workflows/sonarcloud.yml",

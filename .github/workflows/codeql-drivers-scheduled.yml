@@ -49,6 +49,7 @@ jobs:
         with:
           languages: c-cpp
           build-mode: manual
+          trap-caching: false
           config-file: ./.github/codeql/codeql-config.yml
 
       - name: Compile C/C++ module (${{ matrix.module }}) for CodeQL
