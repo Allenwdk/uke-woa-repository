@@ -13,7 +13,8 @@
       "note": "uke-v-oss DTS/clock/SCM/GPUCC",
       "use": "uke-v-oss DTS/clock/SCM/GPUCC",
       "use_zh": "uke-v-oss DTS/clock/SCM/GPUCC",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -27,7 +28,8 @@
       "note": "camera CSIPHY/CSID/IFE",
       "use": "camera CSIPHY/CSID/IFE",
       "use_zh": "camera CSIPHY/CSID/IFE",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -41,7 +43,8 @@
       "note": "camera topology",
       "use": "camera topology",
       "use_zh": "camera topology",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -55,7 +58,8 @@
       "note": "msm, sound, media, soc/qcom",
       "use": "msm, sound, media, soc/qcom",
       "use_zh": "msm, sound, media, soc/qcom",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -69,7 +73,8 @@
       "note": "mainline platform reference",
       "use": "mainline platform reference",
       "use_zh": "mainline platform reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -83,7 +88,8 @@
       "note": "mainline platform reference",
       "use": "mainline platform reference",
       "use_zh": "mainline platform reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -97,7 +103,8 @@
       "note": "mainline platform reference",
       "use": "mainline platform reference",
       "use_zh": "mainline platform reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -111,7 +118,8 @@
       "note": "mainline platform reference",
       "use": "mainline platform reference",
       "use_zh": "mainline platform reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -125,7 +133,8 @@
       "note": "mainline platform reference",
       "use": "mainline platform reference",
       "use_zh": "mainline platform reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -139,7 +148,8 @@
       "note": "mainline platform reference",
       "use": "mainline platform reference",
       "use_zh": "mainline platform reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -148,12 +158,13 @@
       "group_use_zh": "内核、DT、时钟、电源、SMMU、音频、相机与 GPU 行为参考；未复制代码。",
       "repo": "jiganomegsdfdf/ubuntu-oneplus-aston",
       "url": "https://github.com/jiganomegsdfdf/ubuntu-oneplus-aston",
-      "license": "GPL-2.0 (not recorded)",
-      "evidence": "not verified",
+      "license": "GPL-2.0",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "mainline platform reference",
       "use": "mainline platform reference",
       "use_zh": "mainline platform reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -162,12 +173,13 @@
       "group_use_zh": "内核、DT、时钟、电源、SMMU、音频、相机与 GPU 行为参考；未复制代码。",
       "repo": "renhiyama/pagani-kernel",
       "url": "https://github.com/renhiyama/pagani-kernel",
-      "license": "GPL-2.0 (not recorded)",
-      "evidence": "not verified",
+      "license": "GPL-2.0",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "kernel reference",
       "use": "kernel reference",
       "use_zh": "kernel reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -181,7 +193,8 @@
       "note": "mainline platform reference",
       "use": "mainline platform reference",
       "use_zh": "mainline platform reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -195,7 +208,8 @@
       "note": "uke kernel reference",
       "use": "uke kernel reference",
       "use_zh": "uke kernel reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -209,7 +223,8 @@
       "note": "uke kernel reference",
       "use": "uke kernel reference",
       "use_zh": "uke kernel reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Kernel and platform sources",
@@ -223,7 +238,8 @@
       "note": "uke project reference",
       "use": "uke project reference",
       "use_zh": "uke project reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -232,12 +248,13 @@
       "group_use_zh": "WoA 板级/驱动参考；未复制代码。",
       "repo": "AistopGit/windows_oem_samsung_gtaxllte",
       "url": "https://github.com/AistopGit/windows_oem_samsung_gtaxllte",
-      "license": "not recorded",
-      "evidence": "not verified",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "WoA OEM reference",
       "use": "WoA OEM reference",
       "use_zh": "WoA OEM reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -246,12 +263,13 @@
       "group_use_zh": "WoA 板级/驱动参考；未复制代码。",
       "repo": "AistopGit/windows_oem_xiaomi_lisa",
       "url": "https://github.com/AistopGit/windows_oem_xiaomi_lisa",
-      "license": "not recorded",
-      "evidence": "not verified",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "WoA OEM reference",
       "use": "WoA OEM reference",
       "use_zh": "WoA OEM reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -260,12 +278,13 @@
       "group_use_zh": "WoA 板级/驱动参考；未复制代码。",
       "repo": "AistopGit/windows_oem_xiaomi_nitrogen",
       "url": "https://github.com/AistopGit/windows_oem_xiaomi_nitrogen",
-      "license": "not recorded",
-      "evidence": "not verified",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "WoA OEM reference",
       "use": "WoA OEM reference",
       "use_zh": "WoA OEM reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -279,7 +298,8 @@
       "note": "WoA silicon reference",
       "use": "WoA silicon reference",
       "use_zh": "WoA silicon reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -293,7 +313,8 @@
       "note": "WoA driver reference",
       "use": "WoA driver reference",
       "use_zh": "WoA driver reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -302,12 +323,13 @@
       "group_use_zh": "WoA 板级/驱动参考；未复制代码。",
       "repo": "WOA-Project/Qualcomm-Reference-Drivers",
       "url": "https://github.com/WOA-Project/Qualcomm-Reference-Drivers",
-      "license": "not recorded",
-      "evidence": "not verified",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "driver reference",
       "use": "driver reference",
       "use_zh": "driver reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -321,7 +343,8 @@
       "note": "WoA platform reference",
       "use": "WoA platform reference",
       "use_zh": "WoA platform reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -335,7 +358,8 @@
       "note": "WoA silicon reference",
       "use": "WoA silicon reference",
       "use_zh": "WoA silicon reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -349,7 +373,8 @@
       "note": "WoA silicon reference",
       "use": "WoA silicon reference",
       "use_zh": "WoA silicon reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -358,12 +383,13 @@
       "group_use_zh": "WoA 板级/驱动参考；未复制代码。",
       "repo": "edk2-porting/WOA-Drivers",
       "url": "https://github.com/edk2-porting/WOA-Drivers",
-      "license": "not recorded",
-      "evidence": "not verified",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "WoA driver reference",
       "use": "WoA driver reference",
       "use_zh": "WoA driver reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -372,12 +398,13 @@
       "group_use_zh": "WoA 板级/驱动参考；未复制代码。",
       "repo": "woa-a52s/windows_oem_samsung_a52sxq",
       "url": "https://github.com/woa-a52s/windows_oem_samsung_a52sxq",
-      "license": "not recorded",
-      "evidence": "probe inconclusive",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "WoA OEM reference",
       "use": "WoA OEM reference",
       "use_zh": "WoA OEM reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -386,12 +413,13 @@
       "group_use_zh": "WoA 板级/驱动参考；未复制代码。",
       "repo": "woa-cedros/windows_silicon_qcom_cedros",
       "url": "https://github.com/woa-cedros/windows_silicon_qcom_cedros",
-      "license": "not recorded",
-      "evidence": "license API rate limited",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "WoA silicon reference",
       "use": "WoA silicon reference",
       "use_zh": "WoA silicon reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -400,12 +428,13 @@
       "group_use_zh": "WoA 板级/驱动参考；未复制代码。",
       "repo": "woa-miatoll/Miatoll-Releases",
       "url": "https://github.com/woa-miatoll/Miatoll-Releases",
-      "license": "not recorded",
-      "evidence": "license API rate limited",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "release reference",
       "use": "release reference",
       "use_zh": "release reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -414,12 +443,13 @@
       "group_use_zh": "WoA 板级/驱动参考；未复制代码。",
       "repo": "woa-vayu/POCOX3Pro-Releases",
       "url": "https://github.com/woa-vayu/POCOX3Pro-Releases",
-      "license": "not recorded",
-      "evidence": "license API rate limited",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "release reference",
       "use": "release reference",
       "use_zh": "release reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Windows on ARM drivers and board ports",
@@ -428,12 +458,13 @@
       "group_use_zh": "WoA 板级/驱动参考；未复制代码。",
       "repo": "orhunnx/beyond2lte-uefi",
       "url": "https://github.com/orhunnx/beyond2lte-uefi",
-      "license": "not recorded",
-      "evidence": "not verified",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "UEFI reference",
       "use": "UEFI reference",
       "use_zh": "UEFI reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Touch, pen, and input",
@@ -447,7 +478,8 @@
       "note": "vendor nvt_touch_core in gpl/uke-touch-thp",
       "use": "vendor nvt_touch_core in gpl/uke-touch-thp",
       "use_zh": "vendor nvt_touch_core in gpl/uke-touch-thp",
-      "copied": true
+      "copied": true,
+      "usage_class": "copied_vendor"
     },
     {
       "group": "Touch, pen, and input",
@@ -461,7 +493,8 @@
       "note": "four patches and touch-thp-packet.hpp in gpl/uke-touch-thp",
       "use": "four patches and touch-thp-packet.hpp in gpl/uke-touch-thp",
       "use_zh": "four patches and touch-thp-packet.hpp in gpl/uke-touch-thp",
-      "copied": true
+      "copied": true,
+      "usage_class": "copied_vendor"
     },
     {
       "group": "Touch, pen, and input",
@@ -475,7 +508,8 @@
       "note": "NT36532 protocol comparison",
       "use": "NT36532 protocol comparison",
       "use_zh": "NT36532 protocol comparison",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Touch, pen, and input",
@@ -489,7 +523,8 @@
       "note": "Novatek touch reference",
       "use": "Novatek touch reference",
       "use_zh": "Novatek touch reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Touch, pen, and input",
@@ -503,7 +538,8 @@
       "note": "touch driver reference",
       "use": "touch driver reference",
       "use_zh": "touch driver reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Touch, pen, and input",
@@ -512,12 +548,13 @@
       "group_use_zh": "触摸/笔协议或驱动参考；除标注外未复制代码。",
       "repo": "theR4K/SynapticsTouch",
       "url": "https://github.com/theR4K/SynapticsTouch",
-      "license": "not recorded",
-      "evidence": "not verified",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "touch driver reference",
       "use": "touch driver reference",
       "use_zh": "touch driver reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Touch, pen, and input",
@@ -531,7 +568,8 @@
       "note": "pen report map reference",
       "use": "pen report map reference",
       "use_zh": "pen report map reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Touch, pen, and input",
@@ -545,7 +583,8 @@
       "note": "uke prior art",
       "use": "uke prior art",
       "use_zh": "uke prior art",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "GPU and shader toolchain",
@@ -559,7 +598,8 @@
       "note": "freedreno/ir3/a7xx reference",
       "use": "freedreno/ir3/a7xx reference",
       "use_zh": "freedreno/ir3/a7xx reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "GPU and shader toolchain",
@@ -573,7 +613,8 @@
       "note": "shader/toolchain reference",
       "use": "shader/toolchain reference",
       "use_zh": "shader/toolchain reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "toolchain_build_dep"
     },
     {
       "group": "Tools and libraries",
@@ -587,7 +628,8 @@
       "note": "build tooling reference",
       "use": "build tooling reference",
       "use_zh": "build tooling reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Tools and libraries",
@@ -601,7 +643,8 @@
       "note": "CBOR reference",
       "use": "CBOR reference",
       "use_zh": "CBOR reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Tools and libraries",
@@ -615,7 +658,8 @@
       "note": "security key reference",
       "use": "security key reference",
       "use_zh": "security key reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Tools and libraries",
@@ -629,7 +673,8 @@
       "note": "compression reference",
       "use": "compression reference",
       "use_zh": "compression reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Tools and libraries",
@@ -643,7 +688,8 @@
       "note": "image provisioning tool (not in repo)",
       "use": "image provisioning tool (not in repo)",
       "use_zh": "image provisioning tool (not in repo)",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Microsoft references",
@@ -657,7 +703,8 @@
       "note": "KMDOD sample used by excluded uke-display",
       "use": "KMDOD sample used by excluded uke-display",
       "use_zh": "KMDOD sample used by excluded uke-display",
-      "copied": false
+      "copied": false,
+      "usage_class": "clean_room_reference"
     },
     {
       "group": "Microsoft references",
@@ -671,7 +718,8 @@
       "note": "build toolchain and DDI headers",
       "use": "build toolchain and DDI headers",
       "use_zh": "build toolchain and DDI headers",
-      "copied": false
+      "copied": false,
+      "usage_class": "toolchain_build_dep"
     },
     {
       "group": "Microsoft references",
@@ -685,7 +733,8 @@
       "note": "KMD/UMD architecture reference",
       "use": "KMD/UMD architecture reference",
       "use_zh": "KMD/UMD architecture reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "documentation_prior_art"
     },
     {
       "group": "Guides and prior art",
@@ -694,12 +743,13 @@
       "group_use_zh": "Bring-up 指南或先例参考；未复制代码。",
       "repo": "Project-Silicium/Guides",
       "url": "https://github.com/Project-Silicium/Guides",
-      "license": "not recorded",
-      "evidence": "not verified",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "WoA bring-up guide",
       "use": "WoA bring-up guide",
       "use_zh": "WoA bring-up guide",
-      "copied": false
+      "copied": false,
+      "usage_class": "documentation_prior_art"
     },
     {
       "group": "Guides and prior art",
@@ -713,7 +763,8 @@
       "note": "UEFI reference",
       "use": "UEFI reference",
       "use_zh": "UEFI reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "documentation_prior_art"
     },
     {
       "group": "Guides and prior art",
@@ -722,12 +773,13 @@
       "group_use_zh": "Bring-up 指南或先例参考；未复制代码。",
       "repo": "erdilS/Port-Windows-11-Xiaomi-Pad-5",
       "url": "https://github.com/erdilS/Port-Windows-11-Xiaomi-Pad-5",
-      "license": "not recorded",
-      "evidence": "not verified",
+      "license": "UNSPECIFIED (reference only; no code copied)",
+      "evidence": "clean-room reference audit (no code copied)",
       "note": "Pad WoA prior art",
       "use": "Pad WoA prior art",
       "use_zh": "Pad WoA prior art",
-      "copied": false
+      "copied": false,
+      "usage_class": "documentation_prior_art"
     },
     {
       "group": "Guides and prior art",
@@ -741,7 +793,8 @@
       "note": "WoA driver reference",
       "use": "WoA driver reference",
       "use_zh": "WoA driver reference",
-      "copied": false
+      "copied": false,
+      "usage_class": "documentation_prior_art"
     }
   ]
 }

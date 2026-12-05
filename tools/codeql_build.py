@@ -158,6 +158,8 @@ GPU_HOST_DEFINES = [
 def classify_file(path: Path) -> str:
     txt = path.read_text(encoding="utf-8", errors="replace")
     rel = path.relative_to(REPO).as_posix().lower()
+    if rel.startswith("drivers/uke-gpu/") and path.name in GPU_KERNEL_GLUE:
+        return "km"
     if GPU_HOST_ONLY and rel.startswith("drivers/uke-gpu/"):
         return "gpuhost"
     if "tests/" in rel or rel.endswith("_host_test.c") or rel.endswith("_hand_test.c"):
@@ -222,6 +224,7 @@ def main() -> int:
     ap.add_argument("--module", choices=("all", *MODULE_PREFIXES.keys()), default="all", help="Optional driver module shard to compile")
     ap.add_argument("--export-compile-commands", default="", help="Optional path to write compile_commands.json")
     ap.add_argument("--no-compile", action="store_true", help="Only emit compile_commands.json without invoking cl.exe")
+    ap.add_argument("--analyze-sarif", default="", help="Optional directory to emit MSVC /analyze SARIF logs per TU")
     args = ap.parse_args()
 
     vc = find_msvc()
@@ -304,18 +307,20 @@ def main() -> int:
     compdb: list[dict[str, object]] = []
     arch_defs = ["/D_ARM64_", "/DARM64"] if arch == "arm64" else ["/D_AMD64_", "/DAMD64"]
 
+    sarif_dir: Path | None = None
+    if args.analyze_sarif:
+        sarif_dir = _validate_output_path(args.analyze_sarif)
+        sarif_dir.mkdir(parents=True, exist_ok=True)
+    sarif_warnings = 0
+
     for src in sources:
         rel = src.relative_to(REPO).as_posix()
-        if GPU_HOST_ONLY and src.name in GPU_KERNEL_GLUE and \
-                rel.startswith("drivers/uke-gpu/"):
-            skipped += 1
-            continue
         kind = classify_file(src)
         is_cpp = src.suffix.lower() == ".cpp"
         obj_file = obj_root / (rel.replace("/", "_").replace("\\", "_") + ".obj")
 
         inc_dirs = [str(src.parent)]
-        if kind == "gpuhost":
+        if kind == "gpuhost" or rel.startswith("drivers/uke-gpu/"):
             # Every GPU module resolves its own and shared headers from src/.
             gpu_src = REPO / "drivers/uke-gpu/src"
             if gpu_src.is_dir() and str(gpu_src) not in inc_dirs:
@@ -406,6 +411,11 @@ def main() -> int:
 
         for inc in inc_dirs + sys_inc:
             cmd.append("/I" + inc)
+        sarif_path: Path | None = None
+        if sarif_dir is not None and not args.no_compile:
+            sarif_name = rel.replace("/", "_").replace("\\", "_") + ".sarif"
+            sarif_path = sarif_dir / sarif_name
+            cmd.extend(["/analyze:quiet", "/analyze:autolog-", f"/analyze:log{sarif_path}"])
         cmd.append(str(src))
 
         compdb.append({
@@ -421,9 +431,30 @@ def main() -> int:
         res = subprocess.run(cmd, cwd=src.parent, env=env, capture_output=True)
         if res.returncode == 0:
             compiled += 1
+            if sarif_path is not None and sarif_path.is_file():
+                try:
+                    sdata = json.loads(sarif_path.read_text(encoding="utf-8"))
+                    for run in sdata.get("runs", []):
+                        sarif_warnings += len(run.get("results", []))
+                except (OSError, ValueError):
+                    pass
         else:
             out = (res.stdout + res.stderr).decode("utf-8", errors="replace").strip()
             failed.append((rel, out.splitlines()[-1] if out else f"rc={res.returncode}"))
+
+    if sarif_dir is not None:
+        summary = {
+            "arch": arch,
+            "module": args.module,
+            "compiled": compiled,
+            "skipped": skipped,
+            "failed": len(failed),
+            "sarif_results": sarif_warnings,
+        }
+        (sarif_dir / "analyze-summary.json").write_text(
+            json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        print(f"[codeql_build] /analyze SARIF dir={sarif_dir} results={sarif_warnings}")
 
     if args.export_compile_commands:
         out_db = _validate_output_path(args.export_compile_commands)

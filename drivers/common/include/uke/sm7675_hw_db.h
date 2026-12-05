@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MIT
+/*
+ * AUTO-GENERATED from platform/sm7675/hw_db.json by tools/gen_hw_db.py.
+ * Do not edit manually; run `python tools/gen_hw_db.py --write-header`.
+ */
+#pragma once
+
+#define UKE_HWDB_CPU_SOCKETS               1U
+#define UKE_HWDB_CPU_CORES                 8U
+#define UKE_HWDB_SMBIOS_FALLBACK_MHZ       2803U
+#define UKE_HWDB_SMBIOS_LIVE_CLOCKDXE_MHZ  2768U
+
+#define UKE_HWDB_EPSS_LITTLE_PHYS          0x17D91000ULL
+#define UKE_HWDB_CPU_LITTLE_BOOT_MHZ       1594U
+#define UKE_HWDB_EPSS_MID_PHYS          0x17D92000ULL
+#define UKE_HWDB_CPU_MID_BOOT_MHZ       2611U
+#define UKE_HWDB_EPSS_PRIME_PHYS          0x17D93000ULL
+#define UKE_HWDB_CPU_PRIME_BOOT_MHZ       2768U
+
+#define UKE_HWDB_CMDDB_PHYS          0x81C60000ULL
+#define UKE_HWDB_CMDDB_SIZE          0x00020000U
+#define UKE_HWDB_APPS_RSC_DRV2_PHYS          0x17A20000ULL
+#define UKE_HWDB_APPS_RSC_DRV2_SIZE          0x00010000U
+#define UKE_HWDB_APPS_SMMU_PHYS          0x15000000ULL
+#define UKE_HWDB_APPS_SMMU_SIZE          0x00002000U
+#define UKE_HWDB_GCC_BASE_PHYS          0x00100000ULL
+#define UKE_HWDB_GCC_BASE_SIZE          0x00100000U
+#define UKE_HWDB_GCC_APCS_VOTE_PHYS          0x00152000ULL
+#define UKE_HWDB_GCC_APCS_VOTE_SIZE          0x00001000U
+#define UKE_HWDB_AOSS_QMP_PHYS          0x0C300000ULL
+#define UKE_HWDB_AOSS_QMP_SIZE          0x00001000U
+#define UKE_HWDB_IPCC_PHYS          0x00406000ULL
+#define UKE_HWDB_IPCC_SIZE          0x00001000U
+#define UKE_HWDB_TCSR_HW_SPINLOCK_3_PHYS          0x01F43000ULL
+#define UKE_HWDB_TCSR_HW_SPINLOCK_3_SIZE          0x00001000U
+#define UKE_HWDB_SMEM_PHYS          0x81D00000ULL
+#define UKE_HWDB_SMEM_SIZE          0x00200000U
+#define UKE_HWDB_TLMM_PHYS          0x0F100000ULL
+#define UKE_HWDB_TLMM_SIZE          0x00300000U

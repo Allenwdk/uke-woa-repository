@@ -15,7 +15,9 @@ path = [
     "sonar-project.properties",
     "docs/**",
     "drivers/**/README.md",
+    "platform/sm7675/*.json",
     "tools/manifest/*.json",
+    "tools/uke-boot.wprp",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "UKE WoA Contributors"

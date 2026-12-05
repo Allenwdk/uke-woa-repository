@@ -47,24 +47,34 @@ reference = TESTS / 'SYNTHETIC-reference.bin'
 capture = TESTS / 'SYNTHETIC-capture.bin'
 reference.write_bytes(packet())
 capture.write_bytes(packet() * 2)
-checks = [run(['--self-test', CONFIG], 0), run(['--self-test', OTHER_CONFIG], 1)]
-good = run([CONFIG, reference, capture], 0)
-frames = [json.loads(line) for line in good['stdout'].splitlines()]
-assert len(frames) == 2 and all(f['valid'] and f['contacts'] == [] for f in frames)
-checks.append(good)
-bad = packet()
-bad[320] ^= 1
-capture.write_bytes(packet() + bad)
-checks.append(run([CONFIG, reference, capture], 2))
-capture.write_bytes(packet()[:-1])
-checks.append(run([CONFIG, reference, capture], 1))
-reference.write_bytes(packet() + b'\0')
-checks.append(run([CONFIG, reference, capture], 1))
-tampered = TESTS / 'SYNTHETIC-tampered-config.ini'
-data = bytearray(CONFIG.read_bytes())
-data[0] ^= 1
-tampered.write_bytes(data)
-checks.append(run(['--self-test', tampered], 1))
+checks = []
+o82_config_present = CONFIG.is_file() and OTHER_CONFIG.is_file()
+if o82_config_present:
+    checks.extend([run(['--self-test', CONFIG], 0), run(['--self-test', OTHER_CONFIG], 1)])
+    good = run([CONFIG, reference, capture], 0)
+    frames = [json.loads(line) for line in good['stdout'].splitlines()]
+    assert len(frames) == 2 and all(f['valid'] and f['contacts'] == [] for f in frames)
+    checks.append(good)
+    bad = packet()
+    bad[320] ^= 1
+    capture.write_bytes(packet() + bad)
+    checks.append(run([CONFIG, reference, capture], 2))
+    capture.write_bytes(packet()[:-1])
+    checks.append(run([CONFIG, reference, capture], 1))
+    reference.write_bytes(packet() + b'\0')
+    checks.append(run([CONFIG, reference, capture], 1))
+    tampered = TESTS / 'SYNTHETIC-tampered-config.ini'
+    data = bytearray(CONFIG.read_bytes())
+    data[0] ^= 1
+    tampered.write_bytes(data)
+    checks.append(run(['--self-test', tampered], 1))
+else:
+    # Standalone open-source mode: proprietary O82 OEM config is intentionally excluded from the repo.
+    # Verify CLI rejects synthetic/unqualified configs and bad invocation cleanly.
+    synth_cfg = TESTS / 'SYNTHETIC-unqualified.ini'
+    synth_cfg.write_bytes(b'unqualified_synthetic_config\n')
+    checks.append(run(['--self-test', synth_cfg], 1))
+    checks.append(run([synth_cfg, reference, capture], 1))
 
 patches = {
     'nt36532-thp-runtime-geometry.patch': '9f2a0b03e9ca59df095a36e3c314d16e67273735328348f1213848b7988f40c7',
@@ -103,18 +113,22 @@ def pe_info(path):
             index = position(name)
             modules.append(data[index:data.index(b'\0', index)].decode('ascii'))
             offset += 20
-    return {'path': str(path.relative_to(WORKSPACE)), 'machine': hex(machine),
+    return {'path': str(path.relative_to(ROOT)), 'machine': hex(machine),
             'subsystem': struct.unpack_from('<H', data, opt+68)[0],
             'imports': modules, 'sha256': digest(path), 'size': len(data)}
 
 artifacts = [pe_info(OUT/'x64/uke-thp-replay.exe'), pe_info(OUT/'arm64/uke-thp-replay.exe')]
 assert artifacts[0]['machine'] == '0x8664' and artifacts[1]['machine'] == '0xaa64'
 baseline = WORKSPACE / 'WoA/deployments/2026-10-22-winpe-diag/driver-research/touch-baseline-build/nt36xxx-upstream-UNVERIFIED.sys'
-driver = pe_info(baseline)
-assert driver['machine'] == '0xaa64' and driver['subsystem'] == 1
-assert not any(name.lower() in ['kernel32.dll', 'user32.dll', 'msvcrt.dll'] for name in driver['imports'])
+driver = None
+if baseline.is_file():
+    driver = pe_info(baseline)
+    assert driver['machine'] == '0xaa64' and driver['subsystem'] == 1
+    assert not any(name.lower() in ['kernel32.dll', 'user32.dll', 'msvcrt.dll'] for name in driver['imports'])
 record = {'qualification': 'OFFLINE ONLY; no physical device, ARM64 execution, input or firmware validation',
-    'config_sha256': digest(CONFIG), 'checks': checks, 'executed_architecture': 'x64',
+    'o82_config_present': o82_config_present,
+    'config_sha256': digest(CONFIG) if o82_config_present else None,
+    'checks': checks, 'executed_architecture': 'x64',
     'artifacts': artifacts, 'upstream_driver_baseline': driver,
     'source_commits': {'algorithm': '34046210932d654a4c0df0121ecc31c008f8148c',
         'uke_linux': '5e583fe91832e0079e7cd4dbe4dfc684a62902b1'},
@@ -122,4 +136,4 @@ record = {'qualification': 'OFFLINE ONLY; no physical device, ARM64 execution, i
     'source_files': [{'path': str(p.relative_to(ROOT)), 'sha256': digest(p)}
         for p in sorted(ROOT.rglob('*')) if p.is_file() and 'out' not in p.relative_to(ROOT).parts]}
 (OUT/'offline-verification.json').write_text(json.dumps(record, indent=2), encoding='utf-8')
-print('PASS:', len(checks), 'offline CLI checks; x64/ARM64 PE and native driver import checks; NO DEVICE VALIDATION')
+print('PASS:', len(checks), 'offline CLI checks; x64/ARM64 PE checks; NO DEVICE VALIDATION')

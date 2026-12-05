@@ -25,6 +25,25 @@ jobs:
       - name: Verify repository structure, snapshot & SPDX readiness
         run: python tools/verify_repo.py --license-ready
 
+      - name: Cross-validate SM7675 Hardware DB against INFs, manifest & C headers
+        run: python tools/gen_hw_db.py --check
+
+      - name: Generate and validate SPDX 2.3 & CycloneDX 1.5 SBOMs
+        run: |
+          python tools/gen_sbom.py \
+            --spdx-out "${RUNNER_TEMP}/uke-woa.spdx.json" \
+            --cdx-out "${RUNNER_TEMP}/uke-woa.cdx.json" \
+            --check
+
+      - name: Upload Phase 4 SBOM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-phase4-sbom
+          path: |
+            ${{ runner.temp }}/uke-woa.spdx.json
+            ${{ runner.temp }}/uke-woa.cdx.json
+          retention-days: 14
+
   arm64-build-matrix:
     name: ARM64 WDK Build, Host Tests, InfVerif & UFS Import Gate
     runs-on: windows-latest
@@ -56,12 +75,19 @@ jobs:
             --build-all `
             --check-ufs-imports `
             --check-inf `
+            --verify-thp-offline `
             --export-compile-commands "$artDir\compile_commands.arm64.json" `
             --compdb-arch arm64 `
             --report "$artDir\build-report.json" `
             --clean-out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:UKE_WDK_ROOT = $wdkDir
+          python tools/codeql_build.py `
+            --arch x64 `
+            --module media-gpu `
+            --analyze-sarif "$artDir\sarif-media-gpu"
 
-      - name: Upload Phase 0 build report & ARM64 compile_commands.json
+      - name: Upload build report, ARM64 compile_commands.json & /analyze SARIF
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -69,4 +95,5 @@ jobs:
           path: |
             ${{ runner.temp }}/uke-ci-artifacts/build-report.json
             ${{ runner.temp }}/uke-ci-artifacts/compile_commands.arm64.json
+            ${{ runner.temp }}/uke-ci-artifacts/sarif-media-gpu/analyze-summary.json
           retention-days: 14

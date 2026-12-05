@@ -1,0 +1,255 @@
+{
+  "schema": 1,
+  "soc": "SM7675",
+  "codename": "cliffs",
+  "board": "xiaomi-uke",
+  "device": "Xiaomi Pad 7",
+  "provenance_taxonomy": [
+    "SILICON_VERIFIED",
+    "PUBLIC_SPEC",
+    "FIRMWARE_EXTRACTED",
+    "INFERRED",
+    "UNCONFIRMED"
+  ],
+  "cpu_topology": {
+    "sockets": 1,
+    "cores": 8,
+    "provenance": "SILICON_VERIFIED",
+    "production": true,
+    "evidence": "Live Pad 7 Win32_Processor (Snapdragon 7+ Gen 3 @ 2.80 GHz, 8 cores, L2=3456 KiB, L3=4096 KiB) + ACPI\\QUALCOMM_-_ARMV8_(64-BIT)_FAMILY_8_MODEL_D80_REVISION___1\\0..7",
+    "clusters": [
+      {
+        "name": "little",
+        "arch": "Cortex-A520",
+        "cores": [0, 1, 2],
+        "epss_base": "0x17D91000",
+        "epss_provenance": "FIRMWARE_EXTRACTED",
+        "opp_count": 14,
+        "boot_freq_mhz": 1594,
+        "boot_freq_provenance": "SILICON_VERIFIED"
+      },
+      {
+        "name": "mid",
+        "arch": "Cortex-A720",
+        "cores": [3, 4, 5, 6],
+        "epss_base": "0x17D92000",
+        "epss_provenance": "FIRMWARE_EXTRACTED",
+        "opp_count": 18,
+        "boot_freq_mhz": 2611,
+        "boot_freq_provenance": "SILICON_VERIFIED"
+      },
+      {
+        "name": "prime",
+        "arch": "Cortex-X4",
+        "cores": [7],
+        "epss_base": "0x17D93000",
+        "epss_provenance": "FIRMWARE_EXTRACTED",
+        "opp_count": 16,
+        "boot_freq_mhz": 2768,
+        "boot_freq_provenance": "SILICON_VERIFIED"
+      }
+    ],
+    "smbios_type4": {
+      "status_byte": "0x41",
+      "fallback_mhz": 2803,
+      "live_clockdxe_mhz": 2768,
+      "provenance": "SILICON_VERIFIED",
+      "production": true
+    },
+    "cppc_amu": {
+      "image": "Mu-uke-rev57-cpu-pptt-cpc-amu.img",
+      "provenance": "UNCONFIRMED",
+      "production": false,
+      "live_gate_result": "Kernel-Processor-Power Event ID 54 disables CPPC on all 8 cores (Event ID 55 Performance state type: None); Windows safely runs on ClockDxe 3-domain boot OPPs (1594/2611/2768 MHz) with zero EL2 traps."
+    }
+  },
+  "shared_blocks": [
+    {
+      "id": "CMDDB",
+      "base": "0x81C60000",
+      "size": "0x00020000",
+      "owner": "uke-soc-arb",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "c_header_checks": [
+        { "file": "drivers/uke-soc-arb/src/uke_soc_arb_hw.h", "macro": "UKE_ARB_CMDDB_PHYS" },
+        { "file": "drivers/uke-adsp/src/uke_adsp_proto.h", "macro": "UKE_ADSP_CMDDB_PHYS_BASE" }
+      ]
+    },
+    {
+      "id": "APPS_RSC_DRV2",
+      "base": "0x17A20000",
+      "size": "0x00010000",
+      "owner": "uke-soc-arb",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "c_header_checks": [
+        { "file": "drivers/uke-soc-arb/src/uke_soc_arb_hw.h", "macro": "UKE_ARB_RSC_PHYS" },
+        { "file": "drivers/uke-adsp/src/uke_adsp_proto.h", "macro": "UKE_ADSP_APPS_RSC_PHYS_BASE" }
+      ]
+    },
+    {
+      "id": "APPS_SMMU",
+      "base": "0x15000000",
+      "size": "0x00002000",
+      "owner": "uke-soc-arb",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "notes": "GR0 + GR1 only; never map full 1 MiB covering TZ/HYP context banks.",
+      "c_header_checks": [
+        { "file": "drivers/uke-soc-arb/src/uke_soc_arb_hw.h", "macro": "UKE_ARB_SMMU_PHYS" }
+      ]
+    },
+    {
+      "id": "GCC_BASE",
+      "base": "0x00100000",
+      "size": "0x00100000",
+      "owner": "uke-soc-arb",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "c_header_checks": [
+        { "file": "drivers/uke-qup-i2c/src/uke_qup_i2c_hw.h", "macro": "UKE_SM7675_GCC_BASE" }
+      ]
+    },
+    {
+      "id": "GCC_APCS_VOTE",
+      "base": "0x00152000",
+      "size": "0x00001000",
+      "owner": "uke-soc-arb",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "notes": "Refcounted with BootMask floor so pre-existing UEFI/WRAP0 bits are never cleared.",
+      "c_header_checks": [
+        { "file": "drivers/uke-soc-arb/src/uke_soc_arb_hw.h", "macro": "UKE_ARB_GCC_VOTE_PHYS" }
+      ]
+    },
+    {
+      "id": "AOSS_QMP",
+      "base": "0x0C300000",
+      "size": "0x00001000",
+      "owner": "uke-soc-arb",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "c_header_checks": [
+        { "file": "drivers/uke-soc-arb/src/uke_soc_arb_hw.h", "macro": "UKE_ARB_QMP_PHYS" },
+        { "file": "drivers/uke-adsp/src/uke_adsp_proto.h", "macro": "UKE_ADSP_AOSS_QMP_PHYS_BASE" }
+      ]
+    },
+    {
+      "id": "IPCC",
+      "base": "0x00406000",
+      "size": "0x00001000",
+      "owner": "uke-soc-arb",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "c_header_checks": [
+        { "file": "drivers/uke-soc-arb/src/uke_soc_arb_hw.h", "macro": "UKE_ARB_IPCC_PHYS" },
+        { "file": "drivers/uke-adsp/src/uke_adsp_proto.h", "macro": "UKE_ADSP_IPCC_PHYS_BASE" }
+      ]
+    },
+    {
+      "id": "TCSR_HW_SPINLOCK_3",
+      "base": "0x01F43000",
+      "size": "0x00001000",
+      "owner": "uke-soc-arb",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "c_header_checks": [
+        { "file": "drivers/uke-soc-arb/src/uke_soc_arb_hw.h", "macro": "UKE_ARB_TCSR3_PHYS" },
+        { "file": "drivers/uke-adsp/src/uke_adsp_proto.h", "macro": "UKE_ADSP_TCSR_LOCK3_PHYS_BASE" }
+      ]
+    },
+    {
+      "id": "SMEM",
+      "base": "0x81D00000",
+      "size": "0x00200000",
+      "owner": "uke-adsp",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "c_header_checks": [
+        { "file": "drivers/uke-adsp/src/uke_adsp_proto.h", "macro": "UKE_ADSP_SMEM_PHYS_BASE" }
+      ]
+    },
+    {
+      "id": "TLMM",
+      "base": "0x0F100000",
+      "size": "0x00300000",
+      "owner": "uke-gpio",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "notes": "H9 read-only passive view only for touch pin 54 and kbd pin 116.",
+      "c_header_checks": [
+        { "file": "drivers/uke-qup-i2c/src/uke_qup_i2c_hw.h", "macro": "UKE_SM7675_TLMM_BASE" }
+      ]
+    }
+  ],
+  "qup_i2c_instances": [
+    {
+      "acpi_id": "ACPI\\UKEI0000",
+      "base": "0x00A80000",
+      "owner": "uke-qup-i2c",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "notes": "QUPv3_0 SE0 (Dual KTZ8866 backlight)"
+    },
+    {
+      "acpi_id": "ACPI\\UKEI0003",
+      "base": "0x00A8C000",
+      "owner": "uke-qup-i2c",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "notes": "QUPv3_0 SE3 (Nanosic Pogo keyboard @ 0x4C)"
+    },
+    {
+      "acpi_id": "ACPI\\UKEI000A",
+      "base": "0x00890000",
+      "owner": "uke-qup-i2c",
+      "provenance": "SILICON_VERIFIED",
+      "production": true,
+      "notes": "QUPv3_1 SE4 (NFC / SmartPA I2C)"
+    }
+  ],
+  "adr_exclusions": [
+    {
+      "adr": "ADR-001",
+      "device_id": "ACPI\\UKEI0009",
+      "forbidden_driver": "uke-qup-i2c",
+      "reason": "QUPv3_1 SE3 / I2C9 conflicts with camera CCI; must remain unbound from uke_qup_i2c.inf.",
+      "provenance": "SILICON_VERIFIED"
+    },
+    {
+      "adr": "ADR-003",
+      "driver": "uke-ufs",
+      "forbidden_imports": ["ntoskrnl.exe", "hal.dll", "wdfldr.sys", "uke_soc_arb.sys"],
+      "allowed_imports": ["storport.sys"],
+      "reason": "Boot-critical crashdump storage miniport must stay strictly standalone.",
+      "provenance": "SILICON_VERIFIED"
+    }
+  ],
+  "device_bindings": [
+    { "driver": "uke-ufs", "inf": "drivers/uke-ufs/uke_ufs.inf", "ids": ["ACPI\\UKE0001", "ACPI\\QCOM24A5"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-gpio", "inf": "drivers/uke-gpio/uke_gpio.inf", "ids": ["ACPI\\UKEG0001"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-qup-i2c", "inf": "drivers/uke-qup-i2c/uke_qup_i2c.inf", "ids": ["ACPI\\UKEI0000", "ACPI\\UKEI0003", "ACPI\\UKEI000A"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-qup-spi", "inf": "drivers/uke-qup-spi/uke_qup_spi.inf", "ids": ["ACPI\\UKES0004"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-qup-uart", "inf": "drivers/uke-qup-uart/uke_qup_uart.inf", "ids": ["ACPI\\UKEU0006"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-usb-phy", "inf": "drivers/uke-usb-phy/uke_usb_phy.inf", "ids": ["ACPI\\UKEU0001"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-spmi", "inf": "drivers/uke-spmi/uke_spmi.inf", "ids": ["ACPI\\UKEM0001"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-spmi-buttons", "inf": "drivers/uke-spmi-buttons/uke_spmi_buttons.inf", "ids": ["ACPI\\UKEB0001", "UKE\\SPMI_BUTTONS"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-pmic-rtc", "inf": "drivers/uke-pmic-rtc/uke_pmic_rtc.inf", "ids": ["UKE\\SPMI_RTC"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-battery", "inf": "drivers/uke-battery/uke_battery.inf", "ids": ["UKE\\SPMI_BATTERY"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-backlight", "inf": "drivers/uke-backlight/uke_backlight.inf", "ids": ["ACPI\\UKEL0001"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-tsens", "inf": "drivers/uke-tsens/uke_tsens.inf", "ids": ["ACPI\\UKET0002"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-wpss", "inf": "drivers/uke-wpss/inf/uke_wpss.inf", "ids": ["ACPI\\UKEW6750"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-bt", "inf": "drivers/uke-bt/uke_bt.inf", "ids": ["ACPI\\UKEB0002", "ROOT\\UKEBT6750"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-kbd", "inf": "drivers/uke-kbd/uke_kbd.inf", "ids": ["ACPI\\UKEK0001"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-ir", "inf": "drivers/uke-ir/uke_ir.inf", "ids": ["ACPI\\UKEI0001", "ROOT\\UKEIR0"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-sensors", "inf": "drivers/uke-sensors/uke_sensors.inf", "ids": ["ACPI\\UKES0005", "ROOT\\UKESENSORS0"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-touch-hid", "inf": "drivers/uke-touch-hid/uke_touch_hid.inf", "ids": ["ACPI\\UKET0001"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-hall", "inf": "drivers/uke-hall/uke_hall.inf", "ids": ["ACPI\\UKEH0001"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-audio", "inf": "drivers/uke-audio/uke_audio.inf", "ids": ["ROOT\\UKEAUDIO0", "ACPI\\UKEA0001"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-adsp", "inf": "drivers/uke-adsp/uke_adsp.inf", "ids": ["ROOT\\UKEADSP0", "ACPI\\UKEA0000"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-pen", "inf": "drivers/uke-pen/uke_pen.inf", "ids": ["ACPI\\UKEP0001", "ROOT\\UKE_PEN"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-camera", "inf": "drivers/uke-camera/uke_camera.inf", "ids": ["ACPI\\UKEC0001"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-soc-arb", "inf": "drivers/uke-soc-arb/inf/uke_soc_arb.inf", "ids": ["ACPI\\UKEARB00", "ROOT\\UKE_SOC_ARB"], "provenance": "SILICON_VERIFIED", "production": true }
+  ]
+}

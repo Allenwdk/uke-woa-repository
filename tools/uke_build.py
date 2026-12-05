@@ -240,6 +240,7 @@ def main() -> int:
     ap.add_argument("--fetch-wdk", default="", help="Directory to fetch/cache pinned WDK 10.0.26100.6584 packages")
     ap.add_argument("--check-ufs-imports", action="store_true", help="Assert uke_ufs.sys imports ONLY storport.sys")
     ap.add_argument("--check-inf", action="store_true", help="Run InfVerif /v across all driver INF files")
+    ap.add_argument("--verify-thp-offline", action="store_true", help="Run gpl/uke-touch-thp/verify_offline.py after build")
     ap.add_argument("--export-compile-commands", default="", help="Export real WDK compile_commands.json to path")
     ap.add_argument("--compdb-arch", choices=("arm64", "x64"), default="arm64")
     ap.add_argument("--compdb-compile", action="store_true", help="Compile all TUs when exporting compile_commands.json")
@@ -259,6 +260,11 @@ def main() -> int:
     env["UKE_SDK_DIR"] = str(sdk)
     env["UKE_WDK_ROOT"] = str(wdk)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # Phase 4 reproducible builds across all MSVC/LINK invocations.
+    if "/Brepro" not in env.get("CL", ""):
+        env["CL"] = (env.get("CL", "") + " /Brepro").strip()
+    if "/Brepro" not in env.get("LINK", ""):
+        env["LINK"] = (env.get("LINK", "") + " /Brepro").strip()
 
     report: dict[str, object] = {
         "schema": 1,
@@ -388,6 +394,23 @@ def main() -> int:
             "compiled": args.compdb_compile,
             "path": out_db_str,
         }
+
+    if args.verify_thp_offline:
+        thp_verify = REPO / "gpl/uke-touch-thp/verify_offline.py"
+        vres = subprocess.run(
+            [sys.executable, str(thp_verify)],
+            cwd=str(thp_verify.parent),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        vok = vres.returncode == 0
+        print(f"[uke_build] THP Offline Verify: {'PASS' if vok else 'FAIL'}")
+        if not vok:
+            print((vres.stdout + "\n" + vres.stderr).strip())
+            overall_ok = False
+        report["thp_offline_verify"] = {"ok": vok, "rc": vres.returncode}
 
     if args.clean_out:
         for base in (REPO / "drivers", REPO / "gpl"):

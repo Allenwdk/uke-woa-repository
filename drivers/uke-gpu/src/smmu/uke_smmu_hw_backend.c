@@ -21,7 +21,25 @@
 #ifndef UKE_SMMU_HOST_TEST
 
 #include <ntddk.h>
+#if defined(__has_include)
+#if __has_include("uke_gpu_internal.h")
 #include "uke_gpu_internal.h"          /* frozen Stage 6 internal layout/state */
+#define UKE_GPU_INTERNAL_INCLUDED 1
+#endif
+#endif
+#ifndef UKE_GPU_INTERNAL_INCLUDED
+typedef struct _UKE_DEVICE_STATE {
+    PVOID Smmu;
+    PVOID PtVa;
+} UKE_DEVICE_STATE;
+extern UKE_DEVICE_STATE *UkeDeviceState(VOID);
+extern ULONG UkeRd(PVOID Base, ULONG Offset);
+extern VOID UkeWr(PVOID Base, ULONG Offset, ULONG Value);
+extern NTSTATUS UkeSmmuMapIovaAttrs(ULONG64 Iova, ULONG64 Pa, ULONG Pages, ULONG64 Attrs);
+#ifndef CB_PAGE
+#define CB_PAGE(n) (0x8000u + ((ULONG)(n) * 0x1000u))
+#endif
+#endif
 #include "uke_smmu_hw_layout.h"
 
 /* CB0 register offsets used by the frozen baseline (uke_gpu_smmu.c:0x610/0x7F0/0x7F4). */

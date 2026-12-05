@@ -2,7 +2,7 @@
   "generated_at": "2026-12-04T13:02:37",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
-  "file_count": 371,
+  "file_count": 375,
   "files": [
     {
       "path": ".gitattributes",
@@ -25,8 +25,8 @@
     {
       "path": ".github/workflows/ci-baseline.yml",
       "source": "generated",
-      "bytes": 2171,
-      "sha256": "90f701cb5e7309a308a0b5f7aed662b93ab7819003c3c48c459ebbdb2b87529a"
+      "bytes": 3213,
+      "sha256": "18621e5bdf4752a28be473135cdc78f818164fbcadd2cf72d448fc1d8b690398"
     },
     {
       "path": ".github/workflows/codeql-drivers-scheduled.yml",
@@ -141,6 +141,12 @@
       "source": "generated",
       "bytes": 5893,
       "sha256": "da2fd08b40e7b7da37a921e1ba2f0dcd03db462935f9ac65ac36878765e0decd"
+    },
+    {
+      "path": "drivers/common/include/uke/sm7675_hw_db.h",
+      "source": "generated",
+      "bytes": 1773,
+      "sha256": "e27af9c17f6a1c9790ec224d2781fa79061b598e52576c5c5fee5b150ab8974e"
     },
     {
       "path": "drivers/common/include/uke/soc_arb_if.h",
@@ -836,8 +842,8 @@
     {
       "path": "drivers/uke-gpu/src/smmu/uke_smmu_hw_backend.c",
       "source": "generated",
-      "bytes": 6136,
-      "sha256": "cf7b28f075b7b9d199b033acfe28d9a209645d46b069cd3dd579f5fd7d35ecb7"
+      "bytes": 6700,
+      "sha256": "14beb892ac89a2060a0214fbed2b3c5dbbc19b5880076e3becb1b5d7786c0052"
     },
     {
       "path": "drivers/uke-gpu/src/smmu/uke_smmu_hw_layout.c",
@@ -2097,8 +2103,8 @@
     {
       "path": "gpl/uke-touch-thp/verify_offline.py",
       "source": "woa:gpl/uke-touch-thp/verify_offline.py",
-      "bytes": 5839,
-      "sha256": "a5c824befdf8a4cae3059888d302232298cda4f1f3aa1629bcfcf610c82ef670"
+      "bytes": 6536,
+      "sha256": "77c2deceae0fb57eea3d5bd84e515be0dde5bd5880411b10452ca819ae578b6a"
     },
     {
       "path": "LICENSE",
@@ -2143,6 +2149,12 @@
       "sha256": "07639618c7b94ab9953cc61715f6325877e1854dca611ed9b1bd54497cf5e93a"
     },
     {
+      "path": "platform/sm7675/hw_db.json",
+      "source": "generated",
+      "bytes": 11287,
+      "sha256": "ac9bcddfaacfe1d8d17d62a4252acae32ac55f7c5e2955bfcca3844d095b0b92"
+    },
+    {
       "path": "README.md",
       "source": "scaffold:README.md",
       "bytes": 12768,
@@ -2157,8 +2169,8 @@
     {
       "path": "REUSE.toml",
       "source": "generated",
-      "bytes": 975,
-      "sha256": "a28c38c85938f3bde276ea2b6956497a7b668c0f835a43638e5ecb422d8d0687"
+      "bytes": 1032,
+      "sha256": "891c9a67632a8e81368b615dc63363bcbd561dbe3eb53a869416526647784a15"
     },
     {
       "path": "SECURITY.md",
@@ -2194,8 +2206,20 @@
     {
       "path": "tools/codeql_build.py",
       "source": "scaffold:tools/codeql_build.py",
-      "bytes": 18119,
-      "sha256": "9c69d9cdceeb4b08acfaaa209ddd34e0ec5bd0e646418247e64ebe0661c8b594"
+      "bytes": 19589,
+      "sha256": "18cc0d18b1c84f0fccfe125b9e3ea3b83ce776029b1dec5435d20a697eab4377"
+    },
+    {
+      "path": "tools/gen_hw_db.py",
+      "source": "generated",
+      "bytes": 8634,
+      "sha256": "3584910e3f8a9535cf32fda9a2a06517bb7804b42c2b66f2b1a2658235b6d749"
+    },
+    {
+      "path": "tools/gen_sbom.py",
+      "source": "generated",
+      "bytes": 11900,
+      "sha256": "7f1bc30aff1923f645d83111d7e178a00afaa3812b564888789edd7f7ba8076d"
     },
     {
       "path": "tools/manifest/drivers.json",
@@ -2206,8 +2230,8 @@
     {
       "path": "tools/manifest/references.json",
       "source": "scaffold:tools/manifest/references.json",
-      "bytes": 32649,
-      "sha256": "226be6d337aa2e61e81e3b5887dbe5e09cdb10a4c4a87238b29cffc7f5abc0ee"
+      "bytes": 35843,
+      "sha256": "5d7c199d2a721063ff432968055f0eb51ac366a4cbc93b566d48433282a37815"
     },
     {
       "path": "tools/sync_from_woa.py",
@@ -2224,8 +2248,8 @@
     {
       "path": "tools/uke_build.py",
       "source": "generated",
-      "bytes": 16835,
-      "sha256": "6a7cd5d1d94c8014c786a0cf935968f5a6a310504feec91e54ae123519d55965"
+      "bytes": 17871,
+      "sha256": "da5080aed1092f5c2e273f23313fe4d19bee72fdfa240c16393bd6d682fd9e88"
     },
     {
       "path": "tools/verify_repo.py",
