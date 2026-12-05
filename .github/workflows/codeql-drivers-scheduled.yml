@@ -37,6 +37,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Download microsoft/cpp-queries@0.0.5 dependency pack (without executing its example filters)
+        shell: pwsh
+        run: |
+          $codeql = (Get-ChildItem "$env:AGENT_TOOLSDIRECTORY\CodeQL\*\x64\codeql\codeql.exe" | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (-not $codeql) { throw "Preinstalled CodeQL CLI not found under $env:AGENT_TOOLSDIRECTORY\CodeQL" }
+          & $codeql pack download microsoft/cpp-queries@0.0.5
+
       - name: Initialize CodeQL (Windows Drivers + Security Extended)
         uses: github/codeql-action/init@v4
         with:

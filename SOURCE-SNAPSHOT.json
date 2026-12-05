@@ -31,8 +31,8 @@
     {
       "path": ".github/workflows/codeql-drivers-scheduled.yml",
       "source": "generated",
-      "bytes": 1337,
-      "sha256": "8ce7dbd42ac17ab84066e8856d35d04d98c12860560e70c1ea6f98b39e0c0fad"
+      "bytes": 1819,
+      "sha256": "2d340f239a21840066b360aa0c211f26592760413804e4a6dd43b93cf14ac492"
     },
     {
       "path": ".github/workflows/codeql.yml",
