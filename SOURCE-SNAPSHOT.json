@@ -2211,8 +2211,8 @@
     {
       "path": "sonar-project.properties",
       "source": "scaffold:sonar-project.properties",
-      "bytes": 821,
-      "sha256": "e9d22eb714ef3492e424589e7cc8fb9826e204a7136933cdf60f4a5c4c189151",
+      "bytes": 777,
+      "sha256": "87cef974af46d7798cbfed9aa2b296b43c8c3ae3c66fff4820a964f5ede56fa7",
       "size": 821
     },
     {
