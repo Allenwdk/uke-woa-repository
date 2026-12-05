@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
+
 #include "uke_batt_glink.h"
 
 static void PutLe32(uke_u8 *p, uke_u32 v)
@@ -107,35 +108,73 @@ int UkePmicParseSetRsp(
 }
 
 /*
- * Exact Xiaomi Pad 7 OEM UI SoC algorithm (from qti_battery_charger.ko battery_psy_get_prop):
- *   1. Integer truncation of ADSP 0.01% BATT_PROP_CAPACITY: pct = raw / 100 (NOT +50 rounding).
- *   2. Shutdown-voltage guard (DTS qcom,shutdown-voltage=3150 mV + 50 mV = 3200 mV):
- *      if pct == 0 while Vbat > 3200 mV, hold lastNonZeroSoc (or 1%) to prevent false 0% shutdown.
+ * Exact Xiaomi Pad 7 OEM UI SoC algorithm (verified against ARM64 qti_battery_charger.ko
+ * battery_psy_get_prop + 13 ap-capacity-vectors.json cases):
+ *   1. Integer truncation of ADSP 0.01% BATT_PROP_CAPACITY: pct = raw / 100 (no rounding).
+ *   2. Timeout-gated shutdown-voltage guard (qcom,shutdown-voltage=3150 mV + 50 mV = 3200 mV):
+ *      ONLY when the capacity GLINK request timed out (capacityTimedOut != 0) AND cached
+ *      pct == 0 AND effective Vbat (falling back to 3700 mV if unavailable) > 3200 mV,
+ *      hold lastNonZeroSoc (or 1%). Fresh raw < 100 reports 0% directly because ADSP
+ *      already enforces battmngr_plat_xiaomi_check_shutdown_delay (3.100 V / 3.250 V).
  */
-uke_u32 UkePmicComputeOemSocPercent(uke_u32 rawCentiPct, uke_u32 voltageMv, uke_u32 lastNonZeroSoc)
+uke_u32 UkePmicComputeOemSocPercentEx(
+    uke_u32 rawCentiPct,
+    uke_u32 voltageMv,
+    uke_u32 lastNonZeroSoc,
+    uke_u32 capacityTimedOut
+)
 {
     uke_u32 pct;
+    uke_u32 effVbatMv;
 
     if (rawCentiPct > 10000U) {
         rawCentiPct = 10000U;
     }
     pct = rawCentiPct / 100U;
-    if (pct == 0U && voltageMv > UKE_PMIC_SHUTDOWN_GUARD_MV) {
-        return (lastNonZeroSoc > 0U && lastNonZeroSoc <= 100U) ? lastNonZeroSoc : 1U;
+    if (pct == 0U && capacityTimedOut != 0U) {
+        effVbatMv = (voltageMv != 0U) ? voltageMv : UKE_PMIC_FALLBACK_VBAT_MV;
+        if (effVbatMv > UKE_PMIC_SHUTDOWN_GUARD_MV) {
+            return (lastNonZeroSoc > 0U && lastNonZeroSoc <= 100U) ? lastNonZeroSoc : 1U;
+        }
     }
     return pct;
 }
 
+uke_u32 UkePmicComputeOemSocPercent(uke_u32 rawCentiPct, uke_u32 voltageMv, uke_u32 lastNonZeroSoc)
+{
+    return UkePmicComputeOemSocPercentEx(rawCentiPct, voltageMv, lastNonZeroSoc, 1U);
+}
+
 /*
  * Safe OEM mi,thermal charge-current mitigation table for Pad 7 45W dual-SMB1393 charging:
- *   mi,thermal = "8200,7200,6800,6400,6000,5600,5200,4800,4400,3300,2600,..." (mA)
- *   < 40.0 C -> level 0 (8200 mA battery-side ceiling)
- *   40..42 C -> level 2 (6800 mA)
- *   42..44 C -> level 6 (5200 mA)
- *   >= 44 C  -> level 10 (2600 mA thermal protection)
+ *   mi,thermal = "8200,7200,6800,6400,6000,5600,5200,4800,4400,3300,2600,2200,1800,..." (mA)
+ *   UKE_CHG_SPEED_COOL  (0): low-heat longevity cap (L8 4400 mA -> L10 2600 mA -> L12 1800 mA)
+ *   UKE_CHG_SPEED_OEM   (1): stock Pad 7 curve (<40C L0, 40-42C L2, 42-44C L6, >=44C L10)
+ *   UKE_CHG_SPEED_TURBO (2): relaxed thermal ceiling (<42C L0, 42-44C L2, 44-45.5C L6, >=45.5C L10)
  */
-uke_u32 UkePmicSelectThermalLevel(uke_i32 tempCentiC, uke_u32 tempValid)
+uke_u32 UkePmicSelectThermalLevelEx(uke_i32 tempCentiC, uke_u32 tempValid, uke_u32 speedMode)
 {
+    if (speedMode == UKE_CHG_SPEED_COOL) {
+        if (tempValid == 0U || tempCentiC < 3800) {
+            return 8U;
+        }
+        if (tempCentiC < 4100) {
+            return 10U;
+        }
+        return 12U;
+    }
+    if (speedMode == UKE_CHG_SPEED_TURBO) {
+        if (tempValid == 0U || tempCentiC < 4200) {
+            return 0U;
+        }
+        if (tempCentiC < 4400) {
+            return 2U;
+        }
+        if (tempCentiC < 4550) {
+            return 6U;
+        }
+        return 10U;
+    }
     if (tempValid == 0U || tempCentiC < 4000) {
         return 0U;
     }
@@ -146,6 +185,48 @@ uke_u32 UkePmicSelectThermalLevel(uke_i32 tempCentiC, uke_u32 tempValid)
         return 6U;
     }
     return 10U;
+}
+
+uke_u32 UkePmicSelectThermalLevel(uke_i32 tempCentiC, uke_u32 tempValid)
+{
+    return UkePmicSelectThermalLevelEx(tempCentiC, tempValid, UKE_CHG_SPEED_OEM);
+}
+
+/*
+ * Battery health charge-limit policy with 3% hysteresis:
+ *   - limitPct == 0 (or >= 100) or USB offline: charging enabled, night_charging cleared.
+ *   - limitPct in [60..95]: pause charging (CHARGE_CONTROL_EN=0) when socPct >= limitPct;
+ *     resume when socPct <= limitPct - 3. For limitPct == 80, also engage OEM NIGHT_CHARGING (0x37).
+ */
+void UkePmicComputeChargeLimitAction(
+    uke_u32 usbOnline,
+    uke_u32 socPct,
+    uke_u32 limitPct,
+    uke_u32 prevPaused,
+    uke_u32 *outPauseCharging,
+    uke_u32 *outNightCharging
+)
+{
+    uke_u32 pause = 0U;
+    uke_u32 night = 0U;
+
+    if (usbOnline != 0U && limitPct >= 60U && limitPct <= 95U) {
+        uke_u32 resumeSoc = (limitPct > 3U) ? (limitPct - 3U) : 0U;
+        if (socPct >= limitPct) {
+            pause = 1U;
+        } else if (prevPaused != 0U && socPct > resumeSoc) {
+            pause = 1U;
+        }
+        if (limitPct == 80U) {
+            night = 1U;
+        }
+    }
+    if (outPauseCharging != 0) {
+        *outPauseCharging = pause;
+    }
+    if (outNightCharging != 0) {
+        *outNightCharging = night;
+    }
 }
 
 uke_u32 UkePmicIsFastChargeActive(const UKE_PMIC_BATT_DATA *d)
@@ -197,7 +278,7 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
         case UKE_PMIC_BATT_PROP_CAPACITY:
             if (val >= 0 && val <= 10000) {
                 uke_u32 vbat = ((d->ValidMask & (1U << 3)) != 0U) ? d->VoltageMv : 0U;
-                uke_u32 pct = UkePmicComputeOemSocPercent((uke_u32)val, vbat, d->LastNonZeroSoc);
+                uke_u32 pct = UkePmicComputeOemSocPercentEx((uke_u32)val, vbat, d->LastNonZeroSoc, 0U);
                 d->SocCentiPct = (uke_u32)val;
                 d->SocPercent = pct;
                 if ((uke_u32)val >= 100U && pct > 0U) {
@@ -222,9 +303,6 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
             if (val >= 2500000 && val <= 5500000) {
                 d->VoltageMv = (uke_u32)(val / 1000);
                 d->ValidMask |= (1U << 3);
-                if ((d->ValidMask & (1U << 2)) != 0U) {
-                    d->SocPercent = UkePmicComputeOemSocPercent(d->SocCentiPct, d->VoltageMv, d->LastNonZeroSoc);
-                }
             }
             break;
         case UKE_PMIC_BATT_PROP_CURRENT_NOW:
@@ -347,6 +425,42 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
             break;
         case UKE_PMIC_XM_PROP_SOC_DECIMAL:
             if (val >= 0 && val < 100) { d->SocDecimal = (uke_u32)val; d->ValidMask |= (1U << 29); }
+            break;
+        case UKE_PMIC_XM_PROP_SOC_DECIMAL_RATE:
+            if (val >= 0 && val <= 1000) { d->SocDecimalRate = (uke_u32)val; d->ExtValidMask |= (1U << 0); }
+            break;
+        case UKE_PMIC_XM_PROP_SHUTDOWN_DELAY:
+            if (val >= 0) { d->ShutdownDelay = (uke_u32)val; d->ExtValidMask |= (1U << 1); }
+            break;
+        case UKE_PMIC_XM_PROP_CC_ORIENTATION:
+            if (val >= 0 && val <= 4) { d->CcOrientation = (uke_u32)val; d->ExtValidMask |= (1U << 2); }
+            break;
+        case UKE_PMIC_XM_PROP_ADAPTER_SVID:
+            d->AdapterSvid = (uke_u32)val;
+            d->ExtValidMask |= (1U << 3);
+            break;
+        case UKE_PMIC_XM_PROP_ADAPTER_ID:
+            d->AdapterId = (uke_u32)val;
+            d->ExtValidMask |= (1U << 4);
+            break;
+        case UKE_PMIC_XM_PROP_CURRENT_STATE:
+            d->CurrentState = (uke_u32)val;
+            d->ExtValidMask |= (1U << 5);
+            break;
+        case UKE_PMIC_XM_PROP_NIGHT_CHARGING:
+            d->NightCharging = (val != 0) ? 1U : 0U;
+            d->ExtValidMask |= (1U << 6);
+            break;
+        case UKE_PMIC_XM_PROP_INPUT_SUSPEND:
+            d->InputSuspend = (val != 0) ? 1U : 0U;
+            d->ExtValidMask |= (1U << 7);
+            break;
+        case UKE_PMIC_XM_PROP_CHARGE_CONTROL_EN:
+            d->ChargeControlEn = (val != 0) ? 1U : 0U;
+            d->ExtValidMask |= (1U << 8);
+            break;
+        case UKE_PMIC_XM_PROP_REAL_TYPE:
+            if (val >= 0) { d->XmRealType = (uke_u32)val; d->ExtValidMask |= (1U << 9); }
             break;
         case UKE_PMIC_XM_PROP_PDO2:
             d->Pdo2 = (uke_u32)val;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -694,6 +694,7 @@ int main(void)
         CHECK(offsetof(UKE_TOUCH_HAND_CAPTURE, Raw) == UKE_TOUCH_PEN_FRAME_SIZE);
         CHECK(offsetof(UKE_TOUCH_HAND_CAPTURE, InterruptTime100ns) == UKE_TOUCH_PEN_CAPTURE_SIZE);
         CHECK((uke_u32)IOCTL_UKE_TOUCH_GET_HAND_CAPTURE == 0x00226410U);
+        CHECK((uke_u32)IOCTL_UKE_TOUCH_TRIAL_P81C == 0x0022A414U);
         CHECK(UKE_PEN_INFO_FLAG_HAND_CAPTURE == 0x00000008U);
         CHECK(UKE_TOUCH_HAND_MAX_AGE_100NS == 500000ULL);
 
@@ -730,6 +731,16 @@ int main(void)
         raw[UKE_TOUCH_PEN_HAND_OFFSET + UKE_TOUCH_PEN_HAND_HEADER_SIZE] = 0x5AU;
         CHECK(UkeTouchPenPublishFrame(&rec, &seq, raw, sizeof(raw), 200ULL) ==
               (UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_HAND));
+        CHECK(UkeTouchPenFrameWithMode(rec.Flags, 0U) == rec.Flags);
+        CHECK(UkeTouchPenFrameWithMode(rec.Flags, UKE_TOUCH_PEN_SWITCH_P81C) ==
+              (rec.Flags | UKE_PEN_FRAME_FLAG_MODE_P81C));
+        CHECK(UkeTouchPenFrameWithMode(rec.Flags, UKE_TOUCH_PEN_SWITCH_M80P) ==
+              (rec.Flags | UKE_PEN_FRAME_FLAG_MODE_M80P));
+        CHECK(UkeTouchPenFrameWithMode(UKE_PEN_FRAME_FLAG_VALID, UKE_TOUCH_PEN_SWITCH_P81C) ==
+              UKE_PEN_FRAME_FLAG_VALID);
+        CHECK(UkeTouchPenFrameWithMode(UKE_PEN_FRAME_FLAG_HAND, UKE_TOUCH_PEN_SWITCH_P81C) ==
+              UKE_PEN_FRAME_FLAG_HAND);
+        rec.Flags = UkeTouchPenFrameWithMode(rec.Flags, UKE_TOUCH_PEN_SWITCH_P81C);
         CHECK(rec.Sequence == 12U);
         UkeTouchUpdateHandCapture(&slot, &rec, raw, t0);
         CHECK(UkeTouchHandCaptureReady(&slot, t0) == 1);
@@ -737,6 +748,7 @@ int main(void)
         CHECK(UkeTouchHandCaptureReady(&slot, t0 + UKE_TOUCH_HAND_MAX_AGE_100NS + 1ULL) == 0);
         CHECK(UkeTouchHandCaptureReady(&slot, t0 - 1ULL) == 0);
         CHECK(slot.Frame.Sequence == 12U);
+        CHECK((slot.Frame.Flags & UKE_PEN_FRAME_FLAG_MODE_P81C) != 0U);
         CHECK(slot.Frame.Timestamp100ns == 200ULL);
         CHECK(slot.InterruptTime100ns == t0);
         CHECK(slot.Raw[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] == UKE_TOUCH_PEN_SUBTYPE_HAND);

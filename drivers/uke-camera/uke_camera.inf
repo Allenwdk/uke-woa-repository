@@ -1,7 +1,7 @@
 ; SPDX-License-Identifier: MIT
 ;
 ; uke_camera.inf
-; UKE Dual-Camera AVStream (ks.sys) Driver for Xiaomi Pad 7 (SM7675 / uke) — v2.0.0.1
+; UKE Dual-Camera AVStream (ks.sys) Driver for Xiaomi Pad 7 (SM7675 / uke)
 ; Exposes Rear OV13B10 (1024x576 NV12) and Front OV08D10 (1600x1200 NV12) on ACPI\UKEC0001.
 ;
 
@@ -10,7 +10,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Camera
 ClassGuid   = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider    = %ProviderName%
-DriverVer   = 12/04/2026,2.0.0.4
+DriverVer   = 12/05/2026,2.0.0.14
 CatalogFile = uke_camera.cat
 PnpLockdown = 1
 
@@ -39,6 +39,12 @@ CopyFiles = UkeCam_CopyFiles
 
 [UkeCam_CopyFiles]
 uke_camera.sys,,,0x00000100
+
+[UkeCam_Inst.NT.HW]
+AddReg = UkeCam_DmaPolicy
+
+[UkeCam_DmaPolicy]
+HKR,,DmaRemappingCompatible,0x00010001,1
 
 [UkeCam_Inst.NT.Interfaces]
 AddInterface = %KSCATEGORY_CAPTURE%,      %UKE_CAM_REAR_REF%,  UkeCamRear.Interface

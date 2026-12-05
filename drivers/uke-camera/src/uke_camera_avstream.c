@@ -1,25 +1,28 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 /*
  * uke_camera_avstream.c - Pure Kernel AVStream (ks.sys) Dual-Camera Driver
  * for Xiaomi Pad 7 (SM7675 / uke) Windows 11 ARM64.
  *
  * Exposes TWO native Windows Camera interfaces (KSCATEGORY_VIDEO_CAMERA /
  * KSCATEGORY_CAPTURE / KSCATEGORY_VIDEO) from a single ACPI\UKEC0001 PDO
- * without requiring DSDT modifications:
+ * using the camera PDO's firmware resources:
  *   - Filter 0: Rear Camera  OV13B10 (1024x576  @ 30 fps NV12, 4-lane CSIPHY1)
  *   - Filter 1: Front Camera OV08D10 (1600x1200 @ 30 fps NV12, 2-lane CSIPHY4)
  *
  * Shared hardware (IFE-Lite0 / CSID-Lite0 / CAMCC / CAM_CESTA) is serialized
- * by a device-level KMUTEX so switching Rear <-> Front in Windows Camera app
- * cleanly stops one sensor and brings up the other with zero resource races.
+ * by a device-level mutex for stream and device power transitions.
  */
 
 #pragma warning(push)
 #pragma warning(disable: 4201 4214 4324)
-#include <ntddk.h>
+#include <ntifs.h>
 #include <windef.h>
 #include <ks.h>
 #include <ksmedia.h>
+#define RESHUB_USE_HELPER_ROUTINES
+#include <reshub.h>
+#include <spb.h>
+#include <gpio.h>
 #ifdef _M_ARM64
 #include <intrin.h>
 #endif
@@ -28,11 +31,6 @@
 #include "uke_camera_model.h"
 #include "uke_camera_hw.h"
 #include "uke_camera_isp.h"
-#include "../../common/tier0_hdr/uke_dma_quarantine.h"
-#include "../../common/tier3_km/uke_km_trace.h"
-
-UKE_TRACE_DEFINE_PROVIDER(g_UkeCamTrace, "UkeWoA.Camera", UKE_ETW_GUID_CAMERA);
-static PDRIVER_UNLOAD g_UkeCamOrigUnload = NULL;
 
 #define UKE_CAM_POOL_TAG            'maCU'
 #define UKE_CAM_FRAME_DURATION_100N 333333LL /* 30.0 fps */
@@ -62,16 +60,34 @@ typedef struct _UKE_CAM_CTRL_STATE {
     LONG  Brightness;       /* [-50..+50], default 0 */
     LONG  WhiteBalance;     /* [2800..6500], default 5000 */
     ULONG WhiteBalanceFlags;/* KSPROPERTY_VIDEOPROCAMP_FLAGS_AUTO / MANUAL */
-    LONG  Exposure;         /* [-11..-1], default -5 */
+    KSPIN_LOCK ExposureLock;
+    LONG  Exposure;         /* log2(seconds), retained across auto/manual changes */
     ULONG ExposureFlags;    /* KSPROPERTY_CAMERACONTROL_FLAGS_AUTO / MANUAL */
+    LONG  Focus;            /* [0..1023] CN3927V DAC code (Rear only) */
+    ULONG FocusFlags;       /* KSPROPERTY_CAMERACONTROL_FLAGS_AUTO / MANUAL */
 } UKE_CAM_CTRL_STATE;
 
 typedef struct _UKE_CAM_PIN_CTX UKE_CAM_PIN_CTX, *PUKE_CAM_PIN_CTX;
 
 typedef struct _UKE_CAM_DEV_EXT {
     PKSDEVICE            Device;
-    KEVENT               HwLock; /* SynchronizationEvent (initially signaled): safe across threads & syscalls */
+    KMUTEX               StreamLock;
+    BOOLEAN              DeviceD0;
     UKE_CAM_HW_CTX       HwCtx;
+    PDMA_ADAPTER         DmaAdapter;
+    NTSTATUS             DmaStatus;
+    NTSTATUS             DmaMappingStatus;
+    ULONG                DmaMappingBytes;
+    ULONG                DmaMappingSid[2];
+    BOOLEAN              DmaQuarantined;
+    HANDLE               FrontSpb;
+    NTSTATUS             FrontSpbStatus;
+    ULONG                FrontSpbResourceCount;
+    HANDLE               Gpio[UKE_CAM_GPIO_OUTPUT_COUNT];
+    NTSTATUS             GpioStatus[2];
+    NTSTATUS             GpioPropertyStatus;
+    ULONG                GpioResourceCount;
+    ULONG                GpioResourceMask;
     BOOLEAN              RearReady;
     BOOLEAN              FrontReady;
 
@@ -83,22 +99,19 @@ typedef struct _UKE_CAM_DEV_EXT {
     PVOID                GccCamPageBase;
     PVOID                CamCcBase;
     PVOID                TlmmBase;
-    PVOID                GccQup1S0PageBase;
-    PVOID                GccQup1WrapPageBase;
-    PVOID                GccVotePageBase;
-    PVOID                Qup1Se0Base;
-    PVOID                SmmuBase;
     PVOID                Csiphy1Base;
     PVOID                Csiphy4Base;
     PVOID                IfeLite0Base;
     PVOID                CpasTopBase;
     PVOID                CamCestaBase;
+    PVOID                SmmuBase;
+    PVOID                Qup1Se0Base;
+    PVOID                GccQup1S0PageBase;
+    PVOID                GccQup1WrapPageBase;
+    PVOID                GccVotePageBase;
 
     UKE_CAM_CTRL_STATE   Ctrl[2];
-    FAST_MUTEX           ActivePinLock;
     PUKE_CAM_PIN_CTX     ActivePin;
-    volatile LONG        DeviceStopped;
-    UKE_DMA_QUARANTINE_LEDGER DmaQuarantine;
 
     /* Lightweight live diagnostics (flushed to Services\uke_camera\Parameters) */
     volatile LONG        DiagStartCalls;
@@ -116,6 +129,17 @@ typedef struct _UKE_CAM_DEV_EXT {
     volatile LONG        DiagNotReady;
     volatile LONG        DiagDelivered;
     volatile LONG        DiagStopCalls;
+    volatile LONG        DiagSmmuFallback;
+    volatile LONG        DiagActiveMode;
+    volatile LONG        DiagActiveW;
+    volatile LONG        DiagActiveH;
+    volatile LONG        DiagAfEepromOk;
+    volatile LONG        DiagAfEepromRaw;
+    volatile LONG        DiagAfMacro;
+    volatile LONG        DiagAfInf;
+    volatile LONG        DiagAfActive;
+    volatile LONG        DiagAfCode;
+    volatile LONG        DiagAfSharpness;
 } UKE_CAM_DEV_EXT, *PUKE_CAM_DEV_EXT;
 
 struct _UKE_CAM_PIN_CTX {
@@ -123,8 +147,9 @@ struct _UKE_CAM_PIN_CTX {
     PKSPIN                 Pin;
     BOOLEAN                IsFront;
     BOOLEAN                DmaAllocated;
+    BOOLEAN                UsedContigDma;
     BOOLEAN                Streaming;
-    BOOLEAN                HwLockHeld;
+    uke_u32                SensorMode;
 
     volatile uke_u8       *BufVa[2];
     uke_u64                BufPa[2];
@@ -142,14 +167,11 @@ struct _UKE_CAM_PIN_CTX {
 
     UKE_ISP_GEOM           IspGeom;
     UKE_ISP_STATE          IspState;
+    UKE_AF_STATE           AfState;
     UKE_CAM_STREAM_SESSION Session;
 
     volatile LONG          StopFlag;
-    KEVENT                 StopEvent;
-    PKTHREAD               WorkerThread;
-    FAST_MUTEX             StopLock;
-    EX_RUNDOWN_REF         PinRundown;
-    BOOLEAN                DmaQuarantined;
+    HANDLE                 WorkerHandle;
 
     LONGLONG               StartTime100Ns;
     ULONGLONG              PictureNumber;
@@ -187,53 +209,213 @@ static uke_u64 UkeCamHwGetTimeUsCb(void *UserCtx)
     return (uke_u64)(KeQueryInterruptTime() / 10ULL);
 }
 
-static int UkeCamHwAllocDmaCb(
-    void *UserCtx,
-    uke_u32 Bytes,
-    volatile uke_u8 **OutVa,
-    uke_u64 *OutPa
-)
+static NTSTATUS UkeCamAcquireDma(PUKE_CAM_DEV_EXT devExt)
 {
-    PHYSICAL_ADDRESS low = { 0 };
-    PHYSICAL_ADDRESS high;
-    PHYSICAL_ADDRESS boundary = { 0 };
-    PHYSICAL_ADDRESS pa;
-    PVOID va;
+    PDEVICE_OBJECT pdo = devExt->Device->PhysicalDeviceObject;
+    DMA_IOMMU_INTERFACE_EX iommu = { 0 };
+    INPUT_MAPPING_ELEMENT mappings[2] = { 0 };
+    DEVICE_DESCRIPTION desc = { 0 };
+    ULONG mapBytes = 0U, mapRegisters = 0U;
+    NTSTATUS status = IoGetIommuInterfaceEx(DMA_IOMMU_INTERFACE_EX_VERSION_2, 0, &iommu);
 
-    UNREFERENCED_PARAMETER(UserCtx);
-    if (OutVa == NULL || OutPa == NULL || Bytes == 0U) {
-        return 0;
+    if (!NT_SUCCESS(status)) {
+        devExt->DmaMappingStatus = status;
+        return status;
     }
-    *OutVa = NULL;
-    *OutPa = 0ULL;
-
-    high.QuadPart = 0xFFFFFFFFLL;
-    va = MmAllocateContiguousMemorySpecifyCache((SIZE_T)Bytes, low, high, boundary, MmNonCached);
-    if (va == NULL) {
-        return 0;
+    if (iommu.V2.QueryInputMappings == NULL) {
+        devExt->DmaMappingStatus = STATUS_NOT_SUPPORTED;
+        return STATUS_NOT_SUPPORTED;
     }
-    pa = MmGetPhysicalAddress(va);
-    if ((uke_u64)pa.QuadPart == 0ULL || (uke_u64)pa.QuadPart > 0xFFFFFFFFULL) {
-        MmFreeContiguousMemorySpecifyCache(va, (SIZE_T)Bytes, MmNonCached);
-        return 0;
+    status = iommu.V2.QueryInputMappings(pdo, mappings, sizeof(mappings), &mapBytes);
+    devExt->DmaMappingStatus = status;
+    devExt->DmaMappingBytes = mapBytes;
+    if (NT_SUCCESS(status) && mapBytes == sizeof(mappings)) {
+        devExt->DmaMappingSid[0] = mappings[0].InputMappingId;
+        devExt->DmaMappingSid[1] = mappings[1].InputMappingId;
     }
-    RtlZeroMemory(va, (SIZE_T)Bytes);
-#ifdef _M_ARM64
-    __dsb(_ARM64_BARRIER_SY);
-#else
-    KeMemoryBarrier();
-#endif
-    *OutVa = (volatile uke_u8 *)va;
-    *OutPa = (uke_u64)pa.QuadPart;
-    return 1;
+    if (!NT_SUCCESS(status) || mapBytes != sizeof(mappings) ||
+        !((mappings[0].InputMappingId == UKE_CAM_IFE_SMMU_SID &&
+           mappings[1].InputMappingId == (UKE_CAM_IFE_SMMU_SID | UKE_CAM_IFE_SMMU_SID_MASK)) ||
+          (mappings[1].InputMappingId == UKE_CAM_IFE_SMMU_SID &&
+           mappings[0].InputMappingId == (UKE_CAM_IFE_SMMU_SID | UKE_CAM_IFE_SMMU_SID_MASK)))) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    desc.Version = DEVICE_DESCRIPTION_VERSION3;
+    desc.Master = TRUE;
+    desc.InterfaceType = Internal;
+    desc.DmaAddressWidth = 32U;
+    desc.MaximumLength = UKE_ISP_FRONT_DMA_BYTES;
+    devExt->DmaAdapter = IoGetDmaAdapter(pdo, &desc, &mapRegisters);
+    return devExt->DmaAdapter != NULL ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
-static void UkeCamHwFreeDmaCb(void *UserCtx, volatile uke_u8 *Va, uke_u32 Bytes)
+static VOID UkeCamReleaseDma(PUKE_CAM_DEV_EXT devExt)
 {
-    UNREFERENCED_PARAMETER(UserCtx);
-    if (Va != NULL && Bytes > 0U) {
-        MmFreeContiguousMemorySpecifyCache((PVOID)(ULONG_PTR)Va, (SIZE_T)Bytes, MmNonCached);
+    if (devExt->DmaAdapter != NULL && !devExt->DmaQuarantined) {
+        devExt->DmaAdapter->DmaOperations->PutDmaAdapter(devExt->DmaAdapter);
+        devExt->DmaAdapter = NULL;
     }
+}
+
+static NTSTATUS UkeCamOpenResource(PUNICODE_STRING path, ACCESS_MASK access, HANDLE *handle)
+{
+    OBJECT_ATTRIBUTES attributes;
+    IO_STATUS_BLOCK io;
+
+    InitializeObjectAttributes(&attributes, path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    return ZwCreateFile(handle, access | SYNCHRONIZE, &attributes, &io, NULL,
+                        FILE_ATTRIBUTE_NORMAL, 0, FILE_OPEN,
+                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+}
+
+static NTSTATUS UkeCamOpenConnection(LARGE_INTEGER connection, ACCESS_MASK access, HANDLE *handle)
+{
+    WCHAR buffer[RESOURCE_HUB_PATH_SIZE / sizeof(WCHAR)];
+    UNICODE_STRING path;
+    NTSTATUS status;
+
+    RtlInitEmptyUnicodeString(&path, buffer, sizeof(buffer));
+    status = RESOURCE_HUB_CREATE_PATH_FROM_ID(&path, connection.LowPart, (ULONG)connection.HighPart);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    return UkeCamOpenResource(&path, access, handle);
+}
+
+static NTSTATUS UkeCamGetGpioOutput(HANDLE hub, LARGE_INTEGER connection, UKE_CAM_GPIO_OUTPUT *output)
+{
+    RH_QUERY_CONNECTION_PROPERTIES_INPUT_BUFFER input = { 0 };
+    union {
+        RH_QUERY_CONNECTION_PROPERTIES_OUTPUT_BUFFER Header;
+        UCHAR Bytes[128];
+    } reply = { 0 };
+    IO_STATUS_BLOCK io = { 0 };
+    const ULONG headerBytes = FIELD_OFFSET(RH_QUERY_CONNECTION_PROPERTIES_OUTPUT_BUFFER, ConnectionProperties);
+    NTSTATUS status;
+
+    input.Version = RH_QUERY_CONNECTION_PROPERTIES_INPUT_VERSION;
+    input.QueryType = ConnectionIdType;
+    input.u.ConnectionId = connection;
+    status = ZwDeviceIoControlFile(hub, NULL, NULL, NULL, &io,
+                                  IOCTL_RH_QUERY_CONNECTION_PROPERTIES, &input, sizeof(input),
+                                  &reply, sizeof(reply));
+    if (!NT_SUCCESS(status)) return status;
+    if (io.Information < headerBytes || io.Information > sizeof(reply) ||
+        reply.Header.Version != RH_QUERY_CONNECTION_PROPERTIES_OUTPUT_VERSION ||
+        reply.Header.PropertiesLength > io.Information - headerBytes) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    *output = UkeCamDecodeGpioOutput(reply.Bytes + headerBytes, reply.Header.PropertiesLength);
+    return *output != UKE_CAM_GPIO_OUTPUT_COUNT ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
+}
+
+static NTSTATUS UkeCamSetGpioLevel(HANDLE gpio, uke_u8 level)
+{
+    IO_STATUS_BLOCK io = { 0 };
+    return ZwDeviceIoControlFile(gpio, NULL, NULL, NULL, &io,
+                                 IOCTL_GPIO_WRITE_PINS, &level, sizeof(level), NULL, 0U);
+}
+
+static NTSTATUS UkeCamOpenGpioLow(LARGE_INTEGER connection, HANDLE *gpio)
+{
+    NTSTATUS status = UkeCamOpenConnection(connection, GENERIC_WRITE, gpio);
+    if (NT_SUCCESS(status)) {
+        status = UkeCamSetGpioLevel(*gpio, 0U);
+        if (!NT_SUCCESS(status)) {
+            ZwClose(*gpio);
+            *gpio = NULL;
+        }
+    }
+    return status;
+}
+
+static NTSTATUS UkeCamResolveGpioConnections(const LARGE_INTEGER *connections, ULONG count,
+                                             LARGE_INTEGER *ids, ULONG *mask)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(RESOURCE_HUB_DEVICE_NAME);
+    HANDLE hub = NULL;
+    NTSTATUS status;
+
+    *mask = 0U;
+    if (count == 0U || count > UKE_CAM_GPIO_OUTPUT_COUNT) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    status = UkeCamOpenResource(&path, GENERIC_READ | GENERIC_WRITE, &hub);
+    if (!NT_SUCCESS(status)) return status;
+    for (ULONG i = 0U; i < count; ++i) {
+        UKE_CAM_GPIO_OUTPUT output;
+        status = UkeCamGetGpioOutput(hub, connections[i], &output);
+        if (!NT_SUCCESS(status)) break;
+        if ((*mask & (1U << output)) != 0U) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            break;
+        }
+        ids[output] = connections[i];
+        *mask |= 1U << output;
+    }
+    ZwClose(hub);
+    return status;
+}
+
+static VOID UkeCamSetUpGpio(PUKE_CAM_DEV_EXT devExt, const LARGE_INTEGER *ids)
+{
+    for (ULONG sensor = 0U; sensor < 2U; ++sensor) {
+        ULONG reset = sensor == 0U ? UKE_CAM_GPIO_WIDE_RESET : UKE_CAM_GPIO_FRONT_RESET;
+        ULONG avdd = sensor == 0U ? UKE_CAM_GPIO_WIDE_AVDD : UKE_CAM_GPIO_FRONT_AVDD;
+        ULONG required = (1U << reset) | (1U << avdd);
+        NTSTATUS pair = devExt->GpioPropertyStatus;
+        if (NT_SUCCESS(pair)) {
+            pair = (devExt->GpioResourceMask & required) == required
+                ? UkeCamOpenGpioLow(ids[reset], &devExt->Gpio[reset])
+                : STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        if (NT_SUCCESS(pair)) {
+            pair = UkeCamOpenGpioLow(ids[avdd], &devExt->Gpio[avdd]);
+            if (!NT_SUCCESS(pair)) {
+                ZwClose(devExt->Gpio[reset]);
+                devExt->Gpio[reset] = NULL;
+            }
+        }
+        devExt->GpioStatus[sensor] = pair;
+    }
+}
+
+static uke_u32 UkeCamGpioWrite(void *context, UKE_CAM_GPIO_OUTPUT output, uke_u8 level)
+{
+    PUKE_CAM_DEV_EXT devExt = context;
+
+    if ((ULONG)output >= UKE_CAM_GPIO_OUTPUT_COUNT || devExt->Gpio[output] == NULL) {
+        return UKE_CAM_HW_ERR_NOT_MAPPED;
+    }
+    return NT_SUCCESS(UkeCamSetGpioLevel(devExt->Gpio[output], level))
+        ? UKE_CAM_HW_OK : UKE_CAM_HW_ERR_NOT_MAPPED;
+}
+
+static uke_u32 UkeCamFrontSpbWrite(void *context, uke_u8 reg, uke_u8 value)
+{
+    PUKE_CAM_DEV_EXT devExt = context;
+    UCHAR bytes[] = {reg, value};
+    IO_STATUS_BLOCK io = { 0 };
+    NTSTATUS status = ZwWriteFile(devExt->FrontSpb, NULL, NULL, NULL, &io,
+                                  bytes, sizeof(bytes), NULL, NULL);
+    return NT_SUCCESS(status) && io.Information == sizeof(bytes)
+        ? UKE_CAM_HW_OK : UKE_CAM_HW_ERR_SENSOR_WR;
+}
+
+static uke_u32 UkeCamFrontSpbRead(void *context, uke_u8 reg, uke_u8 *out, uke_u32 bytes)
+{
+    PUKE_CAM_DEV_EXT devExt = context;
+    SPB_TRANSFER_LIST_AND_ENTRIES(2) seq;
+    IO_STATUS_BLOCK io = { 0 };
+    NTSTATUS status;
+
+    SPB_TRANSFER_LIST_INIT(&seq.List, 2);
+    seq.List.Transfers[0] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(
+        SpbTransferDirectionToDevice, 0, &reg, sizeof(reg));
+    seq.ExtraTransfers[0] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(
+        SpbTransferDirectionFromDevice, 0, out, bytes);
+    status = ZwDeviceIoControlFile(devExt->FrontSpb, NULL, NULL, NULL, &io,
+                                  IOCTL_SPB_EXECUTE_SEQUENCE, &seq, sizeof(seq), NULL, 0);
+    return NT_SUCCESS(status) && io.Information == sizeof(reg) + bytes
+        ? UKE_CAM_HW_OK : UKE_CAM_HW_ERR_GENI_BUS_ERROR;
 }
 
 static PVOID UkeCamMapFixed(ULONGLONG physAddr, ULONG size)
@@ -245,16 +427,16 @@ static PVOID UkeCamMapFixed(ULONGLONG physAddr, ULONG size)
 
 static VOID UkeCamUnmapAllMmio(PUKE_CAM_DEV_EXT devExt)
 {
-    if (devExt->CamCestaBase != NULL)        { MmUnmapIoSpace(devExt->CamCestaBase,        UKE_CAM_CESTA_SIZE);           devExt->CamCestaBase        = NULL; }
+    if (devExt->Qup1Se0Base != NULL)         { MmUnmapIoSpace(devExt->Qup1Se0Base,         UKE_CAM_QUP1_SE0_SIZE);         devExt->Qup1Se0Base         = NULL; }
+    if (devExt->GccVotePageBase != NULL)     { MmUnmapIoSpace(devExt->GccVotePageBase,     UKE_CAM_GCC_VOTE_PAGE_SIZE);    devExt->GccVotePageBase     = NULL; }
+    if (devExt->GccQup1WrapPageBase != NULL) { MmUnmapIoSpace(devExt->GccQup1WrapPageBase, UKE_CAM_GCC_QUP1_WR_PAGE_SIZE); devExt->GccQup1WrapPageBase = NULL; }
+    if (devExt->GccQup1S0PageBase != NULL)   { MmUnmapIoSpace(devExt->GccQup1S0PageBase,   UKE_CAM_GCC_QUP1_S0_PAGE_SIZE); devExt->GccQup1S0PageBase   = NULL; }
+    if (devExt->SmmuBase != NULL)            { MmUnmapIoSpace(devExt->SmmuBase,            UKE_CAM_APPS_SMMU_SIZE);        devExt->SmmuBase            = NULL; }
+    if (devExt->CamCestaBase != NULL)        { MmUnmapIoSpace(devExt->CamCestaBase,        UKE_CAM_CESTA_SIZE);            devExt->CamCestaBase        = NULL; }
     if (devExt->CpasTopBase != NULL)         { MmUnmapIoSpace(devExt->CpasTopBase,         UKE_CAM_CPAS_TOP_SIZE);        devExt->CpasTopBase         = NULL; }
     if (devExt->IfeLite0Base != NULL)        { MmUnmapIoSpace(devExt->IfeLite0Base,        UKE_CAM_IFE_LITE0_SIZE);       devExt->IfeLite0Base        = NULL; }
     if (devExt->Csiphy4Base != NULL)         { MmUnmapIoSpace(devExt->Csiphy4Base,         UKE_CAM_CSIPHY4_SIZE);         devExt->Csiphy4Base         = NULL; }
     if (devExt->Csiphy1Base != NULL)         { MmUnmapIoSpace(devExt->Csiphy1Base,         UKE_CAM_CSIPHY1_SIZE);         devExt->Csiphy1Base         = NULL; }
-    if (devExt->SmmuBase != NULL)            { MmUnmapIoSpace(devExt->SmmuBase,            UKE_CAM_APPS_SMMU_SIZE);       devExt->SmmuBase            = NULL; }
-    if (devExt->Qup1Se0Base != NULL)         { MmUnmapIoSpace(devExt->Qup1Se0Base,         UKE_CAM_QUP1_SE0_SIZE);        devExt->Qup1Se0Base         = NULL; }
-    if (devExt->GccVotePageBase != NULL)     { MmUnmapIoSpace(devExt->GccVotePageBase,     UKE_CAM_GCC_VOTE_PAGE_SIZE);   devExt->GccVotePageBase     = NULL; }
-    if (devExt->GccQup1WrapPageBase != NULL) { MmUnmapIoSpace(devExt->GccQup1WrapPageBase, UKE_CAM_GCC_QUP1_WR_PAGE_SIZE);devExt->GccQup1WrapPageBase = NULL; }
-    if (devExt->GccQup1S0PageBase != NULL)   { MmUnmapIoSpace(devExt->GccQup1S0PageBase,   UKE_CAM_GCC_QUP1_S0_PAGE_SIZE);devExt->GccQup1S0PageBase   = NULL; }
     if (devExt->TlmmBase != NULL)            { MmUnmapIoSpace(devExt->TlmmBase,            UKE_CAM_TLMM_SIZE);            devExt->TlmmBase            = NULL; }
     if (devExt->CamCcBase != NULL)           { MmUnmapIoSpace(devExt->CamCcBase,           UKE_CAM_CAMCC_SIZE);           devExt->CamCcBase           = NULL; }
     if (devExt->GccCamPageBase != NULL)      { MmUnmapIoSpace(devExt->GccCamPageBase,      UKE_CAM_GCC_CAM_PAGE_SIZE);    devExt->GccCamPageBase      = NULL; }
@@ -309,6 +491,18 @@ static VOID UkeCamWriteDiag(PUKE_CAM_DEV_EXT devExt)
             { L"StartOk",       devExt->DiagStartOk },
             { L"StartLastErr",  devExt->DiagStartLastErr },
             { L"StartLastStep", devExt->DiagStartLastStep },
+            { L"DmaStatus",      devExt->DmaStatus },
+            { L"DmaMappingStatus", devExt->DmaMappingStatus },
+            { L"DmaMappingBytes",  (LONG)devExt->DmaMappingBytes },
+            { L"DmaMappingSid0",   (LONG)devExt->DmaMappingSid[0] },
+            { L"DmaMappingSid1",   (LONG)devExt->DmaMappingSid[1] },
+            { L"FrontSpbStatus",   devExt->FrontSpbStatus },
+            { L"FrontSpbResources", (LONG)devExt->FrontSpbResourceCount },
+            { L"GpioResources",   (LONG)devExt->GpioResourceCount },
+            { L"GpioResourceMask", (LONG)devExt->GpioResourceMask },
+            { L"GpioPropertyStatus", devExt->GpioPropertyStatus },
+            { L"RearGpioStatus",  devExt->GpioStatus[0] },
+            { L"FrontGpioStatus", devExt->GpioStatus[1] },
             { L"WaitOk",        devExt->DiagWaitOk },
             { L"WaitTimeout",   devExt->DiagWaitTimeout },
             { L"FramesReady",   devExt->DiagFramesReady },
@@ -320,6 +514,17 @@ static VOID UkeCamWriteDiag(PUKE_CAM_DEV_EXT devExt)
             { L"NotReady",      devExt->DiagNotReady },
             { L"Delivered",     devExt->DiagDelivered },
             { L"StopCalls",     devExt->DiagStopCalls },
+            { L"SmmuFallback",  devExt->DiagSmmuFallback },
+            { L"ActiveMode",    devExt->DiagActiveMode },
+            { L"ActiveWidth",   devExt->DiagActiveW },
+            { L"ActiveHeight",  devExt->DiagActiveH },
+            { L"AfEepromOk",    devExt->DiagAfEepromOk },
+            { L"AfEepromRaw",   devExt->DiagAfEepromRaw },
+            { L"AfMacroDac",    devExt->DiagAfMacro },
+            { L"AfInfDac",      devExt->DiagAfInf },
+            { L"AfActive",      devExt->DiagAfActive },
+            { L"AfCurrentCode", devExt->DiagAfCode },
+            { L"AfSharpness",   devExt->DiagAfSharpness },
         };
         ULONG i;
         for (i = 0U; i < SIZEOF_ARRAY(items); ++i) {
@@ -332,8 +537,59 @@ static VOID UkeCamWriteDiag(PUKE_CAM_DEV_EXT devExt)
     ZwClose(hKey);
 }
 
+static int UkeCamAllocContigDma32(uke_u32 bytes, volatile uke_u8 **outVa, uke_u64 *outPa)
+{
+    PHYSICAL_ADDRESS low = { 0 };
+    PHYSICAL_ADDRESS high;
+    PHYSICAL_ADDRESS boundary = { 0 };
+    PHYSICAL_ADDRESS pa;
+    PVOID va;
+
+    if (outVa == NULL || outPa == NULL || bytes == 0U) {
+        return 0;
+    }
+    *outVa = NULL;
+    *outPa = 0ULL;
+    high.QuadPart = 0xFFFFFFFFLL;
+    va = MmAllocateContiguousMemorySpecifyCache((SIZE_T)bytes, low, high, boundary, MmNonCached);
+    if (va == NULL) {
+        return 0;
+    }
+    pa = MmGetPhysicalAddress(va);
+    if ((uke_u64)pa.QuadPart == 0ULL || (uke_u64)pa.QuadPart > 0xFFFFFFFFULL) {
+        MmFreeContiguousMemorySpecifyCache(va, (SIZE_T)bytes, MmNonCached);
+        return 0;
+    }
+    RtlZeroMemory(va, (SIZE_T)bytes);
+#ifdef _M_ARM64
+    __dsb(_ARM64_BARRIER_SY);
+#else
+    KeMemoryBarrier();
+#endif
+    *outVa = (volatile uke_u8 *)va;
+    *outPa = (uke_u64)pa.QuadPart;
+    return 1;
+}
+
+static int UkeCamHwAllocDmaCb(void *UserCtx, uke_u32 Bytes, volatile uke_u8 **OutVa, uke_u64 *OutPa)
+{
+    UNREFERENCED_PARAMETER(UserCtx);
+    return UkeCamAllocContigDma32(Bytes, OutVa, OutPa);
+}
+
+static void UkeCamHwFreeDmaCb(void *UserCtx, volatile uke_u8 *Va, uke_u32 Bytes)
+{
+    UNREFERENCED_PARAMETER(UserCtx);
+    if (Va != NULL && Bytes > 0U) {
+        MmFreeContiguousMemorySpecifyCache((PVOID)(ULONG_PTR)Va, (SIZE_T)Bytes, MmNonCached);
+    }
+}
+
 static VOID UkeCamPinFreeBuffers(PUKE_CAM_PIN_CTX pinCtx)
 {
+    PDMA_ADAPTER adapter = pinCtx->DevExt->DmaAdapter;
+
+    ExAcquireFastMutex(&pinCtx->FrameLock);
     if (pinCtx->Nv12Buf[1] != NULL) {
         ExFreePoolWithTag(pinCtx->Nv12Buf[1], UKE_CAM_POOL_TAG);
         pinCtx->Nv12Buf[1] = NULL;
@@ -342,19 +598,22 @@ static VOID UkeCamPinFreeBuffers(PUKE_CAM_PIN_CTX pinCtx)
         ExFreePoolWithTag(pinCtx->Nv12Buf[0], UKE_CAM_POOL_TAG);
         pinCtx->Nv12Buf[0] = NULL;
     }
-    if (pinCtx->BufVa[1] != NULL) {
-        if (!pinCtx->DmaQuarantined) {
-            UkeCamHwFreeDmaCb(pinCtx->DevExt, pinCtx->BufVa[1], pinCtx->DmaBytes);
+    for (ULONG i = 0U; i < 2U; ++i) {
+        if (pinCtx->BufVa[i] != NULL) {
+            if (!pinCtx->Session.DmaUnquiesced) {
+                if (pinCtx->UsedContigDma) {
+                    MmFreeContiguousMemorySpecifyCache((PVOID)(ULONG_PTR)pinCtx->BufVa[i],
+                                                       (SIZE_T)pinCtx->DmaBytes, MmNonCached);
+                } else if (adapter != NULL) {
+                    PHYSICAL_ADDRESS logical;
+                    logical.QuadPart = (LONGLONG)pinCtx->BufPa[i];
+                    adapter->DmaOperations->FreeCommonBuffer(adapter, pinCtx->DmaBytes, logical,
+                        (PVOID)pinCtx->BufVa[i], FALSE);
+                }
+            }
+            pinCtx->BufVa[i] = NULL;
+            pinCtx->BufPa[i] = 0ULL;
         }
-        pinCtx->BufVa[1] = NULL;
-        pinCtx->BufPa[1] = 0ULL;
-    }
-    if (pinCtx->BufVa[0] != NULL) {
-        if (!pinCtx->DmaQuarantined) {
-            UkeCamHwFreeDmaCb(pinCtx->DevExt, pinCtx->BufVa[0], pinCtx->DmaBytes);
-        }
-        pinCtx->BufVa[0] = NULL;
-        pinCtx->BufPa[0] = 0ULL;
     }
     if (pinCtx->RowScratch != NULL) {
         ExFreePoolWithTag(pinCtx->RowScratch, UKE_CAM_POOL_TAG);
@@ -362,16 +621,25 @@ static VOID UkeCamPinFreeBuffers(PUKE_CAM_PIN_CTX pinCtx)
         pinCtx->RowScratchBytes = 0U;
     }
     pinCtx->DmaAllocated = FALSE;
+    pinCtx->UsedContigDma = FALSE;
+    ExReleaseFastMutex(&pinCtx->FrameLock);
 }
 
 static NTSTATUS UkeCamPinAllocBuffers(PUKE_CAM_PIN_CTX pinCtx)
 {
+    PDMA_ADAPTER adapter = pinCtx->DevExt->DmaAdapter;
+    const BOOLEAN useContig = (adapter == NULL && pinCtx->DevExt->SmmuBase != NULL) ? TRUE : FALSE;
+
+    if ((adapter == NULL && !useContig) || pinCtx->DevExt->DmaQuarantined) {
+        return STATUS_DEVICE_NOT_READY;
+    }
     if (pinCtx->DmaAllocated) {
         return STATUS_SUCCESS;
     }
-    pinCtx->DmaBytes        = pinCtx->IsFront ? UKE_ISP_FRONT_DMA_BYTES  : UKE_ISP_REAR_DMA_BYTES;
-    pinCtx->OutFrameBytes   = pinCtx->IsFront ? UKE_ISP_FRONT_NV12_BYTES : UKE_ISP_REAR_NV12_BYTES;
+    pinCtx->DmaBytes        = pinCtx->IspGeom.SrcStride * pinCtx->IspGeom.SrcHeight;
+    pinCtx->OutFrameBytes   = (pinCtx->IspGeom.OutWidth * pinCtx->IspGeom.OutHeight * 3U) / 2U;
     pinCtx->RowScratchBytes = 4U * pinCtx->IspGeom.SrcStride;
+    pinCtx->UsedContigDma   = useContig;
 
     pinCtx->RowScratch = (uke_u8 *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, (SIZE_T)pinCtx->RowScratchBytes, UKE_CAM_POOL_TAG);
@@ -386,13 +654,31 @@ static NTSTATUS UkeCamPinAllocBuffers(PUKE_CAM_PIN_CTX pinCtx)
         UkeCamPinFreeBuffers(pinCtx);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    if (!UkeCamHwAllocDmaCb(pinCtx->DevExt, pinCtx->DmaBytes, &pinCtx->BufVa[0], &pinCtx->BufPa[0])) {
-        UkeCamPinFreeBuffers(pinCtx);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    for (ULONG i = 0U; i < 2U; ++i) {
+        if (useContig) {
+            if (!UkeCamAllocContigDma32(pinCtx->DmaBytes, &pinCtx->BufVa[i], &pinCtx->BufPa[i])) {
+                UkeCamPinFreeBuffers(pinCtx);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        } else {
+            PHYSICAL_ADDRESS logical = { 0 };
+            PVOID buffer = adapter->DmaOperations->AllocateCommonBuffer(adapter, pinCtx->DmaBytes, &logical, FALSE);
+            if (buffer == NULL) {
+                UkeCamPinFreeBuffers(pinCtx);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            pinCtx->BufVa[i] = (volatile uke_u8 *)buffer;
+            pinCtx->BufPa[i] = (uke_u64)logical.QuadPart;
+            if (logical.QuadPart == MmGetPhysicalAddress(buffer).QuadPart) {
+                UkeCamPinFreeBuffers(pinCtx);
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            RtlZeroMemory(buffer, pinCtx->DmaBytes);
+        }
     }
-    if (!UkeCamHwAllocDmaCb(pinCtx->DevExt, pinCtx->DmaBytes, &pinCtx->BufVa[1], &pinCtx->BufPa[1])) {
+    if (!UkeCamIsDmaBufferPairValid(pinCtx->BufPa[0], pinCtx->BufPa[1], pinCtx->DmaBytes)) {
         UkeCamPinFreeBuffers(pinCtx);
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     pinCtx->DmaAllocated = TRUE;
     return STATUS_SUCCESS;
@@ -400,12 +686,19 @@ static NTSTATUS UkeCamPinAllocBuffers(PUKE_CAM_PIN_CTX pinCtx)
 
 static VOID UkeCamSyncControlsToIsp(PUKE_CAM_PIN_CTX pinCtx)
 {
-    const UKE_CAM_CTRL_STATE *ctrl = &pinCtx->DevExt->Ctrl[pinCtx->IsFront ? 1U : 0U];
+    UKE_CAM_CTRL_STATE *ctrl = &pinCtx->DevExt->Ctrl[pinCtx->IsFront ? 1U : 0U];
+    KIRQL irql;
     pinCtx->IspState.BrightnessOffset = (uke_i32)ctrl->Brightness;
     pinCtx->IspState.AwbAuto          = ((ctrl->WhiteBalanceFlags & KSPROPERTY_VIDEOPROCAMP_FLAGS_AUTO) != 0U) ? 1U : 0U;
     pinCtx->IspState.ManualWbKelvin   = (uke_u32)ctrl->WhiteBalance;
+    KeAcquireSpinLock(&ctrl->ExposureLock, &irql);
     pinCtx->IspState.AeAuto           = ((ctrl->ExposureFlags & KSPROPERTY_CAMERACONTROL_FLAGS_AUTO) != 0U) ? 1U : 0U;
     pinCtx->IspState.ManualExpEv      = (uke_i32)ctrl->Exposure;
+    if (!pinCtx->IsFront) {
+        pinCtx->AfState.AutoEnabled = ((ctrl->FocusFlags & KSPROPERTY_CAMERACONTROL_FLAGS_AUTO) != 0U) ? 1U : 0U;
+        pinCtx->AfState.ManualCode  = (uke_u16)((ctrl->Focus < 0) ? 0 : ((ctrl->Focus > 1023) ? 1023 : ctrl->Focus));
+    }
+    KeReleaseSpinLock(&ctrl->ExposureLock, irql);
 }
 
 static VOID UkeCamStreamWorker(PVOID StartContext)
@@ -482,176 +775,123 @@ static VOID UkeCamStreamWorker(PVOID StartContext)
         KsPinAttemptProcessing(pinCtx->Pin, TRUE);
 
         /* 10 Hz damped AE + Gray-World AWB */
-        UkeIspUpdateAeAwb(&pinCtx->IspState, &stats, &newExp, &newGain, &aeChanged);
-        if (aeChanged && InterlockedCompareExchange(&pinCtx->StopFlag, 0, 0) == 0) {
-            (void)UkeCamHwStreamSetExpGain(&devExt->HwCtx, &pinCtx->Session, newExp, newGain);
+        {
+            const uke_u32 oldExp = pinCtx->IspState.ExpLines;
+            const uke_u32 oldGainQ8 = pinCtx->IspState.GainQ8;
+            UkeIspUpdateAeAwb(&pinCtx->IspState, &stats, &newExp, &newGain, &aeChanged);
+            if (aeChanged && InterlockedCompareExchange(&pinCtx->StopFlag, 0, 0) == 0 &&
+                UkeCamHwStreamSetExpGain(&devExt->HwCtx, &pinCtx->Session, newExp, newGain) != UKE_CAM_HW_OK) {
+                pinCtx->IspState.ExpLines = oldExp;
+                pinCtx->IspState.GainQ8 = oldGainQ8;
+            }
+        }
+
+        /* Rear CN3927V Contrast Auto-Focus / Manual Focus */
+        if (!pinCtx->IsFront && pinCtx->Session.AfActive != 0U &&
+            InterlockedCompareExchange(&pinCtx->StopFlag, 0, 0) == 0) {
+            uke_u16 newCode = 0U;
+            devExt->DiagAfSharpness = (LONG)(stats.Sharpness > 0x7FFFFFFFULL ? 0x7FFFFFFFULL : stats.Sharpness);
+            if (UkeAfStep(&pinCtx->AfState, stats.Sharpness, &newCode)) {
+                if (UkeCamHwRearActuatorSetCode(&devExt->HwCtx, &pinCtx->Session, newCode) == UKE_CAM_HW_OK) {
+                    devExt->DiagAfCode = (LONG)newCode;
+                }
+            }
         }
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+/* The caller owns the device StreamLock. The worker never takes it. */
 static VOID UkeCamPinStopStream(PUKE_CAM_PIN_CTX pinCtx)
 {
-    PUKE_CAM_DEV_EXT devExt;
-    BOOLEAN workerTimedOut = FALSE;
-
-    if (pinCtx == NULL || pinCtx->DevExt == NULL) {
+    if (pinCtx == NULL) {
         return;
     }
-    devExt = pinCtx->DevExt;
-
-    ExAcquireFastMutex(&pinCtx->StopLock);
 
     InterlockedExchange(&pinCtx->StopFlag, 1);
-    KeSetEvent(&pinCtx->StopEvent, IO_NO_INCREMENT, FALSE);
 
-    if (pinCtx->WorkerThread != NULL) {
-        LARGE_INTEGER waitTo;
-        NTSTATUS waitSt;
-        waitTo.QuadPart = -100000000LL; /* 10 s bounded wait */
-        waitSt = KeWaitForSingleObject(pinCtx->WorkerThread, Executive, KernelMode, FALSE, &waitTo);
-        if (waitSt == STATUS_SUCCESS) {
-            ObDereferenceObject(pinCtx->WorkerThread);
-            pinCtx->WorkerThread = NULL;
-        } else {
-            /* ADR-005: worker still running -> quarantine DMA buffers rather than UAF */
-            workerTimedOut = TRUE;
-            pinCtx->DmaQuarantined = TRUE;
-            pinCtx->WorkerThread = NULL;
-        }
+    if (pinCtx->WorkerHandle != NULL) {
+        (void)ZwWaitForSingleObject(pinCtx->WorkerHandle, FALSE, NULL);
+        ZwClose(pinCtx->WorkerHandle);
+        pinCtx->WorkerHandle = NULL;
     }
 
     if (pinCtx->Streaming) {
-        uke_u32 stopErr = UkeCamHwStreamStop(&devExt->HwCtx, &pinCtx->Session);
-        if (stopErr != UKE_CAM_HW_OK) {
-            workerTimedOut = TRUE;
-            pinCtx->DmaQuarantined = TRUE;
-        }
+        (void)UkeCamHwStreamStop(&pinCtx->DevExt->HwCtx, &pinCtx->Session);
         pinCtx->Streaming = FALSE;
     }
-
-    if (workerTimedOut) {
-        uke_u64 nowMs = (uke_u64)(KeQueryInterruptTime() / 10000ULL);
-        ExAcquireFastMutex(&devExt->ActivePinLock);
-        if (pinCtx->BufVa[0] != NULL) {
-            (void)UkeDmaQuarantineAdd(
-                &devExt->DmaQuarantine, (uke_u64)(ULONG_PTR)pinCtx->BufVa[0],
-                pinCtx->BufPa[0], (uke_u64)pinCtx->DmaBytes, nowMs,
-                UKE_DMA_Q_REASON_STOP_TIMEOUT, pinCtx->IsFront ? 1U : 0U);
-        }
-        if (pinCtx->BufVa[1] != NULL) {
-            (void)UkeDmaQuarantineAdd(
-                &devExt->DmaQuarantine, (uke_u64)(ULONG_PTR)pinCtx->BufVa[1],
-                pinCtx->BufPa[1], (uke_u64)pinCtx->DmaBytes, nowMs,
-                UKE_DMA_Q_REASON_STOP_TIMEOUT, pinCtx->IsFront ? 1U : 0U);
-        }
-        UKE_TRACE_DMA_QUARANTINE(
-            g_UkeCamTrace,
-            UKE_DMA_Q_REASON_STOP_TIMEOUT,
-            devExt->DmaQuarantine.QuarantinedRegions,
-            devExt->DmaQuarantine.QuarantinedBytes,
-            UkeDmaQuarantineOldestAgeMs(&devExt->DmaQuarantine, nowMs),
-            devExt->DmaQuarantine.Degraded);
-        ExReleaseFastMutex(&devExt->ActivePinLock);
+    if (pinCtx->Session.DmaUnquiesced) {
+        pinCtx->DevExt->DmaQuarantined = TRUE;
     }
+    UkeCamPinFreeBuffers(pinCtx);
 
-    ExAcquireFastMutex(&devExt->ActivePinLock);
-    if (devExt->ActivePin == pinCtx) {
-        devExt->ActivePin = NULL;
+    if (pinCtx->DevExt->ActivePin == pinCtx) {
+        pinCtx->DevExt->ActivePin = NULL;
     }
-    ExReleaseFastMutex(&devExt->ActivePinLock);
-
-    if (pinCtx->HwLockHeld) {
-        pinCtx->HwLockHeld = FALSE;
-        KeSetEvent(&devExt->HwLock, IO_NO_INCREMENT, FALSE);
-    }
-
-    ExReleaseFastMutex(&pinCtx->StopLock);
-
-    InterlockedIncrement(&devExt->DiagStopCalls);
-    UKE_TRACE_LIFECYCLE(g_UkeCamTrace, "PinStopStream", workerTimedOut ? STATUS_IO_TIMEOUT : STATUS_SUCCESS, pinCtx->IsFront ? 1U : 0U);
-    UkeCamWriteDiag(devExt);
-}
-
-static VOID UkeCamStopActivePinSafe(PUKE_CAM_DEV_EXT devExt)
-{
-    PUKE_CAM_PIN_CTX pin = NULL;
-
-    if (devExt == NULL) {
-        return;
-    }
-    ExAcquireFastMutex(&devExt->ActivePinLock);
-    if (devExt->ActivePin != NULL && ExAcquireRundownProtection(&devExt->ActivePin->PinRundown)) {
-        pin = devExt->ActivePin;
-    }
-    ExReleaseFastMutex(&devExt->ActivePinLock);
-
-    if (pin != NULL) {
-        UkeCamPinStopStream(pin);
-        ExReleaseRundownProtection(&pin->PinRundown);
-    }
+    InterlockedIncrement(&pinCtx->DevExt->DiagStopCalls);
+    UkeCamWriteDiag(pinCtx->DevExt);
 }
 
 static NTSTATUS UkeCamPinStartStream(PUKE_CAM_PIN_CTX pinCtx)
 {
     PUKE_CAM_DEV_EXT devExt = pinCtx->DevExt;
-    LARGE_INTEGER lockTimeout;
     NTSTATUS status;
     uke_u32 hwErr;
-    HANDLE threadHandle = NULL;
+    OBJECT_ATTRIBUTES threadAttributes;
 
     InterlockedIncrement(&devExt->DiagStartCalls);
     if (pinCtx->Streaming) {
         return STATUS_SUCCESS;
     }
-    if (!pinCtx->DmaAllocated) {
-        status = UkeCamPinAllocBuffers(pinCtx);
-        if (!NT_SUCCESS(status)) {
-            devExt->DiagStartLastErr = (LONG)status;
-            UkeCamWriteDiag(devExt);
-            return status;
-        }
-    }
-    if (InterlockedCompareExchange(&devExt->DeviceStopped, 0, 0) != 0 ||
-        (pinCtx->IsFront ? !devExt->FrontReady : !devExt->RearReady)) {
+    if (!devExt->DeviceD0 || (pinCtx->IsFront ? !devExt->FrontReady : !devExt->RearReady)) {
         devExt->DiagStartLastErr = (LONG)STATUS_DEVICE_NOT_READY;
         UkeCamWriteDiag(devExt);
         return STATUS_DEVICE_NOT_READY;
     }
 
-    /* Serialize shared IFE-Lite0 / CSID-Lite0 / CAM_CESTA across Rear & Front filters */
-    lockTimeout.QuadPart = -15000000LL; /* 1500 ms wait for seamless Rear <-> Front switch */
-    status = KeWaitForSingleObject(&devExt->HwLock, Executive, KernelMode, FALSE, &lockTimeout);
-    if (status != STATUS_SUCCESS) {
+    /* Both filters use the same IFE-Lite and sensor power resources. */
+    if (devExt->ActivePin != NULL) {
         devExt->DiagStartLastErr = (LONG)STATUS_DEVICE_BUSY;
         UkeCamWriteDiag(devExt);
         return STATUS_DEVICE_BUSY;
     }
-    if (InterlockedCompareExchange(&devExt->DeviceStopped, 0, 0) != 0) {
-        KeSetEvent(&devExt->HwLock, IO_NO_INCREMENT, FALSE);
-        devExt->DiagStartLastErr = (LONG)STATUS_DEVICE_NOT_READY;
-        return STATUS_DEVICE_NOT_READY;
+    status = UkeCamPinAllocBuffers(pinCtx);
+    if (!NT_SUCCESS(status)) {
+        devExt->DiagStartLastErr = (LONG)status;
+        UkeCamPinStopStream(pinCtx);
+        return status;
     }
-    pinCtx->HwLockHeld = TRUE;
 
     UkeIspStateInit(&pinCtx->IspState, pinCtx->IsFront ? 1U : 0U);
     UkeCamSyncControlsToIsp(pinCtx);
 
-    hwErr = UkeCamHwStreamStart(
+    hwErr = UkeCamHwStreamStartMode(
         &devExt->HwCtx,
         pinCtx->IsFront ? 1U : 0U,
+        pinCtx->SensorMode,
         pinCtx->BufPa[0],
         pinCtx->BufPa[1],
         pinCtx->DmaBytes,
         &pinCtx->Session);
     devExt->DiagStartLastErr  = (LONG)hwErr;
     devExt->DiagStartLastStep = (LONG)pinCtx->Session.LastStep;
+    devExt->DiagActiveMode    = (LONG)pinCtx->SensorMode;
+    devExt->DiagActiveW       = (LONG)pinCtx->IspGeom.OutWidth;
+    devExt->DiagActiveH       = (LONG)pinCtx->IspGeom.OutHeight;
     if (hwErr != UKE_CAM_HW_OK) {
-        pinCtx->HwLockHeld = FALSE;
-        KeSetEvent(&devExt->HwLock, IO_NO_INCREMENT, FALSE);
-        UkeCamWriteDiag(devExt);
+        UkeCamPinStopStream(pinCtx);
         return UkeCamHwErrToStatus(hwErr);
+    }
+    if (!pinCtx->IsFront) {
+        UkeAfInit(&pinCtx->AfState, pinCtx->Session.AfInfDac, pinCtx->Session.AfMacroDac);
+        UkeCamSyncControlsToIsp(pinCtx);
+        devExt->DiagAfEepromOk  = (LONG)pinCtx->Session.AfEepromOk;
+        devExt->DiagAfEepromRaw = (LONG)pinCtx->Session.AfEepromRaw;
+        devExt->DiagAfMacro     = (LONG)pinCtx->Session.AfMacroDac;
+        devExt->DiagAfInf       = (LONG)pinCtx->Session.AfInfDac;
+        devExt->DiagAfActive    = (LONG)pinCtx->Session.AfActive;
+        devExt->DiagAfCode      = (LONG)pinCtx->Session.AfCurrentCode;
     }
     InterlockedIncrement(&devExt->DiagStartOk);
     UkeCamWriteDiag(devExt);
@@ -663,36 +903,20 @@ static NTSTATUS UkeCamPinStartStream(PUKE_CAM_PIN_CTX pinCtx)
     pinCtx->DeliveredSeq   = 0ULL;
     pinCtx->ReadyNv12Idx   = 0U;
     pinCtx->StartTime100Ns = (LONGLONG)KeQueryInterruptTime();
-    ExAcquireFastMutex(&devExt->ActivePinLock);
     devExt->ActivePin      = pinCtx;
-    ExReleaseFastMutex(&devExt->ActivePinLock);
 
     InterlockedExchange(&pinCtx->StopFlag, 0);
-    KeResetEvent(&pinCtx->StopEvent);
 
+    InitializeObjectAttributes(&threadAttributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     status = PsCreateSystemThread(
-        &threadHandle,
-        THREAD_ALL_ACCESS,
-        NULL,
+        &pinCtx->WorkerHandle,
+        SYNCHRONIZE,
+        &threadAttributes,
         NULL,
         NULL,
         UkeCamStreamWorker,
         pinCtx);
     if (!NT_SUCCESS(status)) {
-        UkeCamPinStopStream(pinCtx);
-        return status;
-    }
-
-    status = ObReferenceObjectByHandle(
-        threadHandle,
-        THREAD_ALL_ACCESS,
-        *PsThreadType,
-        KernelMode,
-        (PVOID *)&pinCtx->WorkerThread,
-        NULL);
-    ZwClose(threadHandle);
-    if (!NT_SUCCESS(status)) {
-        pinCtx->WorkerThread = NULL;
         UkeCamPinStopStream(pinCtx);
         return status;
     }
@@ -712,12 +936,60 @@ static BOOLEAN UkeCamIsFrontFilter(PKSFILTER Filter)
     return IsEqualGUID(Filter->Descriptor->ReferenceGuid, &UKE_CAM_FILTER_FRONT_GUID) ? TRUE : FALSE;
 }
 
+static NTSTATUS UkeCamApplyPinFormat(PUKE_CAM_PIN_CTX pinCtx, PKSDATAFORMAT fmt)
+{
+    if (fmt != NULL && fmt->FormatSize >= sizeof(KS_DATAFORMAT_VIDEOINFOHEADER) &&
+        IsEqualGUID(&fmt->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO)) {
+        const KS_DATAFORMAT_VIDEOINFOHEADER *vf = (const KS_DATAFORMAT_VIDEOINFOHEADER *)fmt;
+        LONG w = vf->VideoInfoHeader.bmiHeader.biWidth;
+        LONG h = vf->VideoInfoHeader.bmiHeader.biHeight;
+        if (h < 0) h = -h;
+        if (w > 0 && h > 0 &&
+            UkeIspGetGeomForFormat(pinCtx->IsFront ? 1U : 0U, (uke_u32)w, (uke_u32)h,
+                                   &pinCtx->IspGeom, &pinCtx->SensorMode)) {
+            return STATUS_SUCCESS;
+        }
+        return STATUS_NO_MATCH;
+    }
+    if (pinCtx->IsFront) {
+        UkeIspGetFrontGeom(&pinCtx->IspGeom);
+        pinCtx->SensorMode = 0U;
+    } else {
+        (void)UkeIspGetGeomForFormat(0U, UKE_ISP_REAR_1080P_OUT_W, UKE_ISP_REAR_1080P_OUT_H,
+                                     &pinCtx->IspGeom, &pinCtx->SensorMode);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS UkeCamPinSetDataFormat(
+    PKSPIN Pin,
+    PKSDATAFORMAT OldFormat,
+    PKSMULTIPLE_ITEM OldAttributeList,
+    const KSDATARANGE *DataRange,
+    const KSATTRIBUTE_LIST *AttributeRange
+)
+{
+    PUKE_CAM_PIN_CTX pinCtx = (PUKE_CAM_PIN_CTX)Pin->Context;
+    UNREFERENCED_PARAMETER(OldFormat);
+    UNREFERENCED_PARAMETER(OldAttributeList);
+    UNREFERENCED_PARAMETER(DataRange);
+    UNREFERENCED_PARAMETER(AttributeRange);
+    if (pinCtx == NULL) {
+        return STATUS_SUCCESS;
+    }
+    if (pinCtx->Streaming) {
+        return STATUS_DEVICE_BUSY;
+    }
+    return UkeCamApplyPinFormat(pinCtx, Pin->ConnectionFormat);
+}
+
 static NTSTATUS UkeCamPinCreate(PKSPIN Pin, PIRP Irp)
 {
     PKSFILTER filter = KsPinGetParentFilter(Pin);
     PKSDEVICE device = KsFilterGetDevice(filter);
     PUKE_CAM_DEV_EXT devExt = (PUKE_CAM_DEV_EXT)device->Context;
     PUKE_CAM_PIN_CTX pinCtx;
+    NTSTATUS status;
 
     UNREFERENCED_PARAMETER(Irp);
     if (devExt == NULL) {
@@ -733,14 +1005,11 @@ static NTSTATUS UkeCamPinCreate(PKSPIN Pin, PIRP Irp)
     pinCtx->Pin     = Pin;
     pinCtx->IsFront = UkeCamIsFrontFilter(filter);
     ExInitializeFastMutex(&pinCtx->FrameLock);
-    ExInitializeFastMutex(&pinCtx->StopLock);
-    ExInitializeRundownProtection(&pinCtx->PinRundown);
-    KeInitializeEvent(&pinCtx->StopEvent, NotificationEvent, FALSE);
 
-    if (pinCtx->IsFront) {
-        UkeIspGetFrontGeom(&pinCtx->IspGeom);
-    } else {
-        UkeIspGetRearGeom(&pinCtx->IspGeom);
+    status = UkeCamApplyPinFormat(pinCtx, Pin->ConnectionFormat);
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(pinCtx, UKE_CAM_POOL_TAG);
+        return status;
     }
     UkeIspStateInit(&pinCtx->IspState, pinCtx->IsFront ? 1U : 0U);
 
@@ -754,10 +1023,11 @@ static NTSTATUS UkeCamPinClose(PKSPIN Pin, PIRP Irp)
     UNREFERENCED_PARAMETER(Irp);
 
     if (pinCtx != NULL) {
+        PUKE_CAM_DEV_EXT devExt = pinCtx->DevExt;
+        (void)KeWaitForSingleObject(&devExt->StreamLock, Executive, KernelMode, FALSE, NULL);
         UkeCamPinStopStream(pinCtx);
-        ExWaitForRundownProtectionRelease(&pinCtx->PinRundown);
-        UkeCamPinFreeBuffers(pinCtx);
         Pin->Context = NULL;
+        KeReleaseMutex(&devExt->StreamLock, FALSE);
         ExFreePoolWithTag(pinCtx, UKE_CAM_POOL_TAG);
     }
     return STATUS_SUCCESS;
@@ -837,26 +1107,21 @@ static NTSTATUS UkeCamPinProcess(PKSPIN Pin)
 static NTSTATUS UkeCamPinSetDeviceState(PKSPIN Pin, KSSTATE ToState, KSSTATE FromState)
 {
     PUKE_CAM_PIN_CTX pinCtx = (PUKE_CAM_PIN_CTX)Pin->Context;
+    PUKE_CAM_DEV_EXT devExt;
+    NTSTATUS status = STATUS_SUCCESS;
     if (pinCtx == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
 
-    if (ToState == KSSTATE_ACQUIRE && FromState == KSSTATE_STOP) {
-        return UkeCamPinAllocBuffers(pinCtx);
-    }
+    devExt = pinCtx->DevExt;
+    (void)KeWaitForSingleObject(&devExt->StreamLock, Executive, KernelMode, FALSE, NULL);
     if (ToState == KSSTATE_RUN && FromState == KSSTATE_PAUSE) {
-        return UkeCamPinStartStream(pinCtx);
-    }
-    if (FromState == KSSTATE_RUN && ToState != KSSTATE_RUN) {
+        status = UkeCamPinStartStream(pinCtx);
+    } else if (ToState == KSSTATE_STOP || (FromState == KSSTATE_RUN && ToState != KSSTATE_RUN)) {
         UkeCamPinStopStream(pinCtx);
-        return STATUS_SUCCESS;
     }
-    if (ToState == KSSTATE_STOP) {
-        UkeCamPinStopStream(pinCtx);
-        UkeCamPinFreeBuffers(pinCtx);
-        return STATUS_SUCCESS;
-    }
-    return STATUS_SUCCESS;
+    KeReleaseMutex(&devExt->StreamLock, FALSE);
+    return status;
 }
 
 static NTSTATUS UkeCamIntersectHandler(
@@ -896,6 +1161,18 @@ static NTSTATUS UkeCamIntersectHandler(
     if (!IsEqualGUID(&CallerDataRange->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO) &&
         !IsEqualGUID(&CallerDataRange->Specifier, &GUID_NULL)) {
         return STATUS_NO_MATCH;
+    }
+    if (CallerDataRange->FormatSize >= sizeof(KS_DATARANGE_VIDEO) &&
+        IsEqualGUID(&CallerDataRange->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO)) {
+        const KS_DATARANGE_VIDEO *callerVid = (const KS_DATARANGE_VIDEO *)CallerDataRange;
+        LONG cw = callerVid->VideoInfoHeader.bmiHeader.biWidth;
+        LONG ch = callerVid->VideoInfoHeader.bmiHeader.biHeight;
+        if (ch < 0) ch = -ch;
+        if (cw > 0 && ch > 0 &&
+            (cw != descRange->VideoInfoHeader.bmiHeader.biWidth ||
+             ch != descRange->VideoInfoHeader.bmiHeader.biHeight)) {
+            return STATUS_NO_MATCH;
+        }
     }
 
     *DataSize = sizeof(KS_DATAFORMAT_VIDEOINFOHEADER);
@@ -1014,8 +1291,24 @@ static NTSTATUS UkeCamCameraControlGet(PIRP Irp, PKSPROPERTY Property, PVOID Dat
         return STATUS_INVALID_PARAMETER;
     }
     if (Property->Id == KSPROPERTY_CAMERACONTROL_EXPOSURE) {
+        KIRQL irql;
+        KeAcquireSpinLock(&ctrl->ExposureLock, &irql);
         prop->Value        = ctrl->Exposure;
         prop->Flags        = ctrl->ExposureFlags;
+        KeReleaseSpinLock(&ctrl->ExposureLock, irql);
+        prop->Capabilities = KSPROPERTY_CAMERACONTROL_FLAGS_AUTO | KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL;
+        return STATUS_SUCCESS;
+    }
+    if (Property->Id == KSPROPERTY_CAMERACONTROL_FOCUS) {
+        PKSFILTER filter = KsGetFilterFromIrp(Irp);
+        KIRQL irql;
+        if (filter == NULL || UkeCamIsFrontFilter(filter)) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        KeAcquireSpinLock(&ctrl->ExposureLock, &irql);
+        prop->Value        = ctrl->Focus;
+        prop->Flags        = ctrl->FocusFlags;
+        KeReleaseSpinLock(&ctrl->ExposureLock, irql);
         prop->Capabilities = KSPROPERTY_CAMERACONTROL_FLAGS_AUTO | KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL;
         return STATUS_SUCCESS;
     }
@@ -1030,13 +1323,39 @@ static NTSTATUS UkeCamCameraControlSet(PIRP Irp, PKSPROPERTY Property, PVOID Dat
         return STATUS_INVALID_PARAMETER;
     }
     if (Property->Id == KSPROPERTY_CAMERACONTROL_EXPOSURE) {
-        if ((prop->Flags & KSPROPERTY_CAMERACONTROL_FLAGS_AUTO) != 0U) {
+        const BOOLEAN automatic = (prop->Flags & KSPROPERTY_CAMERACONTROL_FLAGS_AUTO) != 0U;
+        KIRQL irql;
+        if (!automatic && (prop->Value < UKE_ISP_EXPOSURE_LOG2_MIN || prop->Value > UKE_ISP_EXPOSURE_LOG2_MAX)) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        KeAcquireSpinLock(&ctrl->ExposureLock, &irql);
+        if (automatic) {
             ctrl->ExposureFlags = KSPROPERTY_CAMERACONTROL_FLAGS_AUTO;
         } else {
-            if (prop->Value < -11 || prop->Value > -1) return STATUS_INVALID_PARAMETER;
             ctrl->Exposure      = prop->Value;
             ctrl->ExposureFlags = KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL;
         }
+        KeReleaseSpinLock(&ctrl->ExposureLock, irql);
+        return STATUS_SUCCESS;
+    }
+    if (Property->Id == KSPROPERTY_CAMERACONTROL_FOCUS) {
+        PKSFILTER filter = KsGetFilterFromIrp(Irp);
+        const BOOLEAN automatic = (prop->Flags & KSPROPERTY_CAMERACONTROL_FLAGS_AUTO) != 0U;
+        KIRQL irql;
+        if (filter == NULL || UkeCamIsFrontFilter(filter)) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (!automatic && (prop->Value < 0 || prop->Value > 1023)) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        KeAcquireSpinLock(&ctrl->ExposureLock, &irql);
+        if (automatic) {
+            ctrl->FocusFlags = KSPROPERTY_CAMERACONTROL_FLAGS_AUTO;
+        } else {
+            ctrl->Focus      = prop->Value;
+            ctrl->FocusFlags = KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL;
+        }
+        KeReleaseSpinLock(&ctrl->ExposureLock, irql);
         return STATUS_SUCCESS;
     }
     return STATUS_NOT_SUPPORTED;
@@ -1075,9 +1394,9 @@ static const KSPROPERTY_VALUES g_WbValues = {
 };
 
 static const KSPROPERTY_STEPPING_LONG g_ExpRange[] = {
-    { 1U, 0U, { -11, -1 } }
+    { 1U, 0U, { UKE_ISP_EXPOSURE_LOG2_MIN, UKE_ISP_EXPOSURE_LOG2_MAX } }
 };
-static const LONG g_ExpDefault = -5;
+static const LONG g_ExpDefault = UKE_ISP_EXPOSURE_LOG2_MAX;
 static const KSPROPERTY_MEMBERSLIST g_ExpMembers[] = {
     { { KSPROPERTY_MEMBER_STEPPEDRANGES, sizeof(g_ExpRange), 1U, 0U }, (PVOID)g_ExpRange },
     { { KSPROPERTY_MEMBER_VALUES, sizeof(g_ExpDefault), 1U, KSPROPERTY_MEMBER_FLAG_DEFAULT }, (PVOID)&g_ExpDefault }
@@ -1107,7 +1426,40 @@ DEFINE_KSPROPERTY_TABLE(g_UkeCamVideoProcAmpTable) {
         0, NULL, NULL, 0)
 };
 
-DEFINE_KSPROPERTY_TABLE(g_UkeCamCameraControlTable) {
+static const KSPROPERTY_STEPPING_LONG g_FocusRange[] = {
+    { 1U, 0U, { 0, 1023 } }
+};
+static const LONG g_FocusDefault = 200;
+static const KSPROPERTY_MEMBERSLIST g_FocusMembers[] = {
+    { { KSPROPERTY_MEMBER_STEPPEDRANGES, sizeof(g_FocusRange), 1U, 0U }, (PVOID)g_FocusRange },
+    { { KSPROPERTY_MEMBER_VALUES, sizeof(g_FocusDefault), 1U, KSPROPERTY_MEMBER_FLAG_DEFAULT }, (PVOID)&g_FocusDefault }
+};
+static const KSPROPERTY_VALUES g_FocusValues = {
+    { STATICGUIDOF(KSPROPTYPESETID_General), VT_I4, 0U },
+    2U,
+    g_FocusMembers
+};
+
+DEFINE_KSPROPERTY_TABLE(g_UkeCamRearCameraControlTable) {
+    DEFINE_KSPROPERTY_ITEM(
+        KSPROPERTY_CAMERACONTROL_EXPOSURE,
+        UkeCamCameraControlGet,
+        sizeof(KSPROPERTY_CAMERACONTROL_S),
+        sizeof(KSPROPERTY_CAMERACONTROL_S),
+        UkeCamCameraControlSet,
+        &g_ExpValues,
+        0, NULL, NULL, 0),
+    DEFINE_KSPROPERTY_ITEM(
+        KSPROPERTY_CAMERACONTROL_FOCUS,
+        UkeCamCameraControlGet,
+        sizeof(KSPROPERTY_CAMERACONTROL_S),
+        sizeof(KSPROPERTY_CAMERACONTROL_S),
+        UkeCamCameraControlSet,
+        &g_FocusValues,
+        0, NULL, NULL, 0)
+};
+
+DEFINE_KSPROPERTY_TABLE(g_UkeCamFrontCameraControlTable) {
     DEFINE_KSPROPERTY_ITEM(
         KSPROPERTY_CAMERACONTROL_EXPOSURE,
         UkeCamCameraControlGet,
@@ -1118,7 +1470,7 @@ DEFINE_KSPROPERTY_TABLE(g_UkeCamCameraControlTable) {
         0, NULL, NULL, 0)
 };
 
-DEFINE_KSPROPERTY_SET_TABLE(g_UkeCamFilterPropSets) {
+DEFINE_KSPROPERTY_SET_TABLE(g_UkeCamRearFilterPropSets) {
     DEFINE_KSPROPERTY_SET(
         &PROPSETID_VIDCAP_VIDEOPROCAMP,
         SIZEOF_ARRAY(g_UkeCamVideoProcAmpTable),
@@ -1126,13 +1478,32 @@ DEFINE_KSPROPERTY_SET_TABLE(g_UkeCamFilterPropSets) {
         0, NULL),
     DEFINE_KSPROPERTY_SET(
         &PROPSETID_VIDCAP_CAMERACONTROL,
-        SIZEOF_ARRAY(g_UkeCamCameraControlTable),
-        g_UkeCamCameraControlTable,
+        SIZEOF_ARRAY(g_UkeCamRearCameraControlTable),
+        g_UkeCamRearCameraControlTable,
         0, NULL)
 };
 
-DEFINE_KSAUTOMATION_TABLE(g_UkeCamFilterAutomation) {
-    DEFINE_KSAUTOMATION_PROPERTIES(g_UkeCamFilterPropSets),
+DEFINE_KSPROPERTY_SET_TABLE(g_UkeCamFrontFilterPropSets) {
+    DEFINE_KSPROPERTY_SET(
+        &PROPSETID_VIDCAP_VIDEOPROCAMP,
+        SIZEOF_ARRAY(g_UkeCamVideoProcAmpTable),
+        g_UkeCamVideoProcAmpTable,
+        0, NULL),
+    DEFINE_KSPROPERTY_SET(
+        &PROPSETID_VIDCAP_CAMERACONTROL,
+        SIZEOF_ARRAY(g_UkeCamFrontCameraControlTable),
+        g_UkeCamFrontCameraControlTable,
+        0, NULL)
+};
+
+DEFINE_KSAUTOMATION_TABLE(g_UkeCamRearFilterAutomation) {
+    DEFINE_KSAUTOMATION_PROPERTIES(g_UkeCamRearFilterPropSets),
+    DEFINE_KSAUTOMATION_METHODS_NULL,
+    DEFINE_KSAUTOMATION_EVENTS_NULL
+};
+
+DEFINE_KSAUTOMATION_TABLE(g_UkeCamFrontFilterAutomation) {
+    DEFINE_KSAUTOMATION_PROPERTIES(g_UkeCamFrontFilterPropSets),
     DEFINE_KSAUTOMATION_METHODS_NULL,
     DEFINE_KSAUTOMATION_EVENTS_NULL
 };
@@ -1160,110 +1531,77 @@ DEFINE_KSAUTOMATION_TABLE(g_UkeCamPinAutomation) {
     DEFINE_KSAUTOMATION_EVENTS_NULL
 };
 
-/* Rear OV13B10 Format: 1024x576 @ 30 fps NV12 */
-static const KS_DATARANGE_VIDEO g_UkeCamRearFormatNv12 = {
-    {
-        sizeof(KS_DATARANGE_VIDEO),
-        0,
-        UKE_ISP_REAR_NV12_BYTES,
-        0,
-        STATICGUIDOF(KSDATAFORMAT_TYPE_VIDEO),
-        { 0x3231564EU, 0x0000U, 0x0010U, { 0x80U, 0x00U, 0x00U, 0xAAU, 0x00U, 0x38U, 0x9BU, 0x71U } },
-        STATICGUIDOF(KSDATAFORMAT_SPECIFIER_VIDEOINFO)
-    },
-    TRUE,
-    TRUE,
-    KS_VIDEOSTREAM_CAPTURE,
-    0,
-    {
-        STATICGUIDOF(KSDATAFORMAT_SPECIFIER_VIDEOINFO),
-        KS_AnalogVideo_None,
-        { UKE_ISP_REAR_OUT_W, UKE_ISP_REAR_OUT_H },
-        { UKE_ISP_REAR_OUT_W, UKE_ISP_REAR_OUT_H },
-        { UKE_ISP_REAR_OUT_W, UKE_ISP_REAR_OUT_H },
-        1, 1, 1, 1,
-        { UKE_ISP_REAR_OUT_W, UKE_ISP_REAR_OUT_H },
-        { UKE_ISP_REAR_OUT_W, UKE_ISP_REAR_OUT_H },
-        1, 1, 1, 1,
-        UKE_CAM_FRAME_DURATION_100N,
-        UKE_CAM_FRAME_DURATION_100N,
-        UKE_ISP_REAR_NV12_BYTES * 8U * 30U,
-        UKE_ISP_REAR_NV12_BYTES * 8U * 30U
-    },
-    {
-        { 0, 0, UKE_ISP_REAR_OUT_W, UKE_ISP_REAR_OUT_H },
-        { 0, 0, UKE_ISP_REAR_OUT_W, UKE_ISP_REAR_OUT_H },
-        UKE_ISP_REAR_NV12_BYTES * 8U * 30U,
-        0,
-        UKE_CAM_FRAME_DURATION_100N,
-        {
-            sizeof(KS_BITMAPINFOHEADER),
-            (LONG)UKE_ISP_REAR_OUT_W,
-            (LONG)UKE_ISP_REAR_OUT_H,
-            1,
-            12,
-            0x3231564EU, /* 'NV12' */
-            UKE_ISP_REAR_NV12_BYTES,
-            0, 0, 0, 0
-        }
-    }
-};
+#define UKE_DEFINE_NV12_FORMAT(NAME, W, H, BYTES) \
+static const KS_DATARANGE_VIDEO NAME = { \
+    { \
+        sizeof(KS_DATARANGE_VIDEO), \
+        0, \
+        (BYTES), \
+        0, \
+        STATICGUIDOF(KSDATAFORMAT_TYPE_VIDEO), \
+        { 0x3231564EU, 0x0000U, 0x0010U, { 0x80U, 0x00U, 0x00U, 0xAAU, 0x00U, 0x38U, 0x9BU, 0x71U } }, \
+        STATICGUIDOF(KSDATAFORMAT_SPECIFIER_VIDEOINFO) \
+    }, \
+    TRUE, \
+    TRUE, \
+    KS_VIDEOSTREAM_CAPTURE, \
+    0, \
+    { \
+        STATICGUIDOF(KSDATAFORMAT_SPECIFIER_VIDEOINFO), \
+        KS_AnalogVideo_None, \
+        { (W), (H) }, \
+        { (W), (H) }, \
+        { (W), (H) }, \
+        1, 1, 1, 1, \
+        { (W), (H) }, \
+        { (W), (H) }, \
+        1, 1, 1, 1, \
+        UKE_CAM_FRAME_DURATION_100N, \
+        UKE_CAM_FRAME_DURATION_100N, \
+        (BYTES) * 8U * 30U, \
+        (BYTES) * 8U * 30U \
+    }, \
+    { \
+        { 0, 0, (W), (H) }, \
+        { 0, 0, (W), (H) }, \
+        (BYTES) * 8U * 30U, \
+        0, \
+        UKE_CAM_FRAME_DURATION_100N, \
+        { \
+            sizeof(KS_BITMAPINFOHEADER), \
+            (LONG)(W), \
+            (LONG)(H), \
+            1, \
+            12, \
+            0x3231564EU, \
+            (BYTES), \
+            0, 0, 0, 0 \
+        } \
+    } \
+}
 
-/* Front OV08D10 Format: 1600x1200 @ 30 fps NV12 */
-static const KS_DATARANGE_VIDEO g_UkeCamFrontFormatNv12 = {
-    {
-        sizeof(KS_DATARANGE_VIDEO),
-        0,
-        UKE_ISP_FRONT_NV12_BYTES,
-        0,
-        STATICGUIDOF(KSDATAFORMAT_TYPE_VIDEO),
-        { 0x3231564EU, 0x0000U, 0x0010U, { 0x80U, 0x00U, 0x00U, 0xAAU, 0x00U, 0x38U, 0x9BU, 0x71U } },
-        STATICGUIDOF(KSDATAFORMAT_SPECIFIER_VIDEOINFO)
-    },
-    TRUE,
-    TRUE,
-    KS_VIDEOSTREAM_CAPTURE,
-    0,
-    {
-        STATICGUIDOF(KSDATAFORMAT_SPECIFIER_VIDEOINFO),
-        KS_AnalogVideo_None,
-        { UKE_ISP_FRONT_OUT_W, UKE_ISP_FRONT_OUT_H },
-        { UKE_ISP_FRONT_OUT_W, UKE_ISP_FRONT_OUT_H },
-        { UKE_ISP_FRONT_OUT_W, UKE_ISP_FRONT_OUT_H },
-        1, 1, 1, 1,
-        { UKE_ISP_FRONT_OUT_W, UKE_ISP_FRONT_OUT_H },
-        { UKE_ISP_FRONT_OUT_W, UKE_ISP_FRONT_OUT_H },
-        1, 1, 1, 1,
-        UKE_CAM_FRAME_DURATION_100N,
-        UKE_CAM_FRAME_DURATION_100N,
-        UKE_ISP_FRONT_NV12_BYTES * 8U * 30U,
-        UKE_ISP_FRONT_NV12_BYTES * 8U * 30U
-    },
-    {
-        { 0, 0, UKE_ISP_FRONT_OUT_W, UKE_ISP_FRONT_OUT_H },
-        { 0, 0, UKE_ISP_FRONT_OUT_W, UKE_ISP_FRONT_OUT_H },
-        UKE_ISP_FRONT_NV12_BYTES * 8U * 30U,
-        0,
-        UKE_CAM_FRAME_DURATION_100N,
-        {
-            sizeof(KS_BITMAPINFOHEADER),
-            (LONG)UKE_ISP_FRONT_OUT_W,
-            (LONG)UKE_ISP_FRONT_OUT_H,
-            1,
-            12,
-            0x3231564EU, /* 'NV12' */
-            UKE_ISP_FRONT_NV12_BYTES,
-            0, 0, 0, 0
-        }
-    }
-};
+/* Stock ODM-backed Rear OV13B10 formats (1080p, 2048x1536, 720p, 576p @ 30fps NV12) */
+UKE_DEFINE_NV12_FORMAT(g_UkeCamRearFmt1080p, UKE_ISP_REAR_1080P_OUT_W, UKE_ISP_REAR_1080P_OUT_H, UKE_ISP_REAR_1080P_NV12_BYTES);
+UKE_DEFINE_NV12_FORMAT(g_UkeCamRearFmt2048,  UKE_ISP_REAR_2048_OUT_W,  UKE_ISP_REAR_2048_OUT_H,  UKE_ISP_REAR_2048_NV12_BYTES);
+UKE_DEFINE_NV12_FORMAT(g_UkeCamRearFmt720p,  UKE_ISP_REAR_720P_OUT_W,  UKE_ISP_REAR_720P_OUT_H,  UKE_ISP_REAR_720P_NV12_BYTES);
+UKE_DEFINE_NV12_FORMAT(g_UkeCamRearFmt576p,  UKE_ISP_REAR_OUT_W,       UKE_ISP_REAR_OUT_H,       UKE_ISP_REAR_NV12_BYTES);
+
+/* Stock ODM-backed Front OV08D10 formats (1600x1200, 1600x900, 720p @ 30fps NV12) */
+UKE_DEFINE_NV12_FORMAT(g_UkeCamFrontFmt1200, UKE_ISP_FRONT_OUT_W,      UKE_ISP_FRONT_OUT_H,      UKE_ISP_FRONT_NV12_BYTES);
+UKE_DEFINE_NV12_FORMAT(g_UkeCamFrontFmt900p, UKE_ISP_FRONT_900P_OUT_W, UKE_ISP_FRONT_900P_OUT_H, UKE_ISP_FRONT_900P_NV12_BYTES);
+UKE_DEFINE_NV12_FORMAT(g_UkeCamFrontFmt720p, UKE_ISP_FRONT_720P_OUT_W, UKE_ISP_FRONT_720P_OUT_H, UKE_ISP_FRONT_720P_NV12_BYTES);
 
 static const PKSDATARANGE g_UkeCamRearPinRanges[] = {
-    (PKSDATARANGE)&g_UkeCamRearFormatNv12
+    (PKSDATARANGE)&g_UkeCamRearFmt1080p,
+    (PKSDATARANGE)&g_UkeCamRearFmt2048,
+    (PKSDATARANGE)&g_UkeCamRearFmt720p,
+    (PKSDATARANGE)&g_UkeCamRearFmt576p
 };
 
 static const PKSDATARANGE g_UkeCamFrontPinRanges[] = {
-    (PKSDATARANGE)&g_UkeCamFrontFormatNv12
+    (PKSDATARANGE)&g_UkeCamFrontFmt1200,
+    (PKSDATARANGE)&g_UkeCamFrontFmt900p,
+    (PKSDATARANGE)&g_UkeCamFrontFmt720p
 };
 
 DECLARE_SIMPLE_FRAMING_EX(
@@ -1273,7 +1611,7 @@ DECLARE_SIMPLE_FRAMING_EX(
     4,
     63,
     UKE_ISP_REAR_NV12_BYTES,
-    UKE_ISP_REAR_NV12_BYTES
+    UKE_ISP_REAR_2048_NV12_BYTES
 );
 
 DECLARE_SIMPLE_FRAMING_EX(
@@ -1282,7 +1620,7 @@ DECLARE_SIMPLE_FRAMING_EX(
     KSALLOCATOR_REQUIREMENTF_SYSTEM_MEMORY | KSALLOCATOR_REQUIREMENTF_PREFERENCES_ONLY,
     4,
     63,
-    UKE_ISP_FRONT_NV12_BYTES,
+    UKE_ISP_FRONT_720P_NV12_BYTES,
     UKE_ISP_FRONT_NV12_BYTES
 );
 
@@ -1291,7 +1629,7 @@ static const KSPIN_DISPATCH g_UkeCamPinDispatch = {
     UkeCamPinClose,
     UkeCamPinProcess,
     NULL, /* Reset */
-    NULL, /* SetDataFormat */
+    UkeCamPinSetDataFormat,
     UkeCamPinSetDeviceState,
     NULL, /* Connect */
     NULL, /* Disconnect */
@@ -1316,8 +1654,7 @@ static const KSPIN_DESCRIPTOR_EX g_UkeCamRearPins[] = {
         },
         KSPIN_FLAG_ASYNCHRONOUS_PROCESSING |
         KSPIN_FLAG_INITIATE_PROCESSING_ON_EVERY_ARRIVAL |
-        KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY |
-        KSPIN_FLAG_FIXED_FORMAT,
+        KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY,
         1, /* InstancesPossible */
         0, /* InstancesNecessary */
         &g_UkeCamRearFraming,
@@ -1342,8 +1679,7 @@ static const KSPIN_DESCRIPTOR_EX g_UkeCamFrontPins[] = {
         },
         KSPIN_FLAG_ASYNCHRONOUS_PROCESSING |
         KSPIN_FLAG_INITIATE_PROCESSING_ON_EVERY_ARRIVAL |
-        KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY |
-        KSPIN_FLAG_FIXED_FORMAT,
+        KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY,
         1,
         0,
         &g_UkeCamFrontFraming,
@@ -1359,7 +1695,7 @@ static const GUID g_UkeCamCategories[] = {
 
 static const KSFILTER_DESCRIPTOR g_UkeCamRearFilterDesc = {
     NULL, /* Dispatch */
-    &g_UkeCamFilterAutomation,
+    &g_UkeCamRearFilterAutomation,
     KSFILTER_DESCRIPTOR_VERSION,
     KSFILTER_FLAG_PRIORITIZE_REFERENCEGUID,
     &UKE_CAM_FILTER_REAR_GUID,
@@ -1372,7 +1708,7 @@ static const KSFILTER_DESCRIPTOR g_UkeCamRearFilterDesc = {
 
 static const KSFILTER_DESCRIPTOR g_UkeCamFrontFilterDesc = {
     NULL,
-    &g_UkeCamFilterAutomation,
+    &g_UkeCamFrontFilterAutomation,
     KSFILTER_DESCRIPTOR_VERSION,
     KSFILTER_FLAG_PRIORITIZE_REFERENCEGUID,
     &UKE_CAM_FILTER_FRONT_GUID,
@@ -1403,16 +1739,16 @@ static NTSTATUS UkeCamDeviceAdd(PKSDEVICE Device)
     }
 
     devExt->Device = Device;
-    KeInitializeEvent(&devExt->HwLock, SynchronizationEvent, TRUE);
-    ExInitializeFastMutex(&devExt->ActivePinLock);
-    UkeDmaQuarantineInit(&devExt->DmaQuarantine, UKE_DMA_QUARANTINE_DEFAULT_CAP);
-    InterlockedExchange(&devExt->DeviceStopped, 0);
+    KeInitializeMutex(&devExt->StreamLock, 0);
     for (i = 0U; i < 2U; ++i) {
         devExt->Ctrl[i].Brightness        = 0;
         devExt->Ctrl[i].WhiteBalance      = 5000;
         devExt->Ctrl[i].WhiteBalanceFlags = KSPROPERTY_VIDEOPROCAMP_FLAGS_AUTO;
-        devExt->Ctrl[i].Exposure          = -5;
+        KeInitializeSpinLock(&devExt->Ctrl[i].ExposureLock);
+        devExt->Ctrl[i].Exposure          = UKE_ISP_EXPOSURE_LOG2_MAX;
         devExt->Ctrl[i].ExposureFlags     = KSPROPERTY_CAMERACONTROL_FLAGS_AUTO;
+        devExt->Ctrl[i].Focus             = 200;
+        devExt->Ctrl[i].FocusFlags        = KSPROPERTY_CAMERACONTROL_FLAGS_AUTO;
     }
 
     Device->Context = devExt;
@@ -1430,51 +1766,110 @@ static NTSTATUS UkeCamDeviceStart(
     UKE_CAM_HW_MMIO mmio;
     UKE_CAM_HW_OPS ops;
     PHYSICAL_ADDRESS cciPhys = { 0 };
+    LARGE_INTEGER frontConnection = { 0 };
+    LARGE_INTEGER gpioConnections[UKE_CAM_GPIO_OUTPUT_COUNT] = { 0 };
+    LARGE_INTEGER gpioIds[UKE_CAM_GPIO_OUTPUT_COUNT] = { 0 };
     ULONG cciLen = 0U;
+    ULONG frontConnectionCount = 0U;
+    ULONG gpioCount = 0U;
 
     UNREFERENCED_PARAMETER(Irp);
     UNREFERENCED_PARAMETER(UntranslatedResourceList);
     if (devExt == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
+    devExt->RearReady = FALSE;
+    devExt->FrontReady = FALSE;
+    devExt->DeviceD0 = TRUE;
+    devExt->DmaMappingStatus = STATUS_DEVICE_NOT_READY;
+    devExt->DmaMappingBytes = 0U;
+    devExt->DmaMappingSid[0] = 0U;
+    devExt->DmaMappingSid[1] = 0U;
 
-    /* Extract CCI0 MMIO from ACPI _CRS if present */
-    if (TranslatedResourceList != NULL) {
-        ULONG listIdx;
-        for (listIdx = 0U; listIdx < TranslatedResourceList->Count; ++listIdx) {
-            PCM_PARTIAL_RESOURCE_LIST partial = &TranslatedResourceList->List[listIdx].PartialResourceList;
-            ULONG descIdx;
-            for (descIdx = 0U; descIdx < partial->Count; ++descIdx) {
-                PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = &partial->PartialDescriptors[descIdx];
-                if (desc->Type == CmResourceTypeMemory && cciLen == 0U && desc->u.Memory.Length >= 0x1000U) {
-                    cciPhys = desc->u.Memory.Start;
-                    cciLen  = desc->u.Memory.Length;
+    /* The camera ACPI PDO has one full resource descriptor. */
+    if (TranslatedResourceList != NULL && TranslatedResourceList->Count == 1U) {
+        PCM_PARTIAL_RESOURCE_LIST partial = &TranslatedResourceList->List[0].PartialResourceList;
+        for (ULONG i = 0U; i < partial->Count; ++i) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = &partial->PartialDescriptors[i];
+            if (desc->Type == CmResourceTypeMemory &&
+                (ULONGLONG)desc->u.Memory.Start.QuadPart == UKE_CAM_CCI0_BASE &&
+                desc->u.Memory.Length >= UKE_CAM_CCI0_SIZE) {
+                cciPhys = desc->u.Memory.Start;
+                cciLen = UKE_CAM_CCI0_SIZE;
+            } else if (desc->Type == CmResourceTypeConnection &&
+                       desc->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_SERIAL &&
+                       desc->u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C) {
+                frontConnection.LowPart = desc->u.Connection.IdLowPart;
+                frontConnection.HighPart = (LONG)desc->u.Connection.IdHighPart;
+                ++frontConnectionCount;
+            } else if (desc->Type == CmResourceTypeConnection &&
+                       desc->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_GPIO &&
+                       desc->u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_GPIO_IO) {
+                if (gpioCount < SIZEOF_ARRAY(gpioConnections)) {
+                    gpioConnections[gpioCount].LowPart = desc->u.Connection.IdLowPart;
+                    gpioConnections[gpioCount].HighPart = (LONG)desc->u.Connection.IdHighPart;
                 }
+                ++gpioCount;
             }
         }
     }
-    if (cciLen == 0U) {
-        cciPhys.QuadPart = (LONGLONG)UKE_CAM_CCI0_BASE;
-        cciLen           = UKE_CAM_CCI0_SIZE;
+    /* Opening the resource does not issue register I/O. Record it even if
+       DMA is unavailable so an ACPI-only boot can validate the front bus. */
+    devExt->FrontSpbResourceCount = frontConnectionCount;
+    devExt->FrontSpbStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
+    devExt->GpioResourceCount = gpioCount;
+    devExt->GpioStatus[0] = STATUS_DEVICE_NOT_READY;
+    devExt->GpioStatus[1] = STATUS_DEVICE_NOT_READY;
+    devExt->GpioPropertyStatus = UkeCamResolveGpioConnections(gpioConnections, gpioCount, gpioIds,
+                                                              &devExt->GpioResourceMask);
+    if (!devExt->DmaQuarantined && frontConnectionCount == 1U) {
+        devExt->FrontSpbStatus = UkeCamOpenConnection(frontConnection, GENERIC_READ | GENERIC_WRITE,
+                                                    &devExt->FrontSpb);
     }
+    devExt->DmaStatus = devExt->DmaQuarantined ? STATUS_DEVICE_HARDWARE_ERROR : UkeCamAcquireDma(devExt);
+    devExt->DiagSmmuFallback = 0;
+    if (!NT_SUCCESS(devExt->DmaStatus)) {
+        /* Windows 11 ARM64 (26100.9974) QueryInputMappings returns STATUS_NOT_IMPLEMENTED.
+         * Fall back to Stage-1 proven apps_smmu (0x15000000) bypass + 32-bit contiguous DMA
+         * while retaining managed SPB (I2C8) and managed GPIO outputs. */
+        if (!devExt->DmaQuarantined) {
+            devExt->SmmuBase = UkeCamMapFixed(UKE_CAM_APPS_SMMU_BASE, UKE_CAM_APPS_SMMU_SIZE);
+        }
+        if (devExt->SmmuBase == NULL) {
+            if (devExt->FrontSpb != NULL) {
+                ZwClose(devExt->FrontSpb);
+                devExt->FrontSpb = NULL;
+            }
+            devExt->DiagStartLastErr = (LONG)devExt->DmaStatus;
+            UkeCamWriteDiag(devExt);
+            return STATUS_SUCCESS;
+        }
+        devExt->DiagSmmuFallback = 1;
+    }
+    UkeCamSetUpGpio(devExt, gpioIds);
 
-    devExt->CciBase             = MmMapIoSpaceEx(cciPhys, cciLen, PAGE_NOCACHE | PAGE_READWRITE);
+    if (cciLen != 0U) {
+        devExt->CciBase = MmMapIoSpaceEx(cciPhys, cciLen, PAGE_NOCACHE | PAGE_READWRITE);
+    }
     devExt->CciLength           = (devExt->CciBase != NULL) ? cciLen : 0U;
     devExt->CmdDbBase           = UkeCamMapFixed(UKE_CAM_CMDDB_BASE,           UKE_CAM_CMDDB_SIZE);
     devExt->RscBase             = UkeCamMapFixed(UKE_CAM_APPS_RSC_BASE,        UKE_CAM_APPS_RSC_SIZE);
     devExt->GccCamPageBase      = UkeCamMapFixed(UKE_CAM_GCC_CAM_PAGE_BASE,    UKE_CAM_GCC_CAM_PAGE_SIZE);
     devExt->CamCcBase           = UkeCamMapFixed(UKE_CAM_CAMCC_BASE,           UKE_CAM_CAMCC_SIZE);
     devExt->TlmmBase            = UkeCamMapFixed(UKE_CAM_TLMM_BASE,            UKE_CAM_TLMM_SIZE);
-    devExt->GccQup1S0PageBase   = UkeCamMapFixed(UKE_CAM_GCC_QUP1_S0_PAGE_BASE,UKE_CAM_GCC_QUP1_S0_PAGE_SIZE);
-    devExt->GccQup1WrapPageBase = UkeCamMapFixed(UKE_CAM_GCC_QUP1_WR_PAGE_BASE,UKE_CAM_GCC_QUP1_WR_PAGE_SIZE);
-    devExt->GccVotePageBase     = UkeCamMapFixed(UKE_CAM_GCC_VOTE_PAGE_BASE,   UKE_CAM_GCC_VOTE_PAGE_SIZE);
-    devExt->Qup1Se0Base         = UkeCamMapFixed(UKE_CAM_QUP1_SE0_BASE,        UKE_CAM_QUP1_SE0_SIZE);
-    devExt->SmmuBase            = UkeCamMapFixed(UKE_CAM_APPS_SMMU_BASE,       UKE_CAM_APPS_SMMU_SIZE);
     devExt->Csiphy1Base         = UkeCamMapFixed(UKE_CAM_CSIPHY1_BASE,         UKE_CAM_CSIPHY1_SIZE);
     devExt->Csiphy4Base         = UkeCamMapFixed(UKE_CAM_CSIPHY4_BASE,         UKE_CAM_CSIPHY4_SIZE);
     devExt->IfeLite0Base        = UkeCamMapFixed(UKE_CAM_IFE_LITE0_BASE,       UKE_CAM_IFE_LITE0_SIZE);
     devExt->CpasTopBase         = UkeCamMapFixed(UKE_CAM_CPAS_TOP_BASE,        UKE_CAM_CPAS_TOP_SIZE);
     devExt->CamCestaBase        = UkeCamMapFixed(UKE_CAM_CESTA_BASE,           UKE_CAM_CESTA_SIZE);
+    if (devExt->SmmuBase != NULL) {
+        /* QUPv3_1 SE0 (I2C8) is SE_DMA-only (GENI_DMA_IF_EN_RO=1, SMMU SID 0x423);
+         * uke_qup_i2c marks it EngineUsable=FALSE, so map QUP1 SE0 cleanly in fallback mode. */
+        devExt->Qup1Se0Base         = UkeCamMapFixed(UKE_CAM_QUP1_SE0_BASE,         UKE_CAM_QUP1_SE0_SIZE);
+        devExt->GccQup1S0PageBase   = UkeCamMapFixed(UKE_CAM_GCC_QUP1_S0_PAGE_BASE, UKE_CAM_GCC_QUP1_S0_PAGE_SIZE);
+        devExt->GccQup1WrapPageBase = UkeCamMapFixed(UKE_CAM_GCC_QUP1_WR_PAGE_BASE, UKE_CAM_GCC_QUP1_WR_PAGE_SIZE);
+        devExt->GccVotePageBase     = UkeCamMapFixed(UKE_CAM_GCC_VOTE_PAGE_BASE,    UKE_CAM_GCC_VOTE_PAGE_SIZE);
+    }
 
     RtlZeroMemory(&mmio, sizeof(mmio));
     RtlZeroMemory(&ops, sizeof(ops));
@@ -1483,6 +1878,12 @@ static NTSTATUS UkeCamDeviceStart(
     ops.AllocDmaPage = UkeCamHwAllocDmaCb;
     ops.FreeDmaPage  = UkeCamHwFreeDmaCb;
     ops.UserCtx      = devExt;
+    ops.OsMappedCapture = (devExt->DmaAdapter != NULL) ? 1U : 0U;
+    ops.WriteGpio    = UkeCamGpioWrite;
+    if (devExt->FrontSpb != NULL && devExt->SmmuBase == NULL) {
+        ops.FrontWrite8 = UkeCamFrontSpbWrite;
+        ops.FrontRead8 = UkeCamFrontSpbRead;
+    }
 
     mmio.CmdDbBase           = (const volatile uke_u8 *)devExt->CmdDbBase;
     mmio.CmdDbSize           = (devExt->CmdDbBase != NULL)           ? UKE_CAM_CMDDB_SIZE            : 0U;
@@ -1496,16 +1897,16 @@ static NTSTATUS UkeCamDeviceStart(
     mmio.TlmmSize            = (devExt->TlmmBase != NULL)            ? UKE_CAM_TLMM_SIZE             : 0U;
     mmio.CciBase             = (volatile uke_u8 *)devExt->CciBase;
     mmio.CciSize             = devExt->CciLength;
+    mmio.SmmuBase            = (volatile uke_u8 *)devExt->SmmuBase;
+    mmio.SmmuSize            = (devExt->SmmuBase != NULL)            ? UKE_CAM_APPS_SMMU_SIZE        : 0U;
+    mmio.Qup1Se0Base         = (volatile uke_u8 *)devExt->Qup1Se0Base;
+    mmio.Qup1Se0Size         = (devExt->Qup1Se0Base != NULL)         ? UKE_CAM_QUP1_SE0_SIZE         : 0U;
     mmio.GccQup1S0PageBase   = (volatile uke_u8 *)devExt->GccQup1S0PageBase;
     mmio.GccQup1S0PageSize   = (devExt->GccQup1S0PageBase != NULL)   ? UKE_CAM_GCC_QUP1_S0_PAGE_SIZE : 0U;
     mmio.GccQup1WrapPageBase = (volatile uke_u8 *)devExt->GccQup1WrapPageBase;
     mmio.GccQup1WrapPageSize = (devExt->GccQup1WrapPageBase != NULL) ? UKE_CAM_GCC_QUP1_WR_PAGE_SIZE : 0U;
     mmio.GccVotePageBase     = (volatile uke_u8 *)devExt->GccVotePageBase;
     mmio.GccVotePageSize     = (devExt->GccVotePageBase != NULL)     ? UKE_CAM_GCC_VOTE_PAGE_SIZE    : 0U;
-    mmio.Qup1Se0Base         = (volatile uke_u8 *)devExt->Qup1Se0Base;
-    mmio.Qup1Se0Size         = (devExt->Qup1Se0Base != NULL)         ? UKE_CAM_QUP1_SE0_SIZE         : 0U;
-    mmio.SmmuBase            = (volatile uke_u8 *)devExt->SmmuBase;
-    mmio.SmmuSize            = (devExt->SmmuBase != NULL)            ? UKE_CAM_APPS_SMMU_SIZE        : 0U;
     mmio.Csiphy1Base         = (volatile uke_u8 *)devExt->Csiphy1Base;
     mmio.Csiphy1Size         = (devExt->Csiphy1Base != NULL)         ? UKE_CAM_CSIPHY1_SIZE          : 0U;
     mmio.Csiphy4Base         = (volatile uke_u8 *)devExt->Csiphy4Base;
@@ -1519,26 +1920,24 @@ static NTSTATUS UkeCamDeviceStart(
 
     UkeCamHwInit(&devExt->HwCtx, &mmio, &ops);
 
-    if (devExt->CciBase != NULL && devExt->CmdDbBase != NULL && devExt->RscBase != NULL &&
+    if (NT_SUCCESS(devExt->GpioStatus[0]) && devExt->CciBase != NULL &&
+        devExt->CmdDbBase != NULL && devExt->RscBase != NULL &&
         devExt->GccCamPageBase != NULL && devExt->CamCcBase != NULL && devExt->TlmmBase != NULL &&
-        devExt->SmmuBase != NULL && devExt->Csiphy1Base != NULL && devExt->IfeLite0Base != NULL) {
+        devExt->Csiphy1Base != NULL && devExt->IfeLite0Base != NULL) {
         if (UkeCamHwResolveCmdDb(&devExt->HwCtx) == UKE_CAM_HW_OK) {
             devExt->RearReady = TRUE;
         }
     }
-    if (devExt->CmdDbBase != NULL && devExt->RscBase != NULL && devExt->GccCamPageBase != NULL &&
-        devExt->CamCcBase != NULL && devExt->TlmmBase != NULL && devExt->GccQup1S0PageBase != NULL &&
-        devExt->GccQup1WrapPageBase != NULL && devExt->GccVotePageBase != NULL &&
-        devExt->Qup1Se0Base != NULL && devExt->SmmuBase != NULL &&
+    if (NT_SUCCESS(devExt->GpioStatus[1]) &&
+        ((ops.FrontWrite8 != NULL && ops.FrontRead8 != NULL) ||
+         (devExt->Qup1Se0Base != NULL && devExt->GccQup1S0PageBase != NULL &&
+          devExt->GccQup1WrapPageBase != NULL && devExt->GccVotePageBase != NULL)) &&
+        devExt->CmdDbBase != NULL && devExt->RscBase != NULL &&
+        devExt->GccCamPageBase != NULL && devExt->CamCcBase != NULL && devExt->TlmmBase != NULL &&
         devExt->Csiphy4Base != NULL && devExt->IfeLite0Base != NULL) {
-        if (UkeCamHwResolveFrontCmdDb(&devExt->HwCtx) == UKE_CAM_HW_OK) {
-            devExt->FrontReady = TRUE;
-        }
+        devExt->FrontReady = UkeCamHwResolveFrontCmdDb(&devExt->HwCtx) == UKE_CAM_HW_OK;
     }
-
-    InterlockedExchange(&devExt->DeviceStopped, 0);
-    UKE_TRACE_LIFECYCLE(g_UkeCamTrace, "DeviceStart", STATUS_SUCCESS,
-                        (devExt->RearReady ? 1U : 0U) | (devExt->FrontReady ? 2U : 0U));
+    UkeCamWriteDiag(devExt);
     return STATUS_SUCCESS;
 }
 
@@ -1547,27 +1946,26 @@ static VOID UkeCamDeviceStop(PKSDEVICE Device, PIRP Irp)
     PUKE_CAM_DEV_EXT devExt = (PUKE_CAM_DEV_EXT)Device->Context;
     UNREFERENCED_PARAMETER(Irp);
     if (devExt != NULL) {
-        InterlockedExchange(&devExt->DeviceStopped, 1);
-        devExt->RearReady  = FALSE;
+        (void)KeWaitForSingleObject(&devExt->StreamLock, Executive, KernelMode, FALSE, NULL);
+        devExt->DeviceD0 = FALSE;
+        devExt->RearReady = FALSE;
         devExt->FrontReady = FALSE;
-        UkeCamStopActivePinSafe(devExt);
-        (void)KeWaitForSingleObject(&devExt->HwLock, Executive, KernelMode, FALSE, NULL);
+        if (devExt->ActivePin != NULL) {
+            UkeCamPinStopStream(devExt->ActivePin);
+        }
+        if (devExt->FrontSpb != NULL) {
+            ZwClose(devExt->FrontSpb);
+            devExt->FrontSpb = NULL;
+        }
+        for (ULONG i = 0U; i < SIZEOF_ARRAY(devExt->Gpio); ++i) {
+            if (devExt->Gpio[i] != NULL) {
+                ZwClose(devExt->Gpio[i]);
+                devExt->Gpio[i] = NULL;
+            }
+        }
         UkeCamUnmapAllMmio(devExt);
-        KeSetEvent(&devExt->HwLock, IO_NO_INCREMENT, FALSE);
-        UKE_TRACE_LIFECYCLE(g_UkeCamTrace, "DeviceStop", STATUS_SUCCESS, devExt->DmaQuarantine.QuarantinedRegions);
-    }
-}
-
-static VOID UkeCamDeviceSurpriseRemoval(PKSDEVICE Device, PIRP Irp)
-{
-    PUKE_CAM_DEV_EXT devExt = (PUKE_CAM_DEV_EXT)Device->Context;
-    UNREFERENCED_PARAMETER(Irp);
-    if (devExt != NULL) {
-        InterlockedExchange(&devExt->DeviceStopped, 1);
-        devExt->RearReady  = FALSE;
-        devExt->FrontReady = FALSE;
-        UkeCamStopActivePinSafe(devExt);
-        UKE_TRACE_LIFECYCLE(g_UkeCamTrace, "SurpriseRemoval", STATUS_SUCCESS, devExt->DmaQuarantine.QuarantinedRegions);
+        UkeCamReleaseDma(devExt);
+        KeReleaseMutex(&devExt->StreamLock, FALSE);
     }
 }
 
@@ -1576,14 +1974,7 @@ static VOID UkeCamDeviceRemove(PKSDEVICE Device, PIRP Irp)
     PUKE_CAM_DEV_EXT devExt = (PUKE_CAM_DEV_EXT)Device->Context;
     UNREFERENCED_PARAMETER(Irp);
     if (devExt != NULL) {
-        InterlockedExchange(&devExt->DeviceStopped, 1);
-        devExt->RearReady  = FALSE;
-        devExt->FrontReady = FALSE;
-        UkeCamStopActivePinSafe(devExt);
-        (void)KeWaitForSingleObject(&devExt->HwLock, Executive, KernelMode, FALSE, NULL);
-        UkeCamUnmapAllMmio(devExt);
-        KeSetEvent(&devExt->HwLock, IO_NO_INCREMENT, FALSE);
-        UKE_TRACE_LIFECYCLE(g_UkeCamTrace, "DeviceRemove", STATUS_SUCCESS, devExt->DmaQuarantine.QuarantinedRegions);
+        UkeCamDeviceStop(Device, Irp);
         Device->Context = NULL;
         ExFreePoolWithTag(devExt, UKE_CAM_POOL_TAG);
     }
@@ -1600,10 +1991,12 @@ static VOID UkeCamDeviceSetPower(
     UNREFERENCED_PARAMETER(Irp);
     UNREFERENCED_PARAMETER(From);
     if (devExt != NULL) {
-        if (To != PowerDeviceD0) {
-            UkeCamStopActivePinSafe(devExt);
+        (void)KeWaitForSingleObject(&devExt->StreamLock, Executive, KernelMode, FALSE, NULL);
+        devExt->DeviceD0 = To == PowerDeviceD0;
+        if (!devExt->DeviceD0 && devExt->ActivePin != NULL) {
+            UkeCamPinStopStream(devExt->ActivePin);
         }
-        UKE_TRACE_POWER(g_UkeCamTrace, "SetPower", (ULONG)To, STATUS_SUCCESS);
+        KeReleaseMutex(&devExt->StreamLock, FALSE);
     }
 }
 
@@ -1618,7 +2011,7 @@ static const KSDEVICE_DISPATCH g_UkeCamDeviceDispatch = {
     NULL, /* CancelRemove */
     UkeCamDeviceRemove,
     NULL, /* QueryCapabilities */
-    UkeCamDeviceSurpriseRemoval,
+    NULL, /* SurpriseRemoval */
     NULL, /* QueryPower */
     UkeCamDeviceSetPower,
     NULL  /* QueryInterface */
@@ -1631,28 +2024,11 @@ static const KSDEVICE_DESCRIPTOR g_UkeCamDeviceDescriptor = {
     KSDEVICE_DESCRIPTOR_VERSION
 };
 
-static VOID UkeCamDriverUnload(PDRIVER_OBJECT DriverObject)
-{
-    UKE_TRACE_UNREGISTER(g_UkeCamTrace);
-    if (g_UkeCamOrigUnload != NULL) {
-        g_UkeCamOrigUnload(DriverObject);
-    }
-}
-
 NTSTATUS DriverEntry(
     PDRIVER_OBJECT DriverObject,
     PUNICODE_STRING RegistryPath
 )
 {
-    NTSTATUS status;
     UNREFERENCED_PARAMETER(UKE_SUBTYPE_NV12);
-    UKE_TRACE_REGISTER(g_UkeCamTrace);
-    status = KsInitializeDriver(DriverObject, RegistryPath, &g_UkeCamDeviceDescriptor);
-    if (NT_SUCCESS(status)) {
-        g_UkeCamOrigUnload = DriverObject->DriverUnload;
-        DriverObject->DriverUnload = UkeCamDriverUnload;
-    } else {
-        UKE_TRACE_UNREGISTER(g_UkeCamTrace);
-    }
-    return status;
+    return KsInitializeDriver(DriverObject, RegistryPath, &g_UkeCamDeviceDescriptor);
 }

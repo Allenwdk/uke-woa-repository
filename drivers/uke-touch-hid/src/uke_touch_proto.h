@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #pragma once
 
 #ifdef UKE_KERNEL_BUILD
@@ -342,6 +342,8 @@ uke_u32 UkeTouchPenPublishFrame(
     uke_u32 frameLen,
     uke_u64 timestamp100ns
 );
+
+uke_u32 UkeTouchPenFrameWithMode(uke_u32 flags, uke_u32 acknowledgedMode);
 
 /* Copy the last tailLen bytes of an N-byte frame.  Returns 0 and zero-fills the tail if the frame is too short. */
 int UkeTouchPenCopyTail(

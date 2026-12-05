@@ -45,6 +45,10 @@ typedef uint64_t uke_u64;
 #define UKE_GENI_RX_FIFO0                   0x0780U
 #define UKE_GENI_TX_FIFO_STATUS             0x0800U
 #define UKE_GENI_RX_FIFO_STATUS             0x0804U
+#define UKE_GENI_RX_FIFO_WORD_COUNT         0x01FFFFFFU
+#define UKE_GENI_RX_FIFO_LAST               (1U << 31)
+#define UKE_GENI_RX_FIFO_LAST_BYTES_MASK    (7U << 28)
+#define UKE_GENI_RX_FIFO_LAST_BYTES_SHIFT   28U
 #define UKE_GENI_TX_WATERMARK               0x080CU
 #define UKE_GENI_RX_WATERMARK               0x0810U
 #define UKE_GENI_RX_RFR_WATERMARK           0x0814U
@@ -213,5 +217,7 @@ int UkeI2cParseRhConnectionProperties(
     UKE_I2C_TARGET_PARAMS *outParams
 );
 uke_u32 UkeI2cDecodeFifoDepth(uke_u32 qupHwVer, uke_u32 hwParamVal);
+int UkeI2cDecodeRxFifoStatus(uke_u32 status, uke_u32 fifoDepth,
+                            uke_u32 *wordCount, uke_u32 *lastWordBytes);
 int UkeI2cShouldUseDma(uke_u32 byteLen);
 uke_u32 UkeI2cSelectMIrqMask(int useDma);

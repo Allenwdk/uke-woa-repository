@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #pragma once
 
 #ifdef UKE_KERNEL_BUILD
@@ -86,8 +86,9 @@ typedef uint64_t uke_u64;
  *   therefore never probes and never re-activates.
  * - While armed, three consecutive 1 Hz samples without a new VHF report arm
  *   one A01 status probe, at most one probe per 5 s.
- * - A probe is failed only when no new VHF report arrives within 5 s of the
- *   completed probe write. A status reply does not clear the stall.
+ * - A probe with no new VHF report within 5 s is recorded as input silence.
+ *   A2 confirms transport liveness. When the last delivered report still
+ *   holds a key, button or contact, A2 cannot explain the missing release.
  * - Three consecutive failed probes request one full activation, rate-limited
  *   to 30 s; the probe/stall counters then restart.
  */
@@ -102,6 +103,7 @@ typedef uint64_t uke_u64;
 #define UKE_KBD_HEALTH_ACTION_SEND_PROBE             0x00000001U
 #define UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT          0x00000002U
 #define UKE_KBD_HEALTH_ACTION_REACTIVATE             0x00000004U
+#define UKE_KBD_HEALTH_ACTION_POWER_CYCLE            0x00000008U
 
 typedef struct _UKE_KBD_HEALTH_STATE {
     uke_u64 LastInputTick;       /* time of the last observed VHF input (100 ns) */
@@ -109,7 +111,7 @@ typedef struct _UKE_KBD_HEALTH_STATE {
     uke_u64 LastReactivateTick;  /* time of the last watchdog activation (100 ns) */
     uke_u32 LastVhfReportCount;  /* VhfReportCount at the previous 1 Hz sample */
     uke_u32 InputStallTicks;     /* consecutive 1 Hz samples without VHF input */
-    uke_u32 ProbeFailStreak;     /* consecutive probes with no VHF input */
+    uke_u32 ProbeFailStreak;     /* consecutive probes with neither VHF input nor A2 */
     uke_u32 ProbeNoInputCount;   /* cumulative probes with no VHF input */
     uke_u8  ProbeOutstanding;    /* a probe is armed and awaiting VHF input */
 } UKE_KBD_HEALTH_STATE;
@@ -125,7 +127,8 @@ void UkeKbdHealthInit(UKE_KBD_HEALTH_STATE *State, uke_u32 VhfReportCount);
  * One 1 Hz health sample. VhfReportCount is the driver's submitted-report
  * counter; LastInputTick is the report path's recorded time of the newest
  * VHF input (0 if none); ProbeSentTick is the completed-write time of the
- * outstanding probe (0 while it has not reached the wire). Returns a mask of
+ * outstanding probe (0 while it has not reached the wire). ProbeStatusSeen
+ * refers to a valid A2 received after that write. Returns a mask of
  * UKE_KBD_HEALTH_ACTION_* for the caller to execute at PASSIVE_LEVEL.
  */
 uke_u32 UkeKbdHealthTick(
@@ -133,6 +136,8 @@ uke_u32 UkeKbdHealthTick(
     uke_u32 VhfReportCount,
     uke_u64 LastInputTick,
     uke_u64 ProbeSentTick,
+    uke_u8 ProbeStatusSeen,
+    uke_u8 InputHeld,
     uke_u64 NowTick
 );
 
@@ -236,6 +241,14 @@ int UkeKbdBuildFeatureReport(
 
 int UkeKbdBuildPtpReport(
     const uke_u8 *rawTp21,
+    uke_u16 scanTime100us,
+    uke_u8 *outBuf,
+    uke_u32 outBufCap
+);
+
+int UkeKbdBuildInputRelease(
+    const uke_u8 *lastReport,
+    uke_u32 reportLen,
     uke_u16 scanTime100us,
     uke_u8 *outBuf,
     uke_u32 outBufCap

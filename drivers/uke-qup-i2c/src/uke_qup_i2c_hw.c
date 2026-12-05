@@ -17,7 +17,14 @@ static const UKE_I2C_HW_CONFIG g_UkeI2cInstances[] = {
         0x18284U, 0x18290U,
         { { 12U, 2U, 0U, 0U }, { 13U, 2U, 0U, 0U } }
     },
-    /* I2C9: QUPv3_1 SE3 @ 0x0088C000, GPIO 44/45 func 1 pull-up */
+    /* I2C8: QUPv3_1 SE0 @ 0x00880000, front camera, GPIO 0/1 func 1 bias-disable. */
+    {
+        0x00880000ULL, 0x52010U,
+        (1U << 0) | (1U << 1) | (1U << 2) | (1U << 3) | (1U << 4),
+        0x1E004U, 0x1E010U,
+        { { 0U, 1U, 0U, 0U }, { 1U, 1U, 0U, 0U } }
+    },
+    /* I2C9 is queried by uke-audio, the sole owner under ADR-001. */
     {
         0x0088C000ULL, 0x52010U,
         (1U << 0) | (1U << 1) | (1U << 2) | (1U << 3) | (1U << 7),
@@ -214,6 +221,29 @@ uke_u32 UkeI2cDecodeFifoDepth(uke_u32 qupHwVer, uke_u32 hwParamVal)
         depth = 16U;
     }
     return depth;
+}
+
+int UkeI2cDecodeRxFifoStatus(uke_u32 status, uke_u32 fifoDepth,
+                            uke_u32 *wordCount, uke_u32 *lastWordBytes)
+{
+    const uke_u32 words = status & UKE_GENI_RX_FIFO_WORD_COUNT;
+    uke_u32 last = 4U;
+
+    if (wordCount == 0 || lastWordBytes == 0 || words > fifoDepth) {
+        return 0;
+    }
+    if (words != 0U && (status & UKE_GENI_RX_FIFO_LAST) != 0U) {
+        const uke_u32 bytes = (status & UKE_GENI_RX_FIFO_LAST_BYTES_MASK) >> UKE_GENI_RX_FIFO_LAST_BYTES_SHIFT;
+        if (bytes > 4U) {
+            return 0;
+        }
+        if (bytes != 0U) {
+            last = bytes;
+        }
+    }
+    *wordCount = words;
+    *lastWordBytes = words != 0U ? last : 0U;
+    return 1;
 }
 
 /* Always use CPU FIFO mode in WinPE: QUP0 SE_DMA sits behind SMMU SID 0xA3 without IOVA

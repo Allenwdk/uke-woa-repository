@@ -3,6 +3,7 @@
 #pragma warning(disable: 4201 4214 4324)
 #include <ntddk.h>
 #include <wdf.h>
+#include <wdmsec.h>
 #include <wmistr.h>
 #include <wmilib.h>
 #include <batclass.h>
@@ -63,6 +64,19 @@ typedef struct _UKE_BATT_CTX {
     BOOLEAN                PmicNotifyEnabled;
     uke_u32                LastAppliedThermalLevel;
     uke_u32                PrevUsbOnline;
+    uke_u32                ChargeSpeedMode;
+    uke_u32                ChargeLimitPct;
+    uke_u32                ChargeLimitPaused;
+    uke_u32                LastAppliedNightChg;
+    uke_u32                LastAppliedChgCtrlEn;
+    uke_u32                LastPubUsbRealType;
+    uke_u32                LastPubApdoMaxWatts;
+    uke_u32                LastPubFastchgMode;
+    uke_u32                LastPubPdVerified;
+    uke_u32                LastPubSocPct;
+    uke_u32                LastPubSocDecimal;
+    uke_u32                LastPubAdapterWatts;
+    uke_u32                LastPubLimitPaused;
     UKE_PMIC_BATT_DATA     PmicData;
     /* Atomic v1 volatile dock snapshot + legacy compat change detection */
     uke_u64                PenDockSequence;
@@ -164,6 +178,20 @@ static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx)
         { L"PmicSocPct",         Ctx->PmicData.SocPercent },
         { L"PmicSocCentiPct",    Ctx->PmicData.SocCentiPct },
         { L"PmicSocDecimal",     Ctx->PmicData.SocDecimal },
+        { L"PmicSocDecimalRate", Ctx->PmicData.SocDecimalRate },
+        { L"PmicShutdownDelay",  Ctx->PmicData.ShutdownDelay },
+        { L"PmicCcOrientation",  Ctx->PmicData.CcOrientation },
+        { L"PmicAdapterSvid",    Ctx->PmicData.AdapterSvid },
+        { L"PmicAdapterId",      Ctx->PmicData.AdapterId },
+        { L"PmicCurrentState",   Ctx->PmicData.CurrentState },
+        { L"PmicNightCharging",  Ctx->PmicData.NightCharging },
+        { L"PmicInputSuspend",   Ctx->PmicData.InputSuspend },
+        { L"PmicChargeControlEn",Ctx->PmicData.ChargeControlEn },
+        { L"PmicXmRealType",     Ctx->PmicData.XmRealType },
+        { L"PmicExtValidMask",   Ctx->PmicData.ExtValidMask },
+        { L"ChargeSpeedMode",    Ctx->ChargeSpeedMode },
+        { L"ChargeLimitPct",     Ctx->ChargeLimitPct },
+        { L"ChargeLimitPaused",  Ctx->ChargeLimitPaused },
         { L"PmicFg1Rsoc",        Ctx->PmicData.Fg1RsocCentiPct },
         { L"PmicSohPct",         Ctx->PmicData.SohPercent },
         { L"PmicOcvMv",          Ctx->PmicData.OcvMv },
@@ -294,6 +322,48 @@ static VOID UkeBattPublishPenDockSnapshot(_In_ const UKE_PEN_DOCK_SNAPSHOT *Snap
             RtlInitUnicodeString(&uVal, L"PenDockSnapshot");
             (void)ZwSetValueKey(liveKey, &uVal, 0, REG_BINARY, (PVOID)Snapshot, (ULONG)sizeof(*Snapshot));
             ZwClose(liveKey);
+        }
+        ZwClose(paramsKey);
+    }
+    ZwClose(svcKey);
+}
+
+static VOID UkeBattLoadPolicy(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    OBJECT_ATTRIBUTES oaSvc, oaParams;
+    HANDLE svcKey = NULL, paramsKey = NULL;
+    UNICODE_STRING paramsSubkey, uVal;
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    ULONG retLen = 0U;
+
+    Ctx->ChargeSpeedMode = UKE_CHG_SPEED_OEM;
+    Ctx->ChargeLimitPct = 0U;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || g_UkeBattSvcPath.Length == 0) {
+        return;
+    }
+    InitializeObjectAttributes(&oaSvc, &g_UkeBattSvcPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&svcKey, KEY_READ, &oaSvc))) {
+        return;
+    }
+    RtlInitUnicodeString(&paramsSubkey, L"Parameters");
+    InitializeObjectAttributes(&oaParams, &paramsSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, svcKey, NULL);
+    if (NT_SUCCESS(ZwOpenKey(&paramsKey, KEY_READ, &oaParams))) {
+        KEY_VALUE_PARTIAL_INFORMATION *kv = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+        RtlInitUnicodeString(&uVal, L"ChargeSpeedMode");
+        if (NT_SUCCESS(ZwQueryValueKey(paramsKey, &uVal, KeyValuePartialInformation, kv, sizeof(buf), &retLen)) &&
+            kv->Type == REG_DWORD && kv->DataLength == sizeof(ULONG)) {
+            ULONG v = *(ULONG *)kv->Data;
+            if (v <= UKE_CHG_SPEED_TURBO) {
+                Ctx->ChargeSpeedMode = v;
+            }
+        }
+        RtlInitUnicodeString(&uVal, L"ChargeLimitPct");
+        if (NT_SUCCESS(ZwQueryValueKey(paramsKey, &uVal, KeyValuePartialInformation, kv, sizeof(buf), &retLen)) &&
+            kv->Type == REG_DWORD && kv->DataLength == sizeof(ULONG)) {
+            ULONG v = *(ULONG *)kv->Data;
+            if (v == 0U || (v >= 60U && v <= 95U)) {
+                Ctx->ChargeLimitPct = v;
+            }
         }
         ZwClose(paramsKey);
     }
@@ -654,6 +724,11 @@ static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_FG1_FASTCHARGE },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_FG1_RSOC },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_SOC_DECIMAL },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_SOC_DECIMAL_RATE },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_SHUTDOWN_DELAY },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_CC_ORIENTATION },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_NIGHT_CHARGING },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_CHARGE_CONTROL_EN },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PDO2 },
         /* Pen dock identity/presence (XM_GET 0x50, verified live in pen-pmic-attached.json) */
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_MAC_LO },
@@ -679,6 +754,21 @@ static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
             break;
         }
     }
+    if (sample.UsbOnline != 0U) {
+        static const ULONG usbExtProps[] = {
+            UKE_PMIC_XM_PROP_ADAPTER_SVID,
+            UKE_PMIC_XM_PROP_ADAPTER_ID,
+            UKE_PMIC_XM_PROP_CURRENT_STATE,
+            UKE_PMIC_XM_PROP_INPUT_SUSPEND,
+            UKE_PMIC_XM_PROP_REAL_TYPE
+        };
+        for (i = 0U; i < ARRAYSIZE(usbExtProps); ++i) {
+            uke_i32 value;
+            if (UkeBattQueryPmicGlinkProp(Ctx, UKE_PMIC_OP_XM_GET, usbExtProps[i], &value)) {
+                UkePmicApplyPropValue(&sample, UKE_PMIC_OP_XM_GET, usbExtProps[i], value);
+            }
+        }
+    }
     if (sample.UsbOnline != 0U && sample.UsbRealType == UKE_USB_REAL_TYPE_PD_PPS) {
         static const ULONG chargePumpProps[] = {
             UKE_PMIC_XM_PROP_CP_MODE,
@@ -693,10 +783,18 @@ static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
             }
         }
     }
+    if ((sample.ValidMask & (1U << 2)) == 0U && (Ctx->PmicData.ValidMask & (1U << 2)) != 0U && hits >= 2U) {
+        uke_u32 vbat = ((sample.ValidMask & (1U << 3)) != 0U) ? sample.VoltageMv : Ctx->PmicData.VoltageMv;
+        sample.SocCentiPct = Ctx->PmicData.SocCentiPct;
+        sample.SocPercent = UkePmicComputeOemSocPercentEx(sample.SocCentiPct, vbat, sample.LastNonZeroSoc, 1U);
+        sample.ValidMask |= (1U << 2);
+    }
     Ctx->PmicData = sample;
     Ctx->PmicGlinkOk = (hits >= 3U);
     if (Ctx->PmicGlinkOk) {
         uke_u32 desiredTherm;
+        uke_u32 wantPause = 0U, wantNight = 0U;
+        uke_u32 wantChgEn;
 
         UkeBattUpdateCapacityInfoLocked(Ctx);
         /* 1. One-shot ADSP charger_pd notification enable handshake (matches battery_chg_notify_enable) */
@@ -706,17 +804,44 @@ static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
             if (UkeBattSendPmicGlinkRaw(Ctx, enBuf, sizeof(enBuf))) {
                 Ctx->PmicNotifyEnabled = TRUE;
                 Ctx->LastAppliedThermalLevel = 0xFFFFFFFFU;
+                Ctx->LastAppliedNightChg = 0U;
+                Ctx->LastAppliedChgCtrlEn = 1U;
             }
         }
 
-        /* The thermal tier limits battery current. The USB contract is handled separately by the firmware. */
-        desiredTherm = UkePmicSelectThermalLevel(Ctx->PmicData.TempCentiC, Ctx->PmicData.TempValid);
+        desiredTherm = UkePmicSelectThermalLevelEx(
+            Ctx->PmicData.TempCentiC, Ctx->PmicData.TempValid, Ctx->ChargeSpeedMode);
         if (Ctx->PmicData.UsbOnline != 0U && Ctx->PmicData.TempValid != 0U &&
             (Ctx->PmicData.ValidMask & (1U << 19)) != 0U &&
             (Ctx->PrevUsbOnline == 0U || desiredTherm != Ctx->LastAppliedThermalLevel ||
              Ctx->PmicData.ThermalLevel != desiredTherm)) {
             if (UkeBattSetPmicGlinkProp(Ctx, UKE_PMIC_OP_BATTERY_SET, UKE_PMIC_BATT_PROP_THERMAL_LEVEL, desiredTherm)) {
                 Ctx->LastAppliedThermalLevel = desiredTherm;
+            }
+        }
+
+        UkePmicComputeChargeLimitAction(
+            Ctx->PmicData.UsbOnline,
+            Ctx->PmicData.SocPercent,
+            Ctx->ChargeLimitPct,
+            Ctx->ChargeLimitPaused,
+            &wantPause,
+            &wantNight
+        );
+        Ctx->ChargeLimitPaused = wantPause;
+        wantChgEn = wantPause ? 0U : 1U;
+        if (wantNight != 0U || Ctx->LastAppliedNightChg == 1U) {
+            if (wantNight != Ctx->LastAppliedNightChg) {
+                if (UkeBattSetPmicGlinkProp(Ctx, UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_NIGHT_CHARGING, wantNight)) {
+                    Ctx->LastAppliedNightChg = wantNight;
+                }
+            }
+        }
+        if (wantChgEn == 0U || Ctx->LastAppliedChgCtrlEn == 0U) {
+            if (wantChgEn != Ctx->LastAppliedChgCtrlEn) {
+                if (UkeBattSetPmicGlinkProp(Ctx, UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_CHARGE_CONTROL_EN, wantChgEn)) {
+                    Ctx->LastAppliedChgCtrlEn = wantChgEn;
+                }
             }
         }
         Ctx->PrevUsbOnline = Ctx->PmicData.UsbOnline;
@@ -1295,6 +1420,37 @@ static VOID UkeBattEvtIoDeviceControl(
             info = sizeof(UKE_BATTERY_DIAG);
             status = STATUS_SUCCESS;
         }
+    } else if (IoControlCode == IOCTL_UKE_BATTERY_SET_POLICY) {
+        UKE_BATTERY_POLICY *inPol = NULL;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(UKE_BATTERY_POLICY), (PVOID *)&inPol, NULL);
+        if (NT_SUCCESS(status)) {
+            if (inPol->ChargeSpeedMode <= UKE_CHG_SPEED_TURBO &&
+                (inPol->ChargeLimitPct == 0U || (inPol->ChargeLimitPct >= 60U && inPol->ChargeLimitPct <= 95U))) {
+                WdfWaitLockAcquire(ctx->DataLock, NULL);
+                ctx->ChargeSpeedMode = inPol->ChargeSpeedMode;
+                ctx->ChargeLimitPct = inPol->ChargeLimitPct;
+                ctx->LastAppliedThermalLevel = 0xFFFFFFFFU;
+                UkeBattSampleLocked(ctx);
+                WdfWaitLockRelease(ctx->DataLock);
+                UkeBattPublishTelemetry(ctx);
+                status = STATUS_SUCCESS;
+            } else {
+                status = STATUS_INVALID_PARAMETER;
+            }
+        }
+    } else if (IoControlCode == IOCTL_UKE_BATTERY_GET_POLICY) {
+        UKE_BATTERY_POLICY *outPol = NULL;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(UKE_BATTERY_POLICY), (PVOID *)&outPol, NULL);
+        if (NT_SUCCESS(status)) {
+            WdfWaitLockAcquire(ctx->DataLock, NULL);
+            outPol->Version = 1U;
+            outPol->ChargeSpeedMode = ctx->ChargeSpeedMode;
+            outPol->ChargeLimitPct = ctx->ChargeLimitPct;
+            outPol->LimitPaused = ctx->ChargeLimitPaused;
+            WdfWaitLockRelease(ctx->DataLock);
+            info = sizeof(UKE_BATTERY_POLICY);
+            status = STATUS_SUCCESS;
+        }
     }
 
     WdfRequestCompleteWithInformation(Request, status, info);
@@ -1525,6 +1681,7 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
     uke_u32 newCap;
     BOOLEAN shouldNotify = FALSE;
     BOOLEAN stateChanged;
+    BOOLEAN fastchgChanged;
     BOOLEAN penChanged;
     ULONGLONG pc;
 
@@ -1561,6 +1718,29 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
     ctx->LastPenHall3 = ctx->PmicData.PenHall3;
     ctx->LastPenHall4 = ctx->PmicData.PenHall4;
 
+    fastchgChanged =
+        ctx->PmicData.UsbRealType != ctx->LastPubUsbRealType ||
+        ctx->PmicData.ApdoMaxWatts != ctx->LastPubApdoMaxWatts ||
+        ctx->PmicData.FastchgMode != ctx->LastPubFastchgMode ||
+        ctx->PmicData.PdVerified != ctx->LastPubPdVerified ||
+        ctx->PmicData.SocPercent != ctx->LastPubSocPct ||
+        ctx->PmicData.SocDecimal != ctx->LastPubSocDecimal ||
+        ctx->ChargeLimitPaused != ctx->LastPubLimitPaused ||
+        (ctx->PmicData.UsbOnline != 0U &&
+         (ctx->PmicData.AdapterWatts > ctx->LastPubAdapterWatts + 1U ||
+          ctx->LastPubAdapterWatts > ctx->PmicData.AdapterWatts + 1U));
+    if (fastchgChanged || (ctx->PmicData.UsbOnline != 0U && (pc % 2ULL) == 0ULL)) {
+        ctx->LastPubUsbRealType = ctx->PmicData.UsbRealType;
+        ctx->LastPubApdoMaxWatts = ctx->PmicData.ApdoMaxWatts;
+        ctx->LastPubFastchgMode = ctx->PmicData.FastchgMode;
+        ctx->LastPubPdVerified = ctx->PmicData.PdVerified;
+        ctx->LastPubSocPct = ctx->PmicData.SocPercent;
+        ctx->LastPubSocDecimal = ctx->PmicData.SocDecimal;
+        ctx->LastPubAdapterWatts = ctx->PmicData.AdapterWatts;
+        ctx->LastPubLimitPaused = ctx->ChargeLimitPaused;
+        fastchgChanged = TRUE;
+    }
+
     stateChanged = newPower != ctx->LastNotifiedPower || ctx->BatteryTag != ctx->LastNotifiedTag;
     shouldNotify = stateChanged ||
         (ctx->NotifyActive &&
@@ -1579,7 +1759,7 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
     /* Refresh volatile 48B dock snapshot every 3s poll so it never hits the 10s expiry. */
     UkeBattPublishPenDockSnapshot(&dockSnap);
 
-    if (pc <= 2ULL || (pc % 15ULL) == 0ULL || stateChanged || penChanged) {
+    if (pc <= 2ULL || (pc % 15ULL) == 0ULL || stateChanged || fastchgChanged || penChanged) {
         UkeBattPublishTelemetry(ctx);
     }
 }
@@ -1627,6 +1807,19 @@ static NTSTATUS UkeBattEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_IN
     pnpCfg.EvtDeviceD0Exit = UkeBattEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCfg);
 
+    {
+        UNICODE_STRING devName;
+        RtlInitUnicodeString(&devName, L"\\Device\\UkeBattery");
+        status = WdfDeviceInitAssignName(DeviceInit, &devName);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        status = WdfDeviceInitAssignSDDLString(DeviceInit, &SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_RW_RES_R);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, UKE_BATT_CTX);
     status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
     if (!NT_SUCCESS(status)) {
@@ -1638,6 +1831,10 @@ static NTSTATUS UkeBattEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_IN
     ctx->Device = device;
     ctx->DiagStep = 1U;
     ctx->BatteryTag = 1U;
+    ctx->LastAppliedThermalLevel = 0xFFFFFFFFU;
+    ctx->LastAppliedNightChg = 0U;
+    ctx->LastAppliedChgCtrlEn = 1U;
+    UkeBattLoadPolicy(ctx);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;

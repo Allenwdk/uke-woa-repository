@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #include "uke_pen_proto.h"
 
 /* Integrated pen top-level collection (Digitizer 0x0D / Pen 0x02).
@@ -480,6 +480,7 @@ uke_u16 UkePenConsumeBlePressure(UKE_PEN_STATE *state, uke_u64 now)
     if (!state->BleConnected ||
         state->BleCurPressureTime == 0U ||
         state->BleCurPressureTime > now ||
+        state->BleCurPressureTime < state->LiftTime ||
         (now - state->BleCurPressureTime) > UKE_PEN_PRESSURE_MAX_AGE) {
         state->BleCurPressure = 0U;
         return 0U;
@@ -629,9 +630,12 @@ int UkePenPanelPollAccept(UKE_PEN_PANEL_POLL *poll, uke_u32 sequence, uke_u64 no
     if (poll == 0) {
         return 0;
     }
-    if (poll->SequenceValid != 0U && poll->LastSequence == sequence) {
-        poll->FramesDuplicate++;
-        return 0;
+    if (poll->SequenceValid != 0U) {
+        uke_u32 distance = sequence - poll->LastSequence;
+        if (distance == 0U || distance >= 0x80000000U || now < poll->LastFrameTime) {
+            poll->FramesDuplicate++;
+            return 0;
+        }
     }
 
     poll->LastSequence = sequence;
@@ -667,7 +671,6 @@ int UkePenPanelPollAge(
     }
 
     poll->FrameSeen = 0U;
-    poll->SequenceValid = 0U;
     if (state->PanelValid != 0U) {
         state->PanelValid = 0U;
         state->PanelTip = 0U;

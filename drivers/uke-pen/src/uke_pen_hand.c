@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 /*
  * uke_pen_hand.c - Android-verified Novatek THP type-3 (subtype 0x1D)
  * stylus hand-packet parser for the Xiaomi Pad 7 (uke).
  *
- * Implements the exact band projection, adjacent-band blending, peak±3
+ * Implements the exact band projection, adjacent-band blending, peak+/-3
  * baseline subtraction, 260/200 3-channel hysteresis presence gate,
  * default_mapping_x/y barycenter, portrait->landscape rotation, and
  * M80p ring-vs-tip tilt LUT extracted from libtouchreport.so and
@@ -30,7 +30,8 @@ static const uke_u16 g_UkePenMapY[UKE_PEN_HAND_Y_CHANNELS] = {
 };
 
 /* Exact M80p tilt LUT (o82_nova_thp_config.ini stylus_coor_diff*10 -> stylus_angle/100). */
-static const uke_i32 g_UkePenTiltDiff[6] = { 0, 450, 740, 960, 1140, 1260 };
+static const uke_i32 g_UkePenTiltM80p[6] = { 0, 450, 740, 960, 1140, 1260 };
+static const uke_i32 g_UkePenTiltP81c[6] = { 0, 240, 420, 560, 660, 750 };
 static const uke_i32 g_UkePenTiltAngle[6] = { 0, 15, 30, 45, 60, 70 };
 
 typedef struct _UKE_PEN_AXIS_PROJ {
@@ -149,22 +150,24 @@ int UkePenHandValidate(const uke_u8 *frame, uke_u32 frameLen)
     return 1;
 }
 
-uke_i32 UkePenHandTiltFromDiff(uke_i32 diff)
+static uke_i32 UkePenHandModelTilt(uke_i32 diff, const uke_i32 *thresholds)
 {
     uke_i32 sign = (diff < 0) ? -1 : 1;
-    uke_i32 ad = (diff < 0) ? -diff : diff;
+    uke_u32 magnitude = (diff < 0) ? 0U - (uke_u32)diff : (uke_u32)diff;
+    uke_i32 ad;
     uke_u32 k;
 
-    if (ad == 0) {
+    if (magnitude == 0U) {
         return 0;
     }
-    if (ad >= g_UkePenTiltDiff[5]) {
+    if (magnitude >= (uke_u32)thresholds[5]) {
         return sign * g_UkePenTiltAngle[5];
     }
+    ad = (uke_i32)magnitude;
     for (k = 0U; k < 5U; ++k) {
-        if (ad < g_UkePenTiltDiff[k + 1U]) {
-            uke_i32 d0 = g_UkePenTiltDiff[k];
-            uke_i32 d1 = g_UkePenTiltDiff[k + 1U];
+        if (ad < thresholds[k + 1U]) {
+            uke_i32 d0 = thresholds[k];
+            uke_i32 d1 = thresholds[k + 1U];
             uke_i32 a0 = g_UkePenTiltAngle[k];
             uke_i32 a1 = g_UkePenTiltAngle[k + 1U];
             uke_i32 span = d1 - d0;
@@ -173,6 +176,11 @@ uke_i32 UkePenHandTiltFromDiff(uke_i32 diff)
         }
     }
     return sign * g_UkePenTiltAngle[5];
+}
+
+uke_i32 UkePenHandTiltFromDiff(uke_i32 diff)
+{
+    return UkePenHandModelTilt(diff, g_UkePenTiltM80p);
 }
 
 /* Novatek vendor-81 sub-channel slope estimator (libtouchreport.so 0xa7194).
@@ -186,10 +194,10 @@ static uke_i32 UkePenHandSlopeCoord(
     uke_u32 pk,
     const uke_u16 *map,
     uke_i32 maxCoord,
-    uke_i32 slopeWeight)
+    uke_i32 slopeWeight,
+    uke_i32 edgeSlope)
 {
     const uke_i32 pitch = 534;     /* 53.4 * 10 super-resolution pitch */
-    const uke_i32 edgeSlope = 6;   /* stylus_tip_slope_{tx,rx} = 6 */
     uke_i32 v0 = vec[pk];
     uke_i32 baseCoord = (uke_i32)map[pk] * 10;
 
@@ -284,6 +292,7 @@ static void UkePenHandFinishAxis(
     uke_i32 maxCoord,
     uke_i32 baryMin,
     uke_i32 slopeWeight,
+    uke_i32 edgeSlope,
     UKE_PEN_AXIS_PROJ *out)
 {
     uke_i64 bgSum = 0;
@@ -331,7 +340,7 @@ static void UkePenHandFinishAxis(
     }
 
     if (slopeWeight >= 0) {
-        out->coord = UkePenHandSlopeCoord(vec, nCh, pk, map, maxCoord, slopeWeight);
+        out->coord = UkePenHandSlopeCoord(vec, nCh, pk, map, maxCoord, slopeWeight, edgeSlope);
         out->peakCh = pk;
         out->valid = 1U;
         return;
@@ -370,6 +379,7 @@ static void UkePenHandProjectX(
     uke_u32 base,
     uke_i32 baryMin,
     uke_i32 slopeWeight,
+    uke_i32 edgeSlope,
     const UKE_PEN_AXIS_PROJ *tipRef,
     UKE_PEN_AXIS_PROJ *out)
 {
@@ -444,7 +454,7 @@ static void UkePenHandProjectX(
     }
 
     UkePenHandFinishAxis(vec, UKE_PEN_HAND_X_CHANNELS, pkR,
-                         g_UkePenMapX, (uke_i32)UKE_PEN_Y_MAX, baryMin, slopeWeight, out);
+                         g_UkePenMapX, (uke_i32)UKE_PEN_Y_MAX, baryMin, slopeWeight, edgeSlope, out);
     out->peakBand = pkB;
 }
 
@@ -454,6 +464,7 @@ static void UkePenHandProjectY(
     uke_u32 base,
     uke_i32 baryMin,
     uke_i32 slopeWeight,
+    uke_i32 edgeSlope,
     const UKE_PEN_AXIS_PROJ *tipRef,
     UKE_PEN_AXIS_PROJ *out)
 {
@@ -529,7 +540,7 @@ static void UkePenHandProjectY(
     }
 
     UkePenHandFinishAxis(vec, UKE_PEN_HAND_Y_CHANNELS, pkC,
-                         g_UkePenMapY, (uke_i32)UKE_PEN_X_MAX, baryMin, slopeWeight, out);
+                         g_UkePenMapY, (uke_i32)UKE_PEN_X_MAX, baryMin, slopeWeight, edgeSlope, out);
     out->peakBand = pkB;
 }
 
@@ -567,9 +578,11 @@ int UkePenHandParseEx(
     result->pressure = 0U;
 
     {
-        uke_i32 tipSlopeWeight = (result->hover != 0U) ? 2 : 8;
-        UkePenHandProjectX(frame, UKE_PEN_HAND_A1_OFFSET, localConfig.bary_min, tipSlopeWeight, 0, &tipX);
-        UkePenHandProjectY(frame, UKE_PEN_HAND_A2_OFFSET, localConfig.bary_min, tipSlopeWeight, 0, &tipY);
+        const int isPro = localConfig.model == UKE_PEN_MODEL_P81C;
+        const uke_i32 tipSlopeWeight = (result->hover != 0U) ? 2 : (isPro ? 7 : 8);
+        const uke_i32 edgeSlope = isPro ? 7 : 6;
+        UkePenHandProjectX(frame, UKE_PEN_HAND_A1_OFFSET, localConfig.bary_min, tipSlopeWeight, edgeSlope, 0, &tipX);
+        UkePenHandProjectY(frame, UKE_PEN_HAND_A2_OFFSET, localConfig.bary_min, tipSlopeWeight, edgeSlope, 0, &tipY);
     }
 
     result->x_s3 = tipX.s3;
@@ -622,14 +635,16 @@ int UkePenHandParseEx(
     }
     result->confidence = (uke_u16)conf;
 
-    /* Ring A3/A4 -> M80p tilt LUT -> landscape rotation (winTiltX=tiltPortY, winTiltY=-tiltPortX). */
-    UkePenHandProjectX(frame, UKE_PEN_HAND_A3_OFFSET, localConfig.bary_min, -1, &tipX, &ringX);
-    UkePenHandProjectY(frame, UKE_PEN_HAND_A4_OFFSET, localConfig.bary_min, -1, &tipY, &ringY);
+    /* Ring A3/A4 -> model tilt LUT -> landscape rotation (winTiltX=tiltPortY, winTiltY=-tiltPortX). */
+    UkePenHandProjectX(frame, UKE_PEN_HAND_A3_OFFSET, localConfig.bary_min, -1, 0, &tipX, &ringX);
+    UkePenHandProjectY(frame, UKE_PEN_HAND_A4_OFFSET, localConfig.bary_min, -1, 0, &tipY, &ringY);
     if (ringX.valid && ringY.valid &&
         ringX.s3 >= localConfig.ring_threshold &&
         ringY.s3 >= localConfig.ring_threshold) {
-        uke_i32 tiltPortX = UkePenHandTiltFromDiff(ringX.coord - tipX.coord);
-        uke_i32 tiltPortY = UkePenHandTiltFromDiff(ringY.coord - tipY.coord);
+        const uke_i32 *thresholds = (localConfig.model == UKE_PEN_MODEL_P81C)
+            ? g_UkePenTiltP81c : g_UkePenTiltM80p;
+        uke_i32 tiltPortX = UkePenHandModelTilt(ringX.coord - tipX.coord, thresholds);
+        uke_i32 tiltPortY = UkePenHandModelTilt(ringY.coord - tipY.coord, thresholds);
         uke_i32 winTiltX = tiltPortY;
         uke_i32 winTiltY = -tiltPortX;
 

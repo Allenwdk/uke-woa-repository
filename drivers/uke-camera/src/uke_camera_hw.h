@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #pragma once
 
 /*
@@ -525,6 +525,14 @@ extern "C" {
 #define UKE_CAM_HW_ERR_GENI_BUS_ERROR     28U
 #define UKE_CAM_HW_ERR_GENI_DMA_ERROR     29U
 
+typedef enum _UKE_CAM_GPIO_OUTPUT {
+    UKE_CAM_GPIO_WIDE_RESET,
+    UKE_CAM_GPIO_WIDE_AVDD,
+    UKE_CAM_GPIO_FRONT_RESET,
+    UKE_CAM_GPIO_FRONT_AVDD,
+    UKE_CAM_GPIO_OUTPUT_COUNT
+} UKE_CAM_GPIO_OUTPUT;
+
 typedef struct _UKE_CAM_CMDDB_ENTRY {
     uke_u32 Found;
     uke_u16 SlvId;
@@ -539,6 +547,10 @@ typedef struct _UKE_CAM_HW_OPS {
     int     (*AllocDmaPage)(void *UserCtx, uke_u32 Bytes, volatile uke_u8 **OutVa, uke_u64 *OutPa);
     void    (*FreeDmaPage)(void *UserCtx, volatile uke_u8 *Va, uke_u32 Bytes);
     void    *UserCtx;
+    uke_u32  OsMappedCapture;
+    uke_u32 (*FrontWrite8)(void *UserCtx, uke_u8 Register, uke_u8 Value);
+    uke_u32 (*FrontRead8)(void *UserCtx, uke_u8 Register, uke_u8 *Result, uke_u32 Bytes);
+    uke_u32 (*WriteGpio)(void *UserCtx, UKE_CAM_GPIO_OUTPUT Output, uke_u8 Level);
 } UKE_CAM_HW_OPS;
 
 typedef struct _UKE_CAM_HW_MMIO {
@@ -592,7 +604,6 @@ typedef struct _UKE_CAM_HW_CTX {
     uke_u32         MxcNomHlvl;
     uke_u32         MmCxPinned;             /* Sticky: NEVER dropped once voted ON */
     uke_u32         RscId;
-    void           *ArbSession;             /* Kernel-mode PUKE_ARB_CLIENT_SESSION */
 } UKE_CAM_HW_CTX;
 
 typedef struct _UKE_CAM_REAR_PROBE_RESULT {
@@ -640,6 +651,8 @@ typedef struct _UKE_CAM_FRONT_PROBE_RESULT {
 
 void UkeCamHwInit(UKE_CAM_HW_CTX *ctx, const UKE_CAM_HW_MMIO *mmio, const UKE_CAM_HW_OPS *ops);
 
+int UkeCamIsDmaBufferPairValid(uke_u64 first, uke_u64 second, uke_u32 bytes);
+
 /* CmdDb lookup & ARC vlvl -> hlvl resolution */
 uke_u32 UkeCamCmdDbLookup(
     const volatile uke_u8 *cmdDbBase,
@@ -665,6 +678,7 @@ uke_u32 UkeCamHwPinMmCxFloor(UKE_CAM_HW_CTX *ctx);
 
 /* TLMM pin configuration (EGPIO-safe, rejects TZ reserved pins) */
 uke_u32 UkeCamHwBuildTlmmCtl(uke_u32 oldCtl, uke_u8 func, uke_u8 pull, uke_u8 drv, uke_u8 oe);
+UKE_CAM_GPIO_OUTPUT UkeCamDecodeGpioOutput(const uke_u8 *Descriptor, uke_u32 Bytes);
 uke_u32 UkeCamHwConfigTlmmPin(
     UKE_CAM_HW_CTX *ctx,
     uke_u32 pin,
@@ -767,9 +781,20 @@ uke_u32 UkeCamHwCaptureFrontRaw10(
 typedef struct _UKE_CAM_STREAM_SESSION {
     uke_u32         Active;
     uke_u32         IsFront;
+    uke_u32         SensorMode;
     uke_u8          Sid7;
     uke_u8          Reserved0[3];
     uke_u32         FrameBytes;
+    uke_u32         SrcWidth;
+    uke_u32         SrcHeight;
+    uke_u32         SrcStride;
+    uke_u32         AfActive;
+    uke_u32         AfEepromOk;
+    uke_u16         AfMacroDac;
+    uke_u16         AfInfDac;
+    uke_u16         AfCurrentCode;
+    uke_u16         AfReserved;
+    uke_u32         AfEepromRaw;
     uke_u64         BufPa[2];
     uke_u32         ActiveBufIdx;
     uke_u32         FramesCaptured;
@@ -797,6 +822,7 @@ typedef struct _UKE_CAM_STREAM_SESSION {
     uke_u32         QchOpenedOk;
     uke_u32         PhyActive;
     uke_u32         CsidActive;
+    uke_u32         DmaUnquiesced;
     uke_u32         SensorStreaming;
     uke_u32         QupClksUp;
 
@@ -831,6 +857,26 @@ uke_u32 UkeCamHwStreamStart(
     UKE_CAM_STREAM_SESSION *sess
 );
 
+/* Start continuous streaming in an explicit stock ODM sensor mode:
+ *   Rear:  0 = 4208x3120@30, 1 = 4208x2352@30, 2 = 2104x1184@30
+ *   Front: 0 = 3264x2448@30, 1 = 3264x1836@30 */
+uke_u32 UkeCamHwStreamStartMode(
+    UKE_CAM_HW_CTX *ctx,
+    uke_u32 isFront,
+    uke_u32 sensorMode,
+    uke_u64 dmaPa0,
+    uke_u64 dmaPa1,
+    uke_u32 dmaBytes,
+    UKE_CAM_STREAM_SESSION *sess
+);
+
+/* Move rear CN3927V AF actuator (7-bit SID 0x0C on CCI0 M1 Q1) to 10-bit DAC code [0..1023] */
+uke_u32 UkeCamHwRearActuatorSetCode(
+    UKE_CAM_HW_CTX *ctx,
+    UKE_CAM_STREAM_SESSION *sess,
+    uke_u16 dacCode
+);
+
 /* Wait for next completed frame, immediately re-arming WM0 to the ping-pong partner buffer */
 uke_u32 UkeCamHwStreamWaitFrame(
     UKE_CAM_HW_CTX *ctx,
@@ -845,7 +891,7 @@ uke_u32 UkeCamHwStreamSetExpGain(
     UKE_CAM_HW_CTX *ctx,
     UKE_CAM_STREAM_SESSION *sess,
     uke_u32 expLines,
-    uke_u32 gainReg
+    uke_u32 gainQ8
 );
 
 /* Stop streaming and run guaranteed reverse unwind (idempotent) */

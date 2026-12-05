@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #pragma once
 
 /*
@@ -27,6 +27,21 @@ typedef uint64_t uke_u64;
 typedef int16_t  uke_i16;
 typedef int32_t  uke_i32;
 #endif
+
+/* Fixed frame lengths of the two currently exposed Windows preview streams. */
+#define UKE_CAM_REAR_PREVIEW_FRAME_LINES  3196U
+#define UKE_CAM_FRONT_PREVIEW_FRAME_LINES 2608U
+#define UKE_CAM_ANALOG_GAIN_MAX_Q8       0x0F80U
+#define UKE_CAM_REAR_TOTAL_GAIN_MAX_Q8   0x110FU
+#define UKE_CAM_EXPOSURE_MAX_WRITES      13U
+
+typedef struct _UKE_CAM_EXPOSURE_WRITE {
+    uke_u16 Address;
+    uke_u8 Value;
+} UKE_CAM_EXPOSURE_WRITE;
+
+uke_u32 UkeCamBuildPreviewExposure(uke_u32 isFront, uke_u32 lines, uke_u32 gainQ8,
+                                  UKE_CAM_EXPOSURE_WRITE writes[UKE_CAM_EXPOSURE_MAX_WRITES]);
 
 /* ---- Camera subsystem register bases (uke-cliffs7-board.dts & ClockDxe_rev57) ---- */
 #define UKE_CAM_CCI0_BASE             0x0AC15000U

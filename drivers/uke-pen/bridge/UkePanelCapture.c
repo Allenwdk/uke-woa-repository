@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 /* Capture cached panel frames. An explicit flag enables one timed M80p trial. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -80,17 +80,18 @@ int wmain(int argc, wchar_t **argv)
     ULONGLONG deadline;
     ULONG last, frames = 0, touch = 0, hand = 0, posture = 0;
     DWORD received, written, error = ERROR_SUCCESS;
-    BOOL trial = (argc == 4 && wcscmp(argv[3], L"--trial-m80p") == 0);
-    if (argc != 3 && !trial) {
-        fprintf(stderr, "Usage: UkePanelCapture NEW_OUTPUT.bin SECONDS(1..60) [--trial-m80p]\n");
+    DWORD trialIoctl = 0;
+    if (argc == 4 && wcscmp(argv[3], L"--trial-m80p") == 0) {
+        trialIoctl = IOCTL_UKE_TOUCH_TRIAL_M80P;
+    } else if (argc == 4 && wcscmp(argv[3], L"--trial-p81c") == 0) {
+        trialIoctl = IOCTL_UKE_TOUCH_TRIAL_P81C;
+    }
+    if ((argc != 3 && trialIoctl == 0) || (seconds = wcstoul(argv[2], &end, 10)) < 1 || seconds > 60 ||
+        !end || *end) {
+        fprintf(stderr, "Usage: UkePanelCapture NEW_OUTPUT.bin SECONDS(1..60) [--trial-m80p | --trial-p81c]\n");
         return 2;
     }
-    seconds = wcstoul(argv[2], &end, 10);
-    if (seconds < 1 || seconds > 60 || !end || *end) {
-        fprintf(stderr, "Usage: UkePanelCapture NEW_OUTPUT.bin SECONDS(1..60) [--trial-m80p]\n");
-        return 2;
-    }
-    panel = OpenPanel(trial);
+    panel = OpenPanel(trialIoctl != 0);
     if (panel == INVALID_HANDLE_VALUE || !GetInfo(panel, &info)) {
         fprintf(stderr, "open/get-info error=%lu\n", GetLastError());
         if (panel != INVALID_HANDLE_VALUE) CloseHandle(panel);
@@ -103,7 +104,7 @@ int wmain(int argc, wchar_t **argv)
         CloseHandle(panel);
         return 4;
     }
-    if (trial && !DeviceIoControl(panel, IOCTL_UKE_TOUCH_TRIAL_M80P, NULL, 0, NULL, 0, &received, NULL)) {
+    if (trialIoctl && !DeviceIoControl(panel, trialIoctl, NULL, 0, NULL, 0, &received, NULL)) {
         fprintf(stderr, "trial failed error=%lu\n", GetLastError());
         CloseHandle(file);
         CloseHandle(panel);

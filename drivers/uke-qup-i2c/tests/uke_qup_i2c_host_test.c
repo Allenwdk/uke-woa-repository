@@ -20,6 +20,12 @@ int main(void)
         0x80, 0x1A, 0x06, 0x00, /* 400,000 Hz */
         0x4C, 0x00              /* 0x4C slave address */
     };
+    /* Front camera descriptor extracted from the current UkeCamResources.aml. */
+    const uke_u8 acpiI2c8Desc[] = {
+        0x8E, 0x19, 0x00, 0x02, 0x00, 0x01, 0x02, 0x00, 0x00, 0x01, 0x06, 0x00,
+        0x80, 0x1A, 0x06, 0x00, 0x10, 0x00,
+        0x5C, 0x5F, 0x53, 0x42, 0x2E, 0x49, 0x32, 0x43, 0x38, 0x00,
+    };
 
     /* Verify all 4 I2C controller mappings */
     assert(UkeI2cLookupHardwareConfig(0x00A80000ULL, &hw) == 1 && hw.Pins[0].Pin == 52U && hw.Pins[0].Func == 1U);
@@ -27,6 +33,11 @@ int main(void)
     assert(hw.VoteRegOffset == 0x52008U && hw.HaltRegOffset == 0x18284U && hw.CmdRcgrOffset == 0x18290U);
     assert(hw.Pins[0].Pin == 12U && hw.Pins[0].Func == 2U && hw.Pins[1].Pin == 13U && hw.Pins[1].Func == 2U);
     assert(UkeI2cBuildTlmmCtl(0U, &hw.Pins[0]) == (2U << 2));
+    assert(UkeI2cLookupHardwareConfig(0x00880000ULL, &hw) == 1);
+    assert(hw.VoteRegOffset == 0x52010U && hw.VoteMask == 0x1FU &&
+           hw.HaltRegOffset == 0x1E004U && hw.CmdRcgrOffset == 0x1E010U);
+    assert(hw.Pins[0].Pin == 0U && hw.Pins[1].Pin == 1U &&
+           UkeI2cBuildTlmmCtl(0U, &hw.Pins[0]) == (1U << 2));
     assert(UkeI2cLookupHardwareConfig(0x0088C000ULL, &hw) == 1 && hw.VoteRegOffset == 0x52010U && hw.Pins[0].Pin == 44U);
     assert(UkeI2cLookupHardwareConfig(0x00890000ULL, &hw) == 1 && hw.VoteRegOffset == 0x52010U && hw.Pins[0].Pin == 176U);
 
@@ -56,6 +67,8 @@ int main(void)
     /* ACPI descriptor parse */
     assert(UkeI2cParseAcpiConnectionDescriptor(acpiI2c3Desc, sizeof(acpiI2c3Desc), &tp) == 1);
     assert(tp.ConnectionSpeed == 400000U && tp.SlaveAddress == 0x4CU && tp.TenBitAddressing == 0U);
+    assert(UkeI2cParseAcpiConnectionDescriptor(acpiI2c8Desc, sizeof(acpiI2c8Desc), &tp) == 1);
+    assert(tp.ConnectionSpeed == 400000U && tp.SlaveAddress == 0x10U && tp.TenBitAddressing == 0U);
 
     /* SpbCx RH_QUERY_CONNECTION_PROPERTIES_OUTPUT_BUFFER unwrapping */
     {
@@ -88,6 +101,22 @@ int main(void)
     assert(UKE_M_IRQ_RX_FIFO_LAST == (1U << 27));
     assert(UKE_M_IRQ_TX_FIFO_WM == (1U << 30));
     assert(UKE_I2C_M_IRQ_FIFO_CTRL_MASK == 0x4C000001U);
+
+    /* RX_FIFO_STATUS counts actual received bytes, including a partial last word. */
+    {
+        uke_u32 count, last;
+        assert(UkeI2cDecodeRxFifoStatus(0U, 16U, &count, &last) && count == 0U && last == 0U);
+        assert(UkeI2cDecodeRxFifoStatus(0x20000001U, 16U, &count, &last) && count == 1U && last == 4U);
+        assert(UkeI2cDecodeRxFifoStatus(0x80000001U, 16U, &count, &last) && count == 1U && last == 4U);
+        assert(UkeI2cDecodeRxFifoStatus(0xC0000001U, 16U, &count, &last) && count == 1U && last == 4U);
+        assert(UkeI2cDecodeRxFifoStatus(0xB0000001U, 16U, &count, &last) && count == 1U && last == 3U);
+        /* Pogo request for 68 bytes must not count a padded 66-byte frame as complete. */
+        assert(UkeI2cDecodeRxFifoStatus(0xA0000003U, 16U, &count, &last) &&
+               56U + (count - 1U) * 4U + last == 66U);
+        assert(!UkeI2cDecodeRxFifoStatus(17U, 16U, &count, &last));
+        assert(!UkeI2cDecodeRxFifoStatus(0xFFFFFFFFU, 16U, &count, &last));
+        assert(!UkeI2cDecodeRxFifoStatus(0xD0000001U, 16U, &count, &last));
+    }
 
     /* SE_DMA register offsets and constants (verified from i2c-msm-geni.ko / boot.img geni_se) */
     assert(UKE_GENI_DMA_MODE_EN == 0x0258U);
@@ -135,6 +164,7 @@ int main(void)
         assert(ws.CoreCbcrOffset == 0x23008U && ws.Core2xCbcrOffset == 0x23018U);
 
         assert(UkeI2cGetWrapClockSpec(0x00A8C000ULL, &ws) == 1 && ws.WrapPhysBase == 0x00AC0000ULL);
+        assert(UkeI2cGetWrapClockSpec(0x00880000ULL, &ws) == 1 && ws.WrapPhysBase == 0x008C0000ULL);
         assert(UkeI2cGetWrapClockSpec(0x0088C000ULL, &ws) == 1);
         assert(ws.WrapPhysBase == 0x008C0000ULL);
         assert(ws.MAhbCbcrOffset == 0x23150U && ws.SAhbCbcrOffset == 0x23154U);
@@ -161,6 +191,6 @@ int main(void)
     assert(UKE_SE_DMA_IRQ_EOT == 2U && UKE_SE_DMA_IRQ_SBE == 4U && UKE_SE_DMA_IRQ_RESET_DONE == 8U);
     assert(UKE_SE_DMA_TX_IRQ_ERR_MASK == 4U && UKE_GENI_STATUS_M_ACTIVE == 1U);
 
-    printf("UKE_QUP_I2C_HOST_TEST=PASS (90 assertions passed)\n");
+    printf("UKE_QUP_I2C_HOST_TEST=PASS (105 assertions passed)\n");
     return 0;
 }

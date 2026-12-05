@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
+
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -218,15 +219,50 @@ int main(void)
         UkePmicApplyPropValue(&pd, UKE_PMIC_OP_USB_GET, UKE_PMIC_USB_PROP_ONLINE, 0);
         CHECK(UkePmicGetAdapterInputMw(&pd) == 0U, "disconnected input power is zero");
 
-        /* OEM 3200 mV shutdown-voltage guard: raw 0% while Vbat > 3200 mV holds non-zero SoC */
+        /* OEM 3200 mV shutdown-voltage guard (exact ARM64 battery_psy_get_prop semantics):
+         * fresh raw < 100 reports 0%; timed-out raw < 100 holds last SOC iff Vbat > 3200 mV (fallback 3700 mV). */
         CHECK(UkePmicComputeOemSocPercent(50U, 3450U, 2U) == 2U, "shutdown guard holds last SOC above 3200 mV");
         CHECK(UkePmicComputeOemSocPercent(50U, 3120U, 2U) == 0U, "allows 0% below 3200 mV");
+        CHECK(UkePmicComputeOemSocPercentEx(50U, 3450U, 2U, 0U) == 0U, "fresh raw < 100 reports 0% directly");
+        CHECK(UkePmicComputeOemSocPercentEx(50U, 3200U, 2U, 1U) == 0U, "strictly > 3200 mV required (3200 -> 0%)");
+        CHECK(UkePmicComputeOemSocPercentEx(50U, 3201U, 2U, 1U) == 2U, "3201 mV holds last SOC on timeout");
+        CHECK(UkePmicComputeOemSocPercentEx(50U, 0U, 3U, 1U) == 3U, "voltage read fallback 3700 mV holds last SOC");
 
-        /* OEM mi,thermal fast-charge current tier selection */
+        /* OEM mi,thermal fast-charge current tier selection across all 3 speed modes */
         CHECK(UkePmicSelectThermalLevel(3400, 1U) == 0U, "cool -> level 0 (8200 mA)");
         CHECK(UkePmicSelectThermalLevel(4100, 1U) == 2U, "warm -> level 2 (6800 mA)");
         CHECK(UkePmicSelectThermalLevel(4300, 1U) == 6U, "hot -> level 6 (5200 mA)");
         CHECK(UkePmicSelectThermalLevel(4550, 1U) == 10U, "very hot -> level 10 (2600 mA)");
+        CHECK(UkePmicSelectThermalLevelEx(3400, 1U, UKE_CHG_SPEED_COOL) == 8U, "cool mode caps at level 8");
+        CHECK(UkePmicSelectThermalLevelEx(3900, 1U, UKE_CHG_SPEED_COOL) == 10U, "cool mode warm -> level 10");
+        CHECK(UkePmicSelectThermalLevelEx(4100, 1U, UKE_CHG_SPEED_TURBO) == 0U, "turbo mode keeps level 0 at 41C");
+        CHECK(UkePmicSelectThermalLevelEx(4560, 1U, UKE_CHG_SPEED_TURBO) == 10U, "turbo mode hard ceiling >=45.5C");
+
+        /* Charge limit hysteresis & unplug safety */
+        {
+            uke_u32 pause = 9U, night = 9U;
+            UkePmicComputeChargeLimitAction(1U, 79U, 80U, 0U, &pause, &night);
+            CHECK(pause == 0U && night == 1U, "79% < 80% keeps charging with OEM night_charging");
+            UkePmicComputeChargeLimitAction(1U, 80U, 80U, 0U, &pause, &night);
+            CHECK(pause == 1U && night == 1U, "80% hits limit and pauses charging");
+            UkePmicComputeChargeLimitAction(1U, 78U, 80U, 1U, &pause, &night);
+            CHECK(pause == 1U && night == 1U, "78% stays paused within 3% hysteresis");
+            UkePmicComputeChargeLimitAction(1U, 77U, 80U, 1U, &pause, &night);
+            CHECK(pause == 0U && night == 1U, "77% resumes charging cleanly");
+            UkePmicComputeChargeLimitAction(0U, 85U, 80U, 1U, &pause, &night);
+            CHECK(pause == 0U && night == 0U, "unplugging clears pause and night_charging");
+            UkePmicComputeChargeLimitAction(1U, 95U, 0U, 1U, &pause, &night);
+            CHECK(pause == 0U && night == 0U, "limit off clears pause and night_charging");
+        }
+
+        /* Extended OEM fast-charge & handshake properties */
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_SOC_DECIMAL_RATE, 33);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_CC_ORIENTATION, 2);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_ADAPTER_SVID, 0x2717);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_NIGHT_CHARGING, 1);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_CHARGE_CONTROL_EN, 1);
+        CHECK(pd.SocDecimalRate == 33U && pd.CcOrientation == 2U && pd.AdapterSvid == 0x2717U &&
+              pd.NightCharging == 1U && pd.ChargeControlEn == 1U, "extended XM_GET props");
 
         /* SET_PROPERTY builder & parser */
         CHECK(UkePmicBuildSetPropReq(UKE_PMIC_OP_BATTERY_SET, UKE_PMIC_BATT_PROP_THERMAL_LEVEL, 0U, req) == 24U, "set req len");

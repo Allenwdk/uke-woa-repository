@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
+
 #pragma once
 
 #ifdef UKE_KERNEL_BUILD
@@ -83,9 +84,23 @@ typedef int64_t  uke_i64;
 #ifndef FILE_READ_DATA
 #define FILE_READ_DATA                      0x0001U
 #endif
+#ifndef FILE_ANY_ACCESS
+#define FILE_ANY_ACCESS                     0x0000U
+#endif
 #define IOCTL_UKE_BATTERY_GET_DIAG \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802U, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_UKE_BATTERY_SET_POLICY \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803U, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_UKE_BATTERY_GET_POLICY \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804U, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #endif
+
+typedef struct _UKE_BATTERY_POLICY {
+    uke_u32 Version;         /* 1 */
+    uke_u32 ChargeSpeedMode; /* 0=cool, 1=OEM smart, 2=turbo */
+    uke_u32 ChargeLimitPct;  /* 0=off (100%), or 60..95 (e.g. 80, 90) */
+    uke_u32 LimitPaused;     /* read-only: 1 if charging currently paused by limit */
+} UKE_BATTERY_POLICY;
 
 typedef struct _UKE_BATTERY_DIAG {
     uke_u32 Version;

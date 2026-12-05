@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 /*
  * uke_camera_host_test.c - Host unit & mocked-MMIO fault-injection tests for
  * Xiaomi Pad 7 uke_camera v1.0.0.5 (Rear OV13B10 + Front OV08D10 self-power).
@@ -1595,7 +1595,7 @@ static void TestStage2IspAndAeAwb(void)
     UkeIspUpdateAeAwb(&st, &stats, &newExp, &newGain, &aeChanged);
     CHECK_EQ(aeChanged, 0); /* Frame 2 */
     {
-        uke_u64 oldProd = (uke_u64)st.ExpLines * (uke_u64)st.GainReg;
+        uke_u64 oldProd = (uke_u64)st.ExpLines * (uke_u64)st.GainQ8;
         UkeIspUpdateAeAwb(&st, &stats, &newExp, &newGain, &aeChanged);
         CHECK_EQ(aeChanged, 1); /* Frame 3: AE increases exposure product */
         CHECK(((uke_u64)newExp * (uke_u64)newGain) > oldProd);
@@ -1605,16 +1605,233 @@ static void TestStage2IspAndAeAwb(void)
     st.AwbAuto = 0U;
     st.ManualWbKelvin = 6500U;
     st.AeAuto = 0U;
-    st.ManualExpEv = -1;
+    st.ManualExpEv = -5;
     UkeIspUpdateAeAwb(&st, &stats, &newExp, &newGain, &aeChanged);
-    CHECK_EQ(newExp, UKE_ISP_REAR_EXP_MAX);
+    CHECK_EQ(newExp, 2997U); /* 1/32 s at the Mode 2 line rate */
     CHECK_EQ(newGain, UKE_ISP_REAR_GAIN_MIN);
     CHECK(st.RGainQ8 > st.BGainQ8);
+    st.ManualExpEv = -7;
+    UkeIspUpdateAeAwb(&st, &stats, &newExp, &newGain, &aeChanged);
+    CHECK_EQ(newExp, 749U); /* 1/128 s */
+    st.ManualExpEv = -13;
+    UkeIspUpdateAeAwb(&st, &stats, &newExp, &newGain, &aeChanged);
+    CHECK_EQ(newExp, 12U);
+
+    UkeIspStateInit(&st, 1U);
+    st.AeAuto = 0U;
+    st.ManualExpEv = -5;
+    UkeIspUpdateAeAwb(&st, &stats, &newExp, &newGain, &aeChanged);
+    CHECK_EQ(newExp, 2446U); /* 1/32 s at the Mode 0 line rate */
+    CHECK_EQ(newGain, UKE_ISP_FRONT_GAIN_MIN);
+    st.ManualExpEv = -7;
+    UkeIspUpdateAeAwb(&st, &stats, &newExp, &newGain, &aeChanged);
+    CHECK_EQ(newExp, 611U);
+    st.ManualExpEv = -13;
+    UkeIspUpdateAeAwb(&st, &stats, &newExp, &newGain, &aeChanged);
+    CHECK_EQ(newExp, 10U);
+    st.ManualExpEv = 1;
+    UkeIspUpdateAeAwb(&st, &stats, &newExp, &newGain, &aeChanged);
+    CHECK_EQ(newExp, 2446U); /* internal invalid inputs clamp to preview bounds */
 
     /* 6. Invalid parameter rejection */
     CHECK_EQ(UkeIspConvertRaw10ToNv12(0, raw, scratch, nv12, &st, &stats), 0);
     tinyGeom.CropX = 2U; /* not multiple of 4 */
     CHECK_EQ(UkeIspConvertRaw10ToNv12(&tinyGeom, raw, scratch, nv12, &st, &stats), 0);
+}
+
+static void TestStockExposure(void)
+{
+    /* OS4.0.4.0 CamX emulation vectors: rear ISO 853 and front ISO 79, at line 0x123. */
+    const UKE_CAM_EXPOSURE_WRITE rear[] = {
+        {0x3208, 0x00}, {0x380E, 0x0C}, {0x380F, 0x7C}, {0x3500, 0x00}, {0x3501, 0x01},
+        {0x3502, 0x23}, {0x3508, 0x0F}, {0x3509, 0x80}, {0x350A, 0x01}, {0x350B, 0x19},
+        {0x350C, 0x80}, {0x3208, 0x10}, {0x3208, 0xA0},
+    };
+    const UKE_CAM_EXPOSURE_WRITE front[] = {
+        {0xFD, 0x01}, {0x05, 0x00}, {0x06, 0xD0}, {0x24, 0x19},
+        {0x02, 0x00}, {0x03, 0x02}, {0x04, 0x46}, {0x01, 0x01},
+    };
+    UKE_CAM_EXPOSURE_WRITE result[UKE_CAM_EXPOSURE_MAX_WRITES] = {0};
+
+    CHECK_EQ(UkeCamBuildPreviewExposure(0, 0x123, 853U * 256U / 50U, result), 13U);
+    for (uke_u32 i = 0; i < 13U; ++i) {
+        CHECK_EQ(result[i].Address, rear[i].Address);
+        CHECK_EQ(result[i].Value, rear[i].Value);
+    }
+    CHECK_EQ(UkeCamBuildPreviewExposure(1, 0x123, 79U * 256U / 50U, result), 8U);
+    for (uke_u32 i = 0; i < 8U; ++i) {
+        CHECK_EQ(result[i].Address, front[i].Address);
+        CHECK_EQ(result[i].Value, front[i].Value);
+    }
+    CHECK_EQ(UkeCamBuildPreviewExposure(0, 0x123, 256U, result), 13U);
+    CHECK_EQ(result[6].Value, 1U);
+    CHECK_EQ(result[7].Value, 0U);
+    CHECK_EQ(result[9].Value, 0U);
+    CHECK_EQ(UkeCamBuildPreviewExposure(1, 2608U, 256U, result), 0U);
+    CHECK_EQ(UkeCamBuildPreviewExposure(1, 0x123, 853U * 256U / 50U, result), 0U);
+    CHECK_EQ(UkeCamBuildPreviewExposure(0, 0x123, 255U, result), 0U);
+}
+
+static void TestOsMappedCapture(void)
+{
+    UKE_CAM_HW_CTX ctx = {0};
+    UKE_CAM_STREAM_SESSION session;
+    uke_u8 unused = 0U;
+    const uke_u32 bytes = 4080U * 2448U;
+
+    CHECK(UkeCamIsDmaBufferPairValid(0x1000000ULL, 0x2000000ULL, bytes));
+    CHECK(!UkeCamIsDmaBufferPairValid(0x1000000ULL, 0x1001000ULL, bytes));
+    CHECK(!UkeCamIsDmaBufferPairValid(0x1000001ULL, 0x2000000ULL, bytes));
+    CHECK(!UkeCamIsDmaBufferPairValid(0xFFF00000ULL, 0x2000000ULL, bytes));
+    CHECK(!UkeCamIsDmaBufferPairValid(0x1000000ULL, 0x2000000ULL, 0U));
+    ctx.Ops.OsMappedCapture = 1U;
+    CHECK_EQ(UkeCamHwStreamStart(&ctx, 1U, 0x1000000ULL, 0x1001000ULL, bytes, &session),
+             UKE_CAM_HW_ERR_INVALID_PARAM);
+
+    ctx.Mmio.CmdDbBase = &unused;
+    ctx.Mmio.RscBase = &unused;
+    ctx.Mmio.GccCamPageBase = &unused;
+    ctx.Mmio.CamCcBase = &unused;
+    ctx.Mmio.TlmmBase = &unused;
+    ctx.Mmio.IfeLite0Base = &unused;
+    ctx.Mmio.IfeLite0Size = UKE_CAM_IFE_LITE0_SIZE;
+    ctx.Mmio.Csiphy4Base = &unused;
+    ctx.Mmio.Csiphy4Size = UKE_CAM_CSIPHY4_SIZE;
+    CHECK_EQ(UkeCamHwStreamStart(&ctx, 1U, 0x1000000ULL, 0x2000000ULL, bytes, &session),
+             UKE_CAM_HW_ERR_NOT_MAPPED);
+    CHECK_EQ(session.LastStep, 3U);
+    CHECK_EQ(unused, 0U);
+}
+
+typedef struct _TEST_CAMERA_GPIO {
+    UKE_CAM_GPIO_OUTPUT Output;
+    uke_u8 Level;
+    uke_u32 Calls;
+} TEST_CAMERA_GPIO;
+
+static uke_u32 TestCameraWriteGpio(void *context, UKE_CAM_GPIO_OUTPUT output, uke_u8 level)
+{
+    TEST_CAMERA_GPIO *gpio = context;
+    gpio->Output = output;
+    gpio->Level = level;
+    gpio->Calls++;
+    return UKE_CAM_HW_OK;
+}
+
+static void TestManagedCameraGpio(void)
+{
+    /* GPIO14 from the compiled UKEPERI camera resource descriptor. */
+    uke_u8 descriptor[] = {0x8c, 0x20, 0, 1, 1, 1, 0, 2, 0, 0, 0, 0, 0, 0,
+                            23, 0, 0, 25, 0, 35, 0, 0, 0, 14, 0,
+                            '\\', '_', 'S', 'B', '.', 'G', 'I', 'O', '0', 0};
+    TEST_CAMERA_GPIO gpio = {0};
+    UKE_CAM_HW_CTX ctx = {0};
+    const uke_u32 pins[] = {14U, 79U, 3U, 160U};
+
+    for (uke_u32 i = 0U; i < UKE_CAM_GPIO_OUTPUT_COUNT; ++i) {
+        descriptor[23] = (uke_u8)pins[i];
+        CHECK_EQ(UkeCamDecodeGpioOutput(descriptor, sizeof(descriptor)), i);
+    }
+    CHECK_EQ(UkeCamDecodeGpioOutput(descriptor, sizeof(descriptor) - 1U), UKE_CAM_GPIO_OUTPUT_COUNT);
+    descriptor[7] |= 8U;
+    CHECK_EQ(UkeCamDecodeGpioOutput(descriptor, sizeof(descriptor)), UKE_CAM_GPIO_OUTPUT_COUNT);
+    descriptor[7] = 2U;
+    descriptor[17] = 23U;
+    CHECK_EQ(UkeCamDecodeGpioOutput(descriptor, sizeof(descriptor)), UKE_CAM_GPIO_OUTPUT_COUNT);
+    descriptor[17] = 25U;
+    descriptor[23] = 116U;
+    CHECK_EQ(UkeCamDecodeGpioOutput(descriptor, sizeof(descriptor)), UKE_CAM_GPIO_OUTPUT_COUNT);
+    descriptor[23] = 14U;
+    descriptor[33] = '1';
+    CHECK_EQ(UkeCamDecodeGpioOutput(descriptor, sizeof(descriptor)), UKE_CAM_GPIO_OUTPUT_COUNT);
+    descriptor[33] = '0';
+    descriptor[19] = 0U;
+    CHECK_EQ(UkeCamDecodeGpioOutput(descriptor, sizeof(descriptor)), UKE_CAM_GPIO_WIDE_RESET);
+
+    ctx.Ops.OsMappedCapture = 1U;
+    CHECK_EQ(UkeCamHwConfigTlmmPin(&ctx, 14U, 0U, 0U, 0U, 1U, 1U, 1U), UKE_CAM_HW_ERR_NOT_MAPPED);
+    ctx.Ops.UserCtx = &gpio;
+    ctx.Ops.WriteGpio = TestCameraWriteGpio;
+    for (uke_u32 i = 0U; i < UKE_CAM_GPIO_OUTPUT_COUNT; ++i) {
+        CHECK_EQ(UkeCamHwConfigTlmmPin(&ctx, pins[i], 0U, 0U, 0U, 1U, 1U, 1U), UKE_CAM_HW_OK);
+        CHECK_EQ(gpio.Output, i);
+        CHECK_EQ(gpio.Level, 1U);
+        CHECK_EQ(UkeCamHwConfigTlmmPin(&ctx, pins[i], 0U, 0U, 0U, 1U, 1U, 0U), UKE_CAM_HW_OK);
+        CHECK_EQ(gpio.Level, 0U);
+    }
+    CHECK_EQ(UkeCamHwConfigTlmmPin(&ctx, 14U, 1U, 0U, 0U, 1U, 1U, 1U), UKE_CAM_HW_ERR_INVALID_PARAM);
+    CHECK_EQ(UkeCamHwConfigTlmmPin(&ctx, 116U, 0U, 0U, 0U, 1U, 1U, 1U), UKE_CAM_HW_ERR_TLMM_RESERVED);
+    CHECK_EQ(UkeCamHwConfigTlmmPin(&ctx, UKE_CAM_GPIO_QUP1_SE0_SDA, 1U, 0U, 0U, 0U, 0U, 0U),
+             UKE_CAM_HW_ERR_TLMM_RESERVED);
+    CHECK_EQ(gpio.Calls, 8U);
+}
+
+static void TestMultiResolutionAndContrastAf(void)
+{
+    UKE_ISP_GEOM g;
+    uke_u32 mode = 99U;
+    UKE_AF_STATE af;
+    uke_u16 code = 0U;
+
+    /* Rear 4 supported stock-backed formats */
+    CHECK_EQ(UkeIspGetGeomForFormat(0U, 2048U, 1536U, &g, &mode), 1);
+    CHECK_EQ(mode, 0U);
+    CHECK_EQ(g.SrcWidth, 4208U); CHECK_EQ(g.SrcHeight, 3120U); CHECK_EQ(g.SrcStride, 5264U);
+    CHECK((g.CropX & 3U) == 0U && (g.CropY & 1U) == 0U);
+    CHECK(g.CropX + g.OutWidth * 2U <= g.SrcWidth && g.CropY + g.OutHeight * 2U <= g.SrcHeight);
+
+    CHECK_EQ(UkeIspGetGeomForFormat(0U, 1920U, 1080U, &g, &mode), 1);
+    CHECK_EQ(mode, 1U);
+    CHECK_EQ(g.SrcWidth, 4208U); CHECK_EQ(g.SrcHeight, 2352U); CHECK_EQ(g.SrcStride, 5264U);
+    CHECK((g.CropX & 3U) == 0U && (g.CropY & 1U) == 0U);
+    CHECK(g.CropX + g.OutWidth * 2U <= g.SrcWidth && g.CropY + g.OutHeight * 2U <= g.SrcHeight);
+
+    CHECK_EQ(UkeIspGetGeomForFormat(0U, 1280U, 720U, &g, &mode), 1);
+    CHECK_EQ(mode, 1U);
+    CHECK((g.CropX & 3U) == 0U && (g.CropY & 1U) == 0U);
+
+    CHECK_EQ(UkeIspGetGeomForFormat(0U, 1024U, 576U, &g, &mode), 1);
+    CHECK_EQ(mode, 2U);
+    CHECK_EQ(g.SrcWidth, 2104U); CHECK_EQ(g.SrcHeight, 1184U); CHECK_EQ(g.SrcStride, 2640U);
+
+    CHECK_EQ(UkeIspGetGeomForFormat(0U, 640U, 480U, &g, &mode), 0);
+
+    /* Front 3 supported stock-backed formats */
+    CHECK_EQ(UkeIspGetGeomForFormat(1U, 1600U, 1200U, &g, &mode), 1);
+    CHECK_EQ(mode, 0U);
+    CHECK_EQ(g.SrcWidth, 3264U); CHECK_EQ(g.SrcHeight, 2448U); CHECK_EQ(g.SrcStride, 4080U);
+
+    CHECK_EQ(UkeIspGetGeomForFormat(1U, 1600U, 900U, &g, &mode), 1);
+    CHECK_EQ(mode, 1U);
+    CHECK_EQ(g.SrcWidth, 3264U); CHECK_EQ(g.SrcHeight, 1836U); CHECK_EQ(g.SrcStride, 4080U);
+
+    CHECK_EQ(UkeIspGetGeomForFormat(1U, 1280U, 720U, &g, &mode), 1);
+    CHECK_EQ(mode, 1U);
+    CHECK((g.CropX & 3U) == 0U && (g.CropY & 1U) == 0U);
+    CHECK(g.CropX + g.OutWidth * 2U <= g.SrcWidth && g.CropY + g.OutHeight * 2U <= g.SrcHeight);
+
+    CHECK_EQ(UkeIspGetGeomForFormat(1U, 1920U, 1080U, &g, &mode), 0);
+
+    /* Contrast AF state machine: coarse sweep -> fine -> lock around synthetic peak at DAC 420 */
+    UkeAfInit(&af, 100U, 700U);
+    CHECK_EQ(af.InfCode, 100U);
+    CHECK_EQ(af.MacroCode, 700U);
+    CHECK_EQ(af.Phase, (uke_u32)UKE_AF_PHASE_COARSE);
+    for (uke_u32 step = 0U; step < 40U && af.Phase != (uke_u32)UKE_AF_PHASE_LOCKED; ++step) {
+        uke_i32 dist = (uke_i32)af.CurrentCode - 420;
+        if (dist < 0) dist = -dist;
+        uke_u64 sharp = (dist < 400) ? (uke_u64)(5000 - dist * 10) : 100ULL;
+        (void)UkeAfStep(&af, sharp, &code);
+    }
+    CHECK_EQ(af.Phase, (uke_u32)UKE_AF_PHASE_LOCKED);
+    CHECK(af.CurrentCode >= 380U && af.CurrentCode <= 460U);
+
+    /* Manual focus override */
+    af.AutoEnabled = 0U;
+    af.ManualCode  = 512U;
+    CHECK_EQ(UkeAfStep(&af, 1000ULL, &code), 1);
+    CHECK_EQ(code, 512U);
+    CHECK_EQ(UkeAfStep(&af, 1000ULL, &code), 0);
 }
 
 int main(void)
@@ -1633,6 +1850,10 @@ int main(void)
     TestFrontNackFallbackAndQup1WasOn();
     TestFrontMidStepFaultsAndPreInit();
     TestStage2IspAndAeAwb();
+    TestStockExposure();
+    TestOsMappedCapture();
+    TestManagedCameraGpio();
+    TestMultiResolutionAndContrastAf();
 
     printf("UKE_CAMERA_HOST_TEST checks=%u failures=%u\n", g_checks, g_failures);
     if (g_failures == 0) {

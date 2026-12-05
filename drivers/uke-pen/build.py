@@ -134,6 +134,7 @@ def build_arm64_driver() -> dict:
         "/DKMDF_MINIMUM_VERSION_REQUIRED=33",
         "/DNTDDI_VERSION=0x0A00000C", "/D_WIN32_WINNT=0x0A00",
         "/I" + str(ROOT / "src"),
+        "/I" + str(ROOT.parent / "uke-touch-hid/src"),
         "/I" + str(ROOT.parent / "common/include"),
         str(ROOT / "src/uke_pen_proto.c"),
         str(ROOT / "src/uke_pen.c"),

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+         xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap uap5 desktop rescap">
+  <Identity Name="Uke.FocusPenAutoPair" Publisher="C=CN, CN=MuxYang"
+            Version="1.2.5.0" ProcessorArchitecture="arm64"/>
+  <Properties>
+    <DisplayName>Focus Pen</DisplayName>
+    <PublisherDisplayName>UKE Windows on ARM</PublisherDisplayName>
+    <Logo>Assets\Store.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0"/>
+  </Dependencies>
+  <Resources><Resource Language="en-us"/></Resources>
+  <Applications>
+    <Application Id="AutoPair" Executable="UkePenAutoPair.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Focus Pen" Description="Pair the magnetically docked Focus Pen"
+                          BackgroundColor="transparent" Square150x150Logo="Assets\Square150.png"
+                          Square44x44Logo="Assets\Square44.png"/>
+      <Extensions>
+        <desktop:Extension Category="windows.startupTask" Executable="UkePenAutoPair.exe"
+                           EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="FocusPenAutoPair" Enabled="true" DisplayName="Focus Pen"/>
+        </desktop:Extension>
+        <uap5:Extension Category="windows.appExecutionAlias" Executable="UkePenAutoPair.exe"
+                        EntryPoint="Windows.FullTrustApplication">
+          <uap5:AppExecutionAlias><uap5:ExecutionAlias Alias="uke-focuspen.exe"/></uap5:AppExecutionAlias>
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust"/>
+    <DeviceCapability Name="bluetooth"/>
+  </Capabilities>
+</Package>

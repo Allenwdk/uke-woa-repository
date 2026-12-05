@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 /*
  * uke_camera_isp.c - Pure-C, zero-float, host-testable RAW10 -> NV12 ISP
  * and integer AE/AWB controller for Xiaomi Pad 7 (OV13B10 Rear + OV08D10 Front).
@@ -135,6 +135,90 @@ void UkeIspGetFrontGeom(UKE_ISP_GEOM *outGeom)
     outGeom->BlackLevel = UKE_ISP_BLACK_LEVEL_10B;
 }
 
+int UkeIspGetGeomForFormat(
+    uke_u32 isFront,
+    uke_u32 outWidth,
+    uke_u32 outHeight,
+    UKE_ISP_GEOM *outGeom,
+    uke_u32 *outSensorMode
+)
+{
+    if (outGeom == 0 || outSensorMode == 0) {
+        return 0;
+    }
+    outGeom->BlackLevel = UKE_ISP_BLACK_LEVEL_10B;
+    if (isFront == 0U) {
+        if (outWidth == UKE_ISP_REAR_2048_OUT_W && outHeight == UKE_ISP_REAR_2048_OUT_H) {
+            outGeom->SrcWidth  = UKE_ISP_REAR_M0_SRC_W;
+            outGeom->SrcHeight = UKE_ISP_REAR_M0_SRC_H;
+            outGeom->SrcStride = UKE_ISP_REAR_M0_SRC_STRIDE;
+            outGeom->CropX     = 56U;
+            outGeom->CropY     = 24U;
+            outGeom->OutWidth  = outWidth;
+            outGeom->OutHeight = outHeight;
+            *outSensorMode     = 0U;
+            return 1;
+        }
+        if (outWidth == UKE_ISP_REAR_1080P_OUT_W && outHeight == UKE_ISP_REAR_1080P_OUT_H) {
+            outGeom->SrcWidth  = UKE_ISP_REAR_M1_SRC_W;
+            outGeom->SrcHeight = UKE_ISP_REAR_M1_SRC_H;
+            outGeom->SrcStride = UKE_ISP_REAR_M1_SRC_STRIDE;
+            outGeom->CropX     = 184U;
+            outGeom->CropY     = 96U;
+            outGeom->OutWidth  = outWidth;
+            outGeom->OutHeight = outHeight;
+            *outSensorMode     = 1U;
+            return 1;
+        }
+        if (outWidth == UKE_ISP_REAR_720P_OUT_W && outHeight == UKE_ISP_REAR_720P_OUT_H) {
+            outGeom->SrcWidth  = UKE_ISP_REAR_M1_SRC_W;
+            outGeom->SrcHeight = UKE_ISP_REAR_M1_SRC_H;
+            outGeom->SrcStride = UKE_ISP_REAR_M1_SRC_STRIDE;
+            outGeom->CropX     = 824U;
+            outGeom->CropY     = 456U;
+            outGeom->OutWidth  = outWidth;
+            outGeom->OutHeight = outHeight;
+            *outSensorMode     = 1U;
+            return 1;
+        }
+        if (outWidth == UKE_ISP_REAR_OUT_W && outHeight == UKE_ISP_REAR_OUT_H) {
+            UkeIspGetRearGeom(outGeom);
+            *outSensorMode = 2U;
+            return 1;
+        }
+        return 0;
+    } else {
+        if (outWidth == UKE_ISP_FRONT_OUT_W && outHeight == UKE_ISP_FRONT_OUT_H) {
+            UkeIspGetFrontGeom(outGeom);
+            *outSensorMode = 0U;
+            return 1;
+        }
+        if (outWidth == UKE_ISP_FRONT_900P_OUT_W && outHeight == UKE_ISP_FRONT_900P_OUT_H) {
+            outGeom->SrcWidth  = UKE_ISP_FRONT_M1_SRC_W;
+            outGeom->SrcHeight = UKE_ISP_FRONT_M1_SRC_H;
+            outGeom->SrcStride = UKE_ISP_FRONT_M1_SRC_STRIDE;
+            outGeom->CropX     = 32U;
+            outGeom->CropY     = 18U;
+            outGeom->OutWidth  = outWidth;
+            outGeom->OutHeight = outHeight;
+            *outSensorMode     = 1U;
+            return 1;
+        }
+        if (outWidth == UKE_ISP_FRONT_720P_OUT_W && outHeight == UKE_ISP_FRONT_720P_OUT_H) {
+            outGeom->SrcWidth  = UKE_ISP_FRONT_M1_SRC_W;
+            outGeom->SrcHeight = UKE_ISP_FRONT_M1_SRC_H;
+            outGeom->SrcStride = UKE_ISP_FRONT_M1_SRC_STRIDE;
+            outGeom->CropX     = 352U;
+            outGeom->CropY     = 198U;
+            outGeom->OutWidth  = outWidth;
+            outGeom->OutHeight = outHeight;
+            *outSensorMode     = 1U;
+            return 1;
+        }
+        return 0;
+    }
+}
+
 void UkeIspStateInit(UKE_ISP_STATE *st, uke_u32 isFront)
 {
     if (st == 0) {
@@ -147,12 +231,12 @@ void UkeIspStateInit(UKE_ISP_STATE *st, uke_u32 isFront)
     st->GGainQ8          = 256U;
     st->BGainQ8          = 416U;
     st->ExpLines         = (isFront != 0U) ? UKE_ISP_FRONT_EXP_INIT  : UKE_ISP_REAR_EXP_INIT;
-    st->GainReg          = (isFront != 0U) ? UKE_ISP_FRONT_GAIN_INIT : UKE_ISP_REAR_GAIN_INIT;
+    st->GainQ8          = (isFront != 0U) ? UKE_ISP_FRONT_GAIN_INIT : UKE_ISP_REAR_GAIN_INIT;
     st->BrightnessOffset = 0;
     st->AwbAuto          = 1U;
     st->ManualWbKelvin   = 5000U;
     st->AeAuto           = 1U;
-    st->ManualExpEv      = -5;
+    st->ManualExpEv      = UKE_ISP_EXPOSURE_LOG2_MAX;
 }
 
 static __inline uke_u32 UkeIspApplyBlcAndGain(uke_u32 raw10, uke_u32 blc, uke_u32 gainQ8)
@@ -177,7 +261,9 @@ int UkeIspConvertRaw10ToNv12(
     uke_u8 *dstUV;
     uke_u32 oy;
     uke_u64 sumR = 0ULL, sumG = 0ULL, sumB = 0ULL, sumY = 0ULL;
+    uke_u64 sharpness = 0ULL;
     uke_u32 sampleCount = 0U;
+    uke_u32 roiY0, roiY1, roiX0, roiX1;
 
     if (geom == 0 || srcRaw10 == 0 || rowScratch == 0 || dstNv12 == 0 || st == 0) {
         return 0;
@@ -205,6 +291,10 @@ int UkeIspConvertRaw10ToNv12(
     bGain = st->BGainQ8;
     dstY  = dstNv12;
     dstUV = dstNv12 + (outW * outH);
+    roiY0 = outH >> 2U;
+    roiY1 = outH - roiY0;
+    roiX0 = outW >> 2U;
+    roiX1 = outW - roiX0;
 
     /* Process 2 output rows (= 4 RAW10 input rows) per iteration -> direct NV12 Y + UV */
     for (oy = 0U; oy < outH; oy += 2U) {
@@ -297,13 +387,20 @@ int UkeIspConvertRaw10ToNv12(
             uvRow[ox]      = uVal;
             uvRow[ox + 1U] = vVal;
 
-            /* 8x8 decimated linear RGB + gamma Y stats for AE/AWB */
+            /* 8x8 decimated linear RGB + gamma Y stats for AE/AWB and center ROI sharpness for AF */
             if (sampleRow && ((ox & 7U) == 0U)) {
                 sumR += (rawR00 > blc) ? (rawR00 - blc) : 0U;
                 sumG += (rawG00 > blc) ? (rawG00 - blc) : 0U;
                 sumB += (rawB00 > blc) ? (rawB00 - blc) : 0U;
                 sumY += y00;
                 sampleCount++;
+                if (oy >= roiY0 && oy < roiY1 && ox >= roiX0 && ox < roiX1) {
+                    uke_i32 dx = (uke_i32)y01 - (uke_i32)y00;
+                    uke_i32 dy = (uke_i32)y10 - (uke_i32)y00;
+                    if (dx < 0) dx = -dx;
+                    if (dy < 0) dy = -dy;
+                    sharpness += (uke_u64)(dx + dy);
+                }
             }
 
             p0 += 5U;
@@ -320,6 +417,7 @@ int UkeIspConvertRaw10ToNv12(
         outStats->SumY        = sumY;
         outStats->SampleCount = sampleCount;
         outStats->MeanY       = (sampleCount > 0U) ? (uke_u32)(sumY / sampleCount) : 0U;
+        outStats->Sharpness   = sharpness;
     }
     return 1;
 }
@@ -328,7 +426,7 @@ void UkeIspUpdateAeAwb(
     UKE_ISP_STATE *st,
     const UKE_ISP_STATS *stats,
     uke_u32 *outExpLines,
-    uke_u32 *outGainReg,
+    uke_u32 *outGainQ8,
     int *outAeChanged
 )
 {
@@ -347,7 +445,7 @@ void UkeIspUpdateAeAwb(
     gainMin = (st->IsFront != 0U) ? UKE_ISP_FRONT_GAIN_MIN : UKE_ISP_REAR_GAIN_MIN;
     gainMax = (st->IsFront != 0U) ? UKE_ISP_FRONT_GAIN_MAX : UKE_ISP_REAR_GAIN_MAX;
     newExp  = st->ExpLines;
-    newGain = st->GainReg;
+    newGain = st->GainQ8;
 
     st->FrameIndex++;
 
@@ -375,15 +473,19 @@ void UkeIspUpdateAeAwb(
 
     /* ---- 2. Auto Exposure (10 Hz = every 3rd frame) or Manual Exposure ---- */
     if (st->AeAuto == 0U) {
-        /* Manual exposure EV [-11..-1]: map linearly across exposure lines, gain = 1x */
+        /* CamX Mode 0 front is 2608 lines at 30.008 fps. Rear Mode 2
+         * keeps the line rate of 1598 lines at 60.01 fps when VTS doubles.
+         */
+        const uke_u32 milliLinesPerSecond = (st->IsFront != 0U)
+            ? UKE_CAM_FRONT_PREVIEW_FRAME_LINES * 30008U
+            : UKE_CAM_REAR_PREVIEW_FRAME_LINES * 30005U;
         uke_i32 ev = st->ManualExpEv;
-        if (ev < -11) ev = -11;
-        if (ev > -1)  ev = -1;
-        {
-            uke_u32 shift = (uke_u32)(-1 - ev); /* 0..10 */
-            newExp  = UkeIspClampU32(expMax >> shift, expMin, expMax);
-            newGain = gainMin;
-        }
+        uke_u32 divisor;
+        if (ev < UKE_ISP_EXPOSURE_LOG2_MIN) ev = UKE_ISP_EXPOSURE_LOG2_MIN;
+        if (ev > UKE_ISP_EXPOSURE_LOG2_MAX) ev = UKE_ISP_EXPOSURE_LOG2_MAX;
+        divisor = 1000U << (uke_u32)-ev;
+        newExp = UkeIspClampU32((milliLinesPerSecond + divisor / 2U) / divisor, expMin, expMax);
+        newGain = gainMin;
     } else if ((st->FrameIndex % 3U) == 0U && stats->SampleCount > 0U) {
         uke_i32 targetYi = 118 + st->BrightnessOffset;
         uke_u32 targetY;
@@ -402,7 +504,7 @@ void UkeIspUpdateAeAwb(
             uke_u64 linRatioQ8 = ((uke_u64)targetY * (uke_u64)targetY * 256ULL) /
                                  ((uke_u64)effMeanY * (uke_u64)effMeanY);
             uke_u32 stepQ8;
-            uke_u64 curProd = (uke_u64)st->ExpLines * (uke_u64)st->GainReg;
+            uke_u64 curProd = (uke_u64)st->ExpLines * (uke_u64)st->GainQ8;
             uke_u64 minProd = (uke_u64)expMin * (uke_u64)gainMin;
             uke_u64 maxProd = (uke_u64)expMax * (uke_u64)gainMax;
             uke_u64 newProd;
@@ -426,9 +528,9 @@ void UkeIspUpdateAeAwb(
         }
     }
 
-    if (newExp != st->ExpLines || newGain != st->GainReg) {
+    if (newExp != st->ExpLines || newGain != st->GainQ8) {
         st->ExpLines = newExp;
-        st->GainReg  = newGain;
+        st->GainQ8  = newGain;
         if (outAeChanged != 0) {
             *outAeChanged = 1;
         }
@@ -436,7 +538,128 @@ void UkeIspUpdateAeAwb(
     if (outExpLines != 0) {
         *outExpLines = st->ExpLines;
     }
-    if (outGainReg != 0) {
-        *outGainReg = st->GainReg;
+    if (outGainQ8 != 0) {
+        *outGainQ8 = st->GainQ8;
     }
+}
+
+void UkeAfInit(UKE_AF_STATE *af, uke_u16 infCode, uke_u16 macroCode)
+{
+    if (af == 0) {
+        return;
+    }
+    if (infCode > 1023U || macroCode > 1023U || macroCode <= infCode + 40U) {
+        infCode   = 120U;
+        macroCode = 720U;
+    }
+    af->AutoEnabled     = 1U;
+    af->ManualCode      = infCode;
+    af->CurrentCode     = infCode;
+    af->InfCode         = infCode;
+    af->MacroCode       = macroCode;
+    af->Phase           = (uke_u32)UKE_AF_PHASE_COARSE;
+    af->StepIndex       = 0U;
+    af->SettleFrames    = 1U;
+    af->BestCode        = infCode;
+    af->BestSharpness   = 0ULL;
+    af->LockedSharpness = 0ULL;
+    af->DriftFrames     = 0U;
+}
+
+int UkeAfStep(UKE_AF_STATE *af, uke_u64 sharpness, uke_u16 *outNewCode)
+{
+    static const uke_u32 kCoarseSteps = 9U;
+    uke_u16 target = 0U;
+
+    if (af == 0 || outNewCode == 0) {
+        return 0;
+    }
+    if (af->AutoEnabled == 0U) {
+        uke_u16 clamped = (af->ManualCode > 1023U) ? 1023U : af->ManualCode;
+        af->Phase = (uke_u32)UKE_AF_PHASE_LOCKED;
+        if (clamped != af->CurrentCode) {
+            af->CurrentCode = clamped;
+            *outNewCode = clamped;
+            return 1;
+        }
+        return 0;
+    }
+
+    if (af->SettleFrames > 0U) {
+        af->SettleFrames--;
+        return 0;
+    }
+
+    if (af->Phase == (uke_u32)UKE_AF_PHASE_COARSE) {
+        if (sharpness >= af->BestSharpness) {
+            af->BestSharpness = sharpness;
+            af->BestCode      = af->CurrentCode;
+        }
+        af->StepIndex++;
+        if (af->StepIndex < kCoarseSteps) {
+            uke_u32 span = (uke_u32)(af->MacroCode - af->InfCode);
+            target = (uke_u16)(af->InfCode + ((span * af->StepIndex) / (kCoarseSteps - 1U)));
+            af->CurrentCode  = target;
+            af->SettleFrames = 1U;
+            *outNewCode      = target;
+            return 1;
+        }
+        /* Enter fine 3-point check around BestCode */
+        af->Phase        = (uke_u32)UKE_AF_PHASE_FINE;
+        af->StepIndex    = 0U;
+        target = (af->BestCode > af->InfCode + 24U) ? (uke_u16)(af->BestCode - 24U) : af->InfCode;
+        af->CurrentCode  = target;
+        af->SettleFrames = 1U;
+        *outNewCode      = target;
+        return 1;
+    }
+
+    if (af->Phase == (uke_u32)UKE_AF_PHASE_FINE) {
+        if (sharpness > af->BestSharpness) {
+            af->BestSharpness = sharpness;
+            af->BestCode      = af->CurrentCode;
+        }
+        af->StepIndex++;
+        if (af->StepIndex == 1U) {
+            target = (af->BestCode + 24U <= af->MacroCode) ? (uke_u16)(af->BestCode + 24U) : af->MacroCode;
+            af->CurrentCode  = target;
+            af->SettleFrames = 1U;
+            *outNewCode      = target;
+            return 1;
+        }
+        /* Lock at BestCode */
+        af->Phase           = (uke_u32)UKE_AF_PHASE_LOCKED;
+        af->LockedSharpness = af->BestSharpness;
+        af->DriftFrames     = 0U;
+        if (af->BestCode != af->CurrentCode) {
+            af->CurrentCode = af->BestCode;
+            *outNewCode     = af->BestCode;
+            return 1;
+        }
+        return 0;
+    }
+
+    /* Locked: monitor for >30% sustained sharpness change to trigger refocus */
+    if (af->LockedSharpness > 64ULL) {
+        uke_u64 diff = (sharpness > af->LockedSharpness)
+            ? (sharpness - af->LockedSharpness)
+            : (af->LockedSharpness - sharpness);
+        if ((diff * 10ULL) > (af->LockedSharpness * 3ULL)) {
+            af->DriftFrames++;
+            if (af->DriftFrames >= 12U) {
+                af->Phase         = (uke_u32)UKE_AF_PHASE_COARSE;
+                af->StepIndex     = 0U;
+                af->BestSharpness = 0ULL;
+                af->BestCode      = af->InfCode;
+                af->DriftFrames   = 0U;
+                af->CurrentCode   = af->InfCode;
+                af->SettleFrames  = 1U;
+                *outNewCode       = af->InfCode;
+                return 1;
+            }
+        } else {
+            af->DriftFrames = 0U;
+        }
+    }
+    return 0;
 }

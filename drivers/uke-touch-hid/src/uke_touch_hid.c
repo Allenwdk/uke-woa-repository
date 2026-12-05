@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #pragma warning(push)
 #pragma warning(disable: 4324)
 #include <ntddk.h>
@@ -1382,6 +1382,12 @@ static VOID UkeTouchPenPublishCapture(PUKE_TOUCH_CTX Ctx, const uke_u8 *Frame)
         UKE_TOUCH_PEN_RAW_FRAME_SIZE,
         (uke_u64)now.QuadPart
     );
+    if (Ctx->PenEnable &&
+        Ctx->PenStylusStatus == STATUS_SUCCESS && Ctx->PenSwitchStatus == STATUS_SUCCESS &&
+        Ctx->PenStylusAttempts != 0U && Ctx->PenSwitchAttempts != 0U) {
+        flags = UkeTouchPenFrameWithMode(flags, Ctx->PenSwitchState);
+        Ctx->PenFrame.Flags = flags;
+    }
     Ctx->PenFramesPublished++;
     UkeTouchUpdateHandCapture(&Ctx->LastHand, &Ctx->PenFrame, Frame, KeQueryInterruptTime());
     Ctx->PenLastSpiStatus = (uke_u32)STATUS_SUCCESS;
@@ -1481,6 +1487,7 @@ static VOID EvtPenTrialTimer(_In_ WDFTIMER Timer)
     if (ctx->PenEnable && InterlockedCompareExchange(&ctx->DeviceReady, 0, 0)) {
         WdfSpinLockAcquire(ctx->PenLock);
         ctx->PenEnable = FALSE;
+        ctx->PenSwitchState = UKE_TOUCH_PEN_SWITCH_M80P;
         WdfSpinLockRelease(ctx->PenLock);
         InterlockedExchange(&ctx->ProbeDone, 0);
         InterlockedExchange(&ctx->TrimReady, 0);
@@ -1491,7 +1498,7 @@ static VOID EvtPenTrialTimer(_In_ WDFTIMER Timer)
     WdfWaitLockRelease(ctx->ReadLock);
 }
 
-static NTSTATUS UkeTouchStartPenTrial(PUKE_TOUCH_CTX Ctx)
+static NTSTATUS UkeTouchStartPenTrial(PUKE_TOUCH_CTX Ctx, ULONG PenSwitchState)
 {
     NTSTATUS status = STATUS_DEVICE_NOT_READY;
     WdfWaitLockAcquire(Ctx->ReadLock, NULL);
@@ -1505,9 +1512,11 @@ static NTSTATUS UkeTouchStartPenTrial(PUKE_TOUCH_CTX Ctx)
         Ctx->TrialUsed = TRUE;
         WdfSpinLockAcquire(Ctx->PenLock);
         Ctx->PenEnable = TRUE;
+        Ctx->PenSwitchState = PenSwitchState;
         Ctx->PenSwitchStatus = STATUS_PENDING;
         Ctx->PenStylusStatus = STATUS_PENDING;
         WdfSpinLockRelease(Ctx->PenLock);
+        UkeTouchPenPublishInvalid(Ctx);
         WdfTimerStart(Ctx->PenTrialTimer, WDF_REL_TIMEOUT_IN_MS(15000));
         status = UkeTouchPenIssueInitCommands(Ctx);
         if (!InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0)) status = STATUS_CANCELLED;
@@ -1572,9 +1581,12 @@ static VOID EvtIoDeviceControl(
         WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? sizeof(*out) : 0);
         return;
     }
-    if (IoControlCode == IOCTL_UKE_TOUCH_TRIAL_M80P) {
+    if (IoControlCode == IOCTL_UKE_TOUCH_TRIAL_M80P ||
+        IoControlCode == IOCTL_UKE_TOUCH_TRIAL_P81C) {
+        ULONG penSwitchState = (IoControlCode == IOCTL_UKE_TOUCH_TRIAL_P81C)
+            ? UKE_TOUCH_PEN_SWITCH_P81C : UKE_TOUCH_PEN_SWITCH_M80P;
         status = (InputBufferLength || OutputBufferLength)
-            ? STATUS_INVALID_PARAMETER : UkeTouchStartPenTrial(ctx);
+            ? STATUS_INVALID_PARAMETER : UkeTouchStartPenTrial(ctx, penSwitchState);
         WdfRequestComplete(Request, status);
         return;
     }
@@ -1693,13 +1705,8 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
      * have already been published above with HAND/POSTURE in UKE_PEN_FRAME.
      */
     if (!UkeTouchFrameIsTouch(ctx->ThpFrameBuf, UKE_TOUCH_THP_FRAME_SIZE)) {
-        if (ctx->ThpFramesRead == 1U) {
+        if (ctx->ThpFramesRead == 1U || (++ctx->TelemetryFlushCounter & 63U) == 0U) {
             UkeTouchRecordTelemetry(ctx);
-        } else {
-            ctx->TelemetryFlushCounter++;
-            if ((ctx->TelemetryFlushCounter & 63U) == 0U) {
-                UkeTouchRecordTelemetry(ctx);
-            }
         }
         WdfWaitLockRelease(ctx->ReadLock);
         return;
@@ -1785,13 +1792,8 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
                     flushTelemetry = TRUE;
                 }
             }
-            if (ctx->ThpFramesValid == 1U) {
+            if (ctx->ThpFramesValid == 1U || (++ctx->TelemetryFlushCounter & 63U) == 0U) {
                 flushTelemetry = TRUE;
-            } else {
-                ctx->TelemetryFlushCounter++;
-                if ((ctx->TelemetryFlushCounter & 63U) == 0U) {
-                    flushTelemetry = TRUE;
-                }
             }
         } else if (UkeTouchValidatePointChecksum(ctx->ThpFrameBuf, 65U)) {
             ctx->PointChecksumsOk++;
@@ -1892,24 +1894,26 @@ static VOID EvtPollTimer(_In_ WDFTIMER Timer)
         return;
     }
 
-    /*
-     * H9: TLMM GPIO 54 INTR_CFG/INTR_STATUS are owned exclusively by
-     * uke-gpio.sys. Map pin 54 PAGE_READONLY and perform passive throttled
-     * drain enqueues without writing any TLMM registers.
-     */
-    sts = READ_REGISTER_ULONG(&ctx->TlmmPin54[0x0CU / 4U]);
-    if ((sts & 1U) != 0U) {
+    if (!ctx->PollFallbackActive) {
         ctx->StuckIrqTicks++;
-        if (ctx->StuckIrqTicks >= 4U) {
-            ctx->StuckIrqTicks = 0U;
-            ctx->PollFallbackActive = TRUE;
-            ctx->PollTriggerCount++;
-            if (ctx->ReadWorkItem != NULL) {
-                WdfWorkItemEnqueue(ctx->ReadWorkItem);
+        if (ctx->StuckIrqTicks >= 16U) {
+            /* No GPIO ISR for >=128 ms: ensure TLMM RAW_STATUS_EN (bit 4) is set so rising edges latch */
+            ULONG cfg = READ_REGISTER_ULONG(&ctx->TlmmPin54[0x08U / 4U]);
+            if ((cfg & 0x10U) == 0U) {
+                WRITE_REGISTER_ULONG(&ctx->TlmmPin54[0x08U / 4U], cfg | 0x16U); /* rising edge + raw_status */
             }
+            ctx->PollFallbackActive = TRUE;
         }
-    } else {
-        ctx->StuckIrqTicks = 0U;
+    }
+
+    sts = READ_REGISTER_ULONG(&ctx->TlmmPin54[0x0CU / 4U]);
+    if ((sts & 1U) != 0U && (ctx->PollFallbackActive || ctx->StuckIrqTicks >= 2U)) {
+        ctx->PollFallbackActive = TRUE;
+        WRITE_REGISTER_ULONG(&ctx->TlmmPin54[0x0CU / 4U], 0U);
+        ctx->PollTriggerCount++;
+        if (ctx->ReadWorkItem != NULL) {
+            WdfWorkItemEnqueue(ctx->ReadWorkItem);
+        }
     }
 }
 
@@ -2054,8 +2058,8 @@ static NTSTATUS EvtDevicePrepareHardware(
 
     if (ctx->TlmmPin54 == NULL) {
         PHYSICAL_ADDRESS pa;
-        pa.QuadPart = 0x0F136000LL; /* SM7675 TLMM GPIO 54 (Novatek IRQ, read-only passive view) */
-        ctx->TlmmPin54 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READONLY | PAGE_NOCACHE);
+        pa.QuadPart = 0x0F136000LL; /* SM7675 TLMM GPIO 54 (Novatek IRQ) */
+        ctx->TlmmPin54 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
     }
 
     if (ctx->PenTrialTimer == NULL) {
@@ -2138,6 +2142,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     ctx->TrialBaselineFrames = 0;
     WdfSpinLockAcquire(ctx->PenLock);
     ctx->PenEnable = FALSE;
+    ctx->PenSwitchState = UKE_TOUCH_PEN_SWITCH_M80P;
     WdfSpinLockRelease(ctx->PenLock);
     WdfWaitLockRelease(ctx->ReadLock);
     /* A new power session starts with no published capture. */

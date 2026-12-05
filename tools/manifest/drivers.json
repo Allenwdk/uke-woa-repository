@@ -56,6 +56,7 @@
       "devices": [
         "ACPI\\UKEI0000",
         "ACPI\\UKEI0003",
+        "ACPI\\UKEI0008",
         "ACPI\\UKEI000A"
       ],
       "verified": "Host tests pass; bus instances enumerate with PnP status 0 in the golden baseline.",

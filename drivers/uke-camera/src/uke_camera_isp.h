@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #pragma once
 
 /*
@@ -35,6 +35,27 @@ extern "C" {
 #define UKE_ISP_REAR_NV12_BYTES     (UKE_ISP_REAR_OUT_W * UKE_ISP_REAR_OUT_H * 3U / 2U) /* 884,736 B */
 #define UKE_ISP_REAR_DMA_BYTES      (UKE_ISP_REAR_SRC_STRIDE * UKE_ISP_REAR_SRC_H)      /* 3,125,760 B */
 
+/* Stock ODM Rear OV13B10 Mode 0 (4208x3120, stride=5264) -> 2048x1536 NV12 (4:3) */
+#define UKE_ISP_REAR_M0_SRC_W       4208U
+#define UKE_ISP_REAR_M0_SRC_H       3120U
+#define UKE_ISP_REAR_M0_SRC_STRIDE  5264U
+#define UKE_ISP_REAR_M0_DMA_BYTES   (UKE_ISP_REAR_M0_SRC_STRIDE * UKE_ISP_REAR_M0_SRC_H) /* 16,423,680 B */
+#define UKE_ISP_REAR_2048_OUT_W     2048U
+#define UKE_ISP_REAR_2048_OUT_H     1536U
+#define UKE_ISP_REAR_2048_NV12_BYTES (UKE_ISP_REAR_2048_OUT_W * UKE_ISP_REAR_2048_OUT_H * 3U / 2U)
+
+/* Stock ODM Rear OV13B10 Mode 1 (4208x2352, stride=5264) -> 1920x1080 / 1280x720 NV12 (16:9) */
+#define UKE_ISP_REAR_M1_SRC_W       4208U
+#define UKE_ISP_REAR_M1_SRC_H       2352U
+#define UKE_ISP_REAR_M1_SRC_STRIDE  5264U
+#define UKE_ISP_REAR_M1_DMA_BYTES   (UKE_ISP_REAR_M1_SRC_STRIDE * UKE_ISP_REAR_M1_SRC_H) /* 12,380,928 B */
+#define UKE_ISP_REAR_1080P_OUT_W    1920U
+#define UKE_ISP_REAR_1080P_OUT_H    1080U
+#define UKE_ISP_REAR_1080P_NV12_BYTES (UKE_ISP_REAR_1080P_OUT_W * UKE_ISP_REAR_1080P_OUT_H * 3U / 2U)
+#define UKE_ISP_REAR_720P_OUT_W     1280U
+#define UKE_ISP_REAR_720P_OUT_H     720U
+#define UKE_ISP_REAR_720P_NV12_BYTES (UKE_ISP_REAR_720P_OUT_W * UKE_ISP_REAR_720P_OUT_H * 3U / 2U)
+
 /* Front OV08D10 Mode 0 (3264x2448, stride=4080) -> 1600x1200 NV12 (4:3) */
 #define UKE_ISP_FRONT_SRC_W         3264U
 #define UKE_ISP_FRONT_SRC_H         2448U
@@ -46,23 +67,39 @@ extern "C" {
 #define UKE_ISP_FRONT_NV12_BYTES    (UKE_ISP_FRONT_OUT_W * UKE_ISP_FRONT_OUT_H * 3U / 2U) /* 2,880,000 B */
 #define UKE_ISP_FRONT_DMA_BYTES     (UKE_ISP_FRONT_SRC_STRIDE * UKE_ISP_FRONT_SRC_H)      /* 9,987,840 B */
 
-#define UKE_ISP_MAX_ROW_SCRATCH     (4U * UKE_ISP_FRONT_SRC_STRIDE) /* 16,320 B */
+/* Stock ODM Front OV08D10 Mode 1 (3264x1836, stride=4080) -> 1600x900 / 1280x720 NV12 (16:9) */
+#define UKE_ISP_FRONT_M1_SRC_W      3264U
+#define UKE_ISP_FRONT_M1_SRC_H      1836U
+#define UKE_ISP_FRONT_M1_SRC_STRIDE 4080U
+#define UKE_ISP_FRONT_M1_DMA_BYTES  (UKE_ISP_FRONT_M1_SRC_STRIDE * UKE_ISP_FRONT_M1_SRC_H) /* 7,490,880 B */
+#define UKE_ISP_FRONT_900P_OUT_W    1600U
+#define UKE_ISP_FRONT_900P_OUT_H    900U
+#define UKE_ISP_FRONT_900P_NV12_BYTES (UKE_ISP_FRONT_900P_OUT_W * UKE_ISP_FRONT_900P_OUT_H * 3U / 2U)
+#define UKE_ISP_FRONT_720P_OUT_W    1280U
+#define UKE_ISP_FRONT_720P_OUT_H    720U
+#define UKE_ISP_FRONT_720P_NV12_BYTES (UKE_ISP_FRONT_720P_OUT_W * UKE_ISP_FRONT_720P_OUT_H * 3U / 2U)
+
+#define UKE_ISP_MAX_ROW_SCRATCH     (4U * UKE_ISP_REAR_M0_SRC_STRIDE) /* 21,056 B */
 #define UKE_ISP_BLACK_LEVEL_10B     64U
+
+/* Whole log2(seconds) steps that fit both preview modes' sensor line bounds. */
+#define UKE_ISP_EXPOSURE_LOG2_MIN   (-13)
+#define UKE_ISP_EXPOSURE_LOG2_MAX   (-5)
 
 /* Sensor exposure / gain limits (30 fps) */
 #define UKE_ISP_REAR_EXP_MIN        8U
 #define UKE_ISP_REAR_EXP_MAX        3100U    /* VTS = 0x0C7C = 3196 */
 #define UKE_ISP_REAR_EXP_INIT       1800U
-#define UKE_ISP_REAR_GAIN_MIN       0x0080U  /* 1.0x (1/128 units) */
-#define UKE_ISP_REAR_GAIN_MAX       0x07C0U  /* 15.5x */
-#define UKE_ISP_REAR_GAIN_INIT      0x0200U  /* 4.0x */
+#define UKE_ISP_REAR_GAIN_MIN       0x0100U  /* 1.0x in Q8 */
+#define UKE_ISP_REAR_GAIN_MAX       UKE_CAM_REAR_TOTAL_GAIN_MAX_Q8
+#define UKE_ISP_REAR_GAIN_INIT      0x0200U  /* 2.0x */
 
 #define UKE_ISP_FRONT_EXP_MIN       4U
-#define UKE_ISP_FRONT_EXP_MAX       2480U    /* FLL = 2504 */
-#define UKE_ISP_FRONT_EXP_INIT      2400U
-#define UKE_ISP_FRONT_GAIN_MIN      0x0010U  /* 1.0x (1/16 units) */
-#define UKE_ISP_FRONT_GAIN_MAX      0x00F8U  /* 15.5x */
-#define UKE_ISP_FRONT_GAIN_INIT     0x0048U  /* 4.5x */
+#define UKE_ISP_FRONT_EXP_MAX       2480U    /* FLL = 2608; keep preview exposure margin */
+#define UKE_ISP_FRONT_EXP_INIT      2344U    /* Mode 0 integration register = 0x1250 */
+#define UKE_ISP_FRONT_GAIN_MIN      0x0100U  /* 1.0x in Q8 */
+#define UKE_ISP_FRONT_GAIN_MAX      UKE_CAM_ANALOG_GAIN_MAX_Q8
+#define UKE_ISP_FRONT_GAIN_INIT     0x0480U  /* 4.5x */
 
 typedef struct _UKE_ISP_GEOM {
     uke_u32 SrcWidth;
@@ -82,7 +119,29 @@ typedef struct _UKE_ISP_STATS {
     uke_u64 SumY;
     uke_u32 SampleCount;
     uke_u32 MeanY;
+    uke_u64 Sharpness;
 } UKE_ISP_STATS;
+
+typedef enum _UKE_AF_PHASE {
+    UKE_AF_PHASE_COARSE = 0,
+    UKE_AF_PHASE_FINE   = 1,
+    UKE_AF_PHASE_LOCKED = 2
+} UKE_AF_PHASE;
+
+typedef struct _UKE_AF_STATE {
+    uke_u32 AutoEnabled;
+    uke_u16 ManualCode;
+    uke_u16 CurrentCode;
+    uke_u16 InfCode;
+    uke_u16 MacroCode;
+    uke_u32 Phase;
+    uke_u32 StepIndex;
+    uke_u32 SettleFrames;
+    uke_u16 BestCode;
+    uke_u64 BestSharpness;
+    uke_u64 LockedSharpness;
+    uke_u32 DriftFrames;
+} UKE_AF_STATE;
 
 typedef struct _UKE_ISP_STATE {
     uke_u32 IsFront;
@@ -95,7 +154,7 @@ typedef struct _UKE_ISP_STATE {
 
     /* Current sensor exposure/gain registers */
     uke_u32 ExpLines;
-    uke_u32 GainReg;
+    uke_u32 GainQ8;
 
     /* User / FrameServer controls */
     uke_i32 BrightnessOffset; /* [-50..+50], added to target luma 118 */
@@ -107,7 +166,16 @@ typedef struct _UKE_ISP_STATE {
 
 void UkeIspGetRearGeom(UKE_ISP_GEOM *outGeom);
 void UkeIspGetFrontGeom(UKE_ISP_GEOM *outGeom);
+int  UkeIspGetGeomForFormat(
+    uke_u32 isFront,
+    uke_u32 outWidth,
+    uke_u32 outHeight,
+    UKE_ISP_GEOM *outGeom,
+    uke_u32 *outSensorMode
+);
 void UkeIspStateInit(UKE_ISP_STATE *st, uke_u32 isFront);
+void UkeAfInit(UKE_AF_STATE *af, uke_u16 infCode, uke_u16 macroCode);
+int  UkeAfStep(UKE_AF_STATE *af, uke_u64 sharpness, uke_u16 *outNewCode);
 
 /*
  * Convert one packed MIPI RAW10 frame (RGGB) to BT.601 NV12.
@@ -132,7 +200,7 @@ void UkeIspUpdateAeAwb(
     UKE_ISP_STATE *st,
     const UKE_ISP_STATS *stats,
     uke_u32 *outExpLines,
-    uke_u32 *outGainReg,
+    uke_u32 *outGainQ8,
     int *outAeChanged
 );
 

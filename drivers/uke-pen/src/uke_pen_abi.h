@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #pragma once
 
 /* Shared ABI between uke_pen.sys and UkePenBridge.exe. */

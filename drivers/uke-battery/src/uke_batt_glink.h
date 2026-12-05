@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
+
 #pragma once
 
 #ifdef UKE_KERNEL_BUILD
@@ -76,21 +77,37 @@ extern "C" {
 
 /* Xiaomi OEM XM_PROP IDs (op=0x50 GET / 0x51 SET, verified from Pad 7 qti_battery_charger.ko) */
 #define UKE_PMIC_XM_PROP_AUTHENTIC          0x04U
+#define UKE_PMIC_XM_PROP_REAL_TYPE          0x08U   /* Xiaomi real_type */
 #define UKE_PMIC_XM_PROP_THERMAL_SCENE      0x0AU
+#define UKE_PMIC_XM_PROP_VERIFY_PROCESS     0x13U   /* MI FC2.0 verify_process */
+#define UKE_PMIC_XM_PROP_CHARGE_CONTROL_EN  0x19U   /* 1=charging enabled, 0=paused (bypass) */
+#define UKE_PMIC_XM_PROP_CURRENT_STATE      0x1CU   /* PD/UVDM state machine state */
+#define UKE_PMIC_XM_PROP_ADAPTER_ID         0x1DU   /* Xiaomi adapter hardware ID */
+#define UKE_PMIC_XM_PROP_ADAPTER_SVID       0x1EU   /* USB PD SVID (0x2717 = Xiaomi) */
 #define UKE_PMIC_XM_PROP_PD_VERIFED         0x1FU
 #define UKE_PMIC_XM_PROP_PDO2               0x20U
 #define UKE_PMIC_XM_PROP_CP_MODE            0x23U
 #define UKE_PMIC_XM_PROP_CP_BUS_CURRENT     0x26U
 #define UKE_PMIC_XM_PROP_CP_SLAVE_CURRENT   0x27U
 #define UKE_PMIC_XM_PROP_CP_BUS_VOLTAGE     0x29U
-#define UKE_PMIC_XM_PROP_FASTCHG_MODE       0x36U   /* 0=std, 1=fast, 2=turbo/45W */
+#define UKE_PMIC_XM_PROP_CC_ORIENTATION     0x34U   /* 0=none, 1=CC1, 2=CC2 */
+#define UKE_PMIC_XM_PROP_INPUT_SUSPEND      0x35U   /* 0=normal, 1=USB input suspended */
+#define UKE_PMIC_XM_PROP_FASTCHG_MODE       0x36U   /* 0=std, 1=fast, 2=turbo */
+#define UKE_PMIC_XM_PROP_NIGHT_CHARGING     0x37U   /* 0=off, 1=OEM 80% protection mode */
 #define UKE_PMIC_XM_PROP_SOC_DECIMAL        0x39U   /* 0..99 decimal part of UI SoC */
-#define UKE_PMIC_XM_PROP_SOC_DECIMAL_RATE   0x3AU
+#define UKE_PMIC_XM_PROP_SOC_DECIMAL_RATE   0x3AU   /* 10s ramp delta (0.01% units) */
 #define UKE_PMIC_XM_PROP_APDO_MAX           0x3CU   /* max negotiated PPS wattage (W) */
+#define UKE_PMIC_XM_PROP_SHUTDOWN_DELAY     0x6EU   /* OEM ADSP shutdown-delay state */
 #define UKE_PMIC_XM_PROP_THERMAL_REMOVE     0x70U
 #define UKE_PMIC_XM_PROP_BATT_TEMP          0x73U   /* 0.1 C */
 #define UKE_PMIC_XM_PROP_FG1_FASTCHARGE     0xBBU   /* FFC high-voltage fast-charge active */
 #define UKE_PMIC_XM_PROP_FG1_RSOC           0xC2U   /* raw fuel-gauge RSOC (0.01%) */
+
+/* User-selectable charging thermal profiles */
+#define UKE_CHG_SPEED_COOL                  0U      /* Low-heat / longevity (<= 4400 mA) */
+#define UKE_CHG_SPEED_OEM                   1U      /* Stock Pad 7 OEM thermal curve */
+#define UKE_CHG_SPEED_TURBO                 2U      /* Relaxed ceiling (still protected >= 45.5 C) */
+#define UKE_PMIC_FALLBACK_VBAT_MV           3700U   /* OEM AP fallback if voltage_now fails during timeout guard */
 
 /* Pen dock/identity XM_GET (0x50) properties verified from Pad 7 qti_battery_charger.ko
  * and live pen-pmic-attached.json capture. */
@@ -172,7 +189,19 @@ typedef struct _UKE_PMIC_BATT_DATA {
     uke_u32 Fg1Fastcharge;      /* FFC high-voltage taper mode active */
     uke_u32 Fg1RsocCentiPct;    /* raw FG RSOC in 0.01% */
     uke_u32 SocDecimal;         /* 0..99 OEM decimal SoC */
+    uke_u32 SocDecimalRate;     /* OEM 10s decimal animation rate */
     uke_u32 Pdo2;               /* negotiated PDO2 profile */
+    /* Extended OEM fast-charge handshake & protection telemetry */
+    uke_u32 ExtValidMask;
+    uke_u32 ShutdownDelay;      /* XM_PROP 0x6E */
+    uke_u32 CcOrientation;      /* XM_PROP 0x34 (0=none, 1=CC1, 2=CC2) */
+    uke_u32 AdapterSvid;        /* XM_PROP 0x1E (0x2717 = Xiaomi) */
+    uke_u32 AdapterId;          /* XM_PROP 0x1D */
+    uke_u32 CurrentState;       /* XM_PROP 0x1C */
+    uke_u32 NightCharging;      /* XM_PROP 0x37 */
+    uke_u32 InputSuspend;       /* XM_PROP 0x35 */
+    uke_u32 ChargeControlEn;    /* XM_PROP 0x19 */
+    uke_u32 XmRealType;         /* XM_PROP 0x08 */
     /* Charge-pump values published without unit conversion until checked on the board. */
     uke_u32 ChargePumpValidMask;
     uke_u32 ChargePumpMode;
@@ -226,7 +255,22 @@ int UkePmicParseSetRsp(
 );
 void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *data, uke_u32 opcode, uke_u32 propId, uke_i32 val);
 uke_u32 UkePmicComputeOemSocPercent(uke_u32 rawCentiPct, uke_u32 voltageMv, uke_u32 lastNonZeroSoc);
+uke_u32 UkePmicComputeOemSocPercentEx(
+    uke_u32 rawCentiPct,
+    uke_u32 voltageMv,
+    uke_u32 lastNonZeroSoc,
+    uke_u32 capacityTimedOut
+);
 uke_u32 UkePmicSelectThermalLevel(uke_i32 tempCentiC, uke_u32 tempValid);
+uke_u32 UkePmicSelectThermalLevelEx(uke_i32 tempCentiC, uke_u32 tempValid, uke_u32 speedMode);
+void UkePmicComputeChargeLimitAction(
+    uke_u32 usbOnline,
+    uke_u32 socPct,
+    uke_u32 limitPct,
+    uke_u32 prevPaused,
+    uke_u32 *outPauseCharging,
+    uke_u32 *outNightCharging
+);
 uke_u32 UkePmicGetAdapterInputMw(const UKE_PMIC_BATT_DATA *data);
 uke_u32 UkePmicIsFastChargeActive(const UKE_PMIC_BATT_DATA *data);
 uke_u32 UkePmicCentiCToTenthsKelvin(uke_i32 centiC);

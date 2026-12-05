@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 /*
  * UkePenBridge.exe - user-mode pen bridge for Xiaomi Pad 7 (uke).
  *
@@ -40,25 +40,9 @@
 #define UKE_TOUCH_REPORT_ID_INPUT 0x01U
 #define UKE_TOUCH_MAX_CONTACTS 10U
 
-/* Expected uke touch VHF identity: VID 0x0603 / PID 0x6532.  Touch stays
- * caps-first because the VHF child may not expose these attributes; the pen
- * rules below are gated on their own ids. */
-#define UKE_PEN_VID 0x0022U
-#define UKE_PEN_PID_FOCUS 0x4D80U
-#define UKE_PEN_PID_FOCUS_PRO 0x5081U
-
 #define MAX_READERS 8
 #define MAX_CANDIDATES 256
 #define READER_RESCAN_MS UKE_BRIDGE_RESCAN_IDLE_MS
-
-typedef enum {
-    KIND_UNKNOWN = 0,
-    KIND_TOUCH,
-    KIND_BLE_PRESSURE,
-    KIND_BLE_BODY,
-    KIND_BLE_MOTION,
-    KIND_BLE_OTHER
-} READER_KIND;
 
 typedef struct {
     USHORT vid;
@@ -82,6 +66,8 @@ typedef struct {
     ULONG reports;
     ULONG errors;
     ULONG lastLogMs;
+    BOOL readOutstanding;
+    BOOL retiring;
     WCHAR path[MAX_PATH];
 } READER;
 
@@ -98,6 +84,9 @@ static WCHAR g_mutexName[128] = UKE_BRIDGE_DEFAULT_MUTEX_NAME;
 static UKE_BRIDGE_LINK_TRACKER g_linkTracker;
 static ULONG64 g_bleCount[7];
 static WCHAR g_pressureAncestor[40];
+static WCHAR g_activePenAncestor[40];
+static BOOL g_pressureOnly;
+static unsigned short g_pressurePid = UKE_PEN_PID_FOCUS;
 static BOOL g_bleOnly = FALSE;
 static ULONG64 g_bleLastMs[7];
 static ULONG64 g_touchCount;
@@ -308,9 +297,6 @@ static BOOL PrintStatus(void)
     return TRUE;
 }
 
-static READER_KIND Classify(unsigned short vid, unsigned short pid,
-                            USAGE page, USAGE usage, USHORT inputLen);
-
 /* Probe attributes and caps on a zero-access handle.  A zero-access open is
  * permitted even when Windows owns the collection exclusively, so the bridge
  * can classify every HID candidate without disturbing the inbox mouse and
@@ -363,7 +349,7 @@ static BOOL ProbeCaps(READER *r, const WCHAR *path, DWORD *probeErr)
         }
     }
     CloseHandle(h);
-    r->kind = Classify(r->vid, r->pid, r->page, r->usage, r->inputLen);
+    r->kind = UkeBridgeClassifyHid(r->vid, r->pid, r->page, r->usage, r->inputLen);
     return TRUE;
 }
 
@@ -396,47 +382,6 @@ static BOOL OpenReaderHandle(READER *r, DWORD *openErr)
     return TRUE;
 }
 
-static READER_KIND Classify(unsigned short vid, unsigned short pid,
-                            USAGE page, USAGE usage, USHORT inputLen)
-{
-    /* Caps identify the touch TLC (Digitizer / Touch Screen) on its own; the
-     * VHF touch child is matched by page/usage even if it does not expose the
-     * expected vendor/product ids.  Every pen rule below is VID/PID gated. */
-    if (page == 0x0DU && usage == 0x04U) {
-        return KIND_TOUCH;
-    }
-
-    if (vid != UKE_PEN_VID ||
-        (pid != UKE_PEN_PID_FOCUS && pid != UKE_PEN_PID_FOCUS_PRO)) {
-        return KIND_UNKNOWN;
-    }
-
-    /* Standard Focus Pen vendor frame: report id 5, 14 data bytes plus the
-     * id.  Its descriptor leaves the third TLC on usage page 0x07 (Generic
-     * Desktop) usage 0x57; page 0x01 is accepted for older report maps. */
-    if ((page == 0x01U || page == 0x07U) && usage == 0x57U &&
-        inputLen == (UKE_PEN_BLE_BODY_LEN_PRESSURE + 1U)) {
-        return KIND_BLE_PRESSURE;
-    }
-
-    /* Pro motion frame: 20 data bytes plus the id, or its own page 0x20 TLC. */
-    if (pid == UKE_PEN_PID_FOCUS_PRO &&
-        (page == 0x20U || inputLen >= (UKE_PEN_BLE_BODY_LEN_MOTION + 1U))) {
-        return KIND_BLE_MOTION;
-    }
-
-    /* Pro pressure TLC seen with a 15-byte input report. */
-    if (pid == UKE_PEN_PID_FOCUS_PRO &&
-        inputLen == (UKE_PEN_BLE_BODY_LEN_PRESSURE + 1U)) {
-        return KIND_BLE_PRESSURE;
-    }
-
-    /* Mouse (0x01/0x02) and keyboard (0x01/0x06) TLCs are owned by Windows.
-     * Everything else on a pen VID/PID is also reported as OTHER so it is
-     * never opened as a reader. */
-    return KIND_BLE_OTHER;
-}
-
 static BOOL IssueRead(READER *r, DWORD *outErr)
 {
     DWORD got = 0;
@@ -455,11 +400,13 @@ static BOOL IssueRead(READER *r, DWORD *outErr)
     r->ov.hEvent = r->ev;
     if (ReadFile(r->h, r->buf, sizeof(r->buf), &got, &r->ov)) {
         /* Completed synchronously: process on the next loop by forcing event. */
+        r->readOutstanding = TRUE;
         SetEvent(r->ev);
         return TRUE;
     }
     err = GetLastError();
     if (err == ERROR_IO_PENDING) {
+        r->readOutstanding = TRUE;
         return TRUE;
     }
     if (outErr != NULL) {
@@ -524,38 +471,17 @@ static void ProcessBle(READER *r, const BYTE *data, DWORD len)
     BYTE id;
     const BYTE *body;
     DWORD bodyLen;
-    DWORD expected;
     ULONG now;
 
-    UNREFERENCED_PARAMETER(r);
-    if (len < 2U) {
+    if (len == 0U || !UkeBridgeMatchesBleReport(r->kind, data[0], len)) {
         return;
     }
 
-    /* Dispatch on the report id first.  A report whose body length does not
-     * exactly match its id's frame is dropped; never rewrite the id or guess
-     * the frame from the collection that delivered it. */
     id = data[0];
     body = data + 1;
     bodyLen = len - 1U;
-    switch (id) {
-    case UKE_PEN_BLE_ID_BODY:
-        expected = UKE_PEN_BLE_BODY_LEN_BODY;
-        break;
-    case UKE_PEN_BLE_ID_PRESSURE:
-        expected = UKE_PEN_BLE_BODY_LEN_PRESSURE;
-        break;
-    case UKE_PEN_BLE_ID_MOTION:
-        expected = UKE_PEN_BLE_BODY_LEN_MOTION;
-        break;
-    default:
-        return;
-    }
-    if (bodyLen != expected) {
-        return;
-    }
 
-    if (g_pressureAncestor[0] && id == UKE_PEN_BLE_ID_PRESSURE) {
+    if (g_pressureOnly && id == UKE_PEN_BLE_ID_PRESSURE) {
         FILETIME stamp;
         ULARGE_INTEGER utc;
         char line[192], hex[64];
@@ -564,14 +490,17 @@ static void ProcessBle(READER *r, const BYTE *data, DWORD len)
         utc.LowPart = stamp.dwLowDateTime;
         utc.HighPart = stamp.dwHighDateTime;
         sprintf_s(line, sizeof(line),
-                  "{\"type\":\"pressure_input\",\"filetime\":%llu,\"raw_u16\":%u,\"report_hex\":\"%s\"}",
-                  (unsigned long long)utc.QuadPart, (unsigned)(body[0] | (body[1] << 8)), hex);
+                  "{\"type\":\"pressure_input\",\"filetime\":%llu,\"pid\":%u,\"raw_u16\":%u,\"report_hex\":\"%s\"}",
+                  (unsigned long long)utc.QuadPart, (unsigned)r->pid,
+                  (unsigned)(body[0] | (body[1] << 8)), hex);
         LogLine(line);
     }
     now = GetTickCount();
     g_bleCount[id]++;
     g_bleLastMs[id] = now;
-    (void)SubmitBle((ULONG)id, body, expected);
+    if (g_linkTracker.linkUp) {
+        (void)SubmitBle((ULONG)id, body, bodyLen);
+    }
 }
 
 static void ProcessReader(READER *r, DWORD bytes)
@@ -582,9 +511,7 @@ static void ProcessReader(READER *r, DWORD bytes)
     if (r->kind == KIND_TOUCH) {
         ProcessTouch(r, r->buf, bytes);
         LogReport(r, r->buf, bytes);
-    } else if (r->kind == KIND_BLE_PRESSURE ||
-               r->kind == KIND_BLE_BODY ||
-               r->kind == KIND_BLE_MOTION) {
+    } else if (r->kind == KIND_BLE_PRESSURE || r->kind == KIND_BLE_MOTION) {
         ProcessBle(r, r->buf, bytes);
         LogReport(r, r->buf, bytes);
     } else {
@@ -622,8 +549,7 @@ static BOOL CandidateKeyWasLogged(const CANDIDATE_KEY *key)
 
 static BOOL IsReaderKindOpenable(READER_KIND kind)
 {
-    return kind == KIND_TOUCH || kind == KIND_BLE_PRESSURE ||
-           kind == KIND_BLE_BODY || kind == KIND_BLE_MOTION;
+    return kind == KIND_TOUCH || kind == KIND_BLE_PRESSURE || kind == KIND_BLE_MOTION;
 }
 
 static void LogCandidate(const READER *r, BOOL openTried, DWORD openErr)
@@ -683,10 +609,26 @@ static void PrintCandidate(const READER *r, BOOL openTried, DWORD openErr)
     }
 }
 
+static BOOL ReaderActive(const READER *r)
+{
+    return r->h != INVALID_HANDLE_VALUE && !r->retiring;
+}
+
 static void CloseReader(READER *r)
 {
+    DWORD bytes;
+
+    if (r->readOutstanding) {
+        if (!r->retiring) {
+            r->retiring = TRUE;
+            (void)CancelIoEx(r->h, &r->ov);
+        }
+        if (!GetOverlappedResult(r->h, &r->ov, &bytes, FALSE) &&
+            GetLastError() == ERROR_IO_INCOMPLETE) {
+            return;
+        }
+    }
     if (r->h != INVALID_HANDLE_VALUE && r->h != NULL) {
-        CancelIoEx(r->h, NULL);
         CloseHandle(r->h);
     }
     if (r->ev != NULL) {
@@ -694,6 +636,27 @@ static void CloseReader(READER *r)
     }
     ZeroMemory(r, sizeof(*r));
     r->h = INVALID_HANDLE_VALUE;
+}
+
+static const READER *FindPressureReader(const READER *readers, int count)
+{
+    for (int i = 0; i < count; ++i) {
+        if (ReaderActive(&readers[i]) && readers[i].kind == KIND_BLE_PRESSURE) {
+            return &readers[i];
+        }
+    }
+    return NULL;
+}
+
+static void CloseUnanchoredMotion(READER *readers, int count)
+{
+    if (FindPressureReader(readers, count) != NULL) return;
+    g_activePenAncestor[0] = L'\0';
+    for (int i = 0; i < count; ++i) {
+        if (ReaderActive(&readers[i]) && readers[i].kind == KIND_BLE_MOTION) {
+            CloseReader(&readers[i]);
+        }
+    }
 }
 
 static READER *AcquireReaderSlot(READER *readers, int *readerCount)
@@ -715,7 +678,7 @@ static int ValidReaderCount(const READER *readers, int count)
     int i;
     int valid = 0;
     for (i = 0; i < count; ++i) {
-        if (readers[i].h != INVALID_HANDLE_VALUE) {
+        if (ReaderActive(&readers[i])) {
             valid++;
         }
     }
@@ -742,13 +705,25 @@ static BOOL SetPressureAddress(const char *text)
     return TRUE;
 }
 
-static BOOL MatchPressureAncestor(DEVINST node)
+static BOOL GetBlePenAncestor(DEVINST node, WCHAR *out, size_t capacity)
 {
+    static const WCHAR prefix[] = L"BTHLE\\DEV_";
+    const size_t prefixLength = _countof(prefix) - 1U;
+    const size_t ancestorLength = prefixLength + 13U;
     WCHAR id[MAX_DEVICE_ID_LEN];
+    if (capacity <= ancestorLength) return FALSE;
     for (unsigned depth = 0; depth < 32; ++depth) {
         DEVINST parent = 0;
         if (CM_Get_Device_IDW(node, id, _countof(id), 0) != CR_SUCCESS) return FALSE;
-        if (_wcsnicmp(id, g_pressureAncestor, wcslen(g_pressureAncestor)) == 0) return TRUE;
+        if (_wcsnicmp(id, prefix, prefixLength) == 0 &&
+            wcslen(id) >= ancestorLength && id[ancestorLength - 1U] == L'\\') {
+            for (size_t i = prefixLength; i < ancestorLength - 1U; ++i) {
+                if (!iswxdigit(id[i])) return FALSE;
+            }
+            CopyMemory(out, id, ancestorLength * sizeof(*out));
+            out[ancestorLength] = L'\0';
+            return TRUE;
+        }
         if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS) return FALSE;
         node = parent;
     }
@@ -776,6 +751,9 @@ static int EnumerateReaders(READER *readers, int *readerCount,
         *outPruned = 0;
     }
     ZeroMemory(openSeen, sizeof(openSeen));
+    if (openReaders) {
+        CloseUnanchoredMotion(readers, *readerCount);
+    }
 
     HidD_GetHidGuid(&hidGuid);
     devs = SetupDiGetClassDevsW(&hidGuid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
@@ -796,6 +774,7 @@ static int EnumerateReaders(READER *readers, int *readerCount,
         BOOL attempted = FALSE;
         BOOL duplicate = FALSE;
         BOOL alreadyOpen = FALSE;
+        WCHAR penAncestor[_countof(g_activePenAncestor)] = {0};
 
         index++;
         if (candidates++ >= MAX_CANDIDATES) {
@@ -822,7 +801,7 @@ static int EnumerateReaders(READER *readers, int *readerCount,
             for (i = 0; i < *readerCount && i < MAX_READERS; ++i) {
                 if (readers[i].h != INVALID_HANDLE_VALUE &&
                     _wcsicmp(readers[i].path, detail->DevicePath) == 0) {
-                    openSeen[i] = TRUE;
+                    openSeen[i] = ReaderActive(&readers[i]);
                     alreadyOpen = TRUE;
                     break;
                 }
@@ -832,7 +811,9 @@ static int EnumerateReaders(READER *readers, int *readerCount,
                 continue;
             }
         }
-        if (g_pressureAncestor[0] && !MatchPressureAncestor(node.DevInst)) {
+        if (g_pressureAncestor[0] &&
+            (!GetBlePenAncestor(node.DevInst, penAncestor, _countof(penAncestor)) ||
+             _wcsicmp(penAncestor, g_pressureAncestor) != 0)) {
             HeapFree(GetProcessHeap(), 0, detail);
             continue;
         }
@@ -867,9 +848,16 @@ static int EnumerateReaders(READER *readers, int *readerCount,
         }
         HeapFree(GetProcessHeap(), 0, detail);
 
-        if (g_pressureAncestor[0] &&
-            (probe.pid != UKE_PEN_PID_FOCUS || probe.kind != KIND_BLE_PRESSURE)) continue;
+        if (g_pressureOnly &&
+            (probe.pid != g_pressurePid || probe.kind != KIND_BLE_PRESSURE)) continue;
         if (g_bleOnly && probe.kind == KIND_TOUCH) continue;
+        if (openReaders && IsReaderKindOpenable(probe.kind) && probe.kind != KIND_TOUCH) {
+            if (probe.kind == KIND_BLE_PRESSURE && g_activePenAncestor[0]) continue;
+            if (probe.kind == KIND_BLE_MOTION && !g_activePenAncestor[0]) continue;
+            if (!penAncestor[0] &&
+                !GetBlePenAncestor(node.DevInst, penAncestor, _countof(penAncestor))) continue;
+            if (g_activePenAncestor[0] && _wcsicmp(penAncestor, g_activePenAncestor) != 0) continue;
+        }
 
         key.vid = probe.vid;
         key.pid = probe.pid;
@@ -884,9 +872,7 @@ static int EnumerateReaders(READER *readers, int *readerCount,
         }
         if (!duplicate) {
             for (i = 0; i < *readerCount; ++i) {
-                if (readers[i].h != INVALID_HANDLE_VALUE &&
-                    ReaderMatchesKey(&readers[i], &key)) {
-                    openSeen[i] = TRUE;
+                if (ReaderActive(&readers[i]) && ReaderMatchesKey(&readers[i], &key)) {
                     duplicate = TRUE;
                     break;
                 }
@@ -911,6 +897,9 @@ static int EnumerateReaders(READER *readers, int *readerCount,
                 if (OpenReaderHandle(slot, &openErr)) {
                     DWORD readErr = ERROR_SUCCESS;
                     if (IssueRead(slot, &readErr)) {
+                        if (slot->kind == KIND_BLE_PRESSURE) {
+                            wcscpy_s(g_activePenAncestor, _countof(g_activePenAncestor), penAncestor);
+                        }
                         opened++;
                         if (slotIdx >= 0 && slotIdx < MAX_READERS) {
                             openSeen[slotIdx] = TRUE;
@@ -944,7 +933,7 @@ static int EnumerateReaders(READER *readers, int *readerCount,
      * BLE sleep/removal where ReadFile did not immediately fail). */
     if (openReaders && !truncated) {
         for (i = 0; i < *readerCount && i < MAX_READERS; ++i) {
-            if (readers[i].h != INVALID_HANDLE_VALUE && !openSeen[i]) {
+            if (ReaderActive(&readers[i]) && !openSeen[i]) {
                 char line[192];
                 sprintf_s(line, sizeof(line),
                           "{\"type\":\"reader_vanished\",\"kind\":%d,\"vid\":\"%04x\",\"pid\":\"%04x\"}",
@@ -954,6 +943,7 @@ static int EnumerateReaders(READER *readers, int *readerCount,
                 pruned++;
             }
         }
+        CloseUnanchoredMotion(readers, *readerCount);
     }
     if (outPruned != NULL) {
         *outPruned = pruned;
@@ -1118,43 +1108,6 @@ static void PumpMessages(void)
     }
 }
 
-static BOOL HasBleReader(const READER *readers, int count)
-{
-    int i;
-    for (i = 0; i < count; ++i) {
-        if (readers[i].h == INVALID_HANDLE_VALUE) {
-            continue;
-        }
-        if (readers[i].kind == KIND_BLE_PRESSURE ||
-            readers[i].kind == KIND_BLE_BODY ||
-            readers[i].kind == KIND_BLE_MOTION) {
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
-
-static UCHAR DetectBlePenModel(const READER *readers, int count)
-{
-    int i;
-    for (i = 0; i < count; ++i) {
-        if (readers[i].h == INVALID_HANDLE_VALUE) {
-            continue;
-        }
-        if (readers[i].kind == KIND_BLE_PRESSURE ||
-            readers[i].kind == KIND_BLE_BODY ||
-            readers[i].kind == KIND_BLE_MOTION) {
-            if (readers[i].pid == UKE_PEN_PID_FOCUS_PRO) {
-                return UKE_PEN_MODEL_P81C;
-            }
-            if (readers[i].pid == UKE_PEN_PID_FOCUS) {
-                return UKE_PEN_MODEL_M80P;
-            }
-        }
-    }
-    return UKE_PEN_MODEL_DEFAULT;
-}
-
 static BOOL BridgeSubmitConnectedAdapter(void *ctx, UCHAR connected, UCHAR penModel)
 {
     UNREFERENCED_PARAMETER(ctx);
@@ -1169,7 +1122,7 @@ static BOOL BridgeSubmitDisconnectAdapter(void *ctx)
 
 static void SyncLinkState(BOOL dumpOnly, const READER *readers, int count)
 {
-    BOOL present;
+    const READER *pressure;
     BOOL changed = FALSE;
     UCHAR model;
     char line[160];
@@ -1177,12 +1130,14 @@ static void SyncLinkState(BOOL dumpOnly, const READER *readers, int count)
     if (dumpOnly) {
         return;
     }
-    /* CONNECTED/DISCONNECT track the BLE pen readers; the touch reader alone
-     * must not report a pen link because pressure fusion is gated on it. */
-    present = HasBleReader(readers, count);
-    model = present ? DetectBlePenModel(readers, count) : UKE_PEN_MODEL_DEFAULT;
+    /* Report 5 establishes the pen link and identifies the selected model. */
+    pressure = FindPressureReader(readers, count);
+    model = UKE_PEN_MODEL_DEFAULT;
+    if (pressure != NULL) {
+        model = pressure->pid == UKE_PEN_PID_FOCUS_PRO ? UKE_PEN_MODEL_P81C : UKE_PEN_MODEL_M80P;
+    }
     g_linkTracker.driverOpen = (g_drv != INVALID_HANDLE_VALUE);
-    (void)UkeBridgeSyncLink(&g_linkTracker, present, model,
+    (void)UkeBridgeSyncLink(&g_linkTracker, pressure != NULL, model,
                             BridgeSubmitConnectedAdapter,
                             BridgeSubmitDisconnectAdapter,
                             NULL, &changed);
@@ -1198,7 +1153,9 @@ static void SyncLinkState(BOOL dumpOnly, const READER *readers, int count)
 
 static int RunBridge(int seconds, BOOL dumpOnly)
 {
-    READER readers[MAX_READERS];
+    /* An HID stack may complete cancellation during process exit. Keep its
+     * OVERLAPPED, event and buffer alive until then. */
+    static READER readers[MAX_READERS];
     UKE_BRIDGE_BACKOFF backoff;
     int count = 0;
     int opened;
@@ -1208,6 +1165,7 @@ static int RunBridge(int seconds, BOOL dumpOnly)
     ULONGLONG now;
     BOOL devEventPending = TRUE;
     BOOL waitingLogged = FALSE;
+    BOOL suspended = FALSE;
     int i;
     int rc = 0;
 
@@ -1273,16 +1231,18 @@ static int RunBridge(int seconds, BOOL dumpOnly)
 
         if (InterlockedExchange(&g_powerSuspend, 0) != 0) {
             LogLine("{\"type\":\"power_suspend\"}");
-            if (!dumpOnly && g_linkTracker.linkUp) {
-                (void)SubmitDisconnect();
-                g_linkTracker.linkUp = FALSE;
-                g_linkTracker.lastModel = UKE_PEN_MODEL_DEFAULT;
-                g_linkTracker.disconnectSubmits++;
-                LogLine("{\"type\":\"ble_link\",\"connected\":false,\"reason\":\"suspend\"}");
+            suspended = TRUE;
+            for (i = 0; i < count; ++i) {
+                if (ReaderActive(&readers[i]) && readers[i].kind == KIND_BLE_PRESSURE) {
+                    CloseReader(&readers[i]);
+                }
             }
+            CloseUnanchoredMotion(readers, count);
+            SyncLinkState(dumpOnly, readers, count);
         }
         if (InterlockedExchange(&g_powerResume, 0) != 0) {
             LogLine("{\"type\":\"power_resume\"}");
+            suspended = FALSE;
             devEventPending = TRUE;
         }
 
@@ -1290,7 +1250,7 @@ static int RunBridge(int seconds, BOOL dumpOnly)
         if (end != 0 && now >= end) {
             break;
         }
-        if (UkeBridgeBackoffCanScan(&backoff, now, devEventPending)) {
+        if (!suspended && UkeBridgeBackoffCanScan(&backoff, now, devEventPending)) {
             if (!dumpOnly && g_drv == INVALID_HANDLE_VALUE && OpenDriver()) {
                 g_linkTracker.driverReopens++;
                 LogLine("{\"type\":\"driver_open_retry\",\"ok\":1}");
@@ -1339,7 +1299,7 @@ static int RunBridge(int seconds, BOOL dumpOnly)
             }
         }
 
-        waitMs = UkeBridgeComputeWaitMs(&backoff, now, end,
+        waitMs = UkeBridgeComputeWaitMs(suspended ? NULL : &backoff, now, end,
                                         ValidReaderCount(readers, count) > 0,
                                         devEventPending);
         waitResult = MsgWaitForMultipleObjects(waitCount, waitHandles, FALSE,
@@ -1371,7 +1331,12 @@ static int RunBridge(int seconds, BOOL dumpOnly)
             if (WaitForSingleObject(r->ev, 0) != WAIT_OBJECT_0) {
                 continue;
             }
+            if (r->retiring) {
+                CloseReader(r);
+                continue;
+            }
             if (GetOverlappedResult(r->h, &r->ov, &bytes, FALSE)) {
+                r->readOutstanding = FALSE;
                 if (bytes == 0) {
                     char line[192];
                     sprintf_s(line, sizeof(line),
@@ -1382,7 +1347,9 @@ static int RunBridge(int seconds, BOOL dumpOnly)
                     hadReaderFailure = TRUE;
                     continue;
                 }
-                ProcessReader(r, bytes);
+                if (r->kind != KIND_BLE_MOTION || FindPressureReader(readers, count) != NULL) {
+                    ProcessReader(r, bytes);
+                }
                 UkeBridgeBackoffReset(&backoff);
                 {
                     DWORD readErr = ERROR_SUCCESS;
@@ -1403,6 +1370,7 @@ static int RunBridge(int seconds, BOOL dumpOnly)
                 if (action == UKE_BRIDGE_READ_PENDING) {
                     continue;
                 }
+                r->readOutstanding = FALSE;
                 {
                     char line[224];
                     sprintf_s(line, sizeof(line),
@@ -1419,11 +1387,12 @@ static int RunBridge(int seconds, BOOL dumpOnly)
             UkeBridgeBackoffOnFailure(&backoff, GetTickCount64());
             waitingLogged = FALSE;
         }
+        CloseUnanchoredMotion(readers, count);
         SyncLinkState(dumpOnly, readers, count);
     }
 
     if (!dumpOnly) {
-        if (g_linkTracker.linkUp) {
+        if (g_linkTracker.linkUp || g_linkTracker.disconnectPending) {
             (void)SubmitDisconnect();
             g_linkTracker.linkUp = FALSE;
         }
@@ -1458,12 +1427,13 @@ int main(int argc, char **argv)
     sprintf_s(logPath, sizeof(logPath), "uke_pen_bridge_%lu.jsonl",
               (unsigned long)GetCurrentProcessId());
     for (i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--pressure-only") == 0) {
+        if (strcmp(argv[i], "--pressure-only") == 0 || strcmp(argv[i], "--pressure-pro") == 0) {
             char *end = NULL;
             long value;
-            if (i + 2 >= argc) return 2;
-            ++i;
-            if (!SetPressureAddress(argv[i])) return 2;
+            g_pressurePid = (strcmp(argv[i], "--pressure-pro") == 0)
+                ? UKE_PEN_PID_FOCUS_PRO : UKE_PEN_PID_FOCUS;
+            g_pressureOnly = TRUE;
+            if (i + 2 >= argc || !SetPressureAddress(argv[++i])) return 2;
             value = strtol(argv[++i], &end, 10);
             if (!end || *end || value < 0 || value > 3600) return 2;
             g_bleOnly = TRUE;
@@ -1471,9 +1441,7 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--ble-only") == 0) {
             g_bleOnly = TRUE;
         } else if (strcmp(argv[i], "--mac") == 0) {
-            if (i + 1 >= argc) return 2;
-            ++i;
-            if (!SetPressureAddress(argv[i])) return 2;
+            if (i + 1 >= argc || !SetPressureAddress(argv[++i])) return 2;
         } else if (strcmp(argv[i], "--duration") == 0) {
             char *end = NULL;
             long value;
@@ -1507,7 +1475,8 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("usage: UkePenBridge [--list] [--selftest] [--inject-demo] "
                    "[--dump sec] [--run sec] [--ble-only] [--mac addr] [--duration sec] "
-                   "[--pressure-only measured_mac sec] [--log path] [--no-log] [--mutex name]\n");
+                   "[--pressure-only measured_mac sec | --pressure-pro measured_mac sec] "
+                   "[--log path] [--no-log] [--mutex name]\n");
             DeleteCriticalSection(&g_logLock);
             return 0;
         }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 /* Host-side protocol and stroke-state tests for the uke pen core. */
 #include "uke_pen_proto.h"
 #include "uke_pen_abi.h"
@@ -489,9 +489,13 @@ static void TestSequenceDedup(void)
 
     CHECK_EQ(UkePenPanelPollAccept(&poll, 2U, MS(20)), 1);
     CHECK_EQ(poll.LastFrameTime, MS(20));
+    CHECK_EQ(UkePenPanelPollAccept(&poll, 1U, MS(21)), 0);
+    CHECK_EQ(UkePenPanelPollAccept(&poll, 3U, MS(19)), 0);
+    CHECK_EQ(poll.LastFrameTime, MS(20));
+    UkePenPanelPollReset(&poll);
     CHECK_EQ(UkePenPanelPollAccept(&poll, 0xFFFFFFFFU, MS(30)), 1);
     CHECK_EQ(UkePenPanelPollAccept(&poll, 1U, MS(40)), 1); /* 32-bit wrap */
-    CHECK_EQ(poll.FramesAccepted, 4);
+    CHECK_EQ(poll.FramesAccepted, 2);
 }
 
 static void TestStaleTimeoutAndProducerMissing(void)
@@ -538,6 +542,7 @@ static void TestStaleTimeoutAndProducerMissing(void)
     CHECK_EQ(st.PanelTimeouts, 1);
     CHECK_EQ(UkePenPanelPollAge(&st, &poll, MS(300), &rep), 0);
     CHECK_EQ(poll.StaleReleases, 1);
+    CHECK_EQ(UkePenPanelPollAccept(&poll, 1U, MS(320)), 0);
 
     /* The producer returns with a new sequence: contact re-engages. */
     sample.Pressure = 900U;

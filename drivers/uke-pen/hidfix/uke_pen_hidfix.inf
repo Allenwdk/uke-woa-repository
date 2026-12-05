@@ -1,0 +1,81 @@
+; SPDX-License-Identifier: MIT
+;
+; uke_pen_hidfix.inf
+; Lower filter between mshidumdf and WUDFRd (HidOverGatt) for Xiaomi Focus Pen
+; Pro (VID 0x0022 / PID 0x5081) that fixes the malformed Report 6 Usage order
+; in the 137-byte BLE HID Report Map so Windows hidparse.sys accepts it.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ProviderName%
+DriverVer   = 12/05/2026,1.0.0.7
+CatalogFile = uke_pen_hidfix.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+uke_pen_hidfix.sys = 1
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%ManufacturerName% = UkePenHidFixModels,NTarm64.10.0...16299
+
+[UkePenHidFixModels.NTarm64.10.0...16299]
+%UkePenHidFix.DeviceDesc% = UkePenHidFix_Inst, BTHLEDevice\{00001812-0000-1000-8000-00805f9b34fb}_Dev_VID&010022_PID&5081
+
+[UkePenHidFix_Inst.NT]
+Include   = hidbthle.inf
+Needs     = HidBthLE.NT
+CopyFiles = UkePenHidFix_CopyFiles
+
+[UkePenHidFix_CopyFiles]
+uke_pen_hidfix.sys,,,0x00000100
+
+[UkePenHidFix_Inst.NT.HW]
+Include = hidbthle.inf
+Needs   = HidBthLE.NT.hw
+AddReg  = UkePenHidFix_HW_AddReg
+
+[UkePenHidFix_HW_AddReg]
+; Explicit bottom-to-top LowerFilters: bthleenum(PDO) -> WUDFRd(HidOverGatt) -> uke_pen_hidfix -> mshidumdf(FDO)
+HKR,,"LowerFilters",0x00010000,"WUDFRd","uke_pen_hidfix"
+
+[UkePenHidFix_Inst.NT.CoInstallers]
+Include = hidbthle.inf
+Needs   = HidBthLE.NT.CoInstallers
+
+[UkePenHidFix_Inst.NT.Services]
+Include    = hidbthle.inf
+Needs      = HidBthLE.NT.Services
+AddService = uke_pen_hidfix,,UkePenHidFix_Service_Inst
+
+[UkePenHidFix_Service_Inst]
+DisplayName    = %UkePenHidFix.ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\uke_pen_hidfix.sys
+
+[UkePenHidFix_Inst.NT.Wdf]
+Include     = hidbthle.inf
+Needs       = HidBthLE.NT.Wdf
+KmdfService = uke_pen_hidfix, UkePenHidFix_WdfSect
+
+[UkePenHidFix_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName              = "UKE WoA Project"
+ManufacturerName          = "Xiaomi-UKE Community"
+DiskName                  = "Xiaomi Focus Pen Pro HID Descriptor Fix Disk"
+UkePenHidFix.DeviceDesc   = "Xiaomi Focus Pen Pro BLE HID Device (Descriptor Fix)"
+UkePenHidFix.ServiceDesc  = "Xiaomi Focus Pen Pro HID Descriptor Filter"

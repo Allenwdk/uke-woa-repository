@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #pragma once
 
 /*
@@ -22,6 +22,47 @@
 #define UKE_BRIDGE_BACKOFF_MAX_MS     2000U
 #define UKE_BRIDGE_WAIT_SLICE_MS      100U
 
+#define UKE_PEN_VID                  0x0022U
+#define UKE_PEN_PID_FOCUS            0x4D80U
+#define UKE_PEN_PID_FOCUS_PRO        0x5081U
+
+typedef enum {
+    KIND_UNKNOWN = 0,
+    KIND_TOUCH,
+    KIND_BLE_PRESSURE,
+    KIND_BLE_MOTION = 4,
+    KIND_BLE_OTHER
+} READER_KIND;
+
+static __inline READER_KIND UkeBridgeClassifyHid(USHORT vid, USHORT pid, USHORT page,
+                                                USHORT usage, USHORT inputLen)
+{
+    if (page == 0x0DU && usage == 0x04U) {
+        return KIND_TOUCH;
+    }
+    if (vid != UKE_PEN_VID ||
+        (pid != UKE_PEN_PID_FOCUS && pid != UKE_PEN_PID_FOCUS_PRO)) {
+        return KIND_UNKNOWN;
+    }
+    if (page == 0x07U && usage == 0x57U &&
+        inputLen == UKE_PEN_BLE_BODY_LEN_PRESSURE + 1U) {
+        return KIND_BLE_PRESSURE;
+    }
+    if (pid == UKE_PEN_PID_FOCUS_PRO && page == 0x20U && usage == 0x20U &&
+        inputLen == UKE_PEN_BLE_BODY_LEN_MOTION + 1U) {
+        return KIND_BLE_MOTION;
+    }
+    return KIND_BLE_OTHER;
+}
+
+static __inline BOOL UkeBridgeMatchesBleReport(READER_KIND reader, UCHAR id, DWORD bytes)
+{
+    return (reader == KIND_BLE_PRESSURE && id == UKE_PEN_BLE_ID_PRESSURE &&
+            bytes == UKE_PEN_BLE_BODY_LEN_PRESSURE + 1U) ||
+           (reader == KIND_BLE_MOTION && id == UKE_PEN_BLE_ID_MOTION &&
+            bytes == UKE_PEN_BLE_BODY_LEN_MOTION + 1U);
+}
+
 typedef enum {
     UKE_BRIDGE_READ_OK = 0,
     UKE_BRIDGE_READ_PENDING,
@@ -44,6 +85,7 @@ typedef struct {
 typedef struct {
     BOOL driverOpen;
     BOOL linkUp;
+    BOOL disconnectPending;
     UCHAR lastModel;
     ULONG connectSubmits;
     ULONG disconnectSubmits;
@@ -286,6 +328,20 @@ static __inline BOOL UkeBridgeSyncLink(
         trk->linkUp = FALSE;
         return FALSE;
     }
+    if (trk->disconnectPending || (!blePresent && trk->linkUp)) {
+        trk->disconnectPending = TRUE;
+        trk->linkUp = FALSE;
+        trk->lastModel = UKE_PEN_MODEL_DEFAULT;
+        if (submitDisconnect == NULL || !submitDisconnect(ctx)) {
+            return FALSE;
+        }
+        trk->disconnectPending = FALSE;
+        trk->disconnectSubmits++;
+        if (outStateChanged != NULL) {
+            *outStateChanged = TRUE;
+        }
+        if (!blePresent) return TRUE;
+    }
     if (blePresent == trk->linkUp) {
         if (blePresent && penModel != trk->lastModel && submitConnected != NULL) {
             if (submitConnected(ctx, 1U, penModel)) {
@@ -299,28 +355,12 @@ static __inline BOOL UkeBridgeSyncLink(
         }
         return FALSE;
     }
-    if (blePresent) {
-        if (submitConnected != NULL && submitConnected(ctx, 1U, penModel)) {
-            trk->linkUp = TRUE;
-            trk->lastModel = penModel;
-            trk->connectSubmits++;
-            if (outStateChanged != NULL) {
-                *outStateChanged = TRUE;
-            }
-            return TRUE;
-        }
-        /* Submit failed (e.g. driver handle died): stay linkUp=FALSE so we retry. */
-        trk->linkUp = FALSE;
-        return FALSE;
-    } else {
-        trk->linkUp = FALSE;
-        trk->lastModel = UKE_PEN_MODEL_DEFAULT;
-        if (submitDisconnect != NULL && submitDisconnect(ctx)) {
-            trk->disconnectSubmits++;
-        }
-        if (outStateChanged != NULL) {
-            *outStateChanged = TRUE;
-        }
-        return TRUE;
+    if (submitConnected == NULL || !submitConnected(ctx, 1U, penModel)) return FALSE;
+    trk->linkUp = TRUE;
+    trk->lastModel = penModel;
+    trk->connectSubmits++;
+    if (outStateChanged != NULL) {
+        *outStateChanged = TRUE;
     }
+    return TRUE;
 }

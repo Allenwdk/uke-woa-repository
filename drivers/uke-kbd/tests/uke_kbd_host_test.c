@@ -1,8 +1,42 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include "uke_kbd_proto.h"
+
+static void TestInputRelease(void)
+{
+    const uke_u8 keyboard[UKE_KBD_REPORT_LEN_KBD] = { UKE_KBD_REPORT_ID_KBD, 0x02U, 0U, 0x04U };
+    const uke_u8 keyboardUp[UKE_KBD_REPORT_LEN_KBD] = { UKE_KBD_REPORT_ID_KBD };
+    const uke_u8 consumer[UKE_KBD_REPORT_LEN_CONS] = { UKE_KBD_REPORT_ID_CONS, 0xE9U, 0U };
+    const uke_u8 mouse[UKE_KBD_REPORT_LEN_MOUSE] = { UKE_KBD_REPORT_ID_MOUSE, 1U, 9U };
+    const uke_u8 moveOnly[UKE_KBD_REPORT_LEN_MOUSE] = { UKE_KBD_REPORT_ID_MOUSE, 0U, 9U };
+    const uke_u8 ptp[UKE_KBD_REPORT_LEN_TP_PTP] = {
+        UKE_KBD_REPORT_ID_TP, 1U, 3U, 7U, 0x43U, 0x01U, 4U, 1U,
+        1U, 9U, 0U, 0U, 0U, 0U, 3U, 12U, 3U, 2U, 8U, 1U, 3U, 0U, 0U,
+    };
+    const uke_u8 ptpUp[UKE_KBD_REPORT_LEN_TP_PTP] = {
+        UKE_KBD_REPORT_ID_TP, 0U, 1U, 7U, 0x43U, 0x01U, 4U, 1U,
+        1U, 12U, 3U, 2U, 8U, 1U, 0U, 0U, 0U, 0U, 0U, 0U, 2U, 0x34U, 0x12U,
+    };
+    const uke_u8 buttonOnly[UKE_KBD_REPORT_LEN_TP_PTP] = { UKE_KBD_REPORT_ID_TP, 1U };
+    uke_u8 out[UKE_KBD_REPORT_LEN_TP_PTP];
+
+    assert(UkeKbdBuildInputRelease(keyboard, sizeof(keyboard), 0U, out, sizeof(out)) &&
+           memcmp(out, keyboardUp, sizeof(keyboardUp)) == 0);
+    assert(UkeKbdBuildInputRelease(consumer, sizeof(consumer), 0U, out, sizeof(out)) &&
+           out[0] == UKE_KBD_REPORT_ID_CONS && out[1] == 0U && out[2] == 0U);
+    assert(UkeKbdBuildInputRelease(mouse, sizeof(mouse), 0U, out, sizeof(out)) &&
+           out[0] == UKE_KBD_REPORT_ID_MOUSE && out[1] == 0U && out[2] == 0U);
+    assert(!UkeKbdBuildInputRelease(moveOnly, sizeof(moveOnly), 0U, out, sizeof(out)));
+    assert(UkeKbdBuildInputRelease(ptp, sizeof(ptp), 0x1234U, out, sizeof(out)) &&
+           memcmp(out, ptpUp, sizeof(ptpUp)) == 0);
+    assert(UkeKbdBuildInputRelease(buttonOnly, sizeof(buttonOnly), 0U, out, sizeof(out)) &&
+           out[1] == 0U && out[20] == 0U);
+    assert(!UkeKbdBuildInputRelease(ptpUp, sizeof(ptpUp), 0U, out, sizeof(out)));
+    assert(!UkeKbdBuildInputRelease(ptp, sizeof(ptp) - 1U, 0U, out, sizeof(out)) &&
+           !UkeKbdBuildInputRelease(ptp, sizeof(ptp), 0U, out, sizeof(out) - 1U));
+}
 
 static void TestNanosicAuditExtensions(int *passCount, int *failCount)
 {
@@ -447,13 +481,7 @@ static void TestNanosicAuditExtensions(int *passCount, int *failCount)
 }
 
 /*
- * 11. Input-only health watchdog arithmetic.
- *
- * The engine has no ISR or status-reply input at all: the only progress value
- * is VhfReportCount. These scenarios freeze that count (exactly the field
- * failure: ISR/status replies still flowing, no HID reports) and check that
- * probing, probe-failure accounting and the 30 s activation limit follow the
- * input-only rules.
+ * 11. Distinguish quiet HID input from an unresponsive transport.
  */
 static void TestHealthWatchdog(int *passCount, int *failCount)
 {
@@ -468,7 +496,7 @@ static void TestHealthWatchdog(int *passCount, int *failCount)
         ok = 1;
         UkeKbdHealthInit(&st, 0U);
         for (t = 1U; t <= 120U; ++t) {
-            if (UkeKbdHealthTick(&st, 0U, 0ULL, 0ULL, t * sec) != UKE_KBD_HEALTH_ACTION_NONE) {
+            if (UkeKbdHealthTick(&st, 0U, 0ULL, 0ULL, 0U, 0U, t * sec) != UKE_KBD_HEALTH_ACTION_NONE) {
                 ok = 0;
             }
         }
@@ -477,10 +505,8 @@ static void TestHealthWatchdog(int *passCount, int *failCount)
         if (ok) { (*passCount)++; } else { (*failCount)++; }
     }
 
-    /* 11b. Report at t=1, then silence: first probe at t=4 (3 s), each sent
-     * probe fails after its 5 s window with no VHF input, and the third
-     * consecutive failure re-activates. Status replies are absent from the
-     * engine and cannot shorten this timeline. */
+    /* 11b. Report at t=1, then neither input nor A2: first probe at t=4 and
+     * activation after the third unresponsive probe expires at t=19. */
     {
         UKE_KBD_HEALTH_STATE st;
         uke_u64 t;
@@ -501,7 +527,7 @@ static void TestHealthWatchdog(int *passCount, int *failCount)
                 vhf = 1U;       /* one submitted keyboard/touchpad/consumer report */
                 lastInput = 1U; /* recorded by the read path at submission */
             }
-            a = UkeKbdHealthTick(&st, vhf, lastInput * sec, sent * sec, t * sec);
+            a = UkeKbdHealthTick(&st, vhf, lastInput * sec, sent * sec, 0U, 0U, t * sec);
             if ((a & UKE_KBD_HEALTH_ACTION_SEND_PROBE) != 0U) {
                 probes++;
                 if (firstProbe == 0) {
@@ -514,6 +540,7 @@ static void TestHealthWatchdog(int *passCount, int *failCount)
             }
             if ((a & UKE_KBD_HEALTH_ACTION_REACTIVATE) != 0U) {
                 reactivations++;
+                ok &= (a & UKE_KBD_HEALTH_ACTION_POWER_CYCLE) == 0U;
                 if (firstReactivate == 0) {
                     firstReactivate = (int)t;
                 }
@@ -547,7 +574,7 @@ static void TestHealthWatchdog(int *passCount, int *failCount)
             } else if (t == 5U) {
                 vhf = 2U; lastInput = 5U; /* report inside probe #1's window */
             }
-            a = UkeKbdHealthTick(&st, vhf, lastInput * sec, sent * sec, t * sec);
+            a = UkeKbdHealthTick(&st, vhf, lastInput * sec, sent * sec, 0U, 0U, t * sec);
             if ((a & UKE_KBD_HEALTH_ACTION_SEND_PROBE) != 0U) {
                 probes++;
                 sent = t;
@@ -584,7 +611,7 @@ static void TestHealthWatchdog(int *passCount, int *failCount)
                 vhf = 1U; lastInput = 1U;
             }
             /* ProbeSentTick stays 0: the work item never took ReadLock. */
-            a = UkeKbdHealthTick(&st, vhf, lastInput * sec, 0ULL, t * sec);
+            a = UkeKbdHealthTick(&st, vhf, lastInput * sec, 0ULL, 0U, 0U, t * sec);
             if ((a & UKE_KBD_HEALTH_ACTION_SEND_PROBE) != 0U) {
                 probes++;
             }
@@ -617,7 +644,7 @@ static void TestHealthWatchdog(int *passCount, int *failCount)
         st.ProbeOutstanding = 1U;
         st.LastProbeTick = 15ULL * sec;
         st.LastReactivateTick = 19ULL * sec;
-        a = UkeKbdHealthTick(&st, 1U, st.LastInputTick, 15ULL * sec, 20ULL * sec);
+        a = UkeKbdHealthTick(&st, 1U, st.LastInputTick, 15ULL * sec, 0U, 0U, 20ULL * sec);
         ok &= ((a & UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT) != 0U);
         ok &= ((a & UKE_KBD_HEALTH_ACTION_REACTIVATE) == 0U);
         ok &= (st.ProbeFailStreak == 0U && st.ProbeNoInputCount == 3U);
@@ -631,11 +658,61 @@ static void TestHealthWatchdog(int *passCount, int *failCount)
         st.ProbeOutstanding = 1U;
         st.LastProbeTick = 45ULL * sec;
         st.LastReactivateTick = 19ULL * sec; /* 31 s before now: allowed */
-        a = UkeKbdHealthTick(&st, 1U, st.LastInputTick, 45ULL * sec, 50ULL * sec);
+        a = UkeKbdHealthTick(&st, 1U, st.LastInputTick, 45ULL * sec, 0U, 0U, 50ULL * sec);
         ok &= ((a & UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT) != 0U);
         ok &= ((a & UKE_KBD_HEALTH_ACTION_REACTIVATE) != 0U);
         ok &= (st.ProbeNoInputCount == 3U && st.LastReactivateTick == 50ULL * sec);
 
+        if (ok) { (*passCount)++; } else { (*failCount)++; }
+    }
+
+    /* 11f. After touchpad input stops, responsive A2 probes preserve the
+     * original input timestamp and never activate the keyboard. */
+    {
+        UKE_KBD_HEALTH_STATE st;
+        uke_u64 sent = 0ULL;
+        int timeouts = 0;
+
+        ok = 1;
+        UkeKbdHealthInit(&st, 0U);
+        for (uke_u64 t = 1U; t <= 40U; ++t) {
+            uke_u32 a = UkeKbdHealthTick(&st, 1U, sec, sent * sec,
+                                        (uke_u8)(sent != 0ULL), 0U, t * sec);
+            if ((a & UKE_KBD_HEALTH_ACTION_SEND_PROBE) != 0U) sent = t;
+            if ((a & UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT) != 0U) timeouts++;
+            if ((a & UKE_KBD_HEALTH_ACTION_REACTIVATE) != 0U) ok = 0;
+        }
+        ok &= (timeouts >= 3 && st.LastInputTick == sec && st.ProbeFailStreak == 0U &&
+               st.ProbeOutstanding == 0U && st.LastReactivateTick == 0ULL);
+        if (ok) { (*passCount)++; } else { (*failCount)++; }
+    }
+
+    /* 11g/h. A2 still replies during a stalled stroke. Cycle power once when
+     * the release remains missing; suppress recovery if the release arrives. */
+    for (uke_u8 missingRelease = 0U; missingRelease <= 1U; ++missingRelease) {
+        UKE_KBD_HEALTH_STATE st;
+        uke_u64 sent = 0ULL;
+        uke_u32 vhf = 1U;
+        uke_u8 held = 1U;
+        int cycles = 0;
+
+        ok = 1;
+        UkeKbdHealthInit(&st, 0U);
+        for (uke_u64 t = 1U; t <= 60U; ++t) {
+            uke_u32 a;
+            if (missingRelease == 0U && t == 18U) {
+                vhf++;
+                held = 0U;
+            }
+            a = UkeKbdHealthTick(&st, vhf, vhf == 1U ? sec : 18ULL * sec, sent * sec,
+                                 (uke_u8)(sent != 0ULL), held, t * sec);
+            if ((a & UKE_KBD_HEALTH_ACTION_SEND_PROBE) != 0U) sent = t;
+            if ((a & UKE_KBD_HEALTH_ACTION_POWER_CYCLE) != 0U) {
+                cycles++;
+                ok &= t == 19U && (a & UKE_KBD_HEALTH_ACTION_REACTIVATE) != 0U;
+            }
+        }
+        ok &= cycles == missingRelease;
         if (ok) { (*passCount)++; } else { (*failCount)++; }
     }
 }
@@ -704,11 +781,12 @@ int main(void)
         int extFail = 0;
         TestNanosicAuditExtensions(&extPass, &extFail);
         TestHealthWatchdog(&extPass, &extFail);
-        if (extFail != 0 || extPass != 24) {
+        TestInputRelease();
+        if (extFail != 0 || extPass != 27) {
             printf("UKE_KBD_HOST_TEST=FAIL (extPass=%d extFail=%d)\n", extPass, extFail);
             return 1;
         }
-        printf("UKE_KBD_HOST_TEST=PASS (%d assertions passed)\n", 11 + extPass);
+        printf("UKE_KBD_HOST_TEST=PASS (%d assertions passed)\n", 19 + extPass);
     }
     return 0;
 }

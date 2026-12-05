@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 /*
  * uke_bridge_host_test.c - x64 host unit tests for UkePenBridge resident mode:
  *   1. HID read error classification (BLE sleep / disconnect / EOF / pending)
@@ -256,6 +256,24 @@ static void TestSleepDisconnectReconnectAndPressureUnstick(void)
                             SimSubmitConnected, SimSubmitDisconnect, &drv, &changed);
     CHECK(trk.linkUp && changed && drv.connectCalls == 3,
           "retry after driver reopen delivers SubmitConnected");
+
+    drv.failNextSubmit = 1;
+    (void)UkeBridgeSyncLink(&trk, FALSE, UKE_PEN_MODEL_DEFAULT,
+                            SimSubmitConnected, SimSubmitDisconnect, &drv, &changed);
+    CHECK(!trk.linkUp && trk.disconnectPending && drv.disconnectCalls == 1,
+          "a failed disconnect blocks samples and preserves the reset request");
+    drv.failNextSubmit = 1;
+    (void)UkeBridgeSyncLink(&trk, TRUE, UKE_PEN_MODEL_M80P,
+                            SimSubmitConnected, SimSubmitDisconnect, &drv, &changed);
+    CHECK(!trk.linkUp && trk.disconnectPending && drv.connectCalls == 3,
+          "a returning pressure reader still waits for the old session reset");
+    (void)UkeBridgeSyncLink(&trk, TRUE, UKE_PEN_MODEL_M80P,
+                            SimSubmitConnected, SimSubmitDisconnect, &drv, &changed);
+    CHECK(trk.linkUp && !trk.disconnectPending && drv.disconnectCalls == 2 &&
+          drv.connectCalls == 4 && drv.lastModelSent == UKE_PEN_MODEL_M80P,
+          "an acknowledged reset allows the next session to connect");
+    CHECK(drv.proto.BleFifoCount == 0 && drv.proto.BleCurPressure == 0,
+          "the new session starts with no retained pressure from the old pen");
 }
 
 static void TestSingleInstanceMutex(void)
@@ -296,12 +314,29 @@ static void TestSingleInstanceMutex(void)
     UkeBridgeReleaseSingleInstance(&h3);
 }
 
+static void TestPenCollectionProfiles(void)
+{
+    CHECK(UkeBridgeClassifyHid(0x0022, 0x4d80, 7, 0x57, 15) == KIND_BLE_PRESSURE, "M80p pressure TLC");
+    CHECK(UkeBridgeClassifyHid(0x0022, 0x5081, 7, 0x57, 15) == KIND_BLE_PRESSURE, "P81c pressure TLC");
+    CHECK(UkeBridgeClassifyHid(0x0022, 0x5081, 0x20, 0x20, 21) == KIND_BLE_MOTION, "P81c motion TLC");
+    CHECK(UkeBridgeClassifyHid(0x0022, 0x4d80, 0x20, 0x20, 21) == KIND_BLE_OTHER, "M80p has no motion TLC");
+    CHECK(UkeBridgeClassifyHid(0x0022, 0x5081, 7, 0x57, 21) == KIND_BLE_OTHER, "length alone cannot identify motion");
+    CHECK(UkeBridgeClassifyHid(0x0022, 0x5081, 1, 6, 15) == KIND_BLE_OTHER, "keyboard TLC never opens as pressure");
+    CHECK(UkeBridgeClassifyHid(0x0022, 0x5081, 1, 0x57, 15) == KIND_BLE_OTHER, "unverified page is not a pressure TLC");
+    CHECK(UkeBridgeMatchesBleReport(KIND_BLE_PRESSURE, 5, 15), "pressure report");
+    CHECK(UkeBridgeMatchesBleReport(KIND_BLE_MOTION, 6, 21), "motion report");
+    CHECK(!UkeBridgeMatchesBleReport(KIND_BLE_PRESSURE, 6, 21), "motion cannot enter through pressure reader");
+    CHECK(!UkeBridgeMatchesBleReport(KIND_BLE_MOTION, 5, 15), "pressure cannot enter through motion reader");
+    CHECK(!UkeBridgeMatchesBleReport(KIND_BLE_PRESSURE, 5, 14), "truncated pressure rejected");
+}
+
 int main(void)
 {
     TestErrorClassification();
     TestBackoffAndAntiSpin();
     TestSleepDisconnectReconnectAndPressureUnstick();
     TestSingleInstanceMutex();
+    TestPenCollectionProfiles();
 
     printf("UKE_BRIDGE_HOST_TEST checks=%d failures=%d\n", g_checks, g_failures);
     if (g_failures != 0) {

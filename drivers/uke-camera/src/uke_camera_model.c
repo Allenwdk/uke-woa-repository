@@ -1,5 +1,51 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #include "uke_camera_model.h"
+
+uke_u32 UkeCamBuildPreviewExposure(uke_u32 isFront, uke_u32 lines, uke_u32 gainQ8,
+                                  UKE_CAM_EXPOSURE_WRITE writes[UKE_CAM_EXPOSURE_MAX_WRITES])
+{
+    uke_u32 frameLines = isFront ? UKE_CAM_FRONT_PREVIEW_FRAME_LINES : UKE_CAM_REAR_PREVIEW_FRAME_LINES;
+    uke_u32 gainMax = isFront ? UKE_CAM_ANALOG_GAIN_MAX_Q8 : UKE_CAM_REAR_TOTAL_GAIN_MAX_Q8;
+    uke_u32 analog, step;
+
+    if (writes == 0 || lines == 0U || lines >= frameLines || gainQ8 < 256U || gainQ8 > gainMax) {
+        return 0U;
+    }
+    /* Stock CamX quantizes 1-2x, 2-4x, 4-8x and 8-15.5x in separate bands. */
+    step = 16U;
+    if (gainQ8 > 512U) step = 32U;
+    if (gainQ8 > 1024U) step = 64U;
+    if (gainQ8 > 2048U) step = 128U;
+    analog = gainQ8 & ~(step - 1U);
+    if (analog > UKE_CAM_ANALOG_GAIN_MAX_Q8) analog = UKE_CAM_ANALOG_GAIN_MAX_Q8;
+
+    if (isFront) {
+        const uke_u32 blanking = (frameLines - 2504U) * 2U;
+        const uke_u32 integration = lines * 2U;
+        const UKE_CAM_EXPOSURE_WRITE sequence[] = {
+            {0xFDU, 0x01U}, {0x05U, (uke_u8)(blanking >> 8U)}, {0x06U, (uke_u8)blanking},
+            {0x24U, (uke_u8)(analog >> 4U)},
+            {0x02U, (uke_u8)(integration >> 16U)}, {0x03U, (uke_u8)(integration >> 8U)},
+            {0x04U, (uke_u8)integration}, {0x01U, 0x01U},
+        };
+        for (uke_u32 i = 0U; i < sizeof(sequence) / sizeof(sequence[0]); ++i) writes[i] = sequence[i];
+        return sizeof(sequence) / sizeof(sequence[0]);
+    }
+
+    {
+        const uke_u32 digital = gainQ8 > analog && analog == UKE_CAM_ANALOG_GAIN_MAX_Q8
+                                ? (gainQ8 * 1024U) / analog : 1024U;
+        const UKE_CAM_EXPOSURE_WRITE sequence[] = {
+            {0x3208U, 0x00U}, {0x380EU, (uke_u8)(frameLines >> 8U)}, {0x380FU, (uke_u8)frameLines},
+            {0x3500U, (uke_u8)(lines >> 16U)}, {0x3501U, (uke_u8)(lines >> 8U)}, {0x3502U, (uke_u8)lines},
+            {0x3508U, (uke_u8)((analog >> 8U) & 0x0FU)}, {0x3509U, (uke_u8)(analog & 0xFEU)},
+            {0x350AU, (uke_u8)((digital >> 10U) & 3U)}, {0x350BU, (uke_u8)(digital >> 2U)},
+            {0x350CU, (uke_u8)((digital & 3U) << 6U)}, {0x3208U, 0x10U}, {0x3208U, 0xA0U},
+        };
+        for (uke_u32 i = 0U; i < sizeof(sequence) / sizeof(sequence[0]); ++i) writes[i] = sequence[i];
+        return sizeof(sequence) / sizeof(sequence[0]);
+    }
+}
 
 /*
  * Rear: OFILM OV13B10 "wide", CCI0 Master 1 Queue 1, 100 kHz Standard Mode @ 37.5 MHz,

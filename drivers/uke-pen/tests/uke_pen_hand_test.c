@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 /*
  * Host tests for the Android-verified uke subtype-0x1D hand-packet parser.
  *
@@ -284,6 +284,21 @@ static void TestTiltLutAndRotation(void)
     CHECK_EQ(r.tilt_y, -UkePenHandTiltFromDiff(11470 - 10940));
     CHECK(r.tilt_x > 45 && r.tilt_x <= 60);
     CHECK(r.tilt_y < -15 && r.tilt_y >= -30);
+
+    {
+        UKE_PEN_HAND_CONFIG pro = UkePenHandDefaultConfig();
+        pro.model = UKE_PEN_MODEL_P81C;
+        CHECK_EQ(UkePenHandParse(g_frame, sizeof g_frame, &pro, &r), 1);
+        CHECK_EQ(r.ring_valid, 1U);
+        CHECK_EQ(r.tilt_x, 60);
+        CHECK_EQ(r.tilt_y, -42);
+        MakeHandFrame(0U, UKE_PEN_HAND_MARKER_CONTACT);
+        PutTip(20U, 5U, 900, 3U, 30U, 900);
+        PutMatrixCell(UKE_PEN_HAND_A1_OFFSET, UKE_PEN_HAND_X_BANDS, 21U, 5U, 310);
+        CHECK_EQ(UkePenHandParse(g_frame, sizeof g_frame, &pro, &r), 1);
+        CHECK_EQ(r.x, 16260);
+        CHECK_EQ(r.y, 10274);
+    }
 
     /* Large ring offset (>1260 -> 70 deg) clamps to HID +/-60 deg. */
     MakeHandFrame(0U, UKE_PEN_HAND_MARKER_CONTACT);

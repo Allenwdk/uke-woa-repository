@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #include "uke_touch_proto.h"
 
 /* Single 6-byte logical Finger slot descriptor (73 bytes) */
@@ -1389,6 +1389,16 @@ void UkeTouchPenBuildInitPlan(
     step->MaxAttempts = UKE_TOUCH_PEN_SWITCH_RETRIES;
     step->DelayMs = UKE_TOUCH_PEN_CMD_DELAY_MS;
     step->RetryDelayMs = UKE_TOUCH_PEN_CMD_RETRY_DELAY_MS;
+}
+
+uke_u32 UkeTouchPenFrameWithMode(uke_u32 flags, uke_u32 acknowledgedMode)
+{
+    const uke_u32 hand = UKE_PEN_FRAME_FLAG_VALID | UKE_PEN_FRAME_FLAG_HAND;
+    if ((flags & hand) == hand) {
+        if (acknowledgedMode == UKE_TOUCH_PEN_SWITCH_M80P) flags |= UKE_PEN_FRAME_FLAG_MODE_M80P;
+        if (acknowledgedMode == UKE_TOUCH_PEN_SWITCH_P81C) flags |= UKE_PEN_FRAME_FLAG_MODE_P81C;
+    }
+    return flags;
 }
 
 uke_u32 UkeTouchPenPublishFrame(

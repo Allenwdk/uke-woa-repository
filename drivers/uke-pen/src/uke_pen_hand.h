@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #pragma once
 
 /*
@@ -113,7 +113,8 @@ typedef struct _UKE_PEN_HAND_CONFIG {
     uke_u8  tilt_invert_x;       /* optional tilt X negation (default 0) */
     uke_u8  tilt_invert_y;       /* optional tilt Y negation (default 0) */
     uke_u8  hover_invert;        /* optional hover polarity invert (default 0) */
-    uke_u8  reserved[3];
+    uke_u8  model;               /* acknowledged panel mode; default is legacy M80p */
+    uke_u8  reserved[2];
 } UKE_PEN_HAND_CONFIG;
 
 typedef struct _UKE_PEN_HAND_RESULT {

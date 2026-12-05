@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #include "uke_kbd_proto.h"
 
 /*
@@ -209,16 +209,17 @@ void UkeKbdHealthInit(UKE_KBD_HEALTH_STATE *State, uke_u32 VhfReportCount)
  * Input-only health state machine. Every 1 Hz sample feeds exactly one of:
  *   1. new VHF report      -> record LastInputTick, clear stall/probe state
  *   2. no input for >30 s  -> disarm (idle or dead-before-input keyboard)
- *   3. armed, no input     -> probe after 3 s; fail a sent probe after 5 s
- *                             without VHF input; reactivate after 3 failures
- * ISR counts, A01/A2 status replies and pogo-status changes are intentionally
- * absent from this API: they are not health progress.
+ *   3. armed, no input     -> probe after 3 s; recover after three sent
+ *                             probes with a missing A2 or a held input
+ * A2 detects responsive transport during idle. Only VHF reports are input progress.
  */
 uke_u32 UkeKbdHealthTick(
     UKE_KBD_HEALTH_STATE *State,
     uke_u32 VhfReportCount,
     uke_u64 LastInputTick,
     uke_u64 ProbeSentTick,
+    uke_u8 ProbeStatusSeen,
+    uke_u8 InputHeld,
     uke_u64 NowTick
 )
 {
@@ -254,7 +255,7 @@ uke_u32 UkeKbdHealthTick(
         State->InputStallTicks++;
     }
 
-    /* 3. Probe accounting is VHF-input only; a status reply never succeeds. */
+    /* 3. Account separately for input silence and unresponsive transport. */
     if (State->ProbeOutstanding != 0U) {
         if (ProbeSentTick == 0ULL) {
             /*
@@ -273,22 +274,28 @@ uke_u32 UkeKbdHealthTick(
             return actions;
         } else {
             State->ProbeOutstanding = 0U;
-            if (State->ProbeFailStreak < 0xFFFFFFFFU) {
-                State->ProbeFailStreak++;
-            }
             if (State->ProbeNoInputCount < 0xFFFFFFFFU) {
                 State->ProbeNoInputCount++;
             }
             actions |= UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT;
+            if (ProbeStatusSeen != 0U && InputHeld == 0U) {
+                State->ProbeFailStreak = 0U;
+            } else if (State->ProbeFailStreak < 0xFFFFFFFFU) {
+                State->ProbeFailStreak++;
+            }
 
             if (State->ProbeFailStreak >= UKE_KBD_HEALTH_PROBE_FAIL_LIMIT) {
-                /* Three probes in a row with no VHF input: last-resort activation. */
+                /* Healthy idle replies suppress recovery. A missing input release
+                 * can leave the entire input path stuck even when A2 still works. */
                 State->ProbeFailStreak = 0U;
                 State->InputStallTicks = 0U;
                 if (State->LastReactivateTick == 0ULL || NowTick < State->LastReactivateTick ||
                     (NowTick - State->LastReactivateTick) >= UKE_KBD_REACTIVATE_MIN_INTERVAL_100NS) {
                     State->LastReactivateTick = NowTick;
                     actions |= UKE_KBD_HEALTH_ACTION_REACTIVATE;
+                    if (InputHeld != 0U) {
+                        actions |= UKE_KBD_HEALTH_ACTION_POWER_CYCLE;
+                    }
                 }
                 return actions;
             }
@@ -588,6 +595,79 @@ int UkeKbdBuildPtpReport(
     outBuf[20] = reportedCnt;
     outBuf[21] = (uke_u8)(scanTime100us & 0xFFU);
     outBuf[22] = (uke_u8)((scanTime100us >> 8U) & 0xFFU);
+    return 1;
+}
+
+/* Build a release only for controls previously reported as down. */
+int UkeKbdBuildInputRelease(
+    const uke_u8 *lastReport,
+    uke_u32 reportLen,
+    uke_u16 scanTime100us,
+    uke_u8 *outBuf,
+    uke_u32 outBufCap
+)
+{
+    uke_u32 i;
+    uke_u8 active = 0U;
+
+    if (lastReport == 0 || outBuf == 0 || reportLen == 0U || outBufCap < reportLen) {
+        return 0;
+    }
+    switch (lastReport[0]) {
+    case UKE_KBD_REPORT_ID_KBD:
+        if (reportLen != UKE_KBD_REPORT_LEN_KBD) {
+            return 0;
+        }
+        active = lastReport[1];
+        for (i = 3U; i < UKE_KBD_REPORT_LEN_KBD; ++i) {
+            active |= lastReport[i];
+        }
+        break;
+    case UKE_KBD_REPORT_ID_CONS:
+        if (reportLen != UKE_KBD_REPORT_LEN_CONS) {
+            return 0;
+        }
+        active = (uke_u8)(lastReport[1] | lastReport[2]);
+        break;
+    case UKE_KBD_REPORT_ID_MOUSE:
+        if (reportLen != UKE_KBD_REPORT_LEN_MOUSE) {
+            return 0;
+        }
+        active = lastReport[1];
+        break;
+    case UKE_KBD_REPORT_ID_TP:
+        if (reportLen != UKE_KBD_REPORT_LEN_TP_PTP) {
+            return 0;
+        }
+        for (i = 0U; i < reportLen; ++i) {
+            outBuf[i] = 0U;
+        }
+        outBuf[0] = UKE_KBD_REPORT_ID_TP;
+        for (i = 2U; i < 20U; i += 6U) {
+            if ((lastReport[i] & 0x02U) != 0U) {
+                uke_u32 j;
+                uke_u32 dst = 2U + (outBuf[20] * 6U);
+                outBuf[dst] = (uke_u8)(lastReport[i] & 0x01U);
+                for (j = 1U; j < 6U; ++j) {
+                    outBuf[dst + j] = lastReport[i + j];
+                }
+                ++outBuf[20];
+            }
+        }
+        outBuf[21] = (uke_u8)(scanTime100us & 0xFFU);
+        outBuf[22] = (uke_u8)(scanTime100us >> 8U);
+        return outBuf[20] != 0U || (lastReport[1] & 0x01U) != 0U;
+    default:
+        return 0;
+    }
+
+    if (active == 0U) {
+        return 0;
+    }
+    outBuf[0] = lastReport[0];
+    for (i = 1U; i < reportLen; ++i) {
+        outBuf[i] = 0U;
+    }
     return 1;
 }
 

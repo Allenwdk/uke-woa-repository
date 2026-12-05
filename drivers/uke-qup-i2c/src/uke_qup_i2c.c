@@ -494,24 +494,29 @@ static VOID UkeI2cPushTxFifo(PUKE_I2C_DEV_CTX Ctx, const UKE_I2C_SEGMENT *Seg)
     UkeWrite32(Ctx, UKE_GENI_TX_WATERMARK, (Ctx->CurTxPos < Seg->ByteLen) ? 1U : 0U);
 }
 
-static VOID UkeI2cDrainRxFifo(PUKE_I2C_DEV_CTX Ctx, const UKE_I2C_SEGMENT *Seg)
+static BOOLEAN UkeI2cDrainRxFifo(PUKE_I2C_DEV_CTX Ctx, const UKE_I2C_SEGMENT *Seg)
 {
     uke_u8 *rxBuf = Ctx->FifoRxBuf + Seg->BufOffset;
-    uke_u32 st = UkeRead32(Ctx, UKE_GENI_RX_FIFO_STATUS);
-    uke_u32 wc = st & 0x01FFFFFFU;
+    const uke_u32 st = UkeRead32(Ctx, UKE_GENI_RX_FIFO_STATUS);
+    uke_u32 wc, lastWordBytes;
     uke_u32 i;
 
+    if (!UkeI2cDecodeRxFifoStatus(st, Ctx->RxFifoDepth, &wc, &lastWordBytes)) {
+        return FALSE;
+    }
     for (i = 0U; i < wc; ++i) {
         uke_u32 word = UkeRead32(Ctx, UKE_GENI_RX_FIFO0);
         if (Ctx->CurRxPos < Seg->ByteLen) {
+            const uke_u32 available = (i + 1U == wc) ? lastWordBytes : 4U;
             uke_u32 want = Seg->ByteLen - Ctx->CurRxPos;
-            if (want > 4U) {
-                want = 4U;
+            if (want > available) {
+                want = available;
             }
             UkeI2cUnpackFifoWord(word, rxBuf + Ctx->CurRxPos, want);
             Ctx->CurRxPos += want;
         }
     }
+    return TRUE;
 }
 
 /* Configure GENI SE for FIFO or SE_DMA mode (matches qcom-geni-se geni_se_select_mode). */
@@ -871,8 +876,9 @@ static VOID UkeI2cExecutePolled(_In_ PUKE_I2C_DEV_CTX ctx)
             if (isWrite && ctx->CurTxPos < seg->ByteLen) {
                 UkeI2cPushTxFifo(ctx, seg);
                 UkeWrite32(ctx, UKE_GENI_TX_WATERMARK, 0U);
-            } else if (!isWrite) {
-                UkeI2cDrainRxFifo(ctx, seg);
+            } else if (!isWrite && !UkeI2cDrainRxFifo(ctx, seg)) {
+                finalSt = STATUS_IO_DEVICE_ERROR;
+                break;
             }
 
             mStat = UkeRead32(ctx, UKE_GENI_M_IRQ_STATUS);
@@ -883,8 +889,10 @@ static VOID UkeI2cExecutePolled(_In_ PUKE_I2C_DEV_CTX ctx)
                 break;
             }
             if ((mStat & UKE_M_IRQ_CMD_DONE) != 0U) {
-                if (!isWrite) {
-                    UkeI2cDrainRxFifo(ctx, seg);
+                if ((!isWrite && !UkeI2cDrainRxFifo(ctx, seg)) ||
+                    (isWrite ? ctx->CurTxPos : ctx->CurRxPos) != seg->ByteLen) {
+                    finalSt = STATUS_IO_DEVICE_ERROR;
+                    break;
                 }
                 UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
                 segDone = TRUE;
@@ -1069,9 +1077,10 @@ static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID
                 WdfInterruptQueueDpcForIsr(Interrupt);
             }
         } else {
+            BOOLEAN fifoHealthy = TRUE;
             if ((status & (UKE_M_IRQ_RX_FIFO_WM | UKE_M_IRQ_RX_FIFO_LAST | UKE_M_IRQ_CMD_DONE)) != 0U &&
                 !isWrite) {
-                UkeI2cDrainRxFifo(ctx, seg);
+                fifoHealthy = UkeI2cDrainRxFifo(ctx, seg);
                 UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, status & (UKE_M_IRQ_RX_FIFO_WM | UKE_M_IRQ_RX_FIFO_LAST));
             }
 
@@ -1080,8 +1089,9 @@ static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID
                 UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, UKE_M_IRQ_TX_FIFO_WM);
             }
 
-            if ((status & UKE_M_IRQ_CMD_DONE) != 0U) {
-                ctx->CurStatus = STATUS_SUCCESS;
+            if (!fifoHealthy || (status & UKE_M_IRQ_CMD_DONE) != 0U) {
+                ctx->CurStatus = fifoHealthy && (isWrite ? ctx->CurTxPos : ctx->CurRxPos) == seg->ByteLen
+                    ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
                 ctx->SegmentFinished = TRUE;
                 UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
                 WdfInterruptQueueDpcForIsr(Interrupt);
@@ -1224,7 +1234,7 @@ static VOID UkeI2cProcessTransferListImpl(
 
         SPB_TRANSFER_DESCRIPTOR_INIT(&desc);
         SpbRequestGetTransferParameters(Request, i, &desc, &mdl);
-        if (desc.TransferLength > UKE_I2C_DMA_BUF_BYTES) {
+        if (desc.TransferLength > UKE_I2C_DMA_BUF_BYTES || (desc.TransferLength != 0U && mdl == NULL)) {
             SpbRequestComplete(Request, STATUS_INVALID_PARAMETER);
             return;
         }
