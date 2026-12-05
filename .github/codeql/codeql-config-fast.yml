@@ -1,0 +1,7 @@
+name: "UKE WoA CodeQL Fast Config (Push/PR)"
+
+packs:
+  cpp:
+    - codeql/cpp-queries:codeql-suites/cpp-code-scanning.qls
+  python:
+    - codeql/python-queries:codeql-suites/python-security-extended.qls

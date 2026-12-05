@@ -177,9 +177,49 @@ def classify_file(path: Path) -> str:
     return "pure"
 
 
+MODULE_PREFIXES: dict[str, tuple[str, ...]] = {
+    "core-bus": (
+        "drivers/common/",
+        "drivers/uke-soc-arb/",
+        "drivers/uke-ufs/",
+        "drivers/uke-gpio/",
+        "drivers/uke-spmi/",
+        "drivers/uke-spmi-buttons/",
+        "drivers/uke-pmic-rtc/",
+        "drivers/uke-qup-i2c/",
+        "drivers/uke-qup-spi/",
+        "drivers/uke-qup-uart/",
+        "drivers/uke-usb-phy/",
+        "drivers/uke-backlight/",
+        "drivers/uke-tsens/",
+        "drivers/uke-hall/",
+        "drivers/uke-ir/",
+        "drivers/uke-battery/",
+    ),
+    "wireless-dsp": (
+        "drivers/uke-wpss/",
+        "drivers/uke-adsp/",
+        "drivers/uke-bt/",
+    ),
+    "media-gpu": (
+        "drivers/uke-audio/",
+        "drivers/uke-camera/",
+        "drivers/uke-gpu/",
+    ),
+    "input-sensors": (
+        "drivers/uke-touch-hid/",
+        "drivers/uke-pen/",
+        "drivers/uke-kbd/",
+        "drivers/uke-sensors/",
+        "gpl/uke-touch-thp/",
+    ),
+}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Compile C/C++ driver sources for CodeQL/Sonar and optionally emit compile_commands.json")
     ap.add_argument("--arch", choices=("x64", "arm64"), default="x64")
+    ap.add_argument("--module", choices=("all", *MODULE_PREFIXES.keys()), default="all", help="Optional driver module shard to compile")
     ap.add_argument("--export-compile-commands", default="", help="Optional path to write compile_commands.json")
     ap.add_argument("--no-compile", action="store_true", help="Only emit compile_commands.json without invoking cl.exe")
     args = ap.parse_args()
@@ -252,6 +292,12 @@ def main() -> int:
         umdf_inc.insert(1, str(wdk / f"Include/{wdk_ver}/shared"))
 
     sources = sorted(list(REPO.rglob("*.c")) + list(REPO.rglob("*.cpp")))
+    if args.module != "all":
+        prefixes = MODULE_PREFIXES[args.module]
+        sources = [
+            s for s in sources
+            if s.relative_to(REPO).as_posix().startswith(prefixes)
+        ]
     compiled = 0
     skipped = 0
     failed: list[tuple[str, str]] = []
@@ -385,7 +431,7 @@ def main() -> int:
         out_db.write_text(json.dumps(compdb, indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"[codeql_build] wrote {len(compdb)} entries to {out_db}")
 
-    print(f"[codeql_build] arch={arch} compiled={compiled} skipped={skipped} failed={len(failed)} total={len(sources)}")
+    print(f"[codeql_build] arch={arch} module={args.module} compiled={compiled} skipped={skipped} failed={len(failed)} total={len(sources)}")
     for rel, msg in failed:
         print(f"  FAIL {rel}: {msg}")
     return 0 if compiled > 0 and not failed else 1

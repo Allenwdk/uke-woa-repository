@@ -2,13 +2,19 @@
   "generated_at": "2026-12-04T13:02:37",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
-  "file_count": 369,
+  "file_count": 371,
   "files": [
     {
       "path": ".gitattributes",
       "source": "scaffold:.gitattributes",
       "bytes": 39,
       "sha256": "552a19a72d22a289991671e345a134ba0023558e9c459b52dc7e7c3487dc1f1d"
+    },
+    {
+      "path": ".github/codeql/codeql-config-fast.yml",
+      "source": "generated",
+      "bytes": 202,
+      "sha256": "3d5bde3e23577dba1e44890235fed4e21f147c9bcd390e2c90bd089fcf2896db"
     },
     {
       "path": ".github/codeql/codeql-config.yml",
@@ -23,10 +29,16 @@
       "sha256": "90f701cb5e7309a308a0b5f7aed662b93ab7819003c3c48c459ebbdb2b87529a"
     },
     {
+      "path": ".github/workflows/codeql-drivers-scheduled.yml",
+      "source": "generated",
+      "bytes": 1337,
+      "sha256": "8ce7dbd42ac17ab84066e8856d35d04d98c12860560e70c1ea6f98b39e0c0fad"
+    },
+    {
       "path": ".github/workflows/codeql.yml",
       "source": "scaffold:.github/workflows/codeql.yml",
-      "bytes": 1324,
-      "sha256": "bca0f22f20ee74e25d4acc8a86b106445a58124087fb1a24e6780e3ae3bc5fe6"
+      "bytes": 2015,
+      "sha256": "bd71615795d66b5b99c66a797a9e65c7e2b0079a442c869800d6bc62bc1731fd"
     },
     {
       "path": ".github/workflows/sonarcloud.yml",
@@ -1310,8 +1322,8 @@
     {
       "path": "drivers/uke-qup-i2c/src/uke_qup_i2c.c",
       "source": "woa:drivers/uke-qup-i2c/src/uke_qup_i2c.c",
-      "bytes": 73740,
-      "sha256": "55f67ce7d75ee89f56808be99f22ee6c65084b5146c48170bbb4c51e7d843462"
+      "bytes": 75356,
+      "sha256": "9c9a34324c89f758640bac08dee5d283af8ca1fea3978780e1b058485d9b7b08"
     },
     {
       "path": "drivers/uke-qup-i2c/src/uke_qup_i2c_hw.c",
@@ -1352,8 +1364,8 @@
     {
       "path": "drivers/uke-qup-spi/src/uke_qup_spi.c",
       "source": "woa:drivers/uke-qup-spi/src/uke_qup_spi.c",
-      "bytes": 130710,
-      "sha256": "e3bedd16bf4ce52497dac825218f1c518e1570883ea2464823cfcec5cea8d4a3"
+      "bytes": 130523,
+      "sha256": "c43e0812665004d47a92f5a684ed1e94e04657a974a57b9ba4b8b0426510eb9f"
     },
     {
       "path": "drivers/uke-qup-spi/src/uke_qup_spi_hw.c",
@@ -2182,8 +2194,8 @@
     {
       "path": "tools/codeql_build.py",
       "source": "scaffold:tools/codeql_build.py",
-      "bytes": 16772,
-      "sha256": "45b6ddd617e8bd5ec9ec9867472bda1414925c07cf9dd503b3433ed2e9a5e674"
+      "bytes": 18119,
+      "sha256": "9c69d9cdceeb4b08acfaaa209ddd34e0ec5bd0e646418247e64ebe0661c8b594"
     },
     {
       "path": "tools/manifest/drivers.json",
