@@ -19,8 +19,8 @@
     {
       "path": ".github/codeql/codeql-config.yml",
       "source": "generated",
-      "bytes": 324,
-      "sha256": "b4b006ad1cecd545b90e1938c05f8ce6387c90e3374db08146cc094e19a837c6"
+      "bytes": 299,
+      "sha256": "0f3683e976d2c60be4bed35d9cd1bd96571ee78dfbd9a908b7d7c7e8f6cff39b"
     },
     {
       "path": ".github/workflows/ci-baseline.yml",
