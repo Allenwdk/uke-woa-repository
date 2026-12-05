@@ -441,7 +441,7 @@
         "ROOT\\UKEADSP0",
         "ACPI\\UKEA0000"
       ],
-      "verified": "Host tests pass; PnP status 0 (1.0.0.14); GLINK, QRTR, and concurrent FastRPC listener/peer open/close under active audio playback verified on device. Firmware version/hash reporting is still open.",
+      "verified": "Host tests pass (94 assertions incl. 4-tier recovery & QRTR HELLO retry); PnP status 0 (1.0.0.19); live-verified GLINK, QRTR (13 remote services incl. SSC 5:20), sub-ms FastRPC listener/peer I/O, and concurrent audio playback + sensors streaming on Pad 7. Firmware version/hash reporting remains open.",
       "limits": "Requires the ADSP firmware image set from the user's own device; firmware is not in this repository.",
       "summary": "ADSP PIL/GLINK/GPR/QRTR core subsystem driver.",
       "summary_zh": "ADSP PIL/GLINK/GPR/QRTR 核心子系统驱动。",
@@ -520,13 +520,13 @@
       "source": "uke-soc-arb",
       "dest": "drivers/uke-soc-arb",
       "license": "MIT",
-      "status": "BUILT",
+      "status": "ACCEPTED",
       "role": "SM7675 shared SoC resource arbiter",
       "devices": [
         "ACPI\\UKEARB00",
         "ROOT\\UKE_SOC_ARB"
       ],
-      "verified": "Host tests pass (12 assertions + 78 Tier-0/1 common assertions); ARM64 KMDF 1.33 /GS build + InfVerif + Inf2Cat pass; zero reverse dependencies.",
+      "verified": "Host tests pass (12 assertions + 82 Tier-0/1 common assertions incl. GCC BootMask floor); ARM64 KMDF 1.33 /GS /Brepro build + InfVerif + Inf2Cat pass; live-verified on Pad 7 (1.0.0.6, ArbReady=1, 10 active clients, 0 quarantined CBs, zero-crash live I2C controller hot-swap).",
       "limits": "Arbitrates shared RPMh/VRM/ARC/BCM, apps_smmu, GCC APCS votes, AOSS QMP, and TCSR3 only; uke-ufs remains strictly standalone (ADR-003).",
       "summary": "SM7675 SoC Resource Arbiter providing typed RPMh aggregation, 7-invariant SMMU allocation with DMA quarantine, refcounted GCC clock votes, QMP, and TCSR3 serialization.",
       "summary_zh": "SM7675 共享 SoC 资源仲裁驱动（类型化 RPMh 聚合、7 不变量 SMMU 分配与 DMA 隔离、引用计数 GCC 时钟投票、QMP 与 TCSR3 串行化）。",

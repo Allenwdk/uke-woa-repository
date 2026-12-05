@@ -28,20 +28,20 @@ jobs:
       - name: Cross-validate SM7675 Hardware DB against INFs, manifest & C headers
         run: python tools/gen_hw_db.py --check
 
-      - name: Generate and validate SPDX 2.3 & CycloneDX 1.5 SBOMs
+      - name: Generate and validate Phase 5 RC1 release manifest & SBOMs
         run: |
-          python tools/gen_sbom.py \
-            --spdx-out "${RUNNER_TEMP}/uke-woa.spdx.json" \
-            --cdx-out "${RUNNER_TEMP}/uke-woa.cdx.json" \
-            --check
+          python tools/cut_release.py \
+            --tag v1.0.0-rc1 \
+            --out-dir "${RUNNER_TEMP}/uke-release-rc1"
 
-      - name: Upload Phase 4 SBOM artifacts
+      - name: Upload Phase 5 release manifest & SBOM artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: uke-phase4-sbom
+          name: uke-phase5-rc1-governance
           path: |
-            ${{ runner.temp }}/uke-woa.spdx.json
-            ${{ runner.temp }}/uke-woa.cdx.json
+            ${{ runner.temp }}/uke-release-rc1/release-manifest.json
+            ${{ runner.temp }}/uke-release-rc1/uke-woa.spdx.json
+            ${{ runner.temp }}/uke-release-rc1/uke-woa.cdx.json
           retention-days: 14
 
   arm64-build-matrix:
