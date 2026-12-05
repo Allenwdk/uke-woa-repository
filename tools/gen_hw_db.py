@@ -39,7 +39,7 @@ def parse_inf_ids(inf_path: Path) -> set[str]:
             continue
         for token in rhs.split(",")[1:]:
             tok = token.strip()
-            if tok.upper().startswith(("ACPI\\", "ROOT\\", "UKE\\")):
+            if tok.upper().startswith(("ACPI\\", "ROOT\\", "UKE\\", "BTHLEDEVICE\\")):
                 ids.add(tok.upper())
     return ids
 
@@ -133,6 +133,8 @@ def validate(db: dict, header_path: Path, check_header: bool) -> list[str]:
         db_ids = {x.upper() for x in bind["ids"]}
         if inf_ids != db_ids:
             errors.append(f"INF/hw_db ID drift for {drv} ({inf_rel}): inf={sorted(inf_ids)} vs hw_db={sorted(db_ids)}")
+        if bind.get("companion"):
+            continue
         if drv not in manifest_by_name:
             errors.append(f"Driver {drv} in hw_db.json missing from drivers.json")
         else:

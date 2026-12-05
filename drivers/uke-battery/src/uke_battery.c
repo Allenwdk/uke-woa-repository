@@ -560,18 +560,18 @@ static BOOLEAN UkeBattQueryPmicGlinkProp(
     }
 
     txMsg->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
-    txMsg->TimeoutMs    = 300U;
+    txMsg->TimeoutMs    = 200U;
     txMsg->Length       = UkePmicBuildGetPropReq(Opcode, PropId, txMsg->Data);
 
     st = UkeBattCallAdspIoctlBounded(Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_SEND,
-                                     txMsg, sizeof(*txMsg), NULL, 0U, 2000U);
+                                     txMsg, sizeof(*txMsg), NULL, 0U, 500U);
     if (NT_SUCCESS(st)) {
-        for (tries = 0U; tries < 6U && !ok; ++tries) {
+        for (tries = 0U; tries < 3U && !ok; ++tries) {
             RtlZeroMemory(rxReq, sizeof(*rxReq));
             rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
-            rxReq->TimeoutMs    = 250U;
+            rxReq->TimeoutMs    = 150U;
             st = UkeBattCallAdspIoctlBounded(Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_RECV,
-                                             rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), 2000U);
+                                             rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), 500U);
             if (!NT_SUCCESS(st)) break;
             if (UkePmicParsePropRsp(rxRsp->Data, rxRsp->Length, Opcode, PropId, OutVal) != 0) {
                 ok = TRUE;
@@ -737,7 +737,7 @@ static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_HALL3 },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_HALL4 }
     };
-    ULONG i, hits = 0U;
+    ULONG i, hits = 0U, consecFail = 0U;
     UKE_PMIC_BATT_DATA sample = { 0 };
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
@@ -749,9 +749,13 @@ static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
         if (UkeBattQueryPmicGlinkProp(Ctx, kProps[i].Op, kProps[i].Prop, &v)) {
             UkePmicApplyPropValue(&sample, kProps[i].Op, kProps[i].Prop, v);
             hits++;
-        } else if (i == 0U) {
-            /* ADSP or PMIC_RTR_ADSP_APPS not ready yet; skip remaining props cleanly */
-            break;
+            consecFail = 0U;
+        } else {
+            consecFail++;
+            if (i == 0U || consecFail >= 2U) {
+                /* ADSP busy or not ready; abort remaining props immediately to keep DataLock bounded */
+                break;
+            }
         }
     }
     if (sample.UsbOnline != 0U) {

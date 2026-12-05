@@ -229,7 +229,7 @@
   "device_bindings": [
     { "driver": "uke-ufs", "inf": "drivers/uke-ufs/uke_ufs.inf", "ids": ["ACPI\\UKE0001", "ACPI\\QCOM24A5"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-gpio", "inf": "drivers/uke-gpio/uke_gpio.inf", "ids": ["ACPI\\UKEG0001"], "provenance": "SILICON_VERIFIED", "production": true },
-    { "driver": "uke-qup-i2c", "inf": "drivers/uke-qup-i2c/uke_qup_i2c.inf", "ids": ["ACPI\\UKEI0000", "ACPI\\UKEI0003", "ACPI\\UKEI000A"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-qup-i2c", "inf": "drivers/uke-qup-i2c/uke_qup_i2c.inf", "ids": ["ACPI\\UKEI0000", "ACPI\\UKEI0003", "ACPI\\UKEI0008", "ACPI\\UKEI000A"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-qup-spi", "inf": "drivers/uke-qup-spi/uke_qup_spi.inf", "ids": ["ACPI\\UKES0004"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-qup-uart", "inf": "drivers/uke-qup-uart/uke_qup_uart.inf", "ids": ["ACPI\\UKEU0006"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-usb-phy", "inf": "drivers/uke-usb-phy/uke_usb_phy.inf", "ids": ["ACPI\\UKEU0001"], "provenance": "SILICON_VERIFIED", "production": true },
@@ -249,6 +249,7 @@
     { "driver": "uke-audio", "inf": "drivers/uke-audio/uke_audio.inf", "ids": ["ROOT\\UKEAUDIO0", "ACPI\\UKEA0001"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-adsp", "inf": "drivers/uke-adsp/uke_adsp.inf", "ids": ["ROOT\\UKEADSP0", "ACPI\\UKEA0000"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-pen", "inf": "drivers/uke-pen/uke_pen.inf", "ids": ["ACPI\\UKEP0001", "ROOT\\UKE_PEN"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-pen-hidfix", "companion": true, "inf": "drivers/uke-pen/hidfix/uke_pen_hidfix.inf", "ids": ["BTHLEDEVICE\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&010022_PID&5081"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-camera", "inf": "drivers/uke-camera/uke_camera.inf", "ids": ["ACPI\\UKEC0001"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-soc-arb", "inf": "drivers/uke-soc-arb/inf/uke_soc_arb.inf", "ids": ["ACPI\\UKEARB00", "ROOT\\UKE_SOC_ARB"], "provenance": "SILICON_VERIFIED", "production": true }
   ]

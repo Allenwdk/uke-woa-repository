@@ -482,8 +482,8 @@
     {
       "path": "drivers/uke-battery/src/uke_battery.c",
       "source": "woa:drivers/uke-battery/src/uke_battery.c",
-      "bytes": 71945,
-      "sha256": "6af6084ce03e3988f952f6175deab259b729123d31467ad34844270840e5ae8b"
+      "bytes": 72083,
+      "sha256": "a48fb0bdc063a76e4ee847b9c19bb49f193c34818dc1d3da8724b49be6e8692a"
     },
     {
       "path": "drivers/uke-battery/src/uke_battery_hw.c",
@@ -507,7 +507,7 @@
       "path": "drivers/uke-battery/uke_battery.inf",
       "source": "woa:drivers/uke-battery/uke_battery.inf",
       "bytes": 1354,
-      "sha256": "9e92d647ef727813f63a72aef084b950f3e2dc43e671a325196726d4d785fe5b"
+      "sha256": "ff812c6a0cb6178e8a5eb20858b748676ee24f49bd99a90150e2725ed64864e8"
     },
     {
       "path": "drivers/uke-bt/build.py",
@@ -2181,8 +2181,8 @@
     {
       "path": "platform/sm7675/hw_db.json",
       "source": "generated",
-      "bytes": 11287,
-      "sha256": "ac9bcddfaacfe1d8d17d62a4252acae32ac55f7c5e2955bfcca3844d095b0b92"
+      "bytes": 11554,
+      "sha256": "6e1be87b475df1237da37cd87377cdf4f7878356386791aeba4de60289aa5f9f"
     },
     {
       "path": "README.md",
@@ -2236,8 +2236,8 @@
     {
       "path": "tools/codeql_build.py",
       "source": "scaffold:tools/codeql_build.py",
-      "bytes": 19589,
-      "sha256": "18cc0d18b1c84f0fccfe125b9e3ea3b83ce776029b1dec5435d20a697eab4377"
+      "bytes": 19862,
+      "sha256": "6628a1dedca4948348329aa2a0703a36595b1490545d8ac548c186831163e139"
     },
     {
       "path": "tools/cut_release.py",
@@ -2248,8 +2248,8 @@
     {
       "path": "tools/gen_hw_db.py",
       "source": "generated",
-      "bytes": 8634,
-      "sha256": "3584910e3f8a9535cf32fda9a2a06517bb7804b42c2b66f2b1a2658235b6d749"
+      "bytes": 8706,
+      "sha256": "9ff31be74368c70963f2cd9eba950b03f77339c5eef7d646888e1a2b84c91151"
     },
     {
       "path": "tools/gen_sbom.py",

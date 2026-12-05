@@ -172,7 +172,7 @@ def classify_file(path: Path) -> str:
         return "km"
     if "<wdf.h>" in txt and "<windows.h>" in txt:
         return "umdf"
-    if "<ntddk.h>" in txt or "<wdm.h>" in txt or "<wdf.h>" in txt or "<miniport.h>" in txt:
+    if "<ntddk.h>" in txt or "<ntifs.h>" in txt or "<wdm.h>" in txt or "<wdf.h>" in txt or "<miniport.h>" in txt:
         return "km"
     if "<windows.h>" in txt or rel.startswith("gpl/"):
         return "um"
@@ -247,6 +247,8 @@ def main() -> int:
         str(sdk / f"Include/{sdk_ver}/ucrt"),
         str(sdk / f"Include/{sdk_ver}/shared"),
         str(sdk / f"Include/{sdk_ver}/um"),
+        str(sdk / f"Include/{sdk_ver}/winrt"),
+        str(sdk / f"Include/{sdk_ver}/cppwinrt"),
     ]
 
     km_inc: list[str] = []
@@ -333,6 +335,8 @@ def main() -> int:
         # Include sibling src/ directory for tests/ and bridge/
         if (src.parent.parent / "src").is_dir():
             inc_dirs.append(str(src.parent.parent / "src"))
+        if (src.parent.parent / "portable").is_dir():
+            inc_dirs.append(str(src.parent.parent / "portable"))
         if (src.parent / "vendor").is_dir():
             inc_dirs.append(str(src.parent / "vendor"))
         if src.parent.name == "vendor":
@@ -346,6 +350,7 @@ def main() -> int:
             "drivers/uke-qup-i2c/src",
             "drivers/uke-qup-uart/src",
             "drivers/uke-spmi/src",
+            "drivers/uke-pen/src",
             "drivers/uke-touch-hid/src",
             "drivers/uke-wpss/src",
         ):
