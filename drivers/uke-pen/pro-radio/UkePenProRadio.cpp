@@ -209,11 +209,11 @@ static PenSettings LoadPenSettings()
         std::lock_guard<std::mutex> lk(g_cfgMtx);
         g_cfg = s;
     }
-    g_actMapEnabled.store(s.mappingEnabled, std::memory_order_relaxed);
-    g_actProSlots[0].store(s.actProSqueeze, std::memory_order_relaxed);
-    g_actProSlots[1].store(s.actProDoubleTap, std::memory_order_relaxed);
-    g_actProSlots[2].store(s.actProSlideUp, std::memory_order_relaxed);
-    g_actProSlots[3].store(s.actProSlideDown, std::memory_order_relaxed);
+    g_actMapEnabled.store(s.mappingEnabled);
+    g_actProSlots[0].store(s.actProSqueeze);
+    g_actProSlots[1].store(s.actProDoubleTap);
+    g_actProSlots[2].store(s.actProSlideUp);
+    g_actProSlots[3].store(s.actProSlideDown);
     return s;
 }
 
@@ -378,7 +378,7 @@ static void ExecutePenAction(uint32_t act, const wchar_t *gestureLabel)
  * registry, or disk inside WH_KEYBOARD_LL so Windows Raw Input Thread never stalls. */
 static LRESULT CALLBACK PenKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
-    if (nCode == HC_ACTION && g_proConnected.load(std::memory_order_relaxed)) {
+    if (nCode == HC_ACTION && g_proConnected.load()) {
         const KBDLLHOOKSTRUCT *kb = reinterpret_cast<const KBDLLHOOKSTRUCT *>(lParam);
         if ((kb->flags & LLKHF_INJECTED) == 0) {
             const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
@@ -397,12 +397,12 @@ static LRESULT CALLBACK PenKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lPa
             }
 
             if (gestureKind != 0 && (isDown || isUp)) {
-                const uint32_t mapEn = g_actMapEnabled.load(std::memory_order_relaxed);
-                const uint32_t act   = g_actProSlots[gestureKind - 1].load(std::memory_order_relaxed);
+                const uint32_t mapEn = g_actMapEnabled.load();
+                const uint32_t act   = g_actProSlots[gestureKind - 1].load();
                 if (isDown) {
                     const uint64_t now = GetTickCount64();
                     if (now - g_lastGestureMs.exchange(now) >= 80ULL) {
-                        HWND target = g_rawHwnd.load(std::memory_order_relaxed);
+                        HWND target = g_rawHwnd.load();
                         if (target != nullptr) {
                             PostMessageW(target, WM_APP_PEN_GESTURE, (WPARAM)gestureKind, (LPARAM)act);
                         }
@@ -450,7 +450,7 @@ static LRESULT CALLBACK RawInputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         else if (gestureKind == 4) { hapType = 4; reason = "slide_down"; label = L"下滑"; }
         Logf("pro_gesture kind=%d act=%u", gestureKind, act);
         SendHapticTick(hapType, reason);
-        if (g_actMapEnabled.load(std::memory_order_relaxed) != 0 && act != PEN_ACT_PASSTHROUGH) {
+        if (g_actMapEnabled.load() != 0 && act != PEN_ACT_PASSTHROUGH) {
             ExecutePenAction(act, label);
         }
         return 0;
@@ -510,7 +510,7 @@ static void InputThreadFunc()
         Logf("raw_input_window_failed err=%lu", (unsigned long)GetLastError());
         return;
     }
-    g_rawHwnd.store(hwnd, std::memory_order_relaxed);
+    g_rawHwnd.store(hwnd);
 
     RAWINPUTDEVICE rid{};
     rid.usUsagePage = 0x01;

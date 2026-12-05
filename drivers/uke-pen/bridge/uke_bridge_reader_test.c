@@ -37,6 +37,7 @@ int main(void)
     READER *motion = &readers[1];
     WCHAR path[100];
     HANDLE server = INVALID_HANDLE_VALUE;
+    HANDLE clientPipe = INVALID_HANDLE_VALUE;
     DWORD written;
     DWORD error;
     int count = 2;
@@ -51,9 +52,10 @@ int main(void)
                               PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                               1, 256, 256, 0, NULL);
     CHECK(server != INVALID_HANDLE_VALUE);
-    pressure->h = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING,
-                              FILE_FLAG_OVERLAPPED, NULL);
-    CHECK(pressure->h != INVALID_HANDLE_VALUE);
+    clientPipe = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                             FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(clientPipe != INVALID_HANDLE_VALUE);
+    pressure->h = clientPipe;
     CHECK(ConnectNamedPipe(server, NULL) || GetLastError() == ERROR_PIPE_CONNECTED);
     pressure->ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     CHECK(pressure->ev != NULL);
@@ -86,10 +88,18 @@ int main(void)
     CHECK(pressure->buf[0] == 'x');
     CloseReader(pressure);
     CHECK(pressure->h == INVALID_HANDLE_VALUE && pressure->ev == NULL);
+    clientPipe = INVALID_HANDLE_VALUE;
     CHECK(AcquireReaderSlot(readers, &count) == pressure);
     puts("UKE_BRIDGE_READER_TEST=PASS");
 
 cleanup:
+    if (clientPipe != INVALID_HANDLE_VALUE) {
+        if (pressure->h == clientPipe) {
+            pressure->h = INVALID_HANDLE_VALUE;
+        }
+        CloseHandle(clientPipe);
+        clientPipe = INVALID_HANDLE_VALUE;
+    }
     if (pressure->h != INVALID_HANDLE_VALUE) {
         CloseHandle(pressure->h);
         pressure->h = INVALID_HANDLE_VALUE;

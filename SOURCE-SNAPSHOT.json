@@ -1202,8 +1202,8 @@
     {
       "path": "drivers/uke-pen/bridge/uke_bridge_reader_test.c",
       "source": "generated",
-      "bytes": 3786,
-      "sha256": "42d000c8d400328ffc39872ecd1a2b7388cf7bbac966aa085bd890ad0840d877"
+      "bytes": 4125,
+      "sha256": "98e96f75486de918e2000b4575fc9db205093ce25dd8df93db75e45f05ceabba"
     },
     {
       "path": "drivers/uke-pen/bridge/UkePanelCapture.c",
@@ -1238,8 +1238,8 @@
     {
       "path": "drivers/uke-pen/pro-radio/UkePenProRadio.cpp",
       "source": "generated",
-      "bytes": 42705,
-      "sha256": "df2ee5e8b3480925654c6756822d68c079c7f7ae9346105c08b2e43b61f0b7cc"
+      "bytes": 42418,
+      "sha256": "333941addd0d26c89161a1ddc2062c864a323b0b55f620656283252cb72284ce"
     },
     {
       "path": "drivers/uke-pen/README.md",
