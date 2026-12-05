@@ -2266,6 +2266,9 @@ UINT32 UkeAdspQrtrReceive(
     case UKE_ADSP_QRTR_TYPE_HELLO:
         q->HelloReceived = 1U;
         q->RemoteNode    = hdr.SrcNode;
+        if (q->HelloSent == 0U) {
+            (void)UkeAdspQrtrStart(q);
+        }
         (void)QrtrAnnounceServloc(q, hdr.SrcNode);
         (void)UkeAdspQrtrAnnounceTftp(q, hdr.SrcNode);
         break;

@@ -1185,6 +1185,10 @@ static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
                 ctx->LastError = 0x4001U;
             }
             (void)UkeAdspGlinkPollRx(&ctx->Glink);
+            if ((UkeAdspGlinkGetUpMask(&ctx->Glink) & (1U << UKE_ADSP_CH_IPCRTR)) != 0U &&
+                ctx->Qrtr.HelloSent == 0U) {
+                (void)UkeAdspQrtrStart(&ctx->Qrtr);
+            }
             if (ctx->Glink.VersionAgreed != 0U && ctx->Stage < 11U) {
                 ctx->Stage = 11U;
             }
@@ -1705,6 +1709,26 @@ static NTSTATUS UkeAdspFastRpcDoInvoke(
         Ctx->FastRpcListenerTid = (UINT32)wireTid;
         KeReleaseSpinLock(&Ctx->RingLock, irql);
         (void)InterlockedExchange(&Ctx->FastRpcSawListener, 1);
+    }
+
+    /* Fast-path sub-millisecond RX poll burst (max 800 us) so back-to-back FastRPC
+     * calls (e.g. sensorspd registry loading) do not stall on the 15.6 ms system tick
+     * and trip ADSP sns_watchdog.c:110. Falls back to WaitForMultipleObjects when idle. */
+    {
+        UINT32 burst;
+        for (burst = 0U; burst < 16U && InterlockedCompareExchange(&Ctx->Stopping, 0, 0) == 0; ++burst) {
+            BOOLEAN readyNow;
+            KeAcquireSpinLock(&Ctx->RingLock, &irql);
+            readyNow = (slot->Done != 0U) ? TRUE : FALSE;
+            KeReleaseSpinLock(&Ctx->RingLock, irql);
+            if (readyNow) {
+                break;
+            }
+            UkeAdspDelayUs(NULL, 50U);
+            WdfWaitLockAcquire(Ctx->GlinkLock, NULL);
+            (void)UkeAdspGlinkPollRx(&Ctx->Glink);
+            WdfWaitLockRelease(Ctx->GlinkLock);
+        }
     }
 
     while (InterlockedCompareExchange(&Ctx->Stopping, 0, 0) == 0) {

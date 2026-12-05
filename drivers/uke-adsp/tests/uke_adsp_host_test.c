@@ -714,6 +714,34 @@ static void TestP3W2Maturation(void)
               glink.Channels[0].IntentsPosted == 0U && glink.Channels[0].RemoteCid == 0U,
               "ADSP-G8 CMD_CLOSE resets full per-channel state");
     }
+
+    /* QRTR HELLO recovery: if initial UkeAdspQrtrStart failed (no intents yet), peer HELLO triggers HELLO send */
+    {
+        UKE_ADSP_QRTR_CTX qrtr;
+        UINT8 peerHello[52];
+        UINT32 txBefore;
+
+        UkeAdspQrtrInit(&qrtr, 0, 0, 0);
+        CHECK(UkeAdspQrtrStart(&qrtr) != UKE_ADSP_OK && qrtr.HelloSent == 0U,
+              "QRTR start fails cleanly when TX unavailable");
+
+        /* Now attach live TX callback and deliver peer HELLO (node=5) */
+        qrtr.TxFn = MockQrtrTx;
+        txBefore = gQrtrTxCount;
+        memset(peerHello, 0, sizeof(peerHello));
+        Wr32(peerHello, 0U, 1U);
+        Wr32(peerHello, 4U, UKE_ADSP_QRTR_TYPE_HELLO);
+        Wr32(peerHello, 8U, 5U);
+        Wr32(peerHello, 12U, UKE_ADSP_QRTR_PORT_CTRL);
+        Wr32(peerHello, 20U, UKE_ADSP_QRTR_CTRL_BYTES);
+        Wr32(peerHello, 24U, UKE_ADSP_QRTR_NODE_BCAST);
+        Wr32(peerHello, 28U, UKE_ADSP_QRTR_PORT_CTRL);
+        Wr32(peerHello, 32U, UKE_ADSP_QRTR_TYPE_HELLO);
+        CHECK(UkeAdspQrtrReceive(&qrtr, peerHello, sizeof(peerHello)) == UKE_ADSP_OK, "QRTR peer HELLO rx");
+        CHECK(qrtr.HelloReceived == 1U && qrtr.RemoteNode == 5U && qrtr.HelloSent == 1U,
+              "QRTR peer HELLO retries local UkeAdspQrtrStart so peer broadcasts NEW_SERVER");
+        CHECK(gQrtrTxCount >= txBefore + 3U, "QRTR sent HELLO + SERVLOC + TFTP announcements");
+    }
 }
 
 int main(void)

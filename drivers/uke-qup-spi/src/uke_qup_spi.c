@@ -3162,7 +3162,7 @@ static VOID EvtSpbControllerIoOther(
     UkeSpiProcessTransferList(Controller, Target, Request, params.SequenceTransferCount, TRUE);
 }
 
-static BOOLEAN UkeSpiMaskIrqsSynced(_In_ WDFINTERRUPT Interrupt, _In_ WDFCONTEXT Context)
+static BOOLEAN UkeSpiMaskIrqsSynced(_In_opt_ WDFINTERRUPT Interrupt, _In_ WDFCONTEXT Context)
 {
     PUKE_SPI_DEV_CTX ctx = (PUKE_SPI_DEV_CTX)Context;
     UNREFERENCED_PARAMETER(Interrupt);
@@ -3170,8 +3170,6 @@ static BOOLEAN UkeSpiMaskIrqsSynced(_In_ WDFINTERRUPT Interrupt, _In_ WDFCONTEXT
         UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
         UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
         UkeWrite32(ctx, UKE_GENI_S_IRQ_EN, 0U);
-        UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_EN, 0U);
-        UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_EN, 0U);
         UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
     }
     return TRUE;
@@ -3361,12 +3359,9 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     if (ctx->TelemetryWorkItem != NULL) {
         WdfWorkItemFlush(ctx->TelemetryWorkItem);
     }
-    if (ctx->Interrupt != NULL) {
-        (void)WdfInterruptSynchronize(ctx->Interrupt, UkeSpiMaskIrqsSynced, ctx);
-    } else {
-        (void)UkeSpiMaskIrqsSynced(NULL, ctx);
-    }
-    if (ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable) {
+    /* EvtDeviceD0Exit runs after KMDF EvtInterruptDisable; never call WdfInterruptSynchronize here. */
+    (void)UkeSpiMaskIrqsSynced(NULL, ctx);
+    if (ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable && ctx->UseSeDma) {
         UkeSpiSeDmaRecover(ctx);
         UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
     }
@@ -3385,12 +3380,8 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
         WdfWorkItemFlush(ctx->TelemetryWorkItem);
     }
 
-    /* S7: Mask IRQs -> halt DMA & release SMMU -> free DMA buffers -> unmap MMIO. */
-    if (ctx->Interrupt != NULL) {
-        (void)WdfInterruptSynchronize(ctx->Interrupt, UkeSpiMaskIrqsSynced, ctx);
-    } else {
-        (void)UkeSpiMaskIrqsSynced(NULL, ctx);
-    }
+    /* S7: Mask IRQs (interrupt already disconnected) -> halt DMA & release SMMU -> free DMA buffers -> unmap MMIO. */
+    (void)UkeSpiMaskIrqsSynced(NULL, ctx);
 
     if (ctx->UseSeDma || ctx->SmmuBypassConfigured ||
         ctx->TxDmaBounce.Va != NULL || ctx->RxDmaBounce.Va != NULL) {

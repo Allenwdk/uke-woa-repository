@@ -4,11 +4,15 @@
 
 UKE_STATUS UkeClkAggInit(UKE_CLK_AGG *agg, const UKE_CLK_HW_OPS *ops)
 {
+    uke_u32 r;
     if (agg == NULL || ops == NULL || ops->ReadReg == NULL || ops->WriteReg == NULL) {
         return UKE_STATUS_INVALID_PARAM;
     }
     UkeBufZero(agg, sizeof(*agg));
     agg->Ops = *ops;
+    for (r = 0U; r < UKE_CLK_VOTE_REGS; ++r) {
+        agg->BootMask[r] = agg->Ops.ReadReg(agg->Ops.Ctx, r);
+    }
     return UKE_STATUS_OK;
 }
 
@@ -25,7 +29,8 @@ static uke_u32 ComputeUnion(const UKE_CLK_AGG *agg, uke_u32 regIdx)
 static void ApplyDelta(UKE_CLK_AGG *agg, uke_u32 regIdx, uke_u32 oldUnion, uke_u32 newUnion)
 {
     uke_u32 setBits = newUnion & (~oldUnion);
-    uke_u32 clrBits = oldUnion & (~newUnion);
+    /* Never clear GCC vote bits that were already enabled by UEFI/boot before init. */
+    uke_u32 clrBits = oldUnion & (~newUnion) & (~agg->BootMask[regIdx]);
     if (setBits != 0U || clrBits != 0U) {
         uke_u32 cur = agg->Ops.ReadReg(agg->Ops.Ctx, regIdx);
         uke_u32 next = (cur | setBits) & (~clrBits);

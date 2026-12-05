@@ -163,8 +163,8 @@
     {
       "path": "drivers/common/test/uke_common_host_test.c",
       "source": "generated",
-      "bytes": 19080,
-      "sha256": "69d76afdeba3a25c1d2eae73d16afa067f97039bb973fa7eecf55b7764a8bbf1"
+      "bytes": 19580,
+      "sha256": "d2eb3e4744262f82f7641e094c34dc86962205fc63e819b79dd3def44a6f60a5"
     },
     {
       "path": "drivers/common/tier0_hdr/uke_barrier.h",
@@ -205,14 +205,14 @@
     {
       "path": "drivers/common/tier1_proto/uke_clk_agg.c",
       "source": "generated",
-      "bytes": 2324,
-      "sha256": "8143e44852a9802e41a2dfd3c96d5a0c5adcaaf75032edd445d0634ebf425bcf"
+      "bytes": 2569,
+      "sha256": "f8ecd84968ab7a40f4c9515f1e735e79ee0d44bc117dabbfd6e2bb0c7413fdce"
     },
     {
       "path": "drivers/common/tier1_proto/uke_clk_agg.h",
       "source": "generated",
-      "bytes": 1398,
-      "sha256": "300e71a47c306fa00ddb851d7dfaada145872882feac1e48d6127cbd090f671e"
+      "bytes": 1446,
+      "sha256": "ed50bef1b60ae16779599a3a1d9a267e84afc3668a2767e13c7a27cdde72bb6f"
     },
     {
       "path": "drivers/common/tier1_proto/uke_rpmh_agg.c",
@@ -284,8 +284,8 @@
     {
       "path": "drivers/uke-adsp/src/uke_adsp.c",
       "source": "woa:drivers/uke-adsp/src/uke_adsp.c",
-      "bytes": 101496,
-      "sha256": "f11498549a05372a50e6c19fd140921d209800df86dfa2808267588cb88e437d"
+      "bytes": 102564,
+      "sha256": "58650b677a74986e4f1412e369e87bcfd83df5e57ce8637db683cf158b55fd6d"
     },
     {
       "path": "drivers/uke-adsp/src/uke_adsp_fastrpc.c",
@@ -308,8 +308,8 @@
     {
       "path": "drivers/uke-adsp/src/uke_adsp_proto.c",
       "source": "woa:drivers/uke-adsp/src/uke_adsp_proto.c",
-      "bytes": 77842,
-      "sha256": "634f8d1a27e1dd866317de78f9a732c2376838bde11b62dbba1f9750b78f17bf"
+      "bytes": 77925,
+      "sha256": "dd6c8f4a37ff8ecb9a46df580ba07980284f248c45f6c6c2e4d1ae3b52d8b046"
     },
     {
       "path": "drivers/uke-adsp/src/uke_adsp_proto.h",
@@ -332,8 +332,8 @@
     {
       "path": "drivers/uke-adsp/tests/uke_adsp_host_test.c",
       "source": "woa:drivers/uke-adsp/tests/uke_adsp_host_test.c",
-      "bytes": 34779,
-      "sha256": "d15272208f5eaff4cd46b3dfae42d71c7e92b95f970e11e838dad36cd891ba91"
+      "bytes": 36153,
+      "sha256": "95c7efcef6abe45506c3cd3ec0b9cf8daca30b48fb74c02010818cc345524bc8"
     },
     {
       "path": "drivers/uke-adsp/uke_adsp.inf",
@@ -1322,8 +1322,8 @@
     {
       "path": "drivers/uke-qup-i2c/src/uke_qup_i2c.c",
       "source": "woa:drivers/uke-qup-i2c/src/uke_qup_i2c.c",
-      "bytes": 75356,
-      "sha256": "9c9a34324c89f758640bac08dee5d283af8ca1fea3978780e1b058485d9b7b08"
+      "bytes": 75207,
+      "sha256": "6f501a2ed1da82c683442090f16a83f1e1695f3685f7cafc4f754fbf3ac5e987"
     },
     {
       "path": "drivers/uke-qup-i2c/src/uke_qup_i2c_hw.c",
@@ -1364,8 +1364,8 @@
     {
       "path": "drivers/uke-qup-spi/src/uke_qup_spi.c",
       "source": "woa:drivers/uke-qup-spi/src/uke_qup_spi.c",
-      "bytes": 130523,
-      "sha256": "c43e0812665004d47a92f5a684ed1e94e04657a974a57b9ba4b8b0426510eb9f"
+      "bytes": 130488,
+      "sha256": "4abefd1082b1b8b11af43ef24d7ae97a2d7c9cb6bf9e084ffa74db24c7192022"
     },
     {
       "path": "drivers/uke-qup-spi/src/uke_qup_spi_hw.c",

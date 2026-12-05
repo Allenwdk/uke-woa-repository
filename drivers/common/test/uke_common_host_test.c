@@ -380,6 +380,12 @@ static void TestClkAggregator(void)
 
     CHECK(UkeClkAggUnregisterClient(&agg, 1U) == UKE_STATUS_OK, "Client1 unregister");
     CHECK(hw.Regs[1] == 0x00000004U, "Bit7 cleared after last client; UEFI bit2 preserved");
+
+    /* BootMask floor: voting & unregistering a bit that was already set at boot must NEVER clear it. */
+    CHECK(UkeClkAggVote(&agg, 0U, 0U, 0x00000011U, UKE_TRUE) == UKE_STATUS_OK, "Client0 vote boot bit0 + new bit4");
+    CHECK(hw.Regs[0] == 0x80000011U, "Bit4 set alongside existing UEFI boot bit0");
+    CHECK(UkeClkAggUnregisterClient(&agg, 0U) == UKE_STATUS_OK, "Client0 unregister overlapping boot bit");
+    CHECK(hw.Regs[0] == 0x80000001U, "Bit4 cleared while UEFI boot bit0 preserved");
 }
 
 static uke_u32 g_qRelCount = 0U;

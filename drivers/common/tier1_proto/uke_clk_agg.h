@@ -30,6 +30,7 @@ typedef struct _UKE_CLK_HW_OPS {
 
 typedef struct _UKE_CLK_AGG {
     UKE_CLK_HW_OPS Ops;
+    uke_u32        BootMask[UKE_CLK_VOTE_REGS];
     uke_u32        ClientMask[UKE_CLK_VOTE_REGS][UKE_CLK_MAX_CLIENTS];
     uke_u32        UnionMask[UKE_CLK_VOTE_REGS];
     uke_u32        VoteOps;
