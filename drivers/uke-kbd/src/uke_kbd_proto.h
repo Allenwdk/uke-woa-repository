@@ -17,7 +17,7 @@ typedef uint64_t uke_u64;
 
 #define UKE_KBD_I2C_READ_LEN        68U
 #define UKE_KBD_I2C_READ_CMD_BYTE   0x4CU
-#define UKE_KBD_HID_DESC_LEN        532U
+#define UKE_KBD_HID_DESC_LEN        617U
 #define UKE_KBD_VID                 0x15D9U
 #define UKE_KBD_PID                 0x00A3U
 
@@ -29,17 +29,30 @@ typedef uint64_t uke_u64;
 #define UKE_KBD_REPORT_ID_TP_CAPS   0x1DU
 #define UKE_KBD_REPORT_ID_TP_HQA    0x1EU
 #define UKE_KBD_REPORT_ID_CONS      0x06U
+#define UKE_KBD_REPORT_ID_BL        0x07U
+#define UKE_KBD_REPORT_ID_BL_SUGGEST 0x08U
+#define UKE_KBD_REPORT_ID_BL_INIT   0x09U
 
 #define UKE_KBD_REPORT_LEN_KBD      9U
 #define UKE_KBD_REPORT_LEN_MOUSE    8U
 #define UKE_KBD_REPORT_LEN_TP       21U
 #define UKE_KBD_REPORT_LEN_TP_PTP   23U
 #define UKE_KBD_REPORT_LEN_CONS     3U
+#define UKE_KBD_REPORT_LEN_BL       2U
+#define UKE_KBD_BL_SUGGEST_FEAT_LEN 5U
+#define UKE_KBD_BL_INIT_FEAT_LEN    2U
+#define UKE_KBD_BL_MAX_LEVEL        100U
 #define UKE_KBD_TP_CAPS_FEAT_LEN    2U
 #define UKE_KBD_TP_HQA_FEAT_LEN     257U
 #define UKE_KBD_TP_FEATURE_LEN      258U
 #define UKE_KBD_TP_MODE_FEAT_LEN    2U
 #define UKE_KBD_MAX_REPORT_LEN      258U
+
+#define UKE_KBD_BL_BTN_INC          0x01U
+#define UKE_KBD_BL_BTN_DEC          0x02U
+#define UKE_KBD_BL_BTN_OOC          0x04U
+#define UKE_KBD_BL_BTN_NEXT         0x08U
+#define UKE_KBD_BL_BTN_AUTO         0x10U
 
 #define UKE_KBD_TP_INPUT_MODE_MOUSE 0x00U
 #define UKE_KBD_TP_INPUT_MODE_PTP   0x03U
@@ -306,7 +319,13 @@ typedef struct _UKE_KBD_FN_STATE {
     uke_u8  FnDown;
     uke_u8  PrevSpaceAction;
     uke_u8  CapsKeyDown;
+    uke_u8  PrevBlUpAction;
+    uke_u8  PrevBlDownAction;
 } UKE_KBD_FN_STATE;
+
+#define UKE_KBD_MOD_CTRL_MASK       0x11U
+#define UKE_KBD_MOD_ALT_MASK        0x44U
+#define UKE_KBD_MOD_OTHER_MASK      0xAAU
 
 #define UKE_KBD_HID_KEY_FN          0x71U
 #define UKE_KBD_HID_KEY_BACKSPACE   0x2AU
@@ -361,4 +380,35 @@ int UkeKbdBuildBootDataPkt(
     uke_u8 *outI2cBuf,
     uke_u32 outBufCap,
     uke_u32 *outChunkLen
+);
+
+/* Laptop/Slate posture helpers for PNP0C60 (msgpiowin32) toggle injection. */
+uke_u8 UkeKbdComputeLaptopMode(uke_u8 pogoConnected, uke_u8 hallNear);
+int UkeKbdSlateNeedsToggle(uke_u8 currentMode, uke_u8 desiredMode);
+
+/* Windows 11 native HID Keyboard Backlight helpers (Consumer Page 0x0C / Usage 0x07). */
+int UkeKbdBuildBacklightFeatureReport(
+    uke_u8 reportId,
+    uke_u8 curLevel,
+    uke_u8 *outBuf,
+    uke_u32 outBufCap,
+    uke_u32 *outBytesWritten
+);
+
+int UkeKbdParseBacklightOutputReport(
+    uke_u8 reportId,
+    const uke_u8 *buf,
+    uke_u32 len,
+    uke_u8 *outLevel
+);
+
+uke_u8 UkeKbdMapBacklightKeyToButtonMask(
+    uke_u8 isFnSpace,
+    uke_u16 consUsage
+);
+
+int UkeKbdFilterBacklightCombo(
+    UKE_KBD_FN_STATE *state,
+    uke_u8 *kbdRep9,
+    uke_u8 *outBlBtnMask
 );

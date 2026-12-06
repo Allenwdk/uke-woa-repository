@@ -48,12 +48,28 @@
 /* Distinct internal status: a 0x5C ROM-bootloader frame, not a 0x57 HID frame. */
 #define UKE_KBD_STATUS_BOOTLOADER_FRAME ((NTSTATUS)0xE0000101L)
 
+#define UKE_KBD_SLATE_SYNC_RETRY_MAX    30L
+
+/* GUID_GPIOBUTTONS_LAPTOPSLATE_INTERFACE {317fc439-3f77-41c8-b09e-08ad63272aa3} */
+static const GUID GUID_UKE_GPIOBUTTONS_LAPTOPSLATE_INTERFACE = {
+    0x317fc439U, 0x3f77U, 0x41c8U,
+    { 0xb0U, 0x9eU, 0x08U, 0xadU, 0x63U, 0x27U, 0x2aU, 0xa3U }
+};
+
+/* GUID_DEVICE_INTERFACE_ARRIVAL {cb3a4004-46f0-11d0-b08f-00609713053f} */
+static const GUID GUID_UKE_DEVICE_INTERFACE_ARRIVAL = {
+    0xcb3a4004U, 0x46f0U, 0x11d0U,
+    { 0xb0U, 0x8fU, 0x00U, 0x60U, 0x97U, 0x13U, 0x05U, 0x3fU }
+};
+
 typedef struct _UKE_KBD_CTX {
     WDFDEVICE       Device;
     WDFINTERRUPT    Interrupt;
     WDFWORKITEM     ReadWorkItem;
     WDFWORKITEM     LedWorkItem;
     WDFWORKITEM     DiagWorkItem;
+    WDFWORKITEM     SlateWorkItem;
+    PVOID           SlatePnpNotifEntry;
     WDFTIMER        DiagTimer;
     WDFTIMER        LedRetryTimer;
     PEX_TIMER       HrPollTimer;
@@ -92,6 +108,11 @@ typedef struct _UKE_KBD_CTX {
     volatile LONG   LedAcked;
     volatile LONG   ForceLedResync;
     volatile LONG   PendingBacklightLevel;
+    volatile LONG   BacklightHostControlled;
+    volatile LONG   BacklightFeatGetCount;
+    volatile LONG   BacklightHostWriteCount;
+    volatile LONG   BacklightBtnSubmitCount;
+    ULONG           LastBacklightHostLevel;
     volatile LONG   TpInputMode;
     volatile LONG   TpSelectiveFlags;
     volatile LONG   TpGetFeatCount;
@@ -223,6 +244,16 @@ typedef struct _UKE_KBD_CTX {
     volatile LONG64        LastAuthTick;
     UKE_KBD_AUTH_START_RSP AuthStartRsp;
     UKE_KBD_AUTH_STEP3_RSP AuthStep3Rsp;
+
+    /* PNP0C60 Laptop/Slate Mode injection state (synced off ReadLock by SlateWorkItem). */
+    volatile LONG          PogoConnected;
+    volatile LONG          HallNearState;
+    volatile LONG          SlateDesired;
+    volatile LONG          SlateSynced;
+    volatile LONG          SlateObserved;
+    volatile LONG          SlateSyncStatus;
+    volatile LONG          SlateSyncRetryCount;
+    volatile LONG          SlateToggleCount;
 } UKE_KBD_CTX, *PUKE_KBD_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_KBD_CTX, UkeKbdGetCtx);
@@ -546,6 +577,34 @@ static VOID UkeKbdSubmitObservedInput(PUKE_KBD_CTX Ctx, PHID_XFER_PACKET Packet,
     }
 }
 
+static VOID UkeKbdSubmitBacklightButton(_In_ PUKE_KBD_CTX Ctx, _In_ uke_u8 BtnMask)
+{
+    uke_u8 blBuf[UKE_KBD_REPORT_LEN_BL];
+    HID_XFER_PACKET blPkt;
+
+    if (Ctx == NULL || Ctx->VhfHandle == NULL || !Ctx->VhfStarted || BtnMask == 0U) {
+        return;
+    }
+
+    RtlZeroMemory(&blPkt, sizeof(blPkt));
+    blPkt.reportBuffer = blBuf;
+    blPkt.reportBufferLen = sizeof(blBuf);
+    blPkt.reportId = UKE_KBD_REPORT_ID_BL;
+
+    blBuf[0] = UKE_KBD_REPORT_ID_BL;
+    blBuf[1] = BtnMask;
+    if (NT_SUCCESS(UkeKbdSubmitInput(Ctx, &blPkt))) {
+        InterlockedExchange64(&Ctx->LastInputTick, (LONG64)KeQueryInterruptTime());
+        Ctx->VhfReportCount++;
+        InterlockedIncrement(&Ctx->BacklightBtnSubmitCount);
+    }
+
+    blBuf[1] = 0x00U;
+    (void)UkeKbdSubmitInput(Ctx, &blPkt);
+}
+
+static VOID UkeKbdScheduleSlateSync(_In_ PUKE_KBD_CTX Ctx, _In_ BOOLEAN Force);
+
 /* ReadWorkItem owns accepted input during D0. PnP calls only after it drains. */
 static VOID UkeKbdReleaseLostInput(PUKE_KBD_CTX Ctx)
 {
@@ -761,6 +820,7 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
             ULONG ki;
             uke_u8 cycleBl = 0U;
             uke_u8 capsReleased = 0U;
+            uke_u8 comboBlBtn = 0U;
             int translated;
 
             Ctx->VhfKbdCount++;
@@ -779,10 +839,28 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
                 Ctx->FnComboCount++;
             }
             if (cycleBl != 0U) {
-                Ctx->BacklightLevel = UkeKbdStepBacklightLevel(Ctx->BacklightLevel, 0);
-                InterlockedExchange(&Ctx->PendingBacklightLevel, (LONG)Ctx->BacklightLevel);
-                if (Ctx->LedWorkItem != NULL) {
-                    WdfWorkItemEnqueue(Ctx->LedWorkItem);
+                if (InterlockedCompareExchange(&Ctx->BacklightHostControlled, 0, 0) != 0) {
+                    UkeKbdSubmitBacklightButton(Ctx, UkeKbdMapBacklightKeyToButtonMask(1U, 0U));
+                } else {
+                    Ctx->BacklightLevel = UkeKbdStepBacklightLevel(Ctx->BacklightLevel, 0);
+                    InterlockedExchange(&Ctx->PendingBacklightLevel, (LONG)Ctx->BacklightLevel);
+                    if (Ctx->LedWorkItem != NULL) {
+                        WdfWorkItemEnqueue(Ctx->LedWorkItem);
+                    }
+                }
+            }
+            if (UkeKbdFilterBacklightCombo(&Ctx->FnState, Ctx->ParsedRep.Data, &comboBlBtn) != 0 &&
+                comboBlBtn != 0U) {
+                Ctx->FnComboCount++;
+                if (InterlockedCompareExchange(&Ctx->BacklightHostControlled, 0, 0) != 0) {
+                    UkeKbdSubmitBacklightButton(Ctx, comboBlBtn);
+                } else {
+                    int dir = ((comboBlBtn & UKE_KBD_BL_BTN_INC) != 0U) ? 1 : -1;
+                    Ctx->BacklightLevel = UkeKbdStepBacklightLevel(Ctx->BacklightLevel, dir);
+                    InterlockedExchange(&Ctx->PendingBacklightLevel, (LONG)Ctx->BacklightLevel);
+                    if (Ctx->LedWorkItem != NULL) {
+                        WdfWorkItemEnqueue(Ctx->LedWorkItem);
+                    }
                 }
             }
             if (capsReleased != 0U &&
@@ -813,6 +891,31 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
             }
             InterlockedExchange(&Ctx->DiagDirty, 1);
         } else {
+            if (Ctx->ParsedRep.ReportId == UKE_KBD_REPORT_ID_CONS) {
+                ULONG usage = ((ULONG)Ctx->ParsedRep.Data[1]) | ((ULONG)Ctx->ParsedRep.Data[2] << 8U);
+                uke_u8 blBtn = (usage <= 0xFFFFUL)
+                    ? UkeKbdMapBacklightKeyToButtonMask(0U, (uke_u16)usage)
+                    : 0U;
+
+                if (blBtn != 0U) {
+                    Ctx->VhfConsCount++;
+                    Ctx->LastConsUsage = usage;
+                    UkeKbdRecordConsHist(Ctx, usage);
+                    if (InterlockedCompareExchange(&Ctx->BacklightHostControlled, 0, 0) != 0) {
+                        UkeKbdSubmitBacklightButton(Ctx, blBtn);
+                    } else {
+                        int dir = (usage == 0x0079U) ? 1 : ((usage == 0x007AU) ? -1 : 0);
+                        Ctx->BacklightLevel = UkeKbdStepBacklightLevel(Ctx->BacklightLevel, dir);
+                        InterlockedExchange(&Ctx->PendingBacklightLevel, (LONG)Ctx->BacklightLevel);
+                        if (Ctx->LedWorkItem != NULL) {
+                            WdfWorkItemEnqueue(Ctx->LedWorkItem);
+                        }
+                    }
+                    InterlockedExchange(&Ctx->DiagDirty, 1);
+                    continue;
+                }
+            }
+
             pkt.reportBuffer = Ctx->ParsedRep.Data;
             pkt.reportBufferLen = Ctx->ParsedRep.ReportLength;
             pkt.reportId = Ctx->ParsedRep.ReportId;
@@ -826,15 +929,7 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
                 if (usage != 0U) {
                     Ctx->LastConsUsage = usage;
                     UkeKbdRecordConsHist(Ctx, usage);
-                    /* Keyboard backlight Fn combos (HID Consumer 0x0079 Up / 0x007A Down / 0x007C Toggle) */
-                    if (usage == 0x0079U || usage == 0x007AU || usage == 0x007CU) {
-                        int dir = (usage == 0x0079U) ? 1 : ((usage == 0x007AU) ? -1 : 0);
-                        Ctx->BacklightLevel = UkeKbdStepBacklightLevel(Ctx->BacklightLevel, dir);
-                        InterlockedExchange(&Ctx->PendingBacklightLevel, (LONG)Ctx->BacklightLevel);
-                        if (Ctx->LedWorkItem != NULL) {
-                            WdfWorkItemEnqueue(Ctx->LedWorkItem);
-                        }
-                    } else if (usage == 0x006FU || usage == 0x0070U) {
+                    if (usage == 0x006FU || usage == 0x0070U) {
                         /* Display Brightness Increment (0x6F) / Decrement (0x70) -> \DosDevices\UkeBacklight */
                         LONG delta = (usage == 0x006FU) ? 10L : -10L;
                         InterlockedAdd(&Ctx->PendingScreenBrightDelta, delta);
@@ -885,6 +980,8 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
             InterlockedExchange(&Ctx->NeedReactivate, 1);
         }
         Ctx->LastConnected = nowConn;
+        InterlockedExchange(&Ctx->PogoConnected, nowConn ? 1L : 0L);
+        UkeKbdScheduleSlateSync(Ctx, FALSE);
     }
     if (vendorInfo.HasLedAck) {
         Ctx->LedAckCount++;
@@ -893,6 +990,10 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
     }
     if (vendorInfo.HasHallStatus) {
         UkeKbdWriteParamDword(L"HallNear", (ULONG)vendorInfo.HallNear);
+        InterlockedExchange(&Ctx->HallNearState, (vendorInfo.HallNear != 0U) ? 1L : 0L);
+        if (InterlockedCompareExchange(&Ctx->SlateDesired, -1L, -1L) >= 0L) {
+            UkeKbdScheduleSlateSync(Ctx, FALSE);
+        }
     }
     if (vendorInfo.HasFwVersion) {
         UkeKbdWriteParamDword(L"FwVersionHdr", (ULONG)vendorInfo.FwVersionHdr);
@@ -2196,6 +2297,168 @@ Done:
     UkeKbdWorkItemExit(ctx);
 }
 
+static VOID UkeKbdScheduleSlateSync(_In_ PUKE_KBD_CTX Ctx, _In_ BOOLEAN Force)
+{
+    uke_u8 pogo = (InterlockedCompareExchange(&Ctx->PogoConnected, 0L, 0L) != 0L) ? 1U : 0U;
+    uke_u8 hall = (InterlockedCompareExchange(&Ctx->HallNearState, 0L, 0L) != 0L) ? 1U : 0U;
+    LONG desired = (LONG)UkeKbdComputeLaptopMode(pogo, hall);
+    LONG prevDesired = InterlockedExchange(&Ctx->SlateDesired, desired);
+
+    if (Force ||
+        prevDesired != desired ||
+        InterlockedCompareExchange(&Ctx->SlateSynced, -1L, -1L) != desired) {
+        InterlockedExchange(&Ctx->SlateSyncRetryCount, 0L);
+        if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) != 0 &&
+            Ctx->SlateWorkItem != NULL) {
+            WdfWorkItemEnqueue(Ctx->SlateWorkItem);
+        }
+    }
+}
+
+static VOID EvtSlateWorkItem(_In_ WDFWORKITEM WorkItem)
+{
+    PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfWorkItemGetParentObject(WorkItem));
+    LONG desired;
+    PWSTR symLinkList = NULL;
+    UNICODE_STRING targetPath;
+    WDFIOTARGET target = NULL;
+    WDF_IO_TARGET_OPEN_PARAMS openParams;
+    WDF_MEMORY_DESCRIPTOR memDesc;
+    WDF_REQUEST_SEND_OPTIONS reqOpts;
+    UCHAR curByte = 0U;
+    UCHAR writeByte = 0U;
+    ULONG_PTR bytesDone = 0;
+    NTSTATUS status;
+
+    UkeKbdWorkItemEnter(ctx);
+
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+        goto Done;
+    }
+
+    desired = InterlockedCompareExchange(&ctx->SlateDesired, -1L, -1L);
+    if (desired < 0L) {
+        goto Done;
+    }
+
+    status = IoGetDeviceInterfaces(&GUID_UKE_GPIOBUTTONS_LAPTOPSLATE_INTERFACE, NULL, 0, &symLinkList);
+    if (!NT_SUCCESS(status) || symLinkList == NULL || symLinkList[0] == L'\0') {
+        NTSTATUS recSt = NT_SUCCESS(status) ? STATUS_OBJECT_NAME_NOT_FOUND : status;
+        if (symLinkList != NULL) {
+            ExFreePool(symLinkList);
+        }
+        InterlockedExchange(&ctx->SlateSyncStatus, (LONG)recSt);
+        InterlockedIncrement(&ctx->SlateSyncRetryCount);
+        InterlockedExchange(&ctx->DiagDirty, 1);
+        goto Done;
+    }
+
+    RtlInitUnicodeString(&targetPath, symLinkList);
+    status = WdfIoTargetCreate(ctx->Device, WDF_NO_OBJECT_ATTRIBUTES, &target);
+    if (!NT_SUCCESS(status)) {
+        ExFreePool(symLinkList);
+        InterlockedExchange(&ctx->SlateSyncStatus, (LONG)status);
+        InterlockedIncrement(&ctx->SlateSyncRetryCount);
+        InterlockedExchange(&ctx->DiagDirty, 1);
+        goto Done;
+    }
+
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&openParams, &targetPath, GENERIC_READ | GENERIC_WRITE);
+    openParams.ShareAccess = 0;
+    openParams.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    status = WdfIoTargetOpen(target, &openParams);
+    ExFreePool(symLinkList);
+    symLinkList = NULL;
+
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(target);
+        InterlockedExchange(&ctx->SlateSyncStatus, (LONG)status);
+        InterlockedIncrement(&ctx->SlateSyncRetryCount);
+        InterlockedExchange(&ctx->DiagDirty, 1);
+        goto Done;
+    }
+
+    /* msgpiowin32 EvtIoRead returns 1-byte current ConvertibleSlateMode (0=Slate, 1=Laptop). */
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&memDesc, &curByte, sizeof(curByte));
+    UkeKbdInitTimeoutOpts(&reqOpts);
+    bytesDone = 0;
+    status = WdfIoTargetSendReadSynchronously(target, NULL, &memDesc, NULL, &reqOpts, &bytesDone);
+    if (NT_SUCCESS(status) && bytesDone == sizeof(curByte)) {
+        uke_u8 curNorm = (curByte != 0U) ? 1U : 0U;
+
+        if (UkeKbdSlateNeedsToggle(curNorm, (uke_u8)desired)) {
+            /* msgpiowin32 EvtIoWrite ignores byte value and toggles CurrentState. */
+            writeByte = (uke_u8)desired;
+            WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&memDesc, &writeByte, sizeof(writeByte));
+            UkeKbdInitTimeoutOpts(&reqOpts);
+            bytesDone = 0;
+            status = WdfIoTargetSendWriteSynchronously(target, NULL, &memDesc, NULL, &reqOpts, &bytesDone);
+            if (NT_SUCCESS(status)) {
+                UCHAR readBack = 0U;
+                ULONG_PTR rbBytes = 0;
+                NTSTATUS rbSt;
+
+                InterlockedIncrement(&ctx->SlateToggleCount);
+                WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&memDesc, &readBack, sizeof(readBack));
+                UkeKbdInitTimeoutOpts(&reqOpts);
+                rbSt = WdfIoTargetSendReadSynchronously(target, NULL, &memDesc, NULL, &reqOpts, &rbBytes);
+                if (NT_SUCCESS(rbSt) && rbBytes == sizeof(readBack)) {
+                    curNorm = (readBack != 0U) ? 1U : 0U;
+                } else {
+                    curNorm = (uke_u8)desired;
+                }
+            }
+        }
+
+        InterlockedExchange(&ctx->SlateObserved, (LONG)curNorm);
+        if (NT_SUCCESS(status) && (LONG)curNorm == desired) {
+            InterlockedExchange(&ctx->SlateSynced, desired);
+            InterlockedExchange(&ctx->SlateSyncRetryCount, 0L);
+        } else {
+            InterlockedIncrement(&ctx->SlateSyncRetryCount);
+        }
+    } else {
+        if (NT_SUCCESS(status)) {
+            status = STATUS_DEVICE_DATA_ERROR;
+        }
+        InterlockedIncrement(&ctx->SlateSyncRetryCount);
+    }
+
+    WdfIoTargetClose(target);
+    WdfObjectDelete(target);
+    InterlockedExchange(&ctx->SlateSyncStatus, (LONG)status);
+    InterlockedExchange(&ctx->DiagDirty, 1);
+
+Done:
+    UkeKbdWorkItemExit(ctx);
+}
+
+static DRIVER_NOTIFICATION_CALLBACK_ROUTINE UkeKbdSlatePnpNotifyCallback;
+
+static NTSTATUS UkeKbdSlatePnpNotifyCallback(
+    _In_ PVOID NotificationStructure,
+    _Inout_opt_ PVOID Context
+)
+{
+    PDEVICE_INTERFACE_CHANGE_NOTIFICATION notif = (PDEVICE_INTERFACE_CHANGE_NOTIFICATION)NotificationStructure;
+    PUKE_KBD_CTX ctx = (PUKE_KBD_CTX)Context;
+
+    if (ctx == NULL || notif == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    if (RtlCompareMemory(&notif->Event, &GUID_UKE_DEVICE_INTERFACE_ARRIVAL, sizeof(GUID)) == sizeof(GUID)) {
+        InterlockedExchange(&ctx->SlateSynced, -1L);
+        InterlockedExchange(&ctx->SlateSyncRetryCount, 0L);
+        if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
+            InterlockedCompareExchange(&ctx->SlateDesired, -1L, -1L) >= 0L &&
+            ctx->SlateWorkItem != NULL) {
+            WdfWorkItemEnqueue(ctx->SlateWorkItem);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfWorkItemGetParentObject(WorkItem));
@@ -2305,6 +2568,16 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
     UkeKbdWriteParamDword(L"AuthKeyMeta2", ctx->AuthKeyMeta2Dw);
     UkeKbdWriteParamDword(L"AuthCompleted", (ULONG)InterlockedCompareExchange(&ctx->AuthCompleted, 0, 0));
     UkeKbdWriteParamDword(L"LastAuthStep5Reply", ctx->LastAuthStep5Reply);
+    UkeKbdWriteParamDword(L"SlateDesired", (ULONG)InterlockedCompareExchange(&ctx->SlateDesired, -1L, -1L));
+    UkeKbdWriteParamDword(L"SlateSynced", (ULONG)InterlockedCompareExchange(&ctx->SlateSynced, -1L, -1L));
+    UkeKbdWriteParamDword(L"SlateObserved", (ULONG)InterlockedCompareExchange(&ctx->SlateObserved, -1L, -1L));
+    UkeKbdWriteParamDword(L"SlateSyncStatus", (ULONG)InterlockedCompareExchange(&ctx->SlateSyncStatus, 0L, 0L));
+    UkeKbdWriteParamDword(L"SlateToggleCount", (ULONG)InterlockedCompareExchange(&ctx->SlateToggleCount, 0L, 0L));
+    UkeKbdWriteParamDword(L"BacklightHostControlled", (ULONG)InterlockedCompareExchange(&ctx->BacklightHostControlled, 0L, 0L));
+    UkeKbdWriteParamDword(L"BacklightFeatGetCount", (ULONG)InterlockedCompareExchange(&ctx->BacklightFeatGetCount, 0L, 0L));
+    UkeKbdWriteParamDword(L"BacklightHostWriteCount", (ULONG)InterlockedCompareExchange(&ctx->BacklightHostWriteCount, 0L, 0L));
+    UkeKbdWriteParamDword(L"BacklightBtnSubmitCount", (ULONG)InterlockedCompareExchange(&ctx->BacklightBtnSubmitCount, 0L, 0L));
+    UkeKbdWriteParamDword(L"LastBacklightHostLevel", ctx->LastBacklightHostLevel);
 
 Done:
     UkeKbdWorkItemExit(ctx);
@@ -2511,6 +2784,15 @@ static VOID EvtDiagTimer(_In_ WDFTIMER Timer)
         ctx->DiagWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->DiagWorkItem);
     }
+
+    if (ctx->SlateWorkItem != NULL) {
+        LONG desired = InterlockedCompareExchange(&ctx->SlateDesired, -1L, -1L);
+        if (desired >= 0L &&
+            InterlockedCompareExchange(&ctx->SlateSynced, -1L, -1L) != desired &&
+            InterlockedCompareExchange(&ctx->SlateSyncRetryCount, 0L, 0L) < UKE_KBD_SLATE_SYNC_RETRY_MAX) {
+            WdfWorkItemEnqueue(ctx->SlateWorkItem);
+        }
+    }
 }
 
 static VOID EvtLedRetryTimer(_In_ WDFTIMER Timer)
@@ -2544,8 +2826,27 @@ static VOID EvtVhfGetFeature(
     uke_u32 written = 0U;
     uke_u8 tpMode = UKE_KBD_TP_INPUT_MODE_MOUSE;
     uke_u8 tpSel = 0x03U;
+    uke_u8 curBl = 0x3CU;
 
     UNREFERENCED_PARAMETER(VhfOperationContext);
+
+    if (ctx != NULL) {
+        curBl = ctx->BacklightLevel;
+    }
+
+    if (HidTransferPacket != NULL &&
+        HidTransferPacket->reportBuffer != NULL &&
+        UkeKbdBuildBacklightFeatureReport(HidTransferPacket->reportId, curBl, featBuf, sizeof(featBuf), &written) &&
+        HidTransferPacket->reportBufferLen >= written) {
+        RtlZeroMemory(HidTransferPacket->reportBuffer, HidTransferPacket->reportBufferLen);
+        RtlCopyMemory(HidTransferPacket->reportBuffer, featBuf, written);
+        if (ctx != NULL) {
+            InterlockedIncrement(&ctx->BacklightFeatGetCount);
+            InterlockedExchange(&ctx->DiagDirty, 1);
+        }
+        (void)VhfAsyncOperationComplete(VhfOperationHandle, STATUS_SUCCESS);
+        return;
+    }
 
     if (ctx != NULL) {
         InterlockedIncrement(&ctx->TpGetFeatCount);
@@ -2601,6 +2902,7 @@ static VOID EvtVhfWriteReport(
 {
     PUKE_KBD_CTX ctx = (PUKE_KBD_CTX)VhfClientContext;
     uke_u8 capsOn = 0U;
+    uke_u8 blLevel = 0U;
 
     UNREFERENCED_PARAMETER(VhfOperationContext);
 
@@ -2633,6 +2935,21 @@ static VOID EvtVhfWriteReport(
                 if (ctx->LedRetryTimer != NULL) {
                     WdfTimerStart(ctx->LedRetryTimer, WDF_REL_TIMEOUT_IN_MS(80U));
                 }
+            }
+        } else if (UkeKbdParseBacklightOutputReport(
+                HidTransferPacket->reportId,
+                HidTransferPacket->reportBuffer,
+                HidTransferPacket->reportBufferLen,
+                &blLevel)) {
+            InterlockedExchange(&ctx->BacklightHostControlled, 1L);
+            InterlockedIncrement(&ctx->BacklightHostWriteCount);
+            ctx->LastBacklightHostLevel = (ULONG)blLevel;
+            ctx->BacklightLevel = blLevel;
+            InterlockedExchange(&ctx->PendingBacklightLevel, (LONG)blLevel);
+            InterlockedExchange(&ctx->DiagDirty, 1);
+            if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
+                ctx->LedWorkItem != NULL) {
+                WdfWorkItemEnqueue(ctx->LedWorkItem);
             }
         }
     }
@@ -2753,6 +3070,31 @@ static NTSTATUS EvtDevicePrepareHardware(
         }
     }
 
+    if (ctx->SlateWorkItem == NULL) {
+        WDF_WORKITEM_CONFIG wiCfg;
+        WDF_OBJECT_ATTRIBUTES wiAttrs;
+        WDF_WORKITEM_CONFIG_INIT(&wiCfg, EvtSlateWorkItem);
+        wiCfg.AutomaticSerialization = FALSE;
+        WDF_OBJECT_ATTRIBUTES_INIT(&wiAttrs);
+        wiAttrs.ParentObject = Device;
+        status = WdfWorkItemCreate(&wiCfg, &wiAttrs, &ctx->SlateWorkItem);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
+    if (ctx->SlatePnpNotifEntry == NULL) {
+        (void)IoRegisterPlugPlayNotification(
+            EventCategoryDeviceInterfaceChange,
+            PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
+            (PVOID)&GUID_UKE_GPIOBUTTONS_LAPTOPSLATE_INTERFACE,
+            WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Device)),
+            UkeKbdSlatePnpNotifyCallback,
+            ctx,
+            &ctx->SlatePnpNotifEntry
+        );
+    }
+
     if (ctx->DiagTimer == NULL) {
         WDF_TIMER_CONFIG tCfg;
         WDF_OBJECT_ATTRIBUTES tAttrs;
@@ -2807,6 +3149,10 @@ static NTSTATUS EvtDeviceReleaseHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     InterlockedExchange(&ctx->DeviceReady, 0);
+    if (ctx->SlatePnpNotifEntry != NULL) {
+        (void)IoUnregisterPlugPlayNotificationEx(ctx->SlatePnpNotifEntry);
+        ctx->SlatePnpNotifEntry = NULL;
+    }
     if (ctx->DiagTimer != NULL) {
         WdfTimerStop(ctx->DiagTimer, TRUE);
     }
@@ -2867,6 +3213,8 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     InterlockedExchange(&ctx->AuthCompleted, 0);
     InterlockedExchange(&ctx->AuthRetryCount, 0);
     InterlockedExchange(&ctx->ReleaseLostInputPending, 0);
+    InterlockedExchange(&ctx->SlateSynced, -1L);
+    InterlockedExchange(&ctx->SlateSyncRetryCount, 0L);
     InterlockedExchange(&ctx->BootloaderSeen, 0);
     InterlockedExchange(&ctx->BootloaderRetryPending, 0);
     InterlockedExchange(&ctx->BootloaderConfirmed, 0);
@@ -3033,6 +3381,10 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     KeInitializeEvent(&ctx->WorkItemsIdleEvent, NotificationEvent, TRUE);
     ctx->PendingLedState = -1L;
     ctx->PendingBacklightLevel = -1L;
+    ctx->BacklightHostControlled = 0L;
+    ctx->SlateDesired = -1L;
+    ctx->SlateSynced = -1L;
+    ctx->SlateObserved = -1L;
     ctx->TpInputMode = (LONG)UKE_KBD_TP_INPUT_MODE_MOUSE;
     ctx->TpSelectiveFlags = 0x03L;
     ctx->BacklightLevel = 0x3CU;

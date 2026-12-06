@@ -310,9 +310,10 @@
       "status": "ACCEPTED",
       "role": "Nanosic Pogo keyboard and touchpad",
       "devices": [
-        "ACPI\\UKEK0001"
+        "ACPI\\UKEK0001",
+        "ACPI\\UKES0060"
       ],
-      "verified": "v1.0.0.18: Host tests pass; PnP status 0; Pogo hot-plug, cold boot, typing, touchpad, and one-shot clean-room 5-step Nanosic mutual authentication via uke-qtee (AuthCompleted=1, LastAuthStep=5, zero watchdog power-cycles/resets, zero idle re-auth loop) verified on device.",
+      "verified": "v1.0.0.21: Host tests pass (49 assertions); PnP status 0; Pogo hot-plug, cold boot, typing, touchpad, one-shot clean-room 5-step Nanosic mutual auth via uke-qtee (AuthCompleted=1, LastAuthStep=5, zero watchdog resets), Laptop/Slate posture sync via ACPI\\UKES0060 (PNP0C60 -> msgpiowin32, ConvertibleSlateMode 1/0), and native Windows 11 HID Keyboard Backlight (0x0C/0x07, Dynamic Lighting/BacklightServer slider + Ctrl+Alt+Up/Down) verified on device.",
       "limits": "Requires the Nanosic MCU firmware from the user's own device; firmware is not in this repository.",
       "summary": "Nanosic Pogo keyboard/touchpad VHF driver.",
       "summary_zh": "Nanosic Pogo 键盘/触控板 VHF 驱动。",

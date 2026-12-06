@@ -2,7 +2,7 @@
 #include "uke_kbd_proto.h"
 
 /*
- * 532-byte multi-collection HID descriptor (Windows 11 Precision Touchpad compliant):
+ * 617-byte multi-collection HID descriptor (Windows 11 Precision Touchpad + Native Backlight):
  *   Col1 (0x05): Boot Keyboard (9B Input, 2B LED Output)
  *   Col2 (0x02): Mouse (8B Input: 5 buttons + 16-bit rel X/Y/Wheel; PTP Mouse Compatibility Mode)
  *   Col3 (0x19/0x1D/0x1E): Windows Precision Touchpad (23B Input w/ 16-bit Scan Time,
@@ -10,6 +10,7 @@
  *                          257B PTPHQA Certification Feature)
  *   Col4 (0x1B/0x1C): PTP Configuration TLC (Input Mode 0=Mouse/3=PTP + Selective Reporting)
  *   Col5 (0x06): Consumer Control (3B Input)
+ *   Col6 (0x07/0x08/0x09): Windows 11 Native Keyboard Backlight (Consumer Page 0x0C / Usage 0x07)
  */
 const uke_u8 g_UkeKbdHidDescriptor[UKE_KBD_HID_DESC_LEN] = {
     /* Col1: Keyboard (61 bytes) */
@@ -61,7 +62,16 @@ const uke_u8 g_UkeKbdHidDescriptor[UKE_KBD_HID_DESC_LEN] = {
     0x03U, 0xC0U, 0xC0U,
     /* Col5: Consumer Control (25 bytes) */
     0x05U, 0x0CU, 0x09U, 0x01U, 0xA1U, 0x01U, 0x85U, 0x06U, 0x15U, 0x00U, 0x26U, 0x80U, 0x03U, 0x19U, 0x00U, 0x2AU,
-    0x80U, 0x03U, 0x75U, 0x10U, 0x95U, 0x01U, 0x81U, 0x00U, 0xC0U
+    0x80U, 0x03U, 0x75U, 0x10U, 0x95U, 0x01U, 0x81U, 0x00U, 0xC0U,
+    /* Col6: Windows 11 Native Keyboard Backlight TLC (85 bytes, Page 0x0C / Usage 0x07) */
+    0x35U, 0x00U, 0x45U, 0x00U, 0x55U, 0x00U, 0x65U, 0x00U,
+    0x05U, 0x0CU, 0x09U, 0x07U, 0xA1U, 0x01U,
+    0x85U, 0x07U, 0x09U, 0x79U, 0x09U, 0x7AU, 0x09U, 0x7CU, 0x0AU, 0x15U, 0x05U, 0x09U, 0x7FU,
+    0x15U, 0x00U, 0x25U, 0x01U, 0x75U, 0x01U, 0x95U, 0x05U, 0x81U, 0x02U, 0x95U, 0x03U, 0x81U, 0x03U,
+    0x85U, 0x07U, 0x09U, 0x7BU, 0x15U, 0x00U, 0x25U, 0x64U, 0x75U, 0x08U, 0x95U, 0x01U, 0x91U, 0x02U,
+    0x85U, 0x08U, 0x0AU, 0x17U, 0x05U, 0x15U, 0x00U, 0x25U, 0x64U, 0x75U, 0x08U, 0x95U, 0x04U, 0xB1U, 0x02U,
+    0x85U, 0x09U, 0x09U, 0x7BU, 0x15U, 0x00U, 0x25U, 0x64U, 0x75U, 0x08U, 0x95U, 0x01U, 0xB1U, 0x02U,
+    0xC0U
 };
 
 static const uke_u8 g_MsDefaultPtpHqaBlob[256] = {
@@ -1216,4 +1226,176 @@ int UkeKbdBuildBootDataPkt(
 
     *outChunkLen = chunkLen;
     return 1;
+}
+
+uke_u8 UkeKbdComputeLaptopMode(uke_u8 pogoConnected, uke_u8 hallNear)
+{
+    return (pogoConnected != 0U && hallNear == 0U) ? 1U : 0U;
+}
+
+int UkeKbdSlateNeedsToggle(uke_u8 currentMode, uke_u8 desiredMode)
+{
+    return ((currentMode != 0U) != (desiredMode != 0U)) ? 1 : 0;
+}
+
+int UkeKbdBuildBacklightFeatureReport(
+    uke_u8 reportId,
+    uke_u8 curLevel,
+    uke_u8 *outBuf,
+    uke_u32 outBufCap,
+    uke_u32 *outBytesWritten
+)
+{
+    if (outBuf == 0 || outBytesWritten == 0) {
+        return 0;
+    }
+
+    if (reportId == UKE_KBD_REPORT_ID_BL_SUGGEST) {
+        if (outBufCap < UKE_KBD_BL_SUGGEST_FEAT_LEN) {
+            return 0;
+        }
+        outBuf[0] = UKE_KBD_REPORT_ID_BL_SUGGEST;
+        outBuf[1] = 0x00U;
+        outBuf[2] = 0x1EU;
+        outBuf[3] = 0x3CU;
+        outBuf[4] = UKE_KBD_BL_MAX_LEVEL;
+        *outBytesWritten = UKE_KBD_BL_SUGGEST_FEAT_LEN;
+        return 1;
+    }
+
+    if (reportId == UKE_KBD_REPORT_ID_BL_INIT) {
+        if (outBufCap < UKE_KBD_BL_INIT_FEAT_LEN) {
+            return 0;
+        }
+        outBuf[0] = UKE_KBD_REPORT_ID_BL_INIT;
+        outBuf[1] = (curLevel > UKE_KBD_BL_MAX_LEVEL) ? UKE_KBD_BL_MAX_LEVEL : curLevel;
+        *outBytesWritten = UKE_KBD_BL_INIT_FEAT_LEN;
+        return 1;
+    }
+
+    return 0;
+}
+
+int UkeKbdParseBacklightOutputReport(
+    uke_u8 reportId,
+    const uke_u8 *buf,
+    uke_u32 len,
+    uke_u8 *outLevel
+)
+{
+    uke_u8 v;
+
+    if (buf == 0 || len == 0U || outLevel == 0) {
+        return 0;
+    }
+    if (!(reportId == UKE_KBD_REPORT_ID_BL ||
+          (reportId == 0U && len >= 2U && buf[0] == UKE_KBD_REPORT_ID_BL))) {
+        return 0;
+    }
+
+    if (len >= 2U && buf[0] == UKE_KBD_REPORT_ID_BL) {
+        v = buf[1];
+    } else if (len == 1U && reportId == UKE_KBD_REPORT_ID_BL) {
+        v = buf[0];
+    } else {
+        return 0;
+    }
+
+    *outLevel = (v > UKE_KBD_BL_MAX_LEVEL) ? UKE_KBD_BL_MAX_LEVEL : v;
+    return 1;
+}
+
+uke_u8 UkeKbdMapBacklightKeyToButtonMask(
+    uke_u8 isFnSpace,
+    uke_u16 consUsage
+)
+{
+    if (isFnSpace != 0U) {
+        return UKE_KBD_BL_BTN_NEXT;
+    }
+    if (consUsage == 0x0079U) {
+        return UKE_KBD_BL_BTN_INC;
+    }
+    if (consUsage == 0x007AU) {
+        return UKE_KBD_BL_BTN_DEC;
+    }
+    if (consUsage == 0x007CU) {
+        return UKE_KBD_BL_BTN_OOC;
+    }
+    if (consUsage == 0x007FU) {
+        return UKE_KBD_BL_BTN_AUTO;
+    }
+    return 0U;
+}
+
+int UkeKbdFilterBacklightCombo(
+    UKE_KBD_FN_STATE *state,
+    uke_u8 *kbdRep9,
+    uke_u8 *outBlBtnMask
+)
+{
+    uke_u8 mod;
+    uke_u8 ctrlAltOnly;
+    uke_u8 upNow = 0U;
+    uke_u8 downNow = 0U;
+    uke_u8 outKeys[6];
+    uke_u32 outCount = 0U;
+    uke_u8 mask = 0U;
+    int stripped = 0;
+    uke_u32 i;
+
+    if (outBlBtnMask != 0) {
+        *outBlBtnMask = 0U;
+    }
+    if (state == 0 || kbdRep9 == 0) {
+        return 0;
+    }
+
+    mod = kbdRep9[1];
+    ctrlAltOnly = (uke_u8)(((mod & UKE_KBD_MOD_CTRL_MASK) != 0U) &&
+                           ((mod & UKE_KBD_MOD_ALT_MASK) != 0U) &&
+                           ((mod & UKE_KBD_MOD_OTHER_MASK) == 0U) &&
+                           (state->FnDown == 0U));
+
+    for (i = 0U; i < 6U; ++i) {
+        outKeys[i] = 0U;
+    }
+
+    for (i = 0U; i < 6U; ++i) {
+        uke_u8 k = kbdRep9[3U + i];
+        if (k == 0U) {
+            continue;
+        }
+        if (ctrlAltOnly && k == UKE_KBD_HID_KEY_UP) {
+            upNow = 1U;
+            stripped = 1;
+            continue;
+        }
+        if (ctrlAltOnly && k == UKE_KBD_HID_KEY_DOWN) {
+            downNow = 1U;
+            stripped = 1;
+            continue;
+        }
+        if (outCount < 6U) {
+            outKeys[outCount++] = k;
+        }
+    }
+
+    for (i = 0U; i < 6U; ++i) {
+        kbdRep9[3U + i] = outKeys[i];
+    }
+
+    if (upNow && !state->PrevBlUpAction) {
+        mask |= UKE_KBD_BL_BTN_INC;
+    }
+    if (downNow && !state->PrevBlDownAction) {
+        mask |= UKE_KBD_BL_BTN_DEC;
+    }
+    state->PrevBlUpAction = upNow;
+    state->PrevBlDownAction = downNow;
+
+    if (outBlBtnMask != 0) {
+        *outBlBtnMask = mask;
+    }
+    return stripped;
 }

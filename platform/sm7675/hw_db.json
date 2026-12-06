@@ -241,7 +241,7 @@
     { "driver": "uke-tsens", "inf": "drivers/uke-tsens/uke_tsens.inf", "ids": ["ACPI\\UKET0002"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-wpss", "inf": "drivers/uke-wpss/inf/uke_wpss.inf", "ids": ["ACPI\\UKEW6750"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-bt", "inf": "drivers/uke-bt/uke_bt.inf", "ids": ["ACPI\\UKEB0002", "ROOT\\UKEBT6750"], "provenance": "SILICON_VERIFIED", "production": true },
-    { "driver": "uke-kbd", "inf": "drivers/uke-kbd/uke_kbd.inf", "ids": ["ACPI\\UKEK0001"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-kbd", "inf": "drivers/uke-kbd/uke_kbd.inf", "ids": ["ACPI\\UKEK0001", "ACPI\\UKES0060"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-ir", "inf": "drivers/uke-ir/uke_ir.inf", "ids": ["ACPI\\UKEI0001", "ROOT\\UKEIR0"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-sensors", "inf": "drivers/uke-sensors/uke_sensors.inf", "ids": ["ACPI\\UKES0005", "ROOT\\UKESENSORS0"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-touch-hid", "inf": "drivers/uke-touch-hid/uke_touch_hid.inf", "ids": ["ACPI\\UKET0001"], "provenance": "SILICON_VERIFIED", "production": true },
