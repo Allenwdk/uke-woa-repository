@@ -1,6 +1,6 @@
 # uke-pen
 
-**Status:** `ACCEPTED` (M80p baseline on device; P81c native stack offline-built & host-verified, pending device test)  
+**Status:** `ACCEPTED` (M80p baseline & P81c native stack live-verified on Pad 7 / Windows 11)  
 **License:** MIT  
 **Role:** Integrated native Windows 11 stylus digitizer (Focus Pen Pro P81c `0022:5081` & Focus Pen M80p `0022:4D80`)  
 **Device IDs:** `ACPI\UKEP0001`, `BTHLEDEVICE\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&010022_PID&5081`
@@ -13,7 +13,9 @@
   - `uke_pen_hidfix_test` (16 assertions)
   - `uke_bridge_host_test` (76 assertions)
   - `autopair_host_test` (480 assertions incl. P81c `0xFEF5` & dynamic dock MAC swap)
-- ARM64 KMDF 1.33 drivers (`uke_pen.sys` 1.0.0.11, `uke_pen_hidfix.sys` 1.0.0.8) & helpers (`UkePenBridge.exe`, `UkePanelCapture.exe`, `UkePenAutoPair.exe`, `UkePenProRadio.exe`) compiled, `InfVerif /v` passed, test-signed & catalog-verified offline. Physical P81c hardware validation on Windows 11 26H2 pending.
+- ARM64 KMDF 1.33 drivers (`uke_touch_hid.sys` 1.0.0.16, `uke_battery.sys` 1.0.0.16, `uke_pen.sys` 1.0.0.11, `uke_pen_hidfix.sys` 1.0.0.8) & helpers (`UkePenBridge.exe`, `UkePanelCapture.exe`, windowless `UkePenAutoPair.exe`, windowless `UkePenProRadio.exe`) compiled, `InfVerif /v` passed, catalog-signed, and live-verified on Xiaomi Pad 7 (Windows 11 26H2 Build 26300):
+  - All active ACPI/SPMI DevNodes running cleanly (`PnP status 0`, `need_reboot=False`); VHF `COL01` Pen (`InLen=23 OutLen=7 FeatLen=51`, Feature Report 4 returning all 12 Simple Haptics waveforms + duration table), `COL02` Keyboard, and `COL03` Radial Controller live.
+  - Physical Focus Pen Pro (P81c `0022:5081`, FW `1.1.0`, `caps=0x0371`, 95% battery) verified end-to-end: magnetic dock MAC -> `UkePenAutoPair` silent BLE pairing (`protection_ok=1`) -> `uke_pen_hidfix` (`Xiaomi Focus Pen Pro BLE HID Device (Native Filter)`) -> `UkePenProRadio` (`FE10/FE11/FE12` radio init + `5C/5A/5F/63/59/5B/51` configuration).
 
 ## Architecture (Native Focus Pen Pro P81c + M80p)
 
