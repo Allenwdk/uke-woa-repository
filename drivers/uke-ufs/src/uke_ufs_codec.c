@@ -90,6 +90,70 @@ void UkeUfsEncodeQueryDesc(
     q->LengthBe = UkeSwap16(length);
 }
 
+void UkeUfsEncodeQueryWriteAttr(
+    UKE_UFS_UCD_SLOT* slot,
+    uint8_t taskTag,
+    uint8_t idn,
+    uint32_t value
+) {
+    UKE_UFSHCI_QUERY_UPIU* q;
+    uke_zero(slot->ReqBytes, sizeof(slot->ReqBytes));
+    uke_zero(slot->RespBytes, sizeof(slot->RespBytes));
+    q = (UKE_UFSHCI_QUERY_UPIU*)slot->ReqBytes;
+    q->Hdr.TransType = UFS_UPIU_TX_QUERY_REQ;
+    q->Hdr.TaskTag = taskTag;
+    q->Hdr.QueryFuncOrRsvd = UFS_QUERY_FUNC_STD_WRITE;
+    q->Opcode = UFS_QUERY_OP_WRITE_ATTR;
+    q->Idn = idn;
+    q->Index = 0u;
+    q->Selector = 0u;
+    q->ValueBe = UkeSwap32(value);
+}
+
+uint64_t UkeUfsParseUnitLogicalBlockCount(const uint8_t* unitDesc, uint32_t unitDescLen) {
+    uint64_t val = 0ull;
+    uint32_t i;
+    /* JEDEC JESD220 Unit Descriptor: qLogicalBlockCount is big-endian 8B at offset 0x0B..0x12. */
+    if (unitDesc == NULL || unitDescLen < 0x13u) {
+        return 0ull;
+    }
+    for (i = 0u; i < 8u; ++i) {
+        val = (val << 8) | (uint64_t)unitDesc[0x0Bu + i];
+    }
+    return val;
+}
+
+int UkeUfsIsGptMetadataRangeAllowed(
+    uint8_t lun,
+    uint64_t startLba,
+    uint32_t blockCount,
+    uint64_t lunTotalBlocks
+) {
+    uint64_t endExclusive;
+    if (lun != 0u && lun != 1u && lun != 2u && lun != 4u) {
+        return 0;
+    }
+    if (blockCount == 0u || blockCount > 4u) {
+        return 0;
+    }
+    if (lunTotalBlocks < 32ull || startLba > lunTotalBlocks || (uint64_t)blockCount > (lunTotalBlocks - startLba)) {
+        return 0;
+    }
+    if (startLba > 0xFFFFFFFFull) {
+        return 0;
+    }
+    endExclusive = startLba + (uint64_t)blockCount;
+    /* Primary GPT metadata ONLY: LBAs 1..5 (never MBR LBA 0, never partition payload LBAs >= 6). */
+    if (startLba >= 1ull && endExclusive <= 6ull) {
+        return 1;
+    }
+    /* Backup GPT metadata ONLY: last 16 LBAs of the LUN. */
+    if (startLba >= (lunTotalBlocks - 16ull) && endExclusive <= lunTotalBlocks) {
+        return 1;
+    }
+    return 0;
+}
+
 int UkeUfsRpmbIsReadOnlyFrame(const uint8_t* frame512) {
     uint16_t msgType;
     if (frame512 == NULL) {

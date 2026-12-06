@@ -168,6 +168,13 @@ ULONG UkeUfsRpmbReadFrames(
     _Out_writes_bytes_(RspBufCap) PUCHAR RspBuf,
     _In_ ULONG RspBufCap
 );
+ULONG UkeUfsGptWriteLbas(
+    _In_ PUKE_UFS_EXTENSION Ext,
+    _Inout_ UKE_UFS_GPT_WRITE_HDR* Hdr,
+    _In_reads_bytes_(DataLen) const UCHAR* Data,
+    _In_ ULONG DataLen
+);
+ULONG UkeUfsSetBootLunEn(_In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG BootLunEn);
 
 BOOLEAN UkeUfsSendUic(
     _In_ PUKE_UFS_EXTENSION Ext,

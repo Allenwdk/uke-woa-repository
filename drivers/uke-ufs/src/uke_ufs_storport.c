@@ -526,6 +526,30 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
                     sic->ReturnCode = UKE_UFS_RPMB_ERR_INVALID;
                     srbSt = SRB_STATUS_SUCCESS;
                 }
+            } else if (sic->HeaderLength >= sizeof(SRB_IO_CONTROL) &&
+                       sic->Signature[0] == 'U' && sic->Signature[1] == 'K' &&
+                       sic->Signature[2] == 'E' && sic->Signature[3] == 'G' &&
+                       sic->Signature[4] == 'P' && sic->Signature[5] == 'T' &&
+                       sic->Signature[6] == '0' && sic->Signature[7] == '0') {
+                ULONG hdrLen = sic->HeaderLength;
+                ULONG payloadAvail = (bufLen >= hdrLen) ? (bufLen - hdrLen) : 0u;
+                PUCHAR payload = (PUCHAR)dataBuf + hdrLen;
+                if (sic->ControlCode == UKE_UFS_GPT_CTL_WRITE_LBA &&
+                    payloadAvail >= sizeof(UKE_UFS_GPT_WRITE_HDR)) {
+                    UKE_UFS_GPT_WRITE_HDR* gh = (UKE_UFS_GPT_WRITE_HDR*)payload;
+                    const UCHAR* dataPtr = payload + sizeof(UKE_UFS_GPT_WRITE_HDR);
+                    ULONG dataLen = payloadAvail - (ULONG)sizeof(UKE_UFS_GPT_WRITE_HDR);
+                    sic->ReturnCode = UkeUfsGptWriteLbas(ext, gh, dataPtr, dataLen);
+                    srbSt = SRB_STATUS_SUCCESS;
+                } else if (sic->ControlCode == UKE_UFS_GPT_CTL_SET_BOOT_LUN &&
+                           payloadAvail >= sizeof(UKE_UFS_GPT_BOOTLUN_REQ)) {
+                    UKE_UFS_GPT_BOOTLUN_REQ* br = (UKE_UFS_GPT_BOOTLUN_REQ*)payload;
+                    sic->ReturnCode = UkeUfsSetBootLunEn(ext, br->BootLunEn);
+                    srbSt = SRB_STATUS_SUCCESS;
+                } else {
+                    sic->ReturnCode = UKE_UFS_GPT_ERR_INVALID;
+                    srbSt = SRB_STATUS_SUCCESS;
+                }
             }
         }
         SrbSetSrbStatus(req, srbSt);

@@ -9,7 +9,7 @@ Signature   = "$WINDOWS NT$"
 Class       = SCSIAdapter
 ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
-DriverVer   = 12/06/2026,1.0.0.3
+DriverVer   = 12/06/2026,1.0.0.4
 CatalogFile = uke_ufs.cat
 PnpLockdown = 1
 

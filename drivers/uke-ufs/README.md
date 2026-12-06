@@ -7,11 +7,11 @@
 
 ## Verification
 
-v1.0.0.3: Microsoft boot-drive & dump-mode compliant (dump=1/hiber=1, <=12 KiB dump pool, pure storport.sys imports, zero registry in dump mode) plus strictly read-only UFS WLUN `0xC4` RPMB bridge (`IOCTL_SCSI_MINIPORT` `"UKERPMB0"`, hard-blocking write/key-program frames); live-verified HS-G4 Rate-B 2-Lane boot with `dump_uke_ufs.sys` and `uke-qtee` RPMB reads.
+v1.0.0.4: Microsoft boot-drive & dump-mode compliant, strictly read-only UFS WLUN `0xC4` RPMB bridge (`"UKERPMB0"`), plus surgical GPT-metadata-only A/B slot switch & `bBootLunEn` miniport IOCTL (`"UKEGPT00"`, restricted to Primary LBA 1..5 / Backup last 16 LBAs on LUN 0/1/2/4); live-verified Slot B Windows <-> Slot A Android round-trip.
 
 ## Limits
 
-Boot-critical storage driver. The write window is restricted to the Windows partition; it does not write GPT, ESP, or boot partitions.
+Boot-critical storage driver. Standard SCSI writes remain restricted to the Windows write window (LUN 1..5 stay Read-Only); only authenticated `"UKEGPT00"` miniport IOCTLs can update GPT metadata LBAs and `bBootLunEn`.
 
 ## Build
 

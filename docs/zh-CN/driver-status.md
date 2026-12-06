@@ -8,7 +8,7 @@
 
 | 驱动 | 状态 | 说明 | 设备 ID | 验证 |
 |---|---|---|---|---|
-| `uke-ufs` | ACCEPTED | SM7675 UFS 主机控制器 miniport，Windows 启动存储路径。 | `ACPI\UKE0001`<br>`ACPI\QCOM24A5` | v1.0.0.3: Microsoft boot-drive & dump-mode compliant (dump=1/hiber=1, <=12 KiB dump pool, pure storport.sys imports, zero registry in dump mode) + 只读 UFS WLUN 0xC4 RPMB 桥接（`IOCTL_SCSI_MINIPORT` `"UKERPMB0"`，硬拦截写/烧录帧）；真机 HS-G4 Rate-B 2-Lane 启动、`dump_uke_ufs.sys` 与 `uke-qtee` RPMB 读取已验证。 |
+| `uke-ufs` | ACCEPTED | SM7675 UFS 主机控制器 miniport，Windows 启动存储路径。 | `ACPI\UKE0001`<br>`ACPI\QCOM24A5` | v1.0.0.4: 符合微软启动盘/dump 规范、只读 UFS WLUN 0xC4 RPMB 桥接（`"UKERPMB0"`），并新增仅限 GPT 元数据 LBA（LUN 0/1/2/4 的主 GPT LBA 1..5 与备 GPT 末尾 16 LBA）及 `bBootLunEn` 的双系统安全切槽 IOCTL（`"UKEGPT00"`，保持 LUN1~5 只读与 LUN0 写窗口隔离不变）；真机验证槽位 B Windows ↔ 槽位 A Android 完整往返切换。 |
 | `uke-gpio` | ACCEPTED | SM7675 TLMM GPIO 控制器驱动。 | `ACPI\UKEG0001` | Host tests pass; PnP status 0 in the golden baseline. |
 | `uke-qup-i2c` | ACCEPTED | QUPv3 GENI I2C 主机控制器驱动。 | `ACPI\UKEI0000`<br>`ACPI\UKEI0003`<br>`ACPI\UKEI000A` | Host tests pass; bus instances enumerate with PnP status 0 in the golden baseline（按 ADR-001，I2C9 由 `uke-audio` 独占）。 |
 | `uke-qup-spi` | ACCEPTED | QUPv3 GENI SPI 主机控制器驱动。 | `ACPI\UKES0004` | v1.0.0.8: Host tests pass；PnP status 0；真机验证 SE 中断风暴 / `DPC_WATCHDOG_VIOLATION` 修复与持续 DMA 传输（`SpiD0SeIrqEn=0`、`DbgIsrFalseCount=0`）。 |

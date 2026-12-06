@@ -60,6 +60,39 @@ typedef struct _UKE_UFS_RPMB_READ_HDR {
     uint8_t  ReqFrame[UKE_UFS_RPMB_FRAME_BYTES]; /* Input: 512B read-only RPMB request frame */
 } UKE_UFS_RPMB_READ_HDR;
 
+/*
+ * Surgical GPT-metadata-only A/B slot switching contract ("UKEGPT00").
+ * Keeps Windows LUN1..5 read-only & LUN0 write-window intact while permitting
+ * authenticated Admin slot-switch tools to update ONLY GPT metadata LBAs
+ * (Primary LBA 1..5 or Backup last 16 LBAs on LUN 0/1/2/4) and bBootLunEn (1 or 2).
+ */
+#define UKE_UFS_GPT_SIGNATURE         "UKEGPT00"
+#define UKE_UFS_GPT_CTL_WRITE_LBA     0x55475001u
+#define UKE_UFS_GPT_CTL_SET_BOOT_LUN  0x55475002u
+
+#define UKE_UFS_GPT_BLOCK_BYTES       4096u
+#define UKE_UFS_GPT_MAX_BLOCKS        4u
+
+#define UKE_UFS_GPT_OK                0u
+#define UKE_UFS_GPT_ERR_INVALID       1u
+#define UKE_UFS_GPT_ERR_DENIED        2u
+#define UKE_UFS_GPT_ERR_NOT_READY     3u
+#define UKE_UFS_GPT_ERR_BUSY          4u
+#define UKE_UFS_GPT_ERR_IO            5u
+
+typedef struct _UKE_UFS_GPT_WRITE_HDR {
+    uint32_t Lun;            /* Input: 0, 1, 2, or 4 */
+    uint32_t BlockCount;     /* Input: 1..4 (4 KiB blocks immediately following header) */
+    uint64_t StartLba;       /* Input: must fall within Primary (1..5) or Backup (last 16) GPT */
+    uint32_t OutScsiStatus;  /* Output: SCSI status byte */
+    uint32_t OutReserved;
+} UKE_UFS_GPT_WRITE_HDR;
+
+typedef struct _UKE_UFS_GPT_BOOTLUN_REQ {
+    uint32_t BootLunEn;      /* Input: 1 = Boot LUN A (LUN1), 2 = Boot LUN B (LUN2) */
+    uint32_t OutReserved;
+} UKE_UFS_GPT_BOOTLUN_REQ;
+
 #ifdef __cplusplus
 }
 #endif

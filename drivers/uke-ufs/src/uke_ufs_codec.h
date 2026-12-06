@@ -53,6 +53,22 @@ void UkeUfsEncodeQueryDesc(
     uint16_t length
 );
 
+void UkeUfsEncodeQueryWriteAttr(
+    UKE_UFS_UCD_SLOT* slot,
+    uint8_t taskTag,
+    uint8_t idn,
+    uint32_t value
+);
+
+uint64_t UkeUfsParseUnitLogicalBlockCount(const uint8_t* unitDesc, uint32_t unitDescLen);
+
+int UkeUfsIsGptMetadataRangeAllowed(
+    uint8_t lun,
+    uint64_t startLba,
+    uint32_t blockCount,
+    uint64_t lunTotalBlocks
+);
+
 /* Strictly read-only RPMB helpers (WLUN 0xC4, blocks all write/program-key opcodes) */
 int UkeUfsRpmbIsReadOnlyFrame(const uint8_t* frame512);
 void UkeUfsRpmbBuildSecOutCdb(uint8_t cdb12[12], uint32_t xferBytes);

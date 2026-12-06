@@ -901,3 +901,150 @@ ULONG UkeUfsRpmbReadFrames(
     Hdr->OutStage = 0u;
     return UKE_UFS_RPMB_OK;
 }
+
+ULONG UkeUfsGptWriteLbas(
+    _In_ PUKE_UFS_EXTENSION Ext,
+    _Inout_ UKE_UFS_GPT_WRITE_HDR* Hdr,
+    _In_reads_bytes_(DataLen) const UCHAR* Data,
+    _In_ ULONG DataLen
+) {
+    UCHAR unitDesc[0x24];
+    ULONG unitLen = 0u;
+    uint64_t totalBlocks;
+    ULONG xferBytes;
+    ULONG intSlot;
+    UKE_UFS_UCD_SLOT* slot;
+    uint64_t slotPhys;
+    uint16_t prdtCount;
+    uint8_t cdb[10];
+    UKE_UFS_DECODED_RESULT res;
+
+    if (Hdr == NULL || Data == NULL) {
+        return UKE_UFS_GPT_ERR_INVALID;
+    }
+    Hdr->OutScsiStatus = 0xFFu;
+    if (Ext->DumpMode != 0u || !Ext->AdapterReady || Ext->MmioBase == NULL ||
+        Ext->Ucds == NULL || Ext->Utrl == NULL || Ext->RpmbBounceVirt == NULL ||
+        Ext->RpmbBouncePhys == 0ull) {
+        return UKE_UFS_GPT_ERR_NOT_READY;
+    }
+    if (Ext->Config.ReadOnlyMode != 0u) {
+        return UKE_UFS_GPT_ERR_DENIED;
+    }
+    if ((Ext->ActiveSlotMask & (1u << Ext->InternalSlot)) != 0u) {
+        return UKE_UFS_GPT_ERR_BUSY;
+    }
+    if (Hdr->Lun > 7u || Hdr->BlockCount == 0u || Hdr->BlockCount > UKE_UFS_GPT_MAX_BLOCKS) {
+        return UKE_UFS_GPT_ERR_INVALID;
+    }
+    xferBytes = Hdr->BlockCount * UKE_UFS_GPT_BLOCK_BYTES;
+    if (DataLen < xferBytes || xferBytes > UFS_RPMB_BOUNCE_BYTES) {
+        return UKE_UFS_GPT_ERR_INVALID;
+    }
+
+    if (!UkeUfsReadDescriptorRuntime(Ext, 0x02u, (UCHAR)Hdr->Lun, unitDesc, 0x23u, &unitLen)) {
+        return UKE_UFS_GPT_ERR_IO;
+    }
+    totalBlocks = UkeUfsParseUnitLogicalBlockCount(unitDesc, unitLen);
+    if (!UkeUfsIsGptMetadataRangeAllowed((uint8_t)Hdr->Lun, Hdr->StartLba, Hdr->BlockCount, totalBlocks)) {
+        return UKE_UFS_GPT_ERR_DENIED;
+    }
+
+    UkeUfsMemZero(cdb, sizeof(cdb));
+    cdb[0] = 0x2Au; /* WRITE(10) */
+    cdb[2] = (uint8_t)((Hdr->StartLba >> 24) & 0xFFu);
+    cdb[3] = (uint8_t)((Hdr->StartLba >> 16) & 0xFFu);
+    cdb[4] = (uint8_t)((Hdr->StartLba >> 8) & 0xFFu);
+    cdb[5] = (uint8_t)(Hdr->StartLba & 0xFFu);
+    cdb[7] = (uint8_t)((Hdr->BlockCount >> 8) & 0xFFu);
+    cdb[8] = (uint8_t)(Hdr->BlockCount & 0xFFu);
+
+    StorPortCopyMemory(Ext->RpmbBounceVirt, (PVOID)Data, xferBytes);
+    UkeUfsMemBarrier();
+
+    intSlot = Ext->InternalSlot;
+    slot = &Ext->Ucds[intSlot];
+    slotPhys = Ext->UcdsPhysBase + (uint64_t)intSlot * UFS_UCD_SLOT_STRIDE_BYTES;
+
+    UkeUfsEncodeCommand(
+        slot,
+        (uint8_t)(0x90u | (Ext->NextTaskTag++ & 0x0Fu)),
+        (uint8_t)Hdr->Lun,
+        UFS_TRD_DD_WRITE,
+        xferBytes,
+        cdb,
+        (uint8_t)sizeof(cdb)
+    );
+    prdtCount = UkeUfsAppendPrdtSegment(slot->Prdt, UFS_MAX_PRDT_ENTRIES, 0u, Ext->RpmbBouncePhys, xferBytes);
+    if (prdtCount == 0u) {
+        return UKE_UFS_GPT_ERR_IO;
+    }
+    UkeUfsEncodeUtrd(
+        &Ext->Utrl[intSlot],
+        slotPhys,
+        UFS_TRD_DD_WRITE,
+        UFS_UCD_RESP_OFFSET_BYTES,
+        UFS_UCD_RESP_MAX_BYTES,
+        UFS_UCD_PRDT_OFFSET_BYTES,
+        prdtCount
+    );
+    if (!UkeUfsSubmitInternalRuntime(Ext, intSlot, 250000u)) {
+        return UKE_UFS_GPT_ERR_IO;
+    }
+    UkeUfsDecodeResponse(&Ext->Utrl[intSlot], slot, &res);
+    Hdr->OutScsiStatus = (uint32_t)res.ScsiStatus;
+    if (res.Ocs != UFS_TRD_OCS_SUCCESS || res.UpiuResponse != 0u || res.ScsiStatus != 0u) {
+        return UKE_UFS_GPT_ERR_IO;
+    }
+    (VOID)UkeUfsSyncCacheLun(Ext, (UCHAR)Hdr->Lun);
+    return UKE_UFS_GPT_OK;
+}
+
+ULONG UkeUfsSetBootLunEn(_In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG BootLunEn) {
+    ULONG intSlot;
+    UKE_UFS_UCD_SLOT* slot;
+    uint64_t slotPhys;
+    const UKE_UFSHCI_QUERY_UPIU* qr;
+
+    if (BootLunEn != 1u && BootLunEn != 2u) {
+        return UKE_UFS_GPT_ERR_INVALID;
+    }
+    if (Ext->DumpMode != 0u || !Ext->AdapterReady || Ext->MmioBase == NULL ||
+        Ext->Ucds == NULL || Ext->Utrl == NULL) {
+        return UKE_UFS_GPT_ERR_NOT_READY;
+    }
+    if (Ext->Config.ReadOnlyMode != 0u) {
+        return UKE_UFS_GPT_ERR_DENIED;
+    }
+    if ((Ext->ActiveSlotMask & (1u << Ext->InternalSlot)) != 0u) {
+        return UKE_UFS_GPT_ERR_BUSY;
+    }
+
+    intSlot = Ext->InternalSlot;
+    slot = &Ext->Ucds[intSlot];
+    slotPhys = Ext->UcdsPhysBase + (uint64_t)intSlot * UFS_UCD_SLOT_STRIDE_BYTES;
+
+    UkeUfsEncodeQueryWriteAttr(
+        slot,
+        (uint8_t)(0xB0u | (Ext->NextTaskTag++ & 0x0Fu)),
+        UFS_QUERY_ATTR_BOOT_LUN_EN,
+        BootLunEn
+    );
+    UkeUfsEncodeUtrd(
+        &Ext->Utrl[intSlot],
+        slotPhys,
+        UFS_TRD_DD_NONE,
+        UFS_UCD_RESP_OFFSET_BYTES,
+        UFS_UCD_RESP_MAX_BYTES,
+        UFS_UCD_PRDT_OFFSET_BYTES,
+        0u
+    );
+    if (!UkeUfsSubmitInternalRuntime(Ext, intSlot, 100000u)) {
+        return UKE_UFS_GPT_ERR_IO;
+    }
+    qr = (const UKE_UFSHCI_QUERY_UPIU*)slot->RespBytes;
+    if ((qr->Hdr.TransType & 0x3Fu) != UFS_UPIU_TX_QUERY_RESP || qr->Hdr.Response != 0u) {
+        return UKE_UFS_GPT_ERR_IO;
+    }
+    return UKE_UFS_GPT_OK;
+}

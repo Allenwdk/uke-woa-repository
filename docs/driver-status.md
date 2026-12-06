@@ -10,7 +10,7 @@ Status values: `ACCEPTED` (hardware-verified baseline), `PARTIAL` (some paths ve
 
 | Driver | Status | Role | Device IDs | Verified |
 |---|---|---|---|---|
-| `uke-ufs` | ACCEPTED | UFS StorPort miniport | `ACPI\UKE0001`<br>`ACPI\QCOM24A5` | v1.0.0.3: Microsoft boot-drive & dump-mode compliant (dump=1/hiber=1, <=12 KiB dump pool, pure storport.sys imports, zero registry in dump mode) plus strictly read-only UFS WLUN 0xC4 RPMB bridge (`IOCTL_SCSI_MINIPORT` `"UKERPMB0"`, hard-blocking write/key-program frames); live-verified HS-G4 Rate-B 2-Lane boot with `dump_uke_ufs.sys` and `uke-qtee` RPMB reads. |
+| `uke-ufs` | ACCEPTED | UFS StorPort miniport | `ACPI\UKE0001`<br>`ACPI\QCOM24A5` | v1.0.0.4: Microsoft boot-drive & dump-mode compliant, strictly read-only UFS WLUN 0xC4 RPMB bridge (`"UKERPMB0"`), plus surgical GPT-metadata-only A/B slot switch & `bBootLunEn` miniport IOCTL (`"UKEGPT00"`, restricted to Primary LBA 1..5 / Backup last 16 LBAs on LUN 0/1/2/4 while keeping LUN1..5 Read-Only and LUN0 write-window intact); live-verified end-to-end Slot B Windows <-> Slot A Android switching. |
 | `uke-gpio` | ACCEPTED | GPIOClx client driver | `ACPI\UKEG0001` | Host tests pass; PnP status 0 in the golden baseline. |
 | `uke-qup-i2c` | ACCEPTED | QUPv3 GENI I2C controller | `ACPI\UKEI0000`<br>`ACPI\UKEI0003`<br>`ACPI\UKEI000A` | Host tests pass; bus instances enumerate with PnP status 0 in the golden baseline (I2C9 owned exclusively by `uke-audio` per ADR-001). |
 | `uke-qup-spi` | ACCEPTED | QUPv3 GENI SPI controller | `ACPI\UKES0004` | v1.0.0.8: Host tests pass; PnP status 0; live-verified SE IRQ storm / `DPC_WATCHDOG_VIOLATION` fix with sustained DMA transfers (`SpiD0SeIrqEn=0`, `DbgIsrFalseCount=0`). |

@@ -297,6 +297,44 @@ int main(void) {
         assert(UkeUfsRpmbCalcNumSectors(0x02u, unitDesc, sizeof(unitDesc)) == 32768u);
     }
 
+    /* 8. Surgical GPT-metadata-only A/B slot switch guards & WRITE_ATTR query encoder */
+    {
+        uint8_t unitDesc[0x24];
+        const UKE_UFSHCI_QUERY_UPIU* q = (const UKE_UFSHCI_QUERY_UPIU*)slot.ReqBytes;
+
+        UkeUfsEncodeQueryWriteAttr(&slot, 0xB2u, UFS_QUERY_ATTR_BOOT_LUN_EN, 2u);
+        assert(q->Hdr.TransType == UFS_UPIU_TX_QUERY_REQ);
+        assert(q->Hdr.QueryFuncOrRsvd == UFS_QUERY_FUNC_STD_WRITE);
+        assert(q->Opcode == UFS_QUERY_OP_WRITE_ATTR);
+        assert(q->Idn == UFS_QUERY_ATTR_BOOT_LUN_EN);
+        assert(q->ValueBe == UkeSwap32(2u));
+
+        memset(unitDesc, 0, sizeof(unitDesc));
+        /* qLogicalBlockCount = 499712 (0x0007A000) for Pad 7 LUN4 */
+        unitDesc[0x10] = 0x07u; unitDesc[0x11] = 0xA0u; unitDesc[0x12] = 0x00u;
+        assert(UkeUfsParseUnitLogicalBlockCount(unitDesc, sizeof(unitDesc)) == 499712ull);
+        assert(UkeUfsParseUnitLogicalBlockCount(unitDesc, 0x10u) == 0ull);
+
+        /* Allowed: Primary GPT (LBA 1..5) and Backup GPT (last 16 LBAs) on LUN 0,1,2,4 */
+        assert(UkeUfsIsGptMetadataRangeAllowed(4u, 1ull, 1u, 499712ull) == 1);
+        assert(UkeUfsIsGptMetadataRangeAllowed(4u, 2ull, 3u, 499712ull) == 1);
+        assert(UkeUfsIsGptMetadataRangeAllowed(0u, 2ull, 4u, 30709760ull) == 1);
+        assert(UkeUfsIsGptMetadataRangeAllowed(4u, 499705ull, 3u, 499712ull) == 1);
+        assert(UkeUfsIsGptMetadataRangeAllowed(4u, 499711ull, 1u, 499712ull) == 1);
+        assert(UkeUfsIsGptMetadataRangeAllowed(1u, 1ull, 1u, 3072ull) == 1);
+        assert(UkeUfsIsGptMetadataRangeAllowed(2u, 3067ull, 1u, 3072ull) == 1);
+
+        /* Denied: MBR LBA 0, any payload LBA >= 6, >4 blocks, forbidden LUNs (3, 5, 0xC4) */
+        assert(UkeUfsIsGptMetadataRangeAllowed(4u, 0ull, 1u, 499712ull) == 0);
+        assert(UkeUfsIsGptMetadataRangeAllowed(4u, 6ull, 1u, 499712ull) == 0);
+        assert(UkeUfsIsGptMetadataRangeAllowed(4u, 75910ull, 1u, 499712ull) == 0); /* boot_a */
+        assert(UkeUfsIsGptMetadataRangeAllowed(4u, 499695ull, 1u, 499712ull) == 0); /* just before backup window */
+        assert(UkeUfsIsGptMetadataRangeAllowed(4u, 2ull, 5u, 499712ull) == 0);
+        assert(UkeUfsIsGptMetadataRangeAllowed(3u, 1ull, 1u, 2048ull) == 0);
+        assert(UkeUfsIsGptMetadataRangeAllowed(5u, 1ull, 1u, 16384ull) == 0);
+        assert(UkeUfsIsGptMetadataRangeAllowed(0xC4u, 1ull, 1u, 32768ull) == 0);
+    }
+
     puts("UKE UFS codec and UFSHCI structure unit tests PASSED.");
     return 0;
 }
