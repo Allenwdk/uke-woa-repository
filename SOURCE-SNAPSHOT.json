@@ -1296,8 +1296,8 @@
     },
     {
       "path": "drivers/uke-sensors/src/uke_ssc_proto.c",
-      "size": 20083,
-      "sha256": "749f28230b906a693703fc079765e935ca664a13f393d88c31fe9be2b082c35a"
+      "size": 20514,
+      "sha256": "905be89df8e4eb7a388f5916203f577fad0babdf51bb2390d0061782ff6dfc5b"
     },
     {
       "path": "drivers/uke-sensors/src/uke_ssc_proto.h",
@@ -1321,13 +1321,13 @@
     },
     {
       "path": "drivers/uke-sensors/tests/uke_ssc_host_test.c",
-      "size": 22257,
-      "sha256": "ca5266dc3d78c791fb9ae8ee26d1a59bf2f3c8707083b208fc591bec93d4afb1"
+      "size": 23078,
+      "sha256": "ebc83eaddaa4f4872db51397fa799b9db41f162ed349667ba505d62a474483da"
     },
     {
       "path": "drivers/uke-sensors/uke_sensors.inf",
       "size": 1659,
-      "sha256": "5000881a3a488319eb2fe734b933aa53bd87e6c2ecc13dd9148d5ffb7023d2df"
+      "sha256": "7db73fb3b7f0b451e6f97d6473fe0a499a8dcfcddbab05792f3c77cea6773c50"
     },
     {
       "path": "drivers/uke-soc-arb/build.py",
