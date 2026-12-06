@@ -7,7 +7,7 @@
 
 ## Verification
 
-v1.0.0.17: Host tests pass; PnP status 0; Pogo hot-plug, cold boot, typing, touchpad, and clean-room 5-step Nanosic mutual authentication via `uke-qtee` (`LastAuthStep=5`, `AuthSuccessCount=7` over continuous soak) verified on device.
+v1.0.0.18: Host tests pass; PnP status 0; Pogo hot-plug, cold boot, typing, touchpad, and one-shot clean-room 5-step Nanosic mutual authentication via `uke-qtee` (`AuthCompleted=1`, `LastAuthStep=5`, `WatchdogPowerCycleCount=0`, `WatchdogFullResetCount=0`, zero idle re-auths/restarts) verified on device.
 
 ## Limits
 

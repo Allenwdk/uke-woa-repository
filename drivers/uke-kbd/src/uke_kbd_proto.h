@@ -200,6 +200,9 @@ typedef struct _UKE_KBD_VENDOR_INFO {
     uke_u8  HasLedAck;
     uke_u8  LedAckVal;
     uke_u8  HasAuthRequest;
+    uke_u8  HasStep5Reply;
+    uke_u8  Step5Status;
+    uke_u8  HasVendorHeartbeat;
     UKE_KBD_AUTH_START_RSP AuthStartRsp;
     UKE_KBD_AUTH_STEP3_RSP AuthStep3Rsp;
 } UKE_KBD_VENDOR_INFO;

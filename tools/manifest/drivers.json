@@ -312,7 +312,7 @@
       "devices": [
         "ACPI\\UKEK0001"
       ],
-      "verified": "v1.0.0.17: Host tests pass; PnP status 0; Pogo hot-plug, cold boot, typing, touchpad, and clean-room 5-step Nanosic mutual authentication via uke-qtee (LastAuthStep=5, AuthSuccessCount=7 over continuous soak) verified on device.",
+      "verified": "v1.0.0.18: Host tests pass; PnP status 0; Pogo hot-plug, cold boot, typing, touchpad, and one-shot clean-room 5-step Nanosic mutual authentication via uke-qtee (AuthCompleted=1, LastAuthStep=5, zero watchdog power-cycles/resets, zero idle re-auth loop) verified on device.",
       "limits": "Requires the Nanosic MCU firmware from the user's own device; firmware is not in this repository.",
       "summary": "Nanosic Pogo keyboard/touchpad VHF driver.",
       "summary_zh": "Nanosic Pogo 键盘/触控板 VHF 驱动。",

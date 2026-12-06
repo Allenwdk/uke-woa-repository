@@ -138,8 +138,14 @@ static void UkeKbdParseVendorSubPacket(
         ioVendorInfo->HasLedAck = 1U;
         ioVendorInfo->LedAckVal = sub[6];
     } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == 0x28U) {
-        /* Unsolicited keyboard keepalive / re-auth status pulse */
+        /* Unsolicited keyboard keepalive / status pulse (only triggers auth if unauthenticated) */
         ioVendorInfo->HasAuthRequest = 1U;
+    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == 0x64U) {
+        /* Unsolicited keyboard status / heartbeat frame */
+        ioVendorInfo->HasVendorHeartbeat = 1U;
+    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == UKE_KBD_AUTH_CMD_STEP5) {
+        ioVendorInfo->HasStep5Reply = 1U;
+        ioVendorInfo->Step5Status = (subLen >= 7U) ? sub[6] : 0U;
     } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == UKE_KBD_AUTH_CMD_START &&
                sub[5] == 0x1AU && subLen >= 33U) {
         if (UkeKbdSumBytes(sub, 32U) == sub[32]) {

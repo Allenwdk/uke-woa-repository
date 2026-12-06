@@ -843,6 +843,25 @@ int main(void)
         offAuth = UKE_KBD_I2C_FRAME_HDR_LEN;
         assert(UkeKbdParseI2cFrameNext(authFrame, sizeof(authFrame), &offAuth, &tmpRep, &vi) == 0);
         assert(vi.HasAuthRequest == 1U);
+
+        /* Parse 0x38 0x80 0x33 Step 5 reply and 0x38 0x80 0x64 vendor heartbeat */
+        memset(authFrame, 0, sizeof(authFrame));
+        memset(&vi, 0, sizeof(vi));
+        authFrame[0] = 0x57U; authFrame[1] = 0x40U; authFrame[2] = 0x39U;
+        authFrame[3] = 0x22U; authFrame[4] = 0x31U; authFrame[5] = 0x38U; authFrame[6] = 0x80U;
+        authFrame[7] = 0x33U; authFrame[8] = 0x01U; authFrame[9] = 0x01U;
+        offAuth = UKE_KBD_I2C_FRAME_HDR_LEN;
+        assert(UkeKbdParseI2cFrameNext(authFrame, sizeof(authFrame), &offAuth, &tmpRep, &vi) == 0);
+        assert(vi.HasStep5Reply == 1U && vi.Step5Status == 0x01U);
+
+        memset(authFrame, 0, sizeof(authFrame));
+        memset(&vi, 0, sizeof(vi));
+        authFrame[0] = 0x57U; authFrame[1] = 0xDCU; authFrame[2] = 0x39U;
+        authFrame[3] = 0x22U; authFrame[4] = 0x31U; authFrame[5] = 0x38U; authFrame[6] = 0x80U;
+        authFrame[7] = 0x64U; authFrame[8] = 0x06U;
+        offAuth = UKE_KBD_I2C_FRAME_HDR_LEN;
+        assert(UkeKbdParseI2cFrameNext(authFrame, sizeof(authFrame), &offAuth, &tmpRep, &vi) == 0);
+        assert(vi.HasVendorHeartbeat == 1U);
     }
 
     {

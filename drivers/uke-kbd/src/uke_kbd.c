@@ -17,7 +17,8 @@
 #define UKE_KBD_DEVAUTH_CMD_CHALLENGE_GET 0x2008U
 #define UKE_KBD_DEVAUTH_CMD_TOKEN_OFFLINE 0x2020U
 #define UKE_KBD_AUTH_MIN_INTERVAL_100NS   (15ULL * 10000000ULL)
-#define UKE_KBD_AUTH_PERIODIC_100NS       (50ULL * 10000000ULL)
+#define UKE_KBD_AUTH_RETRY_INTERVAL_100NS (15ULL * 10000000ULL)
+#define UKE_KBD_AUTH_RETRY_MAX            10L
 
 #define UKE_KBD_POOL_TAG      'dbKU'
 #define UKE_KBD_IO_TIMEOUT_MS 1500U
@@ -206,11 +207,15 @@ typedef struct _UKE_KBD_CTX {
 
     /* Clean-room keyboard mutual authentication state (calls standalone uke_qtee) */
     volatile LONG          AuthPending;
+    volatile LONG          AuthCompleted;
+    volatile LONG          AuthRetryCount;
+    volatile LONG          ReleaseLostInputPending;
     volatile LONG          AuthAttempts;
     volatile LONG          AuthSuccessCount;
     volatile LONG          AuthFailCount;
     volatile LONG          AuthRequestCount;
     ULONG                  LastAuthStep;
+    ULONG                  LastAuthStep5Reply;
     NTSTATUS               LastAuthStatus;
     INT32                  LastAuthTaStatus;
     ULONG                  AuthKeyMeta1Dw;
@@ -853,19 +858,30 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
             InterlockedExchange(&Ctx->DiagDirty, 1);
         }
         if ((ULONG)vendorInfo.PogoRawStatus != Ctx->LastPogoRawStatus) {
+            /* If the keyboard was previously authenticated (bit 2) and explicitly dropped it, re-auth once. */
+            if (nowConn && Ctx->LastConnected &&
+                (Ctx->LastPogoRawStatus & 0x04U) != 0U &&
+                (vendorInfo.PogoRawStatus & 0x04U) == 0U &&
+                InterlockedCompareExchange(&Ctx->AuthCompleted, 0, 1) != 0) {
+                InterlockedExchange(&Ctx->AuthRetryCount, 0);
+                InterlockedExchange(&Ctx->AuthPending, 1);
+            }
             Ctx->LastPogoRawStatus = (ULONG)vendorInfo.PogoRawStatus;
             InterlockedExchange(&Ctx->DiagDirty, 1);
         }
         /*
          * Only re-run host activation on a real Disconnected -> Connected pogo hotplug transition.
-         * Active Pad 7 XM_O firmware reports PogoRawStatus=0x23 (Connected=1, PogoOk=1, Power=1)
-         * in normal operation; do NOT re-activate on bit4==0.
+         * Authenticated Pad 7 firmware reports PogoRawStatus=0x27 (Connected=1, PogoOk=1, Auth=1, Power=1).
          */
         if (!nowConn) {
+            InterlockedExchange(&Ctx->AuthCompleted, 0);
+            InterlockedExchange(&Ctx->AuthRetryCount, 0);
             UkeKbdReleaseLostInput(Ctx);
         } else if (!Ctx->LastConnected &&
             InterlockedCompareExchange(&Ctx->HostInitDone, 0, 0) != 0 &&
             !Ctx->InHostInit) {
+            InterlockedExchange(&Ctx->AuthCompleted, 0);
+            InterlockedExchange(&Ctx->AuthRetryCount, 0);
             InterlockedExchange(&Ctx->NeedReactivate, 1);
         }
         Ctx->LastConnected = nowConn;
@@ -897,9 +913,16 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
     if (vendorInfo.AuthStep3Rsp.Valid != 0U) {
         Ctx->AuthStep3Rsp = vendorInfo.AuthStep3Rsp;
     }
+    if (vendorInfo.HasStep5Reply != 0U) {
+        Ctx->LastAuthStep5Reply = (ULONG)vendorInfo.Step5Status | 0x100U;
+        InterlockedExchange(&Ctx->DiagDirty, 1);
+    }
     if (vendorInfo.HasAuthRequest != 0U) {
         InterlockedIncrement(&Ctx->AuthRequestCount);
-        InterlockedExchange(&Ctx->AuthPending, 1);
+        /* 0x38 0x80 0x28 also arrives as routine keepalive; only trigger auth if not yet authenticated. */
+        if (InterlockedCompareExchange(&Ctx->AuthCompleted, 0, 0) == 0) {
+            InterlockedExchange(&Ctx->AuthPending, 1);
+        }
         InterlockedExchange(&Ctx->DiagDirty, 1);
     }
 
@@ -909,6 +932,7 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
     } else if (validHdr && !vendorInfo.HasPogoStatus && !vendorInfo.HasLedAck &&
                !vendorInfo.HasHallStatus && !vendorInfo.HasFwVersion &&
                !vendorInfo.HasKbdVersion && !vendorInfo.HasAuthRequest &&
+               !vendorInfo.HasStep5Reply && !vendorInfo.HasVendorHeartbeat &&
                !vendorInfo.AuthStartRsp.Valid && !vendorInfo.AuthStep3Rsp.Valid) {
         /* Pure telemetry for unrecognized valid 0x57 frames (e.g. 0x38 0x80 0x28 vendor acks). */
         InterlockedIncrement(&Ctx->NonHidBurstStreak);
@@ -1216,6 +1240,8 @@ static VOID UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
         /* Legacy 16-byte single-way auth response: no Step 4/5 required */
         Ctx->LastAuthStep = 5U;
         Ctx->LastAuthStatus = STATUS_SUCCESS;
+        InterlockedExchange(&Ctx->AuthCompleted, 1);
+        InterlockedExchange(&Ctx->AuthRetryCount, 0);
         InterlockedIncrement(&Ctx->AuthSuccessCount);
         InterlockedExchange(&Ctx->DiagDirty, 1);
         return;
@@ -1257,6 +1283,8 @@ static VOID UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
     (void)UkeKbdReadAndDispatchOnce(Ctx);
 
     Ctx->LastAuthStatus = STATUS_SUCCESS;
+    InterlockedExchange(&Ctx->AuthCompleted, 1);
+    InterlockedExchange(&Ctx->AuthRetryCount, 0);
     InterlockedIncrement(&Ctx->AuthSuccessCount);
     InterlockedExchange(&Ctx->DiagDirty, 1);
     return;
@@ -1264,6 +1292,7 @@ static VOID UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
 Fail:
     Ctx->LastAuthStatus = st;
     InterlockedIncrement(&Ctx->AuthFailCount);
+    InterlockedIncrement(&Ctx->AuthRetryCount);
     InterlockedExchange(&Ctx->DiagDirty, 1);
 }
 
@@ -1453,6 +1482,8 @@ HostInitEnd:
         InterlockedExchange64(&Ctx->LastActivationRetryTick, 0);
         UkeKbdWriteParamDword(L"HostInitDone", 1U);
         UkeKbdResetHealthProbeState(Ctx);
+        InterlockedExchange(&Ctx->AuthCompleted, 0);
+        InterlockedExchange(&Ctx->AuthRetryCount, 0);
         InterlockedExchange(&Ctx->AuthPending, 1);
     } else {
         /* Retry required SPB transactions or a ROM reply while still in D0. */
@@ -1868,68 +1899,20 @@ static BOOLEAN UkeKbdWaitForWorkItems(_In_ PUKE_KBD_CTX Ctx)
 static VOID UkeKbdRunPendingReactivation(_In_ PUKE_KBD_CTX Ctx)
 {
     LONG request;
-    BOOLEAN doFullReset = FALSE;
 
     if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
         return;
+    }
+    /* Non-destructive software release for stuck held input (never resets or power-cycles MCU). */
+    if (InterlockedExchange(&Ctx->ReleaseLostInputPending, 0) != 0 &&
+        InterlockedCompareExchange(&Ctx->HeldInputMask, 0, 0) != 0) {
+        UkeKbdReleaseLostInput(Ctx);
     }
     request = InterlockedExchange(&Ctx->NeedReactivate, 0);
     if (request == 0) {
         return;
     }
-    if (request == 2L) {
-        /* Confirmed non-HID ISR burst wedge: run full hardware-proven D0 reset. */
-        doFullReset = TRUE;
-    } else if (request == (LONG)UKE_KBD_HEALTH_ACTION_POWER_CYCLE) {
-        ULONG before = Ctx->VhfReportCount;
-        NTSTATUS status = UkeKbdReadAndDispatchOnce(Ctx);
-
-        /* An input arriving before the worker runs cancels watchdog recovery. */
-        if (status == UKE_KBD_STATUS_BOOTLOADER_FRAME || before != Ctx->VhfReportCount ||
-            InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0 ||
-            InterlockedCompareExchange(&Ctx->HeldInputMask, 0, 0) == 0 ||
-            (Ctx->LastPogoRawStatus & 0x23U) != 0x23U) {
-            return;
-        }
-        UkeKbdSampleGpioStatusPin(Ctx);
-        UkeKbdReleaseLostInput(Ctx);
-        if (Ctx->PowerCyclesSinceInput >= 1U) {
-            doFullReset = TRUE;
-        } else {
-            Ctx->WatchdogPowerCycleCount++;
-            Ctx->PowerCyclesSinceInput++;
-            /* D0Exit uses the same command to turn keyboard power off. */
-            Ctx->WatchdogPowerOffStatus = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x25U, 0x00U);
-            if (NT_SUCCESS(Ctx->WatchdogPowerOffStatus)) {
-                UkeKbdSleepMs(150U);
-            }
-        }
-    }
-
-    if (doFullReset) {
-        InterlockedExchange64(&Ctx->LastFullResetTick, (LONG64)KeQueryInterruptTime());
-        InterlockedExchange(&Ctx->NonHidBurstStreak, 0);
-        UkeKbdReleaseLostInput(Ctx);
-        Ctx->WatchdogFullResetCount++;
-        Ctx->WatchdogPowerOffStatus = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x25U, 0x00U);
-        if (Ctx->GpioOutTarget != NULL && InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) != 0) {
-            (void)UkeKbdWriteGpioOutPins(Ctx, 0x02U);
-            UkeKbdSleepMs(50U);
-            UkeKbdPulseResetPin(Ctx);
-        }
-        if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
-            return;
-        }
-        UkeKbdTryBootloaderFirmwareUpload(Ctx);
-        if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
-            return;
-        }
-        UkeKbdQueryFirmwareVersion(Ctx);
-        UkeKbdActivateKeyboardAndTouchpad(Ctx);
-        InterlockedExchange(&Ctx->DiagDirty, 1);
-        return;
-    }
-
+    /* Only genuine Pogo hotplug (Disconnected -> Connected) re-runs activation; no watchdog power-cycle/reset. */
     UkeKbdActivateKeyboardAndTouchpad(Ctx);
 }
 
@@ -2320,6 +2303,8 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
     UkeKbdWriteParamDword(L"LastAuthTaStatus", (ULONG)ctx->LastAuthTaStatus);
     UkeKbdWriteParamDword(L"AuthKeyMeta1", ctx->AuthKeyMeta1Dw);
     UkeKbdWriteParamDword(L"AuthKeyMeta2", ctx->AuthKeyMeta2Dw);
+    UkeKbdWriteParamDword(L"AuthCompleted", (ULONG)InterlockedCompareExchange(&ctx->AuthCompleted, 0, 0));
+    UkeKbdWriteParamDword(L"LastAuthStep5Reply", ctx->LastAuthStep5Reply);
 
 Done:
     UkeKbdWorkItemExit(ctx);
@@ -2437,102 +2422,39 @@ static VOID UkeKbdDumpGicdAndTlmmDiag(VOID)
 }
 
 /*
- * 1 Hz health watchdog. Detection only: timer callbacks run at DISPATCH_LEVEL,
- * so the lightweight 0xA1 status probe is executed at PASSIVE_LEVEL by
- * EvtReadWorkItem via ProbePending. A full re-activation is a last resort and
- * runs at most once per 30 s after three probes without reliable input.
+ * 1 Hz non-destructive stuck-input guard. Now that QTEE mutual authentication
+ * keeps the Nanosic MCU authenticated continuously (PogoRawStatus=0x27), the
+ * legacy probe/power-cycle/GPIO-reset disconnect workaround is retired so the
+ * keyboard never restarts spuriously during idle pauses.
  *
- * A change in VhfReportCount is the only input progress signal. A2 can
- * establish transport liveness during a quiet interval, while the 30 s arm
- * window bounds how long probes continue after input stops.
+ * Only if a key/contact remains held for >30 s with zero new VHF reports do we
+ * queue a software-only VHF release (zero I2C commands, zero power/GPIO reset).
  */
 static VOID UkeKbdHealthWatchdog(_In_ PUKE_KBD_CTX Ctx)
 {
-    uke_u32 actions;
-    ULONG vhfCount;
     ULONGLONG now;
     LONG64 lastInput;
-    LONG64 sentTick;
 
-    now = KeQueryInterruptTime();
-
-    /*
-     * Health only makes sense with a completed host init and a connected pogo
-     * link. Anything else disarms the detector: no probe and no activation.
-     */
     if (InterlockedCompareExchange(&Ctx->HostInitDone, 0, 0) == 0 ||
         (Ctx->LastPogoRawStatus & 0x01U) == 0U) {
         UkeKbdHealthInit(&Ctx->Health, Ctx->VhfReportCount);
-        InterlockedExchange(&Ctx->ProbePending, 0);
-        InterlockedExchange(&Ctx->ProbeOutstanding, 0);
-        InterlockedExchange(&Ctx->ProbeReplySeen, 0);
-        InterlockedExchange(&Ctx->ProbeStatusSeen, 0);
-        InterlockedExchange(&Ctx->ProbeKbdVerSeen, 0);
-        InterlockedExchange64(&Ctx->LastProbeSentTick, 0);
         InterlockedExchange(&Ctx->HealthStallTicks, 0);
         InterlockedExchange(&Ctx->InputStallTicks, 0);
-        InterlockedExchange(&Ctx->ProbeFailStreak, 0);
         return;
     }
 
-    vhfCount = Ctx->VhfReportCount;
+    if (InterlockedCompareExchange(&Ctx->HeldInputMask, 0, 0) == 0) {
+        return;
+    }
+
+    now = KeQueryInterruptTime();
     lastInput = InterlockedCompareExchange64(&Ctx->LastInputTick, 0, 0);
-    sentTick = InterlockedCompareExchange64(&Ctx->LastProbeSentTick, 0, 0);
-
-    actions = UkeKbdHealthTick(
-        &Ctx->Health,
-        vhfCount,
-        (uke_u64)lastInput,
-        (uke_u64)sentTick,
-        (uke_u8)(InterlockedCompareExchange(&Ctx->ProbeStatusSeen, 0, 0) != 0),
-        (uke_u8)(InterlockedCompareExchange(&Ctx->HeldInputMask, 0, 0) != 0),
-        (uke_u64)now);
-
-    InterlockedExchange(&Ctx->HealthStallTicks, (LONG)Ctx->Health.InputStallTicks);
-    InterlockedExchange(&Ctx->InputStallTicks, (LONG)Ctx->Health.InputStallTicks);
-    InterlockedExchange(&Ctx->ProbeFailStreak, (LONG)Ctx->Health.ProbeFailStreak);
-    InterlockedExchange(&Ctx->ProbeNoInputCount, (LONG)Ctx->Health.ProbeNoInputCount);
-    InterlockedExchange(&Ctx->ProbeOutstanding, Ctx->Health.ProbeOutstanding ? 1L : 0L);
-
-    if ((actions & UKE_KBD_HEALTH_ACTION_PROBE_TIMEOUT) != 0U) {
-        /* A sent probe produced no VHF input inside its 5 s window. */
-        InterlockedIncrement(&Ctx->ProbeFailCount);
-        InterlockedExchange(&Ctx->ProbeTimeoutPending, 1);
-        InterlockedExchange(&Ctx->DiagDirty, 1);
-    }
-
-    if ((actions & UKE_KBD_HEALTH_ACTION_REACTIVATE) != 0U) {
-        LONG request = (actions & UKE_KBD_HEALTH_ACTION_POWER_CYCLE) != 0U
-            ? (LONG)UKE_KBD_HEALTH_ACTION_POWER_CYCLE : 1L;
-        InterlockedIncrement(&Ctx->WatchdogTriggerCount);
-        InterlockedExchange(&Ctx->HealthStallPending, 1);
-        InterlockedCompareExchange(&Ctx->NeedReactivate, request, 0);
-        InterlockedExchange(&Ctx->DiagDirty, 1);
-        InterlockedExchange(&Ctx->IrqPending, 1);
+    if (lastInput != 0LL && now >= (ULONGLONG)lastInput &&
+        (now - (ULONGLONG)lastInput) >= UKE_KBD_HEALTH_INPUT_ARM_WINDOW_100NS) {
+        InterlockedExchange(&Ctx->ReleaseLostInputPending, 1);
         if (Ctx->ReadWorkItem != NULL) {
             WdfWorkItemEnqueue(Ctx->ReadWorkItem);
         }
-    }
-
-    if ((actions & UKE_KBD_HEALTH_ACTION_SEND_PROBE) != 0U) {
-        /* One lightweight 0xA1 status query, executed by the read work item. */
-        InterlockedExchange64(&Ctx->LastProbeSentTick, 0);
-        InterlockedExchange(&Ctx->ProbeReplySeen, 0);
-        InterlockedExchange(&Ctx->ProbeStatusSeen, 0);
-        InterlockedExchange(&Ctx->ProbeKbdVerSeen, 0);
-        InterlockedExchange(&Ctx->ProbeOutstanding, 1);
-        InterlockedExchange(&Ctx->ProbePending, 1);
-        InterlockedExchange(&Ctx->IrqPending, 1);
-        InterlockedExchange(&Ctx->DiagDirty, 1);
-        if (Ctx->ReadWorkItem != NULL) {
-            WdfWorkItemEnqueue(Ctx->ReadWorkItem);
-        }
-    } else if (Ctx->Health.ProbeOutstanding == 0U) {
-        /*
-         * New input (or a disarm) cleared the stall after a probe was armed but
-         * before the work item ran: cancel the queued probe.
-         */
-        InterlockedExchange(&Ctx->ProbePending, 0);
     }
 }
 
@@ -2567,12 +2489,15 @@ static VOID EvtDiagTimer(_In_ WDFTIMER Timer)
                 enqueue = TRUE;
             }
         }
+        /* Retry mutual auth ONLY if not yet authenticated for the current attach (bounded). */
         if (InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) != 0 &&
-            (ctx->LastPogoRawStatus & 0x01U) != 0U) {
+            (ctx->LastPogoRawStatus & 0x01U) != 0U &&
+            InterlockedCompareExchange(&ctx->AuthCompleted, 0, 0) == 0 &&
+            InterlockedCompareExchange(&ctx->AuthRetryCount, 0, 0) < UKE_KBD_AUTH_RETRY_MAX) {
             ULONGLONG nowAuth = KeQueryInterruptTime();
             LONG64 lastAuth = InterlockedCompareExchange64(&ctx->LastAuthTick, 0, 0);
             if (lastAuth == 0LL ||
-                (nowAuth >= (ULONGLONG)lastAuth && (nowAuth - (ULONGLONG)lastAuth) >= UKE_KBD_AUTH_PERIODIC_100NS)) {
+                (nowAuth >= (ULONGLONG)lastAuth && (nowAuth - (ULONGLONG)lastAuth) >= UKE_KBD_AUTH_RETRY_INTERVAL_100NS)) {
                 InterlockedExchange(&ctx->AuthPending, 1);
                 enqueue = TRUE;
             }
@@ -2939,6 +2864,9 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     InterlockedExchange(&ctx->VersionQueried, 0);
     InterlockedExchange(&ctx->HostInitDone, 0);
     InterlockedExchange(&ctx->NeedReactivate, 0);
+    InterlockedExchange(&ctx->AuthCompleted, 0);
+    InterlockedExchange(&ctx->AuthRetryCount, 0);
+    InterlockedExchange(&ctx->ReleaseLostInputPending, 0);
     InterlockedExchange(&ctx->BootloaderSeen, 0);
     InterlockedExchange(&ctx->BootloaderRetryPending, 0);
     InterlockedExchange(&ctx->BootloaderConfirmed, 0);
