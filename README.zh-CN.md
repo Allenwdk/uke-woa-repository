@@ -32,6 +32,7 @@ Xiaomi Pad 7（`uke`，Qualcomm SM7675，Adreno 732）的 Windows on ARM 驱动�
 
 - **UEFI 与 ACPI ASL 源码**（`BSD-2-Clause` / `BSD-2-Clause-Patent`）：[MuxYang/Mu-Silicium-uke](https://github.com/MuxYang/Mu-Silicium-uke)
 - **用户态配套工具**（控制中心与屏幕自动旋转辅助服务，`MIT`）：[MuxYang/uke-woa-tools](https://github.com/MuxYang/uke-woa-tools)
+- **外部 Adreno 732 WDDM 2.7 GPU 驱动移植**（`AGPL-3.0-or-later`，基于 SharkyWoA 的外部独立栈，未向本仓拷贝代码）：[Allenwdk/SharkyWoA-uke](https://github.com/Allenwdk/SharkyWoA-uke/tree/feat/uke-26h2-integration) 与 [Allenwdk/Adreno740-KMD](https://github.com/Allenwdk/Adreno740-KMD/tree/feat/uke-adreno732)
 
 ## 驱动状态
 
