@@ -48,6 +48,10 @@
 
 #include <windows.h>
 #include <appmodel.h>
+
+#if defined(_MSC_VER) && !defined(UKE_CONSOLE_BUILD)
+#pragma comment(linker, "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup")
+#endif
 #include <cfgmgr32.h>
 #include <setupapi.h>
 #include <hidsdi.h>
@@ -1904,6 +1908,13 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD type) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_UNKNOWN &&
+        AttachConsole(ATTACH_PARENT_PROCESS)) {
+        FILE* fp = nullptr;
+        freopen_s(&fp, "CONOUT$", "w", stdout);
+        freopen_s(&fp, "CONOUT$", "w", stderr);
+    }
+
     Options options;
     if (!ParseOptions(argc, argv, &options)) {
         PrintUsage();

@@ -17,6 +17,10 @@
 #include <windows.h>
 #include "../src/uke_pen_abi.h"
 
+#if defined(_MSC_VER) && !defined(UKE_CONSOLE_BUILD)
+#pragma comment(linker, "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup")
+#endif
+
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Devices.Bluetooth.h>
@@ -1118,6 +1122,13 @@ static BOOL WINAPI CtrlHandler(DWORD)
 
 int main(int argc, char **argv)
 {
+    if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_UNKNOWN &&
+        AttachConsole(ATTACH_PARENT_PROCESS)) {
+        FILE *fp = nullptr;
+        freopen_s(&fp, "CONOUT$", "w", stdout);
+        freopen_s(&fp, "CONOUT$", "w", stderr);
+    }
+
     uint64_t targetAddr = 0;
     bool runOnce = false;
     for (int i = 1; i < argc; ++i) {
