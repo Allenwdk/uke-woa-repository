@@ -374,3 +374,30 @@ uke_u32 UkeTouchPenFrameResponseLength(uke_u32 outputBufferLength);
 void UkeTouchUpdateHandCapture(UKE_TOUCH_HAND_CAPTURE *slot, const UKE_PEN_FRAME *record,
                                const uke_u8 *raw, uke_u64 interruptTime);
 int UkeTouchHandCaptureReady(const UKE_TOUCH_HAND_CAPTURE *slot, uke_u64 now);
+
+void UkeTouchPenBuildDisablePlan(
+    uke_u32 eventBufAddr,
+    UKE_TOUCH_PEN_INIT_PLAN *outPlan
+);
+
+int UkeTouchValidatePenModeReq(
+    const UKE_TOUCH_PEN_MODE_REQ *req,
+    uke_u32 *outEnable,
+    uke_u32 *outSwitchState
+);
+
+uke_u64 UkeTouchComputePalmRejectDeadline(
+    uke_u64 now100ns,
+    uke_u32 penInRange,
+    uke_u32 holdMs
+);
+
+int UkeTouchPalmRejectActive(
+    uke_u64 now100ns,
+    uke_u64 deadline100ns
+);
+
+int UkeTouchIsPenHandFrameTorn(
+    const uke_u8 *frame5432,
+    uke_u32 frameLen
+);

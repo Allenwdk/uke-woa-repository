@@ -459,20 +459,26 @@
       "dest": "drivers/uke-pen",
       "license": "MIT",
       "status": "ACCEPTED",
-      "role": "Integrated stylus digitizer (panel hand + BLE pressure)",
+      "role": "Integrated native stylus digitizer + BLE HID filter (Focus Pen Pro P81c & M80p)",
       "devices": [
         "ACPI\\UKEP0001",
-        "ROOT\\UKE_PEN"
+        "ROOT\\UKE_PEN",
+        "BTHLEDEVICE\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&010022_PID&5081",
+        "BTHLEDEVICE\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&010022_PID&4D80"
       ],
-      "verified": "Host tests pass (335+114 assertions + bridge 60 assertions); PnP status 0 (1.0.0.7); ~310 Hz high-resolution polling, sub-channel slope interpolation, real BLE pressure, hover/tip transitions, and hardened UkePenBridge verified on device.",
+      "verified": "Offline host tests pass (/W4 /WX: pen 876, hand 135, hidfix 16, bridge 76, autopair 480 assertions) + ARM64 KMDF 1.33 & InfVerif/catalog verified for uke_pen (1.0.0.11) and uke_pen_hidfix (1.0.0.8). M80p baseline (1.0.0.7) previously verified on device; P81c native stack pending on-device test.",
       "limits": "Consumes 0x1D panel hand frames from uke-touch-hid and BLE pressure reports via UkePenBridge; requires ACPI\\UKEP0001 and a paired Xiaomi Focus Pen.",
       "summary": "Integrated stylus HID driver combining Novatek panel hand frames and BLE pressure via UkePenBridge.",
       "summary_zh": "集成手写笔 HID 驱动，融合 Novatek 触控面板手笔帧与 BLE 压感上报。",
       "include": [
         "src",
+        "hidfix",
+        "pro-radio",
+        "autopair",
         "tests",
         "bridge",
         "build.py",
+        "Install-UkePenPro.ps1",
         "uke_pen.inf"
       ]
     },

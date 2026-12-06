@@ -161,7 +161,9 @@ void PrintUsage() {
         "  --probe-address-test  Test one --address read by the PMIC probe. Requires --once\n"
         "  --help                Show this help\n\n"
         "Runs until Ctrl+C, --once, or --duration.  No UI and no tray icon.\n",
-        kVersion, kArchitecture, kDefaultPenAddress, kDefaultPenName,
+        kVersion, kArchitecture,
+        (kDefaultPenAddress[0] != '\0') ? kDefaultPenAddress : "auto-from-dock",
+        kDefaultPenName,
         kDefaultLogPath);
 }
 
@@ -754,16 +756,32 @@ void RefreshChargerState(AppState& app) {
     const bool available = ReadChargerPenState(&state);
     state.available = available;
 
-    std::lock_guard<std::mutex> lock(app.attachMutex);
-    const bool changed =
-        !app.chargerLogged || state.available != app.charger.available ||
-        state.attachKnown != app.charger.attachKnown ||
-        state.attached != app.charger.attached ||
-        state.macValid != app.charger.macValid ||
-        state.mac != app.charger.mac;
-    app.charger = state;
-    if (!changed) return;
-    app.chargerLogged = true;
+    {
+        std::lock_guard<std::mutex> lock(app.attachMutex);
+        const bool changed =
+            !app.chargerLogged || state.available != app.charger.available ||
+            state.attachKnown != app.charger.attachKnown ||
+            state.attached != app.charger.attached ||
+            state.macValid != app.charger.macValid ||
+            state.mac != app.charger.mac;
+        app.charger = state;
+        if (!changed) return;
+        app.chargerLogged = true;
+    }
+
+    if (!app.options.explicitAddress && state.available && state.attached &&
+        state.macValid && state.mac != app.options.address) {
+        const std::uint64_t prevAddr = app.options.address;
+        app.options.address = state.mac;
+        {
+            std::lock_guard<std::mutex> coreLock(app.coreMutex);
+            (void)app.core.SetTargetAddress(state.mac);
+        }
+        app.hidVerified.store(false);
+        app.logger.Info("event=dock_mac_updated old=" +
+                        FormatBluetoothAddress(prevAddr) + " new=" +
+                        FormatBluetoothAddress(state.mac));
+    }
 
     std::string line = "event=charger_pen_source available=" +
                        std::string(state.available ? "1" : "0") +
@@ -1531,6 +1549,8 @@ void ExtractAdvertisementData(
                 advertisement->hasHidService = true;
             } else if (value == kBatteryServiceShortId) {
                 advertisement->hasBatteryService = true;
+            } else if (value == kXiaomiPenServiceShortId) {
+                advertisement->hasXiaomiPenService = true;
             }
         }
         for (const auto& manufacturer : payload.ManufacturerData()) {
@@ -1612,6 +1632,7 @@ void OnAdvertisementReceived(
             " rssi=" + std::to_string(static_cast<int>(rssi)) +
             " services=hid:" + (advertisement.hasHidService ? "1" : "0") +
             ",batt:" + (advertisement.hasBatteryService ? "1" : "0") +
+            ",fef5:" + (advertisement.hasXiaomiPenService ? "1" : "0") +
             ",xiaomi:" +
             (advertisement.hasXiaomiManufacturerData ? "1" : "0") +
             " trusted_attach=" + (advertisement.trustedAttach ? "1" : "0") +
@@ -1666,6 +1687,9 @@ winrt::fire_and_forget PresenceCheckAsync(AppState& app,
     if (app.shuttingDown.load()) co_return;
 
     RefreshChargerState(app);
+    if (app.options.address == 0) {
+        co_return;
+    }
 
     Presence presence;
     presence.address = app.options.address;
@@ -1825,6 +1849,9 @@ winrt::fire_and_forget PresencePollLoop(AppState& app) {
 }
 
 void StartDeviceWatcher(AppState& app) {
+    if (app.options.address == 0) {
+        return;
+    }
     try {
         const auto selector =
             BluetoothLEDevice::GetDeviceSelectorFromBluetoothAddress(
@@ -1902,10 +1929,14 @@ int main(int argc, char** argv) {
             options.logPath = (std::filesystem::path(local) / L"UkePen" / L"AutoPair.log").wstring();
         }
     }
-    if (!ParseBluetoothAddress(options.addressText, &options.address)) {
-        std::fprintf(stderr, "invalid pen BLE address: %s\n",
-                     options.addressText.c_str());
-        return 2;
+    if (!options.addressText.empty()) {
+        if (!ParseBluetoothAddress(options.addressText, &options.address)) {
+            std::fprintf(stderr, "invalid pen BLE address: %s\n",
+                         options.addressText.c_str());
+            return 2;
+        }
+    } else {
+        options.address = 0;
     }
 
     try {

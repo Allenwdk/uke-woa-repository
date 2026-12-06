@@ -39,62 +39,78 @@ static void PutPressure(uke_u8 body[14], uke_u16 raw)
     body[1] = (uke_u8)(raw >> 8);
 }
 
-static int ContainsBytes(const uke_u8 *hay, size_t hayLen,
-                         const uke_u8 *needle, size_t needleLen)
-{
-    size_t i;
-
-    if (needleLen == 0U || hayLen < needleLen) {
-        return 0;
-    }
-    for (i = 0U; i + needleLen <= hayLen; ++i) {
-        if (memcmp(hay + i, needle, needleLen) == 0) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static void TestDescriptor(void)
 {
-    static const uke_u8 xTiltUsage[2] = { 0x09U, 0x3DU };
-    static const uke_u8 yTiltUsage[2] = { 0x09U, 0x3EU };
-    static const uke_u8 pressureMax[3] = { 0x26U, 0xFFU, 0x3FU };
-    static const uke_u8 degreesUnit[2] = { 0x65U, 0x14U };
-    static const uke_u8 tiltLogicalMin[2] = { 0x15U, 0xC4U };
-    static const uke_u8 tiltLogicalMax[2] = { 0x25U, 0x3CU };
-    static const uke_u8 tiltPhysicalMin[2] = { 0x35U, 0xC4U };
-    static const uke_u8 tiltPhysicalMax[2] = { 0x45U, 0x3CU };
+    size_t pos = 0U;
+    int colDepth = 0;
+    uke_u32 curReportId = 0U;
+    uke_u32 reportSize = 0U;
+    uke_u32 reportCount = 0U;
+    uke_u32 inputBits[8] = {0};
+    uke_u32 outputBits[8] = {0};
+    uke_u32 featureBits[8] = {0};
+    int seenUsagePage = 0;
 
     CHECK_EQ(sizeof(g_UkePenHidDescriptor), UKE_PEN_DESC_LEN);
-    CHECK_EQ(UKE_PEN_DESC_LEN, 106);
-    CHECK_EQ(UKE_PEN_REPORT_LEN, 10);
-    CHECK_EQ(g_UkePenHidDescriptor[0], 0x05U);
-    CHECK_EQ(g_UkePenHidDescriptor[1], 0x0DU);
-    CHECK_EQ(g_UkePenHidDescriptor[2], 0x09U);
-    CHECK_EQ(g_UkePenHidDescriptor[3], 0x02U);
-    CHECK_EQ(g_UkePenHidDescriptor[4], 0xA1U);
-    CHECK_EQ(g_UkePenHidDescriptor[5], 0x01U);
-    CHECK_EQ(g_UkePenHidDescriptor[6], 0x85U);
-    CHECK_EQ(g_UkePenHidDescriptor[7], UKE_PEN_REPORT_ID);
-    CHECK_EQ(g_UkePenHidDescriptor[UKE_PEN_DESC_LEN - 1U], 0xC0U);
+    CHECK_EQ(UKE_PEN_DESC_LEN, 444);
+    CHECK_EQ(UKE_PEN_REPORT_LEN, 23);
 
-    CHECK_EQ(ContainsBytes(g_UkePenHidDescriptor, UKE_PEN_DESC_LEN,
-                           xTiltUsage, sizeof xTiltUsage), 1);
-    CHECK_EQ(ContainsBytes(g_UkePenHidDescriptor, UKE_PEN_DESC_LEN,
-                           yTiltUsage, sizeof yTiltUsage), 1);
-    CHECK_EQ(ContainsBytes(g_UkePenHidDescriptor, UKE_PEN_DESC_LEN,
-                           pressureMax, sizeof pressureMax), 1);
-    CHECK_EQ(ContainsBytes(g_UkePenHidDescriptor, UKE_PEN_DESC_LEN,
-                           degreesUnit, sizeof degreesUnit), 1);
-    CHECK_EQ(ContainsBytes(g_UkePenHidDescriptor, UKE_PEN_DESC_LEN,
-                           tiltLogicalMin, sizeof tiltLogicalMin), 1);
-    CHECK_EQ(ContainsBytes(g_UkePenHidDescriptor, UKE_PEN_DESC_LEN,
-                           tiltLogicalMax, sizeof tiltLogicalMax), 1);
-    CHECK_EQ(ContainsBytes(g_UkePenHidDescriptor, UKE_PEN_DESC_LEN,
-                           tiltPhysicalMin, sizeof tiltPhysicalMin), 1);
-    CHECK_EQ(ContainsBytes(g_UkePenHidDescriptor, UKE_PEN_DESC_LEN,
-                           tiltPhysicalMax, sizeof tiltPhysicalMax), 1);
+    /* Full structural HID short-item descriptor parser. */
+    while (pos < UKE_PEN_DESC_LEN) {
+        uke_u8 b = g_UkePenHidDescriptor[pos];
+        uke_u8 sizeCode = (uke_u8)(b & 0x03U);
+        uke_u32 dataLen = (sizeCode == 3U) ? 4U : (uke_u32)sizeCode;
+        uke_u8 type = (uke_u8)((b >> 2) & 0x03U);
+        uke_u8 tag = (uke_u8)((b >> 4) & 0x0FU);
+        uke_u32 uval = 0U;
+        uke_u32 i;
+
+        CHECK(b != 0xFEU); /* No long items */
+        CHECK(pos + 1U + dataLen <= UKE_PEN_DESC_LEN);
+        for (i = 0U; i < dataLen; ++i) {
+            uval |= ((uke_u32)g_UkePenHidDescriptor[pos + 1U + i]) << (i * 8U);
+        }
+
+        if (type == 0U) { /* Main item */
+            if (tag == 0x0AU) { /* Collection */
+                colDepth++;
+            } else if (tag == 0x0CU) { /* End Collection */
+                CHECK(colDepth > 0);
+                colDepth--;
+            } else if (tag == 0x08U) { /* Input */
+                CHECK(curReportId < 8U);
+                inputBits[curReportId] += reportSize * reportCount;
+            } else if (tag == 0x09U) { /* Output */
+                CHECK(curReportId < 8U);
+                outputBits[curReportId] += reportSize * reportCount;
+            } else if (tag == 0x0BU) { /* Feature */
+                CHECK(curReportId < 8U);
+                featureBits[curReportId] += reportSize * reportCount;
+            }
+        } else if (type == 1U) { /* Global item */
+            if (tag == 0x00U) { /* Usage Page */
+                seenUsagePage = 1;
+                (void)uval;
+            } else if (tag == 0x07U) { /* Report Size */
+                reportSize = uval;
+            } else if (tag == 0x08U) { /* Report ID */
+                CHECK(uval > 0U && uval < 8U);
+                curReportId = uval;
+            } else if (tag == 0x09U) { /* Report Count */
+                reportCount = uval;
+            }
+        }
+        pos += 1U + dataLen;
+    }
+
+    CHECK_EQ(pos, UKE_PEN_DESC_LEN);
+    CHECK_EQ(colDepth, 0);
+    CHECK_EQ(seenUsagePage, 1);
+    CHECK_EQ(inputBits[UKE_PEN_REPORT_ID], (UKE_PEN_REPORT_LEN - 1U) * 8U);
+    CHECK_EQ(inputBits[UKE_PEN_KEY_REPORT_ID], (UKE_PEN_KEY_REPORT_LEN - 1U) * 8U);
+    CHECK_EQ(inputBits[UKE_PEN_RADIAL_REPORT_ID], (UKE_PEN_RADIAL_REPORT_LEN - 1U) * 8U);
+    CHECK_EQ(featureBits[UKE_PEN_HAPTICS_CAPS_REPORT_ID], (UKE_PEN_HAPTICS_CAPS_LEN - 1U) * 8U);
+    CHECK_EQ(outputBits[UKE_PEN_HAPTICS_OUT_REPORT_ID], (UKE_PEN_HAPTICS_OUT_LEN - 1U) * 8U);
 }
 
 static void TestAbiV2(void)
@@ -327,7 +343,7 @@ static void TestPressureEdgeSelection(void)
     CHECK_EQ(rep.Pressure, 12287);
 }
 
-static void TestReportPacking10(void)
+static void TestReportPacking23(void)
 {
     UKE_PEN_REPORT rep;
     uke_u8 packed[UKE_PEN_REPORT_LEN];
@@ -341,6 +357,11 @@ static void TestReportPacking10(void)
     rep.Barrel = 0U;
     rep.TiltX = -30;
     rep.TiltY = 45;
+    rep.Twist = 12345U;
+    rep.ScanTime = 0xABCDU;
+    rep.TransducerSerial = 0x11223344U;
+    rep.TransducerVendorId = 0x2717U;
+    rep.BatteryStrength = 87U;
 
     memset(packed, 0xAA, sizeof packed);
     UkePenPackReport(&rep, packed);
@@ -352,22 +373,39 @@ static void TestReportPacking10(void)
     CHECK_EQ(packed[5], 0x56U);
     CHECK_EQ(packed[6], 0xFFU);
     CHECK_EQ(packed[7], 0x3FU);
-    CHECK_EQ(packed[8], 0xE2U); /* -30 */
-    CHECK_EQ(packed[9], 0x2DU); /* 45 */
+    CHECK_EQ(packed[8], 0x48U);  /* -3000 = 0xF448 LE */
+    CHECK_EQ(packed[9], 0xF4U);
+    CHECK_EQ(packed[10], 0x94U); /* +4500 = 0x1194 LE */
+    CHECK_EQ(packed[11], 0x11U);
+    CHECK_EQ(packed[12], 0x39U); /* 12345 = 0x3039 LE */
+    CHECK_EQ(packed[13], 0x30U);
+    CHECK_EQ(packed[14], 0xCDU);
+    CHECK_EQ(packed[15], 0xABU);
+    CHECK_EQ(packed[16], 0x44U);
+    CHECK_EQ(packed[17], 0x33U);
+    CHECK_EQ(packed[18], 0x22U);
+    CHECK_EQ(packed[19], 0x11U);
+    CHECK_EQ(packed[20], 0x17U);
+    CHECK_EQ(packed[21], 0x27U);
+    CHECK_EQ(packed[22], 87U);
 
     memset(&rep, 0, sizeof rep);
     rep.X = 1U;
     rep.Y = 2U;
     rep.Pressure = 3U;
-    rep.Tip = 1U;
     rep.InRange = 1U;
+    rep.Invert = 1U;
+    rep.Eraser = 1U;
+    rep.SecondaryBarrel = 1U;
     rep.Barrel = 1U;
-    rep.TiltX = -60;
-    rep.TiltY = 60;
+    rep.TiltXCenti = -6550;
+    rep.TiltYCenti = 6550;
     UkePenPackReport(&rep, packed);
-    CHECK_EQ(packed[1], 0x07U);
-    CHECK_EQ(packed[8], 0xC4U); /* -60 */
-    CHECK_EQ(packed[9], 0x3CU); /* 60 */
+    CHECK_EQ(packed[1], 0x3DU); /* InRange|Barrel|Invert|Eraser|SecondaryBarrel */
+    CHECK_EQ(packed[8], 0x6AU); /* -6550 = 0xE66A */
+    CHECK_EQ(packed[9], 0xE6U);
+    CHECK_EQ(packed[10], 0x96U); /* +6550 = 0x1996 */
+    CHECK_EQ(packed[11], 0x19U);
 }
 
 static void TestTiltClampAndPanelPressure(void)
@@ -410,8 +448,10 @@ static void TestTiltClampAndPanelPressure(void)
     CHECK_EQ(rep.TiltY, -UKE_PEN_TILT_MAX);
 
     UkePenPackReport(&rep, packed);
-    CHECK_EQ(packed[8], 0x3CU);
-    CHECK_EQ(packed[9], 0xC4U);
+    CHECK_EQ(packed[8], 0x70U);  /* +6000 = 0x1770 LE */
+    CHECK_EQ(packed[9], 0x17U);
+    CHECK_EQ(packed[10], 0x90U); /* -6000 = 0xE890 LE */
+    CHECK_EQ(packed[11], 0xE8U);
 
     /* Pressure above the logical maximum is clamped, not wrapped. */
     {
@@ -829,6 +869,211 @@ static void TestAndroidReport5FifoAndTransitions(void)
     CHECK_EQ(rep.Pressure, 16383U);
 }
 
+static void TestNativeStrokeContinuity(void)
+{
+    UKE_PEN_STATE st;
+    UKE_PEN_REPORT rep;
+    uke_u8 pbody[14];
+
+    /* 1. OnsetWaitEnabled defers Tip=1 up to 16ms until BLE pressure arrives or 16ms expires. */
+    UkePenReset(&st);
+    UkePenSetBlePressureMax(&st, UKE_PEN_PRESSURE_P81C_RAW_MAX);
+    UkePenSetOnsetWait(&st, 1U);
+    UkePenSetBleConnected(&st, 1U, MS(5));
+    CHECK_EQ(UkePenHandFuse(&st, 1U, 0U, 1000U, 1000U, 0, 0, MS(10), &rep), 1);
+    CHECK_EQ(rep.InRange, 1U);
+    CHECK_EQ(rep.Tip, 0U);
+    /* BLE pressure arrives within 16ms onset window -> immediate Tip=1. */
+    PutReport5(pbody, 4000U, 100U);
+    CHECK_EQ(UkePenBleAccept(&st, UKE_PEN_BLE_ID_PRESSURE, pbody, 14, MS(14)), 1);
+    CHECK_EQ(UkePenHandFuse(&st, 1U, 0U, 1005U, 1005U, 0, 0, MS(15), &rep), 1);
+    CHECK_EQ(rep.Tip, 1U);
+    CHECK_EQ(rep.Pressure, 4000U);
+
+    /* 2. Confirmed BLE lift (16ms continuous zero): drops Tip=1 to hover without panel hover flag. */
+    PutReport5(pbody, 0U, 110U);
+    CHECK_EQ(UkePenBleAccept(&st, UKE_PEN_BLE_ID_PRESSURE, pbody, 14, MS(20)), 1);
+    CHECK_EQ(UkePenHandFuse(&st, 1U, 0U, 1010U, 1010U, 0, 0, MS(24), &rep), 1);
+    /* Flush FIFO consumed the 0 -> curP == 0, still <16ms since MS(20) so Tip holds. */
+    CHECK_EQ(rep.Tip, 1U);
+    CHECK_EQ(UkePenHandFuse(&st, 1U, 0U, 1015U, 1015U, 0, 0, MS(37), &rep), 1);
+    CHECK_EQ(rep.Tip, 0U);
+    CHECK_EQ(rep.InRange, 1U);
+
+    /* 3. Edge lift deferral (32ms at outer 48px) + freeze-point-on-lift when present==0. */
+    UkePenReset(&st);
+    UkePenSetBlePressureMax(&st, UKE_PEN_PRESSURE_P81C_RAW_MAX);
+    PutReport5(pbody, 5000U, 200U);
+    CHECK_EQ(UkePenBleAccept(&st, UKE_PEN_BLE_ID_PRESSURE, pbody, 14, MS(10)), 1);
+    CHECK_EQ(UkePenHandFuse(&st, 1U, 0U, 20U, 500U, 0, 0, MS(12), &rep), 1);
+    CHECK_EQ(rep.Tip, 1U);
+    CHECK_EQ(st.EdgeStrokeActive, 1U);
+    /* Hover jitter at MS(20) (<32ms) holds Tip=1 at bezel edge. */
+    CHECK_EQ(UkePenHandFuse(&st, 1U, 1U, 20U, 505U, 0, 0, MS(20), &rep), 1);
+    CHECK_EQ(rep.Tip, 1U);
+    /* Past 32ms from MS(20) (at MS(53)): releases to hover. */
+    CHECK_EQ(UkePenHandFuse(&st, 1U, 1U, 20U, 505U, 0, 0, MS(53), &rep), 1);
+    CHECK_EQ(rep.Tip, 0U);
+    CHECK_EQ(rep.InRange, 1U);
+
+    /* Sudden present==0 during active stroke freezes LastContact coordinates instead of snapping to 0,0. */
+    PutReport5(pbody, 6000U, 300U);
+    CHECK_EQ(UkePenBleAccept(&st, UKE_PEN_BLE_ID_PRESSURE, pbody, 14, MS(60)), 1);
+    CHECK_EQ(UkePenHandFuse(&st, 1U, 0U, 1234U, 5678U, 0, 0, MS(62), &rep), 1);
+    CHECK_EQ(UkePenHandFuse(&st, 0U, 1U, 0U, 0U, 0, 0, MS(66), &rep), 1);
+    CHECK_EQ(rep.InRange, 0U);
+    CHECK_EQ(rep.X, 1234U);
+    CHECK_EQ(rep.Y, 5678U);
+}
+
+static void TestNativeGesturesAndRadial(void)
+{
+    UKE_PEN_STATE st;
+    UKE_PEN_REPORT rep;
+    UKE_PEN_AUX_REPORT aux;
+    uke_u8 body1[1];
+    uke_u8 pbody[14];
+
+    UkePenReset(&st);
+    UkePenSetBlePressureMax(&st, UKE_PEN_PRESSURE_P81C_RAW_MAX);
+
+    /* Squeeze down/up maps to Barrel and auto-clears after 5s timeout if release is lost. */
+    body1[0] = 0x01U;
+    CHECK_EQ(UkePenBleAccept(&st, UKE_PEN_BLE_ID_BODY, body1, 1U, MS(10)), 1);
+    CHECK_EQ(st.SqueezeDown, 1U);
+    CHECK_EQ(st.BarrelPressed, 1U);
+    CHECK_EQ(UkePenHandFuse(&st, 1U, 1U, 1000U, 1000U, 0, 0, MS(12), &rep), 1);
+    CHECK_EQ(rep.Barrel, 1U);
+    CHECK_EQ(UkePenTick(&st, MS(5020), &rep), 1);
+    CHECK_EQ(st.SqueezeDown, 0U);
+    CHECK_EQ(rep.Barrel, 0U);
+
+    /* Double-tap (0x02) in default Eraser mode sets Invert=1, Eraser=1, Tip=0 on contact. */
+    PutReport5(pbody, 5000U, 100U);
+    CHECK_EQ(UkePenBleAccept(&st, UKE_PEN_BLE_ID_PRESSURE, pbody, 14, MS(5030)), 1);
+    body1[0] = 0x02U;
+    CHECK_EQ(UkePenBleAccept(&st, UKE_PEN_BLE_ID_BODY, body1, 1U, MS(5040)), 1);
+    CHECK_EQ(st.EraserMode, 1U);
+    CHECK_EQ(UkePenHandFuse(&st, 1U, 0U, 1000U, 1000U, 0, 0, MS(5045), &rep), 1);
+    CHECK_EQ(rep.InRange, 1U);
+    CHECK_EQ(rep.Invert, 1U);
+    CHECK_EQ(rep.Eraser, 1U);
+    CHECK_EQ(rep.Tip, 0U);
+
+    /* Slide up (0x03) / down (0x04) emits Radial Controller Report 3 (+150 / -150 dial ticks). */
+    body1[0] = 0x03U;
+    CHECK_EQ(UkePenBleAccept(&st, UKE_PEN_BLE_ID_BODY, body1, 1U, MS(5060)), 1);
+    CHECK_EQ(UkePenAuxPop(&st, &aux), 1);
+    CHECK_EQ(aux.Len, UKE_PEN_RADIAL_REPORT_LEN);
+    CHECK_EQ(aux.Data[0], UKE_PEN_RADIAL_REPORT_ID);
+    /* dial = +150 -> (150 << 1) = 300 = 0x012C */
+    CHECK_EQ(aux.Data[1], 0x2CU);
+    CHECK_EQ(aux.Data[2], 0x01U);
+
+    /* Negative dial delta -150 packs cleanly without UB. */
+    body1[0] = 0x04U;
+    CHECK_EQ(UkePenBleAccept(&st, UKE_PEN_BLE_ID_BODY, body1, 1U, MS(5070)), 1);
+    CHECK_EQ(UkePenAuxPop(&st, &aux), 1);
+    CHECK_EQ(aux.Data[0], UKE_PEN_RADIAL_REPORT_ID);
+
+    /* SlideMode Zoom emits Keyboard Report 2 press + release pairs. */
+    UkePenSetConfig(&st, UKE_PEN_DOUBLE_TAP_SECONDARY, UKE_PEN_SLIDE_ZOOM, 1U, 0U);
+    CHECK_EQ(st.EraserMode, 0U);
+    body1[0] = 0x03U;
+    CHECK_EQ(UkePenBleAccept(&st, UKE_PEN_BLE_ID_BODY, body1, 1U, MS(5080)), 1);
+    CHECK_EQ(UkePenAuxPop(&st, &aux), 1);
+    CHECK_EQ(aux.Data[0], UKE_PEN_KEY_REPORT_ID);
+    CHECK_EQ(aux.Data[1], 0x01U); /* LCtrl */
+    CHECK_EQ(aux.Data[2], 0x2EU); /* =/+ */
+    CHECK_EQ(UkePenAuxPop(&st, &aux), 1);
+    CHECK_EQ(aux.Data[1], 0U);
+    CHECK_EQ(aux.Data[2], 0U);
+
+    /* M80p 0x05 emits Win+F19 press + release. */
+    body1[0] = 0x05U;
+    CHECK_EQ(UkePenBleAccept(&st, UKE_PEN_BLE_ID_BODY, body1, 1U, MS(5090)), 1);
+    CHECK_EQ(UkePenAuxPop(&st, &aux), 1);
+    CHECK_EQ(aux.Data[1], 0x08U);
+    CHECK_EQ(aux.Data[2], 0x6EU);
+    CHECK_EQ(UkePenAuxPop(&st, &aux), 1);
+    CHECK_EQ(aux.Data[2], 0U);
+}
+
+static void TestHapticsProtocolAndQueue(void)
+{
+    UKE_PEN_STATE st;
+    uke_u8 caps[UKE_PEN_HAPTICS_CAPS_LEN];
+    uke_u8 out[UKE_PEN_HAPTICS_OUT_LEN];
+    UKE_PEN_HAPTIC_ITEM item;
+
+    UkePenReset(&st);
+    UkePenPackHapticsCaps(caps);
+    CHECK_EQ(caps[0], UKE_PEN_HAPTICS_CAPS_REPORT_ID);
+    /* Ordinal 1 = None (0x1001), Ordinal 2 = Stop (0x1002), Ordinal 3 = Click (0x1003). */
+    CHECK_EQ((uke_u16)(caps[1] | (caps[2] << 8)), 0x1001U);
+    CHECK_EQ((uke_u16)(caps[3] | (caps[4] << 8)), 0x1002U);
+    CHECK_EQ((uke_u16)(caps[5] | (caps[6] << 8)), 0x1003U);
+    /* Cutoff time = 5000 ms at bytes 49..50. */
+    CHECK_EQ((uke_u16)(caps[49] | (caps[50] << 8)), 5000U);
+
+    /* Manual trigger using Ordinal 3 (Click) at t=100ms. */
+    out[0] = UKE_PEN_HAPTICS_OUT_REPORT_ID;
+    out[1] = 3U; out[2] = 0U;
+    out[3] = 85U;
+    out[4] = 1U;
+    out[5] = 0U; out[6] = 0U;
+    CHECK_EQ(UkePenHapticsHandleOutput(&st, out, sizeof(out), MS(100)), 1);
+    CHECK_EQ(UkePenHapticsDequeue(&st, MS(100), &item), 1);
+    CHECK_EQ(item.Waveform, 0x1003U);
+    CHECK_EQ(item.Intensity, 85U);
+    CHECK_EQ(item.Fe11Texture, 0x14U);
+
+    /* Within 60ms cooldown (t=120ms), direct Usage ID 0x1004 queues but waits. */
+    out[1] = 0x04U; out[2] = 0x10U;
+    CHECK_EQ(UkePenHapticsHandleOutput(&st, out, sizeof(out), MS(120)), 1);
+    CHECK_EQ(UkePenHapticsDequeue(&st, MS(120), &item), 0);
+    /* Rapid trigger at t=130ms (0x100B Ink) coalesces onto pending item. */
+    out[1] = 0x0BU; out[2] = 0x10U;
+    CHECK_EQ(UkePenHapticsHandleOutput(&st, out, sizeof(out), MS(130)), 1);
+    CHECK_EQ(st.HapticCount, 1U);
+    /* After 60ms cooldown expires (t=165ms, <125ms expiry), dequeues coalesced item. */
+    CHECK_EQ(UkePenHapticsDequeue(&st, MS(165), &item), 1);
+    CHECK_EQ(item.Waveform, 0x100BU);
+    CHECK_EQ(item.Fe11Texture, 0x11U);
+
+    /* Expiry check (>125ms): enqueue at 300ms, attempt dequeue at 430ms -> dropped. */
+    out[1] = 3U; out[2] = 0U;
+    CHECK_EQ(UkePenHapticsHandleOutput(&st, out, sizeof(out), MS(300)), 1);
+    CHECK_EQ(UkePenHapticsDequeue(&st, MS(430), &item), 0);
+    CHECK_EQ(st.HapticCount, 0U);
+}
+
+static void TestMotionTwistAndBattery(void)
+{
+    UKE_PEN_STATE st;
+    UKE_PEN_REPORT rep;
+    uke_u8 motion[UKE_PEN_BLE_BODY_LEN_MOTION];
+
+    UkePenReset(&st);
+    UkePenSetBattery(&st, 64U, 1U, 1U, 0x0ABCDEF1U, 0x2717U);
+    UkePenSetConfig(&st, UKE_PEN_DOUBLE_TAP_ERASER, UKE_PEN_SLIDE_RADIAL,
+                    1U, UKE_PEN_TWIST_IMU);
+    memset(motion, 0, sizeof(motion));
+    /* Axis X = +1000, Axis Y = +1000 -> 45 deg = 4500 centi-deg */
+    motion[0] = 0xE8U; motion[1] = 0x03U;
+    motion[2] = 0xE8U; motion[3] = 0x03U;
+    CHECK_EQ(UkePenBleAccept(&st, UKE_PEN_BLE_ID_MOTION, motion, sizeof(motion), MS(10)), 1);
+    CHECK_EQ(st.MotionValid, 1U);
+    CHECK_EQ(UkePenHandFuse(&st, 1U, 1U, 4000U, 3000U, 0, 0, MS(12), &rep), 1);
+    CHECK_EQ(rep.Twist, 4500U);
+    CHECK_EQ(rep.BatteryStrength, 64U);
+    CHECK_EQ(rep.TransducerSerial, 0x0ABCDEF1U);
+    CHECK_EQ(rep.TransducerVendorId, 0x2717U);
+    CHECK_EQ((uke_u32)sizeof(UKE_PEN_HAPTIC_EVENT), 32U);
+    CHECK_EQ((uke_u32)sizeof(UKE_PEN_BATTERY_INFO), 24U);
+    CHECK_EQ((uke_u32)sizeof(UKE_PEN_CONFIG_INFO), 24U);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--replay") == 0) {
@@ -845,13 +1090,17 @@ int main(int argc, char **argv)
     TestHoverAndBleDisconnect();
     TestTimeWrap();
     TestPressureEdgeSelection();
-    TestReportPacking10();
+    TestReportPacking23();
     TestTiltClampAndPanelPressure();
     TestPanelSourceDefault();
     TestSequenceDedup();
     TestStaleTimeoutAndProducerMissing();
     TestFlagBitOrder();
     TestAndroidReport5FifoAndTransitions();
+    TestNativeStrokeContinuity();
+    TestNativeGesturesAndRadial();
+    TestHapticsProtocolAndQueue();
+    TestMotionTwistAndBattery();
 
     printf("UKE_PEN_HOST_TEST checks=%u failures=%u\n", g_checks, g_failures);
     if (g_failures == 0) {

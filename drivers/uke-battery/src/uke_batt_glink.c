@@ -502,12 +502,36 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
             if (val == 0 || val == 1) {
                 d->PenHall3 = (uke_u32)val;
                 d->PenValidMask |= UKE_PEN_VALID_HALL3;
+                if (val == 1) {
+                    /* Dock MAC rearm: clear cached MAC on physical detach so the next
+                     * attach always fetches a fresh MAC from PMIC. */
+                    d->PenValidMask &= ~UKE_PEN_VALID_MAC;
+                    d->PenMacLo = 0U;
+                    d->PenMacHi = 0U;
+                    d->PenCharging = 0U;
+                }
             }
             break;
         case UKE_PMIC_XM_PROP_PEN_HALL4:
             if (val == 0 || val == 1) {
                 d->PenHall4 = (uke_u32)val;
                 d->PenValidMask |= UKE_PEN_VALID_HALL4;
+            }
+            break;
+        case UKE_PMIC_XM_PROP_PEN_TX_CURRENT:
+            d->PenTxCurrent = val;
+            d->PenTxValidMask |= UKE_PEN_VALID_TX_CURRENT;
+            break;
+        case UKE_PMIC_XM_PROP_PEN_TX_VOLTAGE:
+            if (val >= 0) {
+                d->PenTxVoltage = (uke_u32)val;
+                d->PenTxValidMask |= UKE_PEN_VALID_TX_VOLTAGE;
+            }
+            break;
+        case UKE_PMIC_XM_PROP_PEN_TX_STATE:
+            if (val >= 0) {
+                d->PenTxState = (uke_u32)val;
+                d->PenTxValidMask |= UKE_PEN_VALID_TX_STATE;
             }
             break;
         default:
@@ -580,6 +604,26 @@ int UkePmicGetPenMac(const UKE_PMIC_BATT_DATA *data, uke_u64 *outMac)
     }
     *outMac = mac;
     return 1;
+}
+
+uke_u32 UkePmicIsPenCharging(const UKE_PMIC_BATT_DATA *data)
+{
+    if (data == 0 ||
+        (data->PenValidMask & UKE_PEN_VALID_HALL3) == 0U ||
+        data->PenHall3 != 0U) {
+        return 0U;
+    }
+    if ((data->PenTxValidMask & UKE_PEN_VALID_TX_STATE) == 0U ||
+        data->PenTxState != UKE_PMIC_PEN_TX_STATE_CHARGING) {
+        return 0U;
+    }
+    if ((data->PenTxValidMask & UKE_PEN_VALID_TX_VOLTAGE) == 0U ||
+        data->PenTxVoltage == 0U ||
+        (data->PenTxValidMask & UKE_PEN_VALID_TX_CURRENT) == 0U ||
+        data->PenTxCurrent <= 0) {
+        return 0U;
+    }
+    return 1U;
 }
 
 void UkePmicClearPenDockSnapshot(UKE_PEN_DOCK_SNAPSHOT *out)

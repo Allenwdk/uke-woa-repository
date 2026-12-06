@@ -37,10 +37,13 @@ namespace ukepen {
 namespace autopair {
 
 inline constexpr char kDefaultPenName[] = "Xiaomi Focus Pen";
-inline constexpr char kDefaultPenAddress[] = "70:61:EE:DD:50:32";
+inline constexpr char kDefaultPenProName[] = "Xiaomi Focus Pen Pro";
+inline constexpr char kDefaultPenAddress[] = "";
 
 inline constexpr std::uint16_t kHidServiceShortId = 0x1812;
 inline constexpr std::uint16_t kBatteryServiceShortId = 0x180F;
+/* Xiaomi Focus Pen Pro (P81c) primary BLE advertising service UUID (0xFEF5). */
+inline constexpr std::uint16_t kXiaomiPenServiceShortId = 0xFEF5;
 /* Xiaomi Inc. Bluetooth SIG company identifier (MiBeacon). */
 inline constexpr std::uint16_t kXiaomiCompanyId = 0x02E0;
 
@@ -55,6 +58,7 @@ bool EqualsCaseInsensitiveAscii(std::string_view lhs, std::string_view rhs);
 
 struct PenIdentity {
     std::string name{kDefaultPenName};
+    std::string secondaryName{kDefaultPenProName};
     std::uint64_t address{0};
     /* Explicit test-harness escape hatches; both default to off. */
     bool allowNameOnlyMatch{false};
@@ -81,6 +85,7 @@ struct Advertisement {
     std::int64_t timestampMs{0};
     bool hasHidService{false};             /* 0x1812 advertised */
     bool hasBatteryService{false};         /* 0x180F advertised */
+    bool hasXiaomiPenService{false};       /* 0xFEF5 P81c service advertised */
     bool hasXiaomiManufacturerData{false}; /* company id 0x02E0 present */
     bool fromDeviceResolve{false};         /* resolved by Windows via address */
     bool trustedAttach{false};             /* charger PEN_MAC/HALL attestation */
@@ -193,6 +198,7 @@ public:
      * single in-flight slot was busy).  Rolls the state machine back instead
      * of leaving it wedged in an operation phase with no operation. */
     Decision OnActionDropped(std::int64_t nowMs);
+    bool SetTargetAddress(std::uint64_t newAddress);
     void Reset();
 
     Phase phase() const { return phase_; }

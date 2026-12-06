@@ -9,7 +9,7 @@ Signature   = "$WINDOWS NT$"
 Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ProviderName%
-DriverVer   = 12/05/2026,1.0.0.10
+DriverVer   = 12/07/2026,1.0.0.11
 CatalogFile = uke_pen.cat
 PnpLockdown = 1
 
@@ -45,6 +45,11 @@ HKR,,"LowerFilters",0x00010000,"vhf"
 ; Read full hand matrices on this panel. Separate pressure reports qualify a tip.
 HKR,,"PenPanelSource",0x00010001,1
 HKR,,"PenHandParse",0x00010001,1
+HKR,,"PenOnsetWait",0x00010001,1
+HKR,,"PenDoubleTapMode",0x00010001,0
+HKR,,"PenSlideMode",0x00010001,0
+HKR,,"PenHapticsEnabled",0x00010001,1
+HKR,,"PenTwistMode",0x00010001,0
 
 [UkePen_Inst.NT.Services]
 AddService = uke_pen, 0x00000002, UkePen_Service_Inst

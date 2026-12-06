@@ -29,10 +29,11 @@ static const uke_u16 g_UkePenMapY[UKE_PEN_HAND_Y_CHANNELS] = {
     2687U, 2741U, 2795U, 2849U, 2903U, 2957U, 3011U, 3065U, 3119U, 3173U
 };
 
-/* Exact M80p tilt LUT (o82_nova_thp_config.ini stylus_coor_diff*10 -> stylus_angle/100). */
+/* Exact M80p/P81c tilt LUT (o82_nova_thp_config.ini stylus_coor_diff*10 -> stylus_angle). */
 static const uke_i32 g_UkePenTiltM80p[6] = { 0, 450, 740, 960, 1140, 1260 };
 static const uke_i32 g_UkePenTiltP81c[6] = { 0, 240, 420, 560, 660, 750 };
 static const uke_i32 g_UkePenTiltAngle[6] = { 0, 15, 30, 45, 60, 70 };
+static const uke_i32 g_UkePenTiltAngleCenti[6] = { 0, 1500, 3000, 4500, 6000, 7000 };
 
 typedef struct _UKE_PEN_AXIS_PROJ {
     uke_i32 s3;
@@ -181,6 +182,144 @@ static uke_i32 UkePenHandModelTilt(uke_i32 diff, const uke_i32 *thresholds)
 uke_i32 UkePenHandTiltFromDiff(uke_i32 diff)
 {
     return UkePenHandModelTilt(diff, g_UkePenTiltM80p);
+}
+
+static uke_i32 UkePenHandModelTiltCenti(uke_i32 diff, const uke_i32 *thresholds)
+{
+    uke_i32 sign = (diff < 0) ? -1 : 1;
+    uke_u32 magnitude = (diff < 0) ? 0U - (uke_u32)diff : (uke_u32)diff;
+    uke_i32 ad;
+    uke_u32 k;
+
+    if (magnitude == 0U) {
+        return 0;
+    }
+    if (magnitude >= (uke_u32)thresholds[5]) {
+        return sign * g_UkePenTiltAngleCenti[5];
+    }
+    ad = (uke_i32)magnitude;
+    for (k = 0U; k < 5U; ++k) {
+        if (ad < thresholds[k + 1U]) {
+            uke_i32 d0 = thresholds[k];
+            uke_i32 d1 = thresholds[k + 1U];
+            uke_i32 a0 = g_UkePenTiltAngleCenti[k];
+            uke_i32 a1 = g_UkePenTiltAngleCenti[k + 1U];
+            uke_i32 span = d1 - d0;
+            uke_i32 angle = a0 + (((ad - d0) * (a1 - a0) + (span / 2)) / span);
+            return sign * angle;
+        }
+    }
+    return sign * g_UkePenTiltAngleCenti[5];
+}
+
+uke_i32 UkePenHandTiltCentiFromDiff(uke_i32 diff, uke_u8 model)
+{
+    const uke_i32 *thresholds = (model == UKE_PEN_MODEL_P81C)
+        ? g_UkePenTiltP81c : g_UkePenTiltM80p;
+    return UkePenHandModelTiltCenti(diff, thresholds);
+}
+
+static uke_u32 UkePenHandCalibrateMeasuredEdge(
+    uke_u32 coordinate,
+    uke_u32 axisMax,
+    uke_u32 panelPixels,
+    uke_u32 nearInset,
+    uke_u32 farInset)
+{
+    uke_u32 farSide = (coordinate > (axisMax / 2U)) ? 1U : 0U;
+    uke_u32 distance = (farSide != 0U) ? (axisMax - coordinate) : coordinate;
+    uke_u32 limit = (96U * axisMax) / panelPixels;
+    uke_u32 inset = (farSide != 0U) ? farInset : nearInset;
+    uke_u32 adjusted;
+
+    if (distance >= limit || limit <= inset) {
+        return coordinate;
+    }
+    adjusted = (distance <= inset) ? 0U : (((distance - inset) * limit) / (limit - inset));
+    return (farSide != 0U) ? (axisMax - adjusted) : adjusted;
+}
+
+static uke_u32 UkePenHandCalibrateGenericEdge(
+    uke_u32 coordinate,
+    uke_u32 axisMax,
+    uke_u32 panelPixels)
+{
+    uke_u32 nearLim = (48U * axisMax) / panelPixels;
+    uke_u32 limit = (96U * axisMax) / panelPixels;
+    uke_u32 target = (nearLim * 2U) / 5U;
+    uke_u32 farSide = (coordinate > (axisMax / 2U)) ? 1U : 0U;
+    uke_u32 distance = (farSide != 0U) ? (axisMax - coordinate) : coordinate;
+    uke_u32 adjusted;
+
+    if (distance >= limit || nearLim == 0U || limit <= nearLim) {
+        return coordinate;
+    }
+    if (distance <= nearLim) {
+        adjusted = (distance * target) / nearLim;
+    } else {
+        adjusted = target + (((distance - nearLim) * (limit - target)) / (limit - nearLim));
+    }
+    return (farSide != 0U) ? (axisMax - adjusted) : adjusted;
+}
+
+static uke_u32 UkePenHandBlendCornerAxis(
+    uke_u32 coordinate,
+    uke_u32 corrected,
+    uke_u32 perpendicular,
+    uke_u32 perpMax,
+    uke_u32 perpPixels)
+{
+    uke_u32 nearLim = (48U * perpMax) / perpPixels;
+    uke_u32 limit = (96U * perpMax) / perpPixels;
+    uke_u32 distance = (perpendicular > (perpMax / 2U))
+        ? (perpMax - perpendicular) : perpendicular;
+    uke_u32 span;
+
+    if (distance >= limit || limit <= nearLim) {
+        return coordinate;
+    }
+    if (distance <= nearLim) {
+        return corrected;
+    }
+    span = limit - nearLim;
+    return ((coordinate * (distance - nearLim)) + (corrected * (limit - distance))) / span;
+}
+
+void UkePenHandCalibratePanelPoint(
+    uke_u16 x,
+    uke_u16 y,
+    uke_u16 xMax,
+    uke_u16 yMax,
+    uke_u8 panelType,
+    uke_u16 *outX,
+    uke_u16 *outY)
+{
+    uke_u32 corrX = x;
+    uke_u32 corrY = y;
+
+    if (outX == 0 || outY == 0) {
+        return;
+    }
+    if (panelType == UKE_PEN_PANEL_CALIB_NONE || xMax == 0U || yMax == 0U) {
+        *outX = x;
+        *outY = y;
+        return;
+    }
+    if (panelType == UKE_PEN_PANEL_CALIB_CSOT) {
+        /* Measured CSOT straight-edge insets from NativeFocusPenPro/UkePenStroke.h
+         * scaled from 32767 to (xMax, yMax): {253, 280} on X, {490, 536} on Y. */
+        uke_u32 leftInset = (253U * (uke_u32)xMax) / 32767U;
+        uke_u32 rightInset = (280U * (uke_u32)xMax) / 32767U;
+        uke_u32 topInset = (490U * (uke_u32)yMax) / 32767U;
+        uke_u32 botInset = (536U * (uke_u32)yMax) / 32767U;
+        corrX = UkePenHandCalibrateMeasuredEdge(x, xMax, 3200U, leftInset, rightInset);
+        corrY = UkePenHandCalibrateMeasuredEdge(y, yMax, 2136U, topInset, botInset);
+    } else {
+        corrX = UkePenHandCalibrateGenericEdge(x, xMax, 3200U);
+        corrY = UkePenHandCalibrateGenericEdge(y, yMax, 2136U);
+    }
+    *outX = (uke_u16)UkePenHandBlendCornerAxis(x, corrX, y, yMax, 2136U);
+    *outY = (uke_u16)UkePenHandBlendCornerAxis(y, corrY, x, xMax, 3200U);
 }
 
 /* Novatek vendor-81 sub-channel slope estimator (libtouchreport.so 0xa7194).
@@ -624,8 +763,16 @@ int UkePenHandParseEx(
     if (localConfig.invert_y != 0U) {
         winY = (uke_u32)localConfig.y_max - winY;
     }
-    result->x = (uke_u16)winX;
-    result->y = (uke_u16)winY;
+    {
+        uke_u16 calX = (uke_u16)winX;
+        uke_u16 calY = (uke_u16)winY;
+        UkePenHandCalibratePanelPoint(
+            (uke_u16)winX, (uke_u16)winY,
+            localConfig.x_max, localConfig.y_max,
+            localConfig.panel_type, &calX, &calY);
+        result->x = calX;
+        result->y = calY;
+    }
 
     minS3 = (tipX.s3 <= tipY.s3) ? tipX.s3 : tipY.s3;
     conf = ((uke_u64)minS3 * (uke_u64)UKE_PEN_HAND_CONFIDENCE_MAX) /
@@ -645,18 +792,36 @@ int UkePenHandParseEx(
             ? g_UkePenTiltP81c : g_UkePenTiltM80p;
         uke_i32 tiltPortX = UkePenHandModelTilt(ringX.coord - tipX.coord, thresholds);
         uke_i32 tiltPortY = UkePenHandModelTilt(ringY.coord - tipY.coord, thresholds);
+        uke_i32 tiltPortXCenti = UkePenHandModelTiltCenti(ringX.coord - tipX.coord, thresholds);
+        uke_i32 tiltPortYCenti = UkePenHandModelTiltCenti(ringY.coord - tipY.coord, thresholds);
         uke_i32 winTiltX = tiltPortY;
         uke_i32 winTiltY = -tiltPortX;
+        uke_i32 winTiltXCenti = tiltPortYCenti;
+        uke_i32 winTiltYCenti = -tiltPortXCenti;
 
         if (localConfig.tilt_invert_x != 0U) {
             winTiltX = -winTiltX;
+            winTiltXCenti = -winTiltXCenti;
         }
         if (localConfig.tilt_invert_y != 0U) {
             winTiltY = -winTiltY;
+            winTiltYCenti = -winTiltYCenti;
         }
         result->ring_valid = 1U;
         result->tilt_x = UkePenHandClampTilt(winTiltX);
         result->tilt_y = UkePenHandClampTilt(winTiltY);
+        if (winTiltXCenti > UKE_PEN_TILT_CENTI_MAX) {
+            winTiltXCenti = UKE_PEN_TILT_CENTI_MAX;
+        } else if (winTiltXCenti < UKE_PEN_TILT_CENTI_MIN) {
+            winTiltXCenti = UKE_PEN_TILT_CENTI_MIN;
+        }
+        if (winTiltYCenti > UKE_PEN_TILT_CENTI_MAX) {
+            winTiltYCenti = UKE_PEN_TILT_CENTI_MAX;
+        } else if (winTiltYCenti < UKE_PEN_TILT_CENTI_MIN) {
+            winTiltYCenti = UKE_PEN_TILT_CENTI_MIN;
+        }
+        result->tilt_x_centi = winTiltXCenti;
+        result->tilt_y_centi = winTiltYCenti;
     }
 
     return 1;

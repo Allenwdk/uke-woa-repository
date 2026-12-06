@@ -305,9 +305,10 @@ void TestAdvertisementMatchingEvidence() {
     CHECK(match.acceptable);
     CHECK_KIND(match.kind, MatchKind::Address);
 
+    /* Secondary default pen identity ("Xiaomi Focus Pen Pro") matches natively. */
     match = MatchOf(id, "Xiaomi Focus Pen Pro", "70:61:EE:DD:50:32");
     CHECK(match.acceptable);
-    CHECK_KIND(match.kind, MatchKind::Address);
+    CHECK_KIND(match.kind, MatchKind::Name);
 
     match = MatchOf(id, "Galaxy Buds", "11:22:33:44:55:66");
     CHECK(!match.acceptable);
@@ -323,8 +324,15 @@ void TestAdvertisementMatchingEvidence() {
     match = MatchOf(id, "Xiaomi Focus Pen 2", "11:22:33:44:55:66");
     CHECK(!match.acceptable);
 
-    match = MatchOf(id, "Xiaomi Focus Pen Pro", "11:22:33:44:55:66");
-    CHECK(!match.acceptable);
+    /* Focus Pen Pro (P81c) with 0xFEF5 Xiaomi pen service UUID matches even at another address. */
+    Advertisement proFef5{};
+    proFef5.localName = "Xiaomi Focus Pen Pro";
+    proFef5.address = kOtherAddress;
+    proFef5.hasXiaomiPenService = true;
+    match = MatchAdvertisement(id, proFef5);
+    CHECK(match.acceptable);
+    CHECK_KIND(match.kind, MatchKind::NameRotatedAddress);
+    CHECK(match.rotated);
 
     match = MatchOf(id, "Xiaomi Focus Pen", "00:00:00:00:00:00");
     CHECK(!match.acceptable);
@@ -674,7 +682,7 @@ void TestNonPenNeverPairs() {
     AutoPairCore core(MakeConfig());
 
     const char* names[] = {"Galaxy Buds", "", "Xiaomi Focus",
-                           "Xiaomi Focus Pen 2", "Xiaomi Focus Pen Pro",
+                           "Xiaomi Focus Pen 2", "Xiaomi Focus Pen Lite",
                            "Xiaomi Sound Speaker"};
     const std::uint64_t addresses[] = {0x112233445566ULL, 0x223344556677ULL,
                                        0x334455667788ULL, 0x445566778899ULL,
@@ -992,6 +1000,27 @@ void TestStaleAndOutOfOrderResults() {
     CHECK_EQ_INT(pairedCore.nextRetryAtMs(), 301200);
 }
 
+void TestFocusPenProDefaultAndDynamicSwap() {
+    AutoPairCore defaultCore;
+    CHECK_EQ_INT(defaultCore.config().identity.address, 0);
+    CHECK_EQ_STR(defaultCore.config().identity.secondaryName, kDefaultPenProName);
+
+    Advertisement proAd = MakeAd("Xiaomi Focus Pen Pro", kPenAddress, 1000,
+                                 false, false, false);
+    proAd.hasXiaomiPenService = true;
+    Decision d = defaultCore.OnAdvertisement(proAd);
+    CHECK(d.accepted);
+    CHECK_KIND(d.match, MatchKind::Name);
+    CHECK(d.action == Action::ProbePairingState);
+
+    /* Dynamic dock MAC swap clears active phase and binds new pen address. */
+    CHECK(!defaultCore.SetTargetAddress(0));
+    CHECK(defaultCore.SetTargetAddress(kRotatedAddress));
+    CHECK_EQ_INT(defaultCore.config().identity.address, kRotatedAddress);
+    CHECK(defaultCore.phase() == Phase::Idle);
+    CHECK(!defaultCore.SetTargetAddress(kRotatedAddress));
+}
+
 }  // namespace
 
 int main() {
@@ -1011,6 +1040,7 @@ int main() {
     TestRotatedAddressFlow();
     TestCountersAndReset();
     TestStaleAndOutOfOrderResults();
+    TestFocusPenProDefaultAndDynamicSwap();
 
     std::printf("UkePenAutoPair_HOST_TEST checks=%d failures=%d\n", g_checks,
                 g_failures);

@@ -86,6 +86,9 @@ typedef struct _UKE_BATT_CTX {
     uke_u32                LastPenSoc;
     uke_u32                LastPenHall3;
     uke_u32                LastPenHall4;
+    uke_u32                LastPenTxValidMask;
+    uke_u32                LastPenTxState;
+    uke_u8                 LastPenCharging;
 } UKE_BATT_CTX, *PUKE_BATT_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_BATT_CTX, UkeBattGetCtx);
@@ -260,7 +263,11 @@ static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx)
                 { L"PenSoc",        (pen->PenValidMask & UKE_PEN_VALID_SOC) ? 1U : 0U,    pen->PenSoc },
                 { L"PenHall3",      (pen->PenValidMask & UKE_PEN_VALID_HALL3) ? 1U : 0U,  pen->PenHall3 },
                 { L"PenHall4",      (pen->PenValidMask & UKE_PEN_VALID_HALL4) ? 1U : 0U,  pen->PenHall4 },
-                { L"PenPropsValid", 1U,                                                   pen->PenValidMask }
+                { L"PenPropsValid", 1U,                                                   pen->PenValidMask },
+                { L"PenCharging",   1U,                                                   (ULONG)pen->PenCharging },
+                { L"PenTxState",    (pen->PenTxValidMask & UKE_PEN_VALID_TX_STATE) ? 1U : 0U, pen->PenTxState },
+                { L"PenTxVoltage",  (pen->PenTxValidMask & UKE_PEN_VALID_TX_VOLTAGE) ? 1U : 0U, pen->PenTxVoltage },
+                { L"PenTxCurrent",  (pen->PenTxValidMask & UKE_PEN_VALID_TX_CURRENT) ? 1U : 0U, (ULONG)pen->PenTxCurrent }
             };
             uke_u64 penMac = 0ULL;
             uke_wchar macText[18];
@@ -296,7 +303,10 @@ static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx)
     ZwClose(svcKey);
 }
 
-static VOID UkeBattPublishPenDockSnapshot(_In_ const UKE_PEN_DOCK_SNAPSHOT *Snapshot)
+static VOID UkeBattPublishPenDockSnapshot(
+    _In_ const UKE_PEN_DOCK_SNAPSHOT *Snapshot,
+    _In_opt_ const UKE_PMIC_BATT_DATA *PenData
+)
 {
     OBJECT_ATTRIBUTES oaSvc, oaParams, oaLive;
     HANDLE svcKey = NULL, paramsKey = NULL, liveKey = NULL;
@@ -319,8 +329,21 @@ static VOID UkeBattPublishPenDockSnapshot(_In_ const UKE_PEN_DOCK_SNAPSHOT *Snap
         RtlInitUnicodeString(&liveSubkey, L"PenDockLive");
         InitializeObjectAttributes(&oaLive, &liveSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, paramsKey, NULL);
         if (NT_SUCCESS(ZwCreateKey(&liveKey, KEY_SET_VALUE, &oaLive, 0, NULL, REG_OPTION_VOLATILE, NULL))) {
+            ULONG chg = (PenData != NULL) ? (ULONG)PenData->PenCharging : 0UL;
+            ULONG txSt = (PenData != NULL && (PenData->PenTxValidMask & UKE_PEN_VALID_TX_STATE) != 0U) ? PenData->PenTxState : 0UL;
+            ULONG txV = (PenData != NULL && (PenData->PenTxValidMask & UKE_PEN_VALID_TX_VOLTAGE) != 0U) ? PenData->PenTxVoltage : 0UL;
+            ULONG txI = (PenData != NULL && (PenData->PenTxValidMask & UKE_PEN_VALID_TX_CURRENT) != 0U) ? (ULONG)PenData->PenTxCurrent : 0UL;
+
             RtlInitUnicodeString(&uVal, L"PenDockSnapshot");
             (void)ZwSetValueKey(liveKey, &uVal, 0, REG_BINARY, (PVOID)Snapshot, (ULONG)sizeof(*Snapshot));
+            RtlInitUnicodeString(&uVal, L"PenCharging");
+            (void)ZwSetValueKey(liveKey, &uVal, 0, REG_DWORD, &chg, (ULONG)sizeof(chg));
+            RtlInitUnicodeString(&uVal, L"PenTxState");
+            (void)ZwSetValueKey(liveKey, &uVal, 0, REG_DWORD, &txSt, (ULONG)sizeof(txSt));
+            RtlInitUnicodeString(&uVal, L"PenTxVoltage");
+            (void)ZwSetValueKey(liveKey, &uVal, 0, REG_DWORD, &txV, (ULONG)sizeof(txV));
+            RtlInitUnicodeString(&uVal, L"PenTxCurrent");
+            (void)ZwSetValueKey(liveKey, &uVal, 0, REG_DWORD, &txI, (ULONG)sizeof(txI));
             ZwClose(liveKey);
         }
         ZwClose(paramsKey);
@@ -816,6 +839,20 @@ static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
             }
         }
     }
+    if ((sample.PenValidMask & UKE_PEN_VALID_HALL3) != 0U && sample.PenHall3 == 0U) {
+        static const ULONG penTxProps[] = {
+            UKE_PMIC_XM_PROP_PEN_TX_STATE,
+            UKE_PMIC_XM_PROP_PEN_TX_VOLTAGE,
+            UKE_PMIC_XM_PROP_PEN_TX_CURRENT
+        };
+        for (i = 0U; i < ARRAYSIZE(penTxProps); ++i) {
+            uke_i32 value;
+            if (UkeBattQueryPmicGlinkProp(Ctx, UKE_PMIC_OP_XM_GET, penTxProps[i], &value)) {
+                UkePmicApplyPropValue(&sample, UKE_PMIC_OP_XM_GET, penTxProps[i], value);
+            }
+        }
+    }
+    sample.PenCharging = (uke_u8)UkePmicIsPenCharging(&sample);
     if ((sample.ValidMask & (1U << 2)) == 0U && (Ctx->PmicData.ValidMask & (1U << 2)) != 0U && hits >= 2U) {
         uke_u32 vbat = ((sample.ValidMask & (1U << 3)) != 0U) ? sample.VoltageMv : Ctx->PmicData.VoltageMv;
         sample.SocCentiPct = Ctx->PmicData.SocCentiPct;
@@ -1656,7 +1693,7 @@ static NTSTATUS UkeBattEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLI
     UkeBattCloseAdspTarget(ctx);
 
     UkePmicClearPenDockSnapshot(&clearedSnap);
-    UkeBattPublishPenDockSnapshot(&clearedSnap);
+    UkeBattPublishPenDockSnapshot(&clearedSnap, NULL);
     UkeBattPublishTelemetry(ctx);
     UKE_TRACE_LIFECYCLE(g_UkeBattTrace, "ReleaseHardware", STATUS_SUCCESS, 0U);
     return STATUS_SUCCESS;
@@ -1691,7 +1728,7 @@ static NTSTATUS UkeBattEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     }
     UkeBattCloseAdspTarget(ctx);
     UkePmicClearPenDockSnapshot(&clearedSnap);
-    UkeBattPublishPenDockSnapshot(&clearedSnap);
+    UkeBattPublishPenDockSnapshot(&clearedSnap, NULL);
     UkeBattPublishTelemetry(ctx);
     UKE_TRACE_POWER(g_UkeBattTrace, "D0Exit", (ULONG)TargetState, STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -1745,13 +1782,19 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
         ctx->PmicData.PenMacHi != ctx->LastPenMacHi ||
         ctx->PmicData.PenSoc != ctx->LastPenSoc ||
         ctx->PmicData.PenHall3 != ctx->LastPenHall3 ||
-        ctx->PmicData.PenHall4 != ctx->LastPenHall4;
+        ctx->PmicData.PenHall4 != ctx->LastPenHall4 ||
+        ctx->PmicData.PenTxValidMask != ctx->LastPenTxValidMask ||
+        ctx->PmicData.PenTxState != ctx->LastPenTxState ||
+        ctx->PmicData.PenCharging != ctx->LastPenCharging;
     ctx->LastPenValidMask = ctx->PmicData.PenValidMask;
     ctx->LastPenMacLo = ctx->PmicData.PenMacLo;
     ctx->LastPenMacHi = ctx->PmicData.PenMacHi;
     ctx->LastPenSoc = ctx->PmicData.PenSoc;
     ctx->LastPenHall3 = ctx->PmicData.PenHall3;
     ctx->LastPenHall4 = ctx->PmicData.PenHall4;
+    ctx->LastPenTxValidMask = ctx->PmicData.PenTxValidMask;
+    ctx->LastPenTxState = ctx->PmicData.PenTxState;
+    ctx->LastPenCharging = ctx->PmicData.PenCharging;
 
     fastchgChanged =
         ctx->PmicData.UsbRealType != ctx->LastPubUsbRealType ||
@@ -1792,7 +1835,13 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
     }
 
     /* Refresh volatile 48B dock snapshot every 3s poll so it never hits the 10s expiry. */
-    UkeBattPublishPenDockSnapshot(&dockSnap);
+    {
+        UKE_PMIC_BATT_DATA penCopy;
+        WdfWaitLockAcquire(ctx->DataLock, NULL);
+        penCopy = ctx->PmicData;
+        WdfWaitLockRelease(ctx->DataLock);
+        UkeBattPublishPenDockSnapshot(&dockSnap, ctx->PmicGlinkOk ? &penCopy : NULL);
+    }
 
     if (pc <= 2ULL || (pc % 15ULL) == 0ULL || stateChanged || fastchgChanged || penChanged) {
         UkeBattPublishTelemetry(ctx);

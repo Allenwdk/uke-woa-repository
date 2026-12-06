@@ -353,6 +353,23 @@ int main(void)
         UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_HALL4, -1);
         CHECK(pd.PenValidMask == 0U, "out-of-range pen props rejected");
         CHECK(UkePmicIsValidPenMac(0ULL) == 0 && UkePmicIsValidPenMac(0xFFFFFF123456ULL) == 0, "placeholder MACs rejected");
+
+        /* Wireless TX charging detection & dock MAC rearm on Hall3 detach */
+        memset(&pd, 0, sizeof(pd));
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_MAC_LO, (uke_i32)0xEEDD5032U);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_MAC_HI, 0x7061);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_HALL3, 0);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_TX_STATE, (uke_i32)UKE_PMIC_PEN_TX_STATE_CHARGING);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_TX_VOLTAGE, 5000);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_TX_CURRENT, 120);
+        CHECK(UkePmicIsPenCharging(&pd) == 1U, "docked + TX 201 + V>0 + I>0 => charging=1");
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_TX_CURRENT, 0);
+        CHECK(UkePmicIsPenCharging(&pd) == 0U, "zero TX current => charging=0");
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_TX_CURRENT, 120);
+        UkePmicApplyPropValue(&pd, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_HALL3, 1);
+        CHECK(UkePmicIsPenCharging(&pd) == 0U, "detached Hall3=1 => charging=0");
+        CHECK((pd.PenValidMask & UKE_PEN_VALID_MAC) == 0U && pd.PenMacLo == 0U && pd.PenMacHi == 0U,
+              "Hall3=1 detach clears cached MAC for dock rearm");
     }
 
     printf("UKE_BATTERY_HOST_TEST=PASS (%d assertions passed)\n", g_AssertCount);

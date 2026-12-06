@@ -101,6 +101,11 @@ extern "C" {
 #define UKE_PEN_HAND_PARSE_DEFAULT         0U
 #define UKE_PEN_HAND_PARSE_ENABLE          1U
 
+/* Panel edge/corner calibration modes (NativeFocusPenPro UkePenStroke.h). */
+#define UKE_PEN_PANEL_CALIB_NONE           0U
+#define UKE_PEN_PANEL_CALIB_CSOT           1U
+#define UKE_PEN_PANEL_CALIB_TIANMA         2U
+
 typedef struct _UKE_PEN_HAND_CONFIG {
     uke_i32 up_threshold;        /* stay-present 3-ch sum threshold (default 200) */
     uke_i32 enter_threshold;     /* enter-present 3-ch sum threshold (default 260) */
@@ -114,7 +119,8 @@ typedef struct _UKE_PEN_HAND_CONFIG {
     uke_u8  tilt_invert_y;       /* optional tilt Y negation (default 0) */
     uke_u8  hover_invert;        /* optional hover polarity invert (default 0) */
     uke_u8  model;               /* acknowledged panel mode; default is legacy M80p */
-    uke_u8  reserved[2];
+    uke_u8  panel_type;          /* UKE_PEN_PANEL_CALIB_* (0=none, 1=CSOT, 2=Tianma) */
+    uke_u8  reserved;
 } UKE_PEN_HAND_CONFIG;
 
 typedef struct _UKE_PEN_HAND_RESULT {
@@ -130,11 +136,13 @@ typedef struct _UKE_PEN_HAND_RESULT {
     uke_u16 marker;     /* packet+0x04 u16 LE (0x0000 hover, 0x0010 contact) */
     uke_u16 reserved;
 
-    uke_i32 tilt_x;     /* Windows landscape X tilt in whole degrees (-60..+60) */
-    uke_i32 tilt_y;     /* Windows landscape Y tilt in whole degrees (-60..+60) */
-    uke_i32 peak;       /* largest baseline-subtracted tip peak */
-    uke_i32 x_s3;       /* tip portrait-X (A1) 3-channel sum */
-    uke_i32 y_s3;       /* tip portrait-Y (A2) 3-channel sum */
+    uke_i32 tilt_x;       /* Windows landscape X tilt in whole degrees (-60..+60) */
+    uke_i32 tilt_y;       /* Windows landscape Y tilt in whole degrees (-60..+60) */
+    uke_i32 peak;         /* largest baseline-subtracted tip peak */
+    uke_i32 x_s3;         /* tip portrait-X (A1) 3-channel sum */
+    uke_i32 y_s3;         /* tip portrait-Y (A2) 3-channel sum */
+    uke_i32 tilt_x_centi; /* Windows landscape X tilt in 0.01 degrees (-7000..+7000) */
+    uke_i32 tilt_y_centi; /* Windows landscape Y tilt in 0.01 degrees (-7000..+7000) */
 } UKE_PEN_HAND_RESULT;
 
 /* Android-verified default configuration for Xiaomi Pad 7 (uke) M80p. */
@@ -148,6 +156,20 @@ int UkePenHandValidate(const uke_u8 *frame, uke_u32 frameLen);
 
 /* Piecewise-linear M80p tilt LUT (signed portrait coordinate diff -> degrees). */
 uke_i32 UkePenHandTiltFromDiff(uke_i32 diff);
+
+/* Centi-degree tilt LUT (signed portrait coordinate diff -> 0.01 degrees). */
+uke_i32 UkePenHandTiltCentiFromDiff(uke_i32 diff, uke_u8 model);
+
+/* NativeFocusPenPro CSOT/Tianma edge & corner calibration helpers. */
+void UkePenHandCalibratePanelPoint(
+    uke_u16 x,
+    uke_u16 y,
+    uke_u16 xMax,
+    uke_u16 yMax,
+    uke_u8 panelType,
+    uke_u16 *outX,
+    uke_u16 *outY
+);
 
 /* Stateful parse with presence hysteresis (prevPresent = 0/1 from prior hand frame). */
 int UkePenHandParseEx(

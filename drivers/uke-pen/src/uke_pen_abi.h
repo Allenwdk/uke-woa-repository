@@ -10,7 +10,17 @@
 #include <winioctl.h>
 #endif
 
+#ifndef DEFINE_GUID
+#include <guiddef.h>
+#endif
+
 #include "uke_pen_proto.h"
+
+#if defined(DEFINE_GUID) && (defined(UKE_KERNEL_BUILD) || defined(INITGUID))
+/* {7f3c2a61-9e4b-4c8d-9a01-6b5e2f0d8c47} */
+DEFINE_GUID(GUID_DEVINTERFACE_UKE_PEN,
+    0x7f3c2a61, 0x9e4b, 0x4c8d, 0x9a, 0x01, 0x6b, 0x5e, 0x2f, 0x0d, 0x8c, 0x47);
+#endif
 
 #define UKE_PEN_ABI_VERSION 2U
 #define UKE_PEN_DEVICE_PATH L"\\\\.\\UkePen"
@@ -28,6 +38,12 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_PEN_IOCTL_BASE + 2, METHOD_BUFFERED, FILE_READ_DATA)
 #define IOCTL_UKE_PEN_RESET \
     CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_PEN_IOCTL_BASE + 3, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_UKE_PEN_WAIT_HAPTIC \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_PEN_IOCTL_BASE + 4, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_UKE_PEN_SET_BATTERY \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_PEN_IOCTL_BASE + 5, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_UKE_PEN_SET_CONFIG \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_PEN_IOCTL_BASE + 6, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 enum {
     UKE_PEN_SUBMIT_PANEL = 1,
@@ -76,6 +92,42 @@ typedef struct _UKE_PEN_STATUS {
     ULONG PanelStaleReleases;
 } UKE_PEN_STATUS, *PUKE_PEN_STATUS;
 
+typedef struct _UKE_PEN_HAPTIC_EVENT {
+    ULONG Size;
+    ULONG Version;
+    USHORT Waveform;
+    UCHAR Intensity;
+    UCHAR RepeatCount;
+    USHORT RetriggerMs;
+    UCHAR Fe11Texture;
+    UCHAR Reserved0;
+    LONGLONG QueuedTime100ns;
+    ULONGLONG Sequence;
+} UKE_PEN_HAPTIC_EVENT, *PUKE_PEN_HAPTIC_EVENT;
+
+typedef struct _UKE_PEN_BATTERY_INFO {
+    ULONG Size;
+    ULONG Version;
+    UCHAR BatteryPct;
+    UCHAR Charging;
+    UCHAR Docked;
+    UCHAR Model;
+    USHORT VendorId;
+    USHORT Reserved0;
+    ULONG Serial;
+    ULONG Reserved1;
+} UKE_PEN_BATTERY_INFO, *PUKE_PEN_BATTERY_INFO;
+
+typedef struct _UKE_PEN_CONFIG_INFO {
+    ULONG Size;
+    ULONG Version;
+    UCHAR DoubleTapMode;
+    UCHAR SlideMode;
+    UCHAR HapticsEnabled;
+    UCHAR TwistMode;
+    ULONG Reserved[3];
+} UKE_PEN_CONFIG_INFO, *PUKE_PEN_CONFIG_INFO;
+
 /* v1 bridge queried status with a 240-byte buffer.  Accept it and truncate
  * the v2 status rather than failing the old binary's --selftest. */
 #define UKE_PEN_STATUS_V1_SIZE 240U
@@ -89,4 +141,7 @@ C_ASSERT(FIELD_OFFSET(UKE_PEN_STATUS, LastNtStatus) ==
          2 * sizeof(ULONG) + sizeof(UKE_PEN_STATE));
 C_ASSERT(FIELD_OFFSET(UKE_PEN_STATUS, PanelSource) ==
          2 * sizeof(ULONG) + sizeof(UKE_PEN_STATE) + 4 * sizeof(ULONG));
+C_ASSERT(sizeof(UKE_PEN_HAPTIC_EVENT) == 32);
+C_ASSERT(sizeof(UKE_PEN_BATTERY_INFO) == 24);
+C_ASSERT(sizeof(UKE_PEN_CONFIG_INFO) == 24);
 #endif
