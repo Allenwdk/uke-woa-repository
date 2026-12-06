@@ -303,3 +303,56 @@ int UkeHallBuildSysCtlReport(
     }
     return 1;
 }
+
+/* Build Windows IOCTL_GET_SYS_BUTTON_EVENT bitmask for native GUID_DEVICE_LID switch. */
+uke_u32 UkeHallBuildLidEventMask(int isInitial, uke_u8 lidClosed)
+{
+    uke_u32 mask = UKE_SYS_BUTTON_LID;
+
+    mask |= (isInitial != 0) ? UKE_SYS_BUTTON_LID_INITIAL : UKE_SYS_BUTTON_LID_CHANGED;
+    mask |= (lidClosed != 0U) ? UKE_SYS_BUTTON_LID_CLOSED : UKE_SYS_BUTTON_LID_OPEN;
+    return mask;
+}
+
+/*
+ * Require `requiredSamples` consecutive identical raw readings before committing a change
+ * away from `committedRaw`. Returns 1 when `sampleRaw` is stable and ready to commit.
+ */
+int UkeHallDebounceSample(
+    UKE_HALL_DEBOUNCE *filter,
+    uke_u8 committedRaw,
+    uke_u8 sampleRaw,
+    uke_u8 requiredSamples
+)
+{
+    uke_u8 req = (requiredSamples == 0U) ? 1U : requiredSamples;
+
+    if (filter == 0) {
+        return (sampleRaw != committedRaw) ? 1 : 0;
+    }
+
+    if (sampleRaw == committedRaw) {
+        filter->HasCandidate = 0U;
+        filter->CandidateRaw = committedRaw;
+        filter->Streak = 0U;
+        return 0;
+    }
+
+    if (filter->HasCandidate != 0U && filter->CandidateRaw == sampleRaw) {
+        if (filter->Streak < 0xFFU) {
+            filter->Streak++;
+        }
+    } else {
+        filter->HasCandidate = 1U;
+        filter->CandidateRaw = sampleRaw;
+        filter->Streak = 1U;
+    }
+
+    if (filter->Streak >= req) {
+        filter->HasCandidate = 0U;
+        filter->CandidateRaw = sampleRaw;
+        filter->Streak = 0U;
+        return 1;
+    }
+    return 0;
+}

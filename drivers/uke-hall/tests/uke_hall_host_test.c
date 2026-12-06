@@ -151,6 +151,31 @@ static void TestTransitionsSleepAndReports(int *passCount, int *failCount)
     CHECK(UkeHallBuildSysCtlReport(1U, buf, 1U, &written) == 0 && written == 0U);
 }
 
+static void TestNativeLidAndDebounce(int *passCount, int *failCount)
+{
+    UKE_HALL_DEBOUNCE db;
+
+    /* Native Windows SYS_BUTTON_LID event masks */
+    CHECK(UkeHallBuildLidEventMask(1, 0U) == (UKE_SYS_BUTTON_LID | UKE_SYS_BUTTON_LID_INITIAL | UKE_SYS_BUTTON_LID_OPEN));
+    CHECK(UkeHallBuildLidEventMask(1, 1U) == (UKE_SYS_BUTTON_LID | UKE_SYS_BUTTON_LID_INITIAL | UKE_SYS_BUTTON_LID_CLOSED));
+    CHECK(UkeHallBuildLidEventMask(0, 0U) == (UKE_SYS_BUTTON_LID | UKE_SYS_BUTTON_LID_CHANGED | UKE_SYS_BUTTON_LID_OPEN));
+    CHECK(UkeHallBuildLidEventMask(0, 1U) == (UKE_SYS_BUTTON_LID | UKE_SYS_BUTTON_LID_CHANGED | UKE_SYS_BUTTON_LID_CLOSED));
+
+    /* Stability debounce: single glitch is rejected; 2 consecutive matching samples commit */
+    memset(&db, 0, sizeof(db));
+    CHECK(UkeHallDebounceSample(&db, 0x03U, 0x03U, UKE_HALL_STABLE_SAMPLES) == 0);
+    CHECK(UkeHallDebounceSample(&db, 0x03U, 0x02U, UKE_HALL_STABLE_SAMPLES) == 0);
+    CHECK(UkeHallDebounceSample(&db, 0x03U, 0x03U, UKE_HALL_STABLE_SAMPLES) == 0); /* glitch cleared */
+    CHECK(UkeHallDebounceSample(&db, 0x03U, 0x02U, UKE_HALL_STABLE_SAMPLES) == 0); /* streak=1 */
+    CHECK(UkeHallDebounceSample(&db, 0x03U, 0x02U, UKE_HALL_STABLE_SAMPLES) == 1); /* streak=2 -> commit */
+    CHECK(UkeHallDebounceSample(&db, 0x02U, 0x02U, UKE_HALL_STABLE_SAMPLES) == 0);
+
+    /* Changing candidate resets streak cleanly */
+    CHECK(UkeHallDebounceSample(&db, 0x02U, 0x00U, UKE_HALL_STABLE_SAMPLES) == 0);
+    CHECK(UkeHallDebounceSample(&db, 0x02U, 0x03U, UKE_HALL_STABLE_SAMPLES) == 0);
+    CHECK(UkeHallDebounceSample(&db, 0x02U, 0x03U, UKE_HALL_STABLE_SAMPLES) == 1);
+}
+
 int main(void)
 {
     int passCount = 0;
@@ -159,6 +184,7 @@ int main(void)
     TestDescriptorGeometry(&passCount, &failCount);
     TestPolarityAndCombinations(&passCount, &failCount);
     TestTransitionsSleepAndReports(&passCount, &failCount);
+    TestNativeLidAndDebounce(&passCount, &failCount);
 
     if (failCount != 0) {
         printf("UKE_HALL_HOST_TEST=FAIL (pass=%d fail=%d)\n", passCount, failCount);

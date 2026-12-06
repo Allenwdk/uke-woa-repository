@@ -6,15 +6,27 @@
 #include <reshub.h>
 #include <gpio.h>
 #include <vhf.h>
+#include <initguid.h>
+#include <poclass.h>
 #pragma warning(pop)
 #include "uke_hall_proto.h"
+
+/* Standard Windows GUID_DEVICE_SYS_BUTTON & GUID_DEVICE_LID (poclass.h) */
+DEFINE_GUID(
+    GUID_UKE_DEVICE_SYS_BUTTON,
+    0x4AFA3D53U, 0x74A7U, 0x11D0U, 0xBEU, 0x5EU, 0x00U, 0xA0U, 0xC9U, 0x06U, 0x28U, 0x57U
+);
+DEFINE_GUID(
+    GUID_UKE_DEVICE_LID,
+    0x4AFA3D52U, 0x74A7U, 0x11D0U, 0xBEU, 0x5EU, 0x00U, 0xA0U, 0xC9U, 0x06U, 0x28U, 0x57U
+);
 
 #define UKE_HALL_MAX_GPIO_IO        2U
 #define UKE_HALL_MAX_GPIO_INT       2U
 #define UKE_HALL_REG_MAX_CHARS      191U
 #define UKE_HALL_GPIO_IO_TIMEOUT_MS 1500U
 #define UKE_HALL_INIT_DELAY_MS      200U
-#define UKE_HALL_POLL_PERIOD_MS     500U
+#define UKE_HALL_POLL_PERIOD_MS     100U
 
 enum {
     UKE_HALL_STEP_DRIVER_ENTRY    = 1,
@@ -51,6 +63,8 @@ typedef struct _UKE_HALL_CTX {
     WDFDEVICE       Device;
     WDFWAITLOCK     StateLock;
     WDFSPINLOCK     SnapLock;
+    WDFSPINLOCK     LidLock;
+    WDFQUEUE        LidEventQueue;
     WDFTIMER        DebounceTimer;
     WDFWORKITEM     SampleWorkItem;
     VHFHANDLE       VhfHandle;
@@ -70,13 +84,28 @@ typedef struct _UKE_HALL_CTX {
     ULONG           DiagMask;
     uke_u8          ActiveLowMask;
     uke_u8          EnableSleepOnLidClose;
+    uke_u8          EnableNativeLidSwitch;
     uke_u8          SyncSlateModeReg;
     BOOLEAN         InitialSampled;
     uke_u8          InitialRaw;
 
+    BOOLEAN         HasPendingLidEvent;
+    ULONG           PendingLidEventMask;
+    UKE_HALL_DEBOUNCE DebounceFilter;
+
     volatile LONG   IrqCount;
     volatile LONG   SlotIrqCount[UKE_HALL_MAX_GPIO_INT];
+    volatile LONG   SysBtnCapsCount;
+    volatile LONG   SysBtnEventReqCount;
+    volatile LONG   SysBtnEventCompCount;
     ULONG           LastFlushedIrqCount;
+    ULONG           LastFlushedCapsCount;
+    ULONG           LastFlushedEventCompCount;
+    ULONG           LastLidEventMask;
+    ULONG           LidCloseCount;
+    ULONG           LidOpenCount;
+    ULONG           TableEnterCount;
+    ULONG           TableExitCount;
     ULONG           ReportCount;
     ULONG           LastGpioReadStatus;
     ULONG           LastSlateSyncStatus;
@@ -87,6 +116,7 @@ typedef struct _UKE_HALL_CTX {
     ULONG           SnapGpioIoCount;
     ULONG           SnapGpioIntCount;
     uke_u8          SnapEnableSleep;
+    uke_u8          SnapEnableNativeLid;
     uke_u8          ReportBuf[UKE_HALL_MAX_REPORT_LEN];
 } UKE_HALL_CTX, *PUKE_HALL_CTX;
 
@@ -344,6 +374,13 @@ static VOID UkeHallLoadConfig(_In_ PUKE_HALL_CTX Ctx)
         Ctx->EnableSleepOnLidClose = 0U;
     }
 
+    /* Native Windows Lid Switch (GUID_DEVICE_SYS_BUTTON + GUID_DEVICE_LID) enabled by default. */
+    if (UkeHallReadParamDword(L"EnableNativeLidSwitch", &val)) {
+        Ctx->EnableNativeLidSwitch = (val != 0U) ? 1U : 0U;
+    } else {
+        Ctx->EnableNativeLidSwitch = 1U;
+    }
+
     /* Opt-in only: avoid unsolicited PriorityControl\ConvertibleSlateMode kernel writes during PnP start. */
     if (UkeHallReadParamDword(L"SyncSlateModeReg", &val)) {
         Ctx->SyncSlateModeReg = (val != 0U) ? 1U : 0U;
@@ -507,7 +544,127 @@ static VOID UkeHallUpdateSnapshot(_In_ PUKE_HALL_CTX Ctx)
     Ctx->SnapGpioIoCount = Ctx->GpioIoCount;
     Ctx->SnapGpioIntCount = Ctx->GpioIntCount;
     Ctx->SnapEnableSleep = Ctx->EnableSleepOnLidClose;
+    Ctx->SnapEnableNativeLid = Ctx->EnableNativeLidSwitch;
     WdfSpinLockRelease(Ctx->SnapLock);
+}
+
+/* Complete any waiting IOCTL_GET_SYS_BUTTON_EVENT requests, or latch latest event mask. */
+static VOID UkeHallDeliverLidEvent(_Inout_ PUKE_HALL_CTX Ctx, _In_ ULONG EventMask)
+{
+    WDFREQUEST reqs[4];
+    ULONG count = 0U;
+    ULONG i;
+
+    if (Ctx->LidLock == NULL || Ctx->LidEventQueue == NULL) {
+        return;
+    }
+
+    WdfSpinLockAcquire(Ctx->LidLock);
+    while (count < ARRAYSIZE(reqs)) {
+        WDFREQUEST req = NULL;
+        NTSTATUS st = WdfIoQueueRetrieveNextRequest(Ctx->LidEventQueue, &req);
+        if (!NT_SUCCESS(st) || req == NULL) {
+            break;
+        }
+        reqs[count++] = req;
+    }
+    if (count == 0U) {
+        Ctx->PendingLidEventMask = EventMask;
+        Ctx->HasPendingLidEvent = TRUE;
+    } else {
+        Ctx->HasPendingLidEvent = FALSE;
+    }
+    WdfSpinLockRelease(Ctx->LidLock);
+
+    for (i = 0U; i < count; ++i) {
+        PULONG outVal = NULL;
+        NTSTATUS st = WdfRequestRetrieveOutputBuffer(reqs[i], sizeof(ULONG), (PVOID *)&outVal, NULL);
+        if (NT_SUCCESS(st) && outVal != NULL) {
+            *outVal = EventMask;
+            InterlockedIncrement(&Ctx->SysBtnEventCompCount);
+            WdfRequestCompleteWithInformation(reqs[i], STATUS_SUCCESS, sizeof(ULONG));
+        } else {
+            WdfRequestComplete(reqs[i], STATUS_BUFFER_TOO_SMALL);
+        }
+    }
+}
+
+static VOID EvtHallIoDeviceControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ size_t InputBufferLength,
+    _In_ ULONG IoControlCode
+)
+{
+    PUKE_HALL_CTX ctx = UkeHallGetCtx(WdfIoQueueGetDevice(Queue));
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(InputBufferLength);
+
+    switch (IoControlCode) {
+    case IOCTL_GET_SYS_BUTTON_CAPS:
+    {
+        PULONG outCaps = NULL;
+        if (OutputBufferLength < sizeof(ULONG)) {
+            WdfRequestCompleteWithInformation(Request, STATUS_BUFFER_TOO_SMALL, sizeof(ULONG));
+            return;
+        }
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(ULONG), (PVOID *)&outCaps, NULL);
+        if (!NT_SUCCESS(status) || outCaps == NULL) {
+            WdfRequestComplete(Request, status);
+            return;
+        }
+        *outCaps = (ctx->EnableNativeLidSwitch != 0U) ? SYS_BUTTON_LID : 0UL;
+        InterlockedIncrement(&ctx->SysBtnCapsCount);
+        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(ULONG));
+        return;
+    }
+
+    case IOCTL_GET_SYS_BUTTON_EVENT:
+    {
+        BOOLEAN completeNow = FALSE;
+        ULONG eventMask = 0U;
+        NTSTATUS fwdStatus = STATUS_SUCCESS;
+
+        if (OutputBufferLength < sizeof(ULONG)) {
+            WdfRequestCompleteWithInformation(Request, STATUS_BUFFER_TOO_SMALL, sizeof(ULONG));
+            return;
+        }
+        InterlockedIncrement(&ctx->SysBtnEventReqCount);
+
+        WdfSpinLockAcquire(ctx->LidLock);
+        if (ctx->HasPendingLidEvent) {
+            eventMask = ctx->PendingLidEventMask;
+            ctx->HasPendingLidEvent = FALSE;
+            completeNow = TRUE;
+        } else if (ctx->LidEventQueue != NULL) {
+            fwdStatus = WdfRequestForwardToIoQueue(Request, ctx->LidEventQueue);
+        } else {
+            fwdStatus = STATUS_INVALID_DEVICE_STATE;
+        }
+        WdfSpinLockRelease(ctx->LidLock);
+
+        if (completeNow) {
+            PULONG outVal = NULL;
+            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(ULONG), (PVOID *)&outVal, NULL);
+            if (NT_SUCCESS(status) && outVal != NULL) {
+                *outVal = eventMask;
+                InterlockedIncrement(&ctx->SysBtnEventCompCount);
+                WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(ULONG));
+            } else {
+                WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+            }
+        } else if (!NT_SUCCESS(fwdStatus)) {
+            WdfRequestComplete(Request, fwdStatus);
+        }
+        return;
+    }
+
+    default:
+        WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
+        return;
+    }
 }
 
 static NTSTATUS UkeHallSampleHardware(_In_ PUKE_HALL_CTX Ctx, _Out_ UKE_HALL_STATE *OutState)
@@ -587,40 +744,59 @@ static VOID UkeHallWriteDwordOnHandle(_In_ HANDLE ParamsKey, _In_ PCWSTR ValueNa
     (void)ZwSetValueKey(ParamsKey, &uValName, 0, REG_DWORD, &Value, (ULONG)sizeof(Value));
 }
 
-static VOID UkeHallFlushTelemetrySnap(
-    _In_ BOOLEAN IsInitial,
-    _In_ NTSTATUS ReadStatus,
-    _In_ BOOLEAN WriteReadStatus,
-    _In_ uke_u8 InitialRaw,
-    _In_ const UKE_HALL_STATE *State,
-    _In_ BOOLEAN WriteIrq,
-    _In_ ULONG IrqSnap,
-    _In_ ULONG ReportCount
-)
+typedef struct _UKE_HALL_TELEM_SNAP {
+    BOOLEAN        IsInitial;
+    NTSTATUS       ReadStatus;
+    BOOLEAN        WriteReadStatus;
+    uke_u8         InitialRaw;
+    BOOLEAN        HasState;
+    UKE_HALL_STATE State;
+    BOOLEAN        WriteIrq;
+    ULONG          IrqSnap;
+    ULONG          ReportCount;
+    ULONG          SysBtnCapsCount;
+    ULONG          SysBtnEventReqCount;
+    ULONG          SysBtnEventCompCount;
+    ULONG          LastLidEventMask;
+    ULONG          LidCloseCount;
+    ULONG          LidOpenCount;
+    ULONG          TableEnterCount;
+    ULONG          TableExitCount;
+} UKE_HALL_TELEM_SNAP;
+
+static VOID UkeHallFlushTelemetrySnap(_In_ const UKE_HALL_TELEM_SNAP *Snap)
 {
     HANDLE paramsKey = NULL;
 
-    if (!NT_SUCCESS(UkeHallOpenParametersKey(KEY_SET_VALUE, &paramsKey))) {
+    if (Snap == NULL || !NT_SUCCESS(UkeHallOpenParametersKey(KEY_SET_VALUE, &paramsKey))) {
         return;
     }
 
-    if (WriteReadStatus) {
-        UkeHallWriteDwordOnHandle(paramsKey, L"HallGpioReadStatus", (ULONG)ReadStatus);
+    if (Snap->WriteReadStatus) {
+        UkeHallWriteDwordOnHandle(paramsKey, L"HallGpioReadStatus", (ULONG)Snap->ReadStatus);
     }
 
-    if (NT_SUCCESS(ReadStatus) && State != NULL) {
-        if (IsInitial) {
-            UkeHallWriteDwordOnHandle(paramsKey, L"HallInitialRaw", (ULONG)InitialRaw);
+    if (NT_SUCCESS(Snap->ReadStatus) && Snap->HasState) {
+        if (Snap->IsInitial) {
+            UkeHallWriteDwordOnHandle(paramsKey, L"HallInitialRaw", (ULONG)Snap->InitialRaw);
         }
-        UkeHallWriteDwordOnHandle(paramsKey, L"HallCurrentRaw", (ULONG)State->PackedRaw);
-        UkeHallWriteDwordOnHandle(paramsKey, L"HallLidClosed", (ULONG)State->LidClosed);
-        UkeHallWriteDwordOnHandle(paramsKey, L"HallTabletMode", (ULONG)State->TabletMode);
+        UkeHallWriteDwordOnHandle(paramsKey, L"HallCurrentRaw", (ULONG)Snap->State.PackedRaw);
+        UkeHallWriteDwordOnHandle(paramsKey, L"HallLidClosed", (ULONG)Snap->State.LidClosed);
+        UkeHallWriteDwordOnHandle(paramsKey, L"HallTabletMode", (ULONG)Snap->State.TabletMode);
     }
 
-    if (WriteIrq) {
-        UkeHallWriteDwordOnHandle(paramsKey, L"HallIrqCount", IrqSnap);
+    if (Snap->WriteIrq) {
+        UkeHallWriteDwordOnHandle(paramsKey, L"HallIrqCount", Snap->IrqSnap);
     }
-    UkeHallWriteDwordOnHandle(paramsKey, L"HallReportCount", ReportCount);
+    UkeHallWriteDwordOnHandle(paramsKey, L"HallReportCount", Snap->ReportCount);
+    UkeHallWriteDwordOnHandle(paramsKey, L"HallSysBtnCapsCount", Snap->SysBtnCapsCount);
+    UkeHallWriteDwordOnHandle(paramsKey, L"HallSysBtnEventReqCount", Snap->SysBtnEventReqCount);
+    UkeHallWriteDwordOnHandle(paramsKey, L"HallSysBtnEventCompCount", Snap->SysBtnEventCompCount);
+    UkeHallWriteDwordOnHandle(paramsKey, L"HallLastLidEventMask", Snap->LastLidEventMask);
+    UkeHallWriteDwordOnHandle(paramsKey, L"HallLidCloseCount", Snap->LidCloseCount);
+    UkeHallWriteDwordOnHandle(paramsKey, L"HallLidOpenCount", Snap->LidOpenCount);
+    UkeHallWriteDwordOnHandle(paramsKey, L"HallTableEnterCount", Snap->TableEnterCount);
+    UkeHallWriteDwordOnHandle(paramsKey, L"HallTableExitCount", Snap->TableExitCount);
     ZwClose(paramsKey);
 }
 
@@ -628,55 +804,60 @@ static VOID UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
 {
     UKE_HALL_STATE nextState;
     UKE_HALL_STATE prevState;
-    UKE_HALL_STATE snapState;
+    UKE_HALL_TELEM_SNAP telem;
     NTSTATUS status;
     ULONG irqSnap;
-    ULONG reportCountSnap = 0U;
-    uke_u8 initialRawSnap = 0U;
+    ULONG capsSnap;
+    ULONG compSnap;
     uke_u32 written = 0U;
     BOOLEAN isInitial = FALSE;
     BOOLEAN doFlush = FALSE;
-    BOOLEAN writeReadStatus = FALSE;
-    BOOLEAN writeIrq = FALSE;
+    BOOLEAN deliverLidEvent = FALSE;
+    ULONG lidEventMask = 0U;
     int changed = 0;
+    int lidChanged = 0;
     int tableChanged = 0;
 
-    RtlZeroMemory(&snapState, sizeof(snapState));
+    RtlZeroMemory(&telem, sizeof(telem));
 
     if (Ctx->StateLock != NULL) {
         WdfWaitLockAcquire(Ctx->StateLock, NULL);
     }
 
     irqSnap = (ULONG)InterlockedCompareExchange(&Ctx->IrqCount, 0, 0);
+    capsSnap = (ULONG)InterlockedCompareExchange(&Ctx->SysBtnCapsCount, 0, 0);
+    compSnap = (ULONG)InterlockedCompareExchange(&Ctx->SysBtnEventCompCount, 0, 0);
     status = UkeHallSampleHardware(Ctx, &nextState);
     if (!NT_SUCCESS(status)) {
         isInitial = !Ctx->InitialSampled;
         if ((Ctx->DiagMask & UKE_HALL_DIAG_SKIP_TELEM) == 0U) {
+            telem.IsInitial = isInitial;
+            telem.ReadStatus = status;
             if (status != (NTSTATUS)Ctx->LastGpioReadStatus || isInitial) {
                 Ctx->LastGpioReadStatus = (ULONG)status;
-                writeReadStatus = TRUE;
+                telem.WriteReadStatus = TRUE;
             }
             if (isInitial || irqSnap != Ctx->LastFlushedIrqCount) {
                 Ctx->LastFlushedIrqCount = irqSnap;
-                writeIrq = TRUE;
+                telem.WriteIrq = TRUE;
             }
-            reportCountSnap = Ctx->ReportCount;
+            telem.IrqSnap = irqSnap;
+            telem.ReportCount = Ctx->ReportCount;
+            telem.SysBtnCapsCount = capsSnap;
+            telem.SysBtnEventReqCount = (ULONG)InterlockedCompareExchange(&Ctx->SysBtnEventReqCount, 0, 0);
+            telem.SysBtnEventCompCount = compSnap;
+            telem.LastLidEventMask = Ctx->LastLidEventMask;
+            telem.LidCloseCount = Ctx->LidCloseCount;
+            telem.LidOpenCount = Ctx->LidOpenCount;
+            telem.TableEnterCount = Ctx->TableEnterCount;
+            telem.TableExitCount = Ctx->TableExitCount;
             doFlush = TRUE;
         }
         if (Ctx->StateLock != NULL) {
             WdfWaitLockRelease(Ctx->StateLock);
         }
         if (doFlush) {
-            UkeHallFlushTelemetrySnap(
-                isInitial,
-                status,
-                writeReadStatus,
-                0U,
-                NULL,
-                writeIrq,
-                irqSnap,
-                reportCountSnap
-            );
+            UkeHallFlushTelemetrySnap(&telem);
         }
         return;
     }
@@ -687,10 +868,18 @@ static VOID UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
         Ctx->InitialSampled = TRUE;
         Ctx->InitialRaw = nextState.PackedRaw;
         Ctx->CurrentState = nextState;
+        Ctx->DebounceFilter.HasCandidate = 0U;
+        Ctx->DebounceFilter.CandidateRaw = nextState.PackedRaw;
+        Ctx->DebounceFilter.Streak = 0U;
         changed = 1;
+        lidChanged = 1;
         tableChanged = 1;
-    } else {
-        changed = UkeHallDetectTransition(&prevState, &nextState, NULL, &tableChanged);
+    } else if (UkeHallDebounceSample(
+                   &Ctx->DebounceFilter,
+                   Ctx->CurrentState.PackedRaw,
+                   nextState.PackedRaw,
+                   UKE_HALL_STABLE_SAMPLES)) {
+        changed = UkeHallDetectTransition(&prevState, &nextState, &lidChanged, &tableChanged);
         Ctx->CurrentState = nextState;
     }
 
@@ -707,6 +896,27 @@ static VOID UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
         }
     }
 
+    if (!isInitial && lidChanged) {
+        if (Ctx->CurrentState.LidClosed != 0U) {
+            Ctx->LidCloseCount++;
+        } else {
+            Ctx->LidOpenCount++;
+        }
+    }
+    if (!isInitial && tableChanged) {
+        if (Ctx->CurrentState.TabletMode != 0U) {
+            Ctx->TableEnterCount++;
+        } else {
+            Ctx->TableExitCount++;
+        }
+    }
+
+    if (Ctx->EnableNativeLidSwitch != 0U && Ctx->CurrentState.LidValid != 0U && (isInitial || lidChanged)) {
+        lidEventMask = (ULONG)UkeHallBuildLidEventMask(isInitial ? 1 : 0, Ctx->CurrentState.LidClosed);
+        Ctx->LastLidEventMask = lidEventMask;
+        deliverLidEvent = TRUE;
+    }
+
     if (UkeHallShouldTriggerSleep(Ctx->EnableSleepOnLidClose, isInitial ? 0 : 1, &prevState, &Ctx->CurrentState)) {
         if (UkeHallBuildSysCtlReport(1U, Ctx->ReportBuf, sizeof(Ctx->ReportBuf), &written)) {
             UkeHallSubmitReport(Ctx, UKE_HALL_REPORT_ID_SYSCTL, written);
@@ -716,20 +926,34 @@ static VOID UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
         }
     }
 
-    snapState = Ctx->CurrentState;
-    initialRawSnap = Ctx->InitialRaw;
-    reportCountSnap = Ctx->ReportCount;
-
     if ((Ctx->DiagMask & UKE_HALL_DIAG_SKIP_TELEM) == 0U &&
-        (isInitial || changed || ForceEmit || irqSnap != Ctx->LastFlushedIrqCount)) {
+        (isInitial || changed || ForceEmit || irqSnap != Ctx->LastFlushedIrqCount ||
+         capsSnap != Ctx->LastFlushedCapsCount || compSnap != Ctx->LastFlushedEventCompCount)) {
+        telem.IsInitial = isInitial;
+        telem.ReadStatus = status;
+        telem.InitialRaw = Ctx->InitialRaw;
+        telem.HasState = TRUE;
+        telem.State = Ctx->CurrentState;
         if (status != (NTSTATUS)Ctx->LastGpioReadStatus || isInitial) {
             Ctx->LastGpioReadStatus = (ULONG)status;
-            writeReadStatus = TRUE;
+            telem.WriteReadStatus = TRUE;
         }
         if (isInitial || irqSnap != Ctx->LastFlushedIrqCount) {
             Ctx->LastFlushedIrqCount = irqSnap;
-            writeIrq = TRUE;
+            telem.WriteIrq = TRUE;
         }
+        Ctx->LastFlushedCapsCount = capsSnap;
+        Ctx->LastFlushedEventCompCount = compSnap;
+        telem.IrqSnap = irqSnap;
+        telem.ReportCount = Ctx->ReportCount;
+        telem.SysBtnCapsCount = capsSnap;
+        telem.SysBtnEventReqCount = (ULONG)InterlockedCompareExchange(&Ctx->SysBtnEventReqCount, 0, 0);
+        telem.SysBtnEventCompCount = compSnap;
+        telem.LastLidEventMask = Ctx->LastLidEventMask;
+        telem.LidCloseCount = Ctx->LidCloseCount;
+        telem.LidOpenCount = Ctx->LidOpenCount;
+        telem.TableEnterCount = Ctx->TableEnterCount;
+        telem.TableExitCount = Ctx->TableExitCount;
         doFlush = TRUE;
     }
 
@@ -737,31 +961,30 @@ static VOID UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
         WdfWaitLockRelease(Ctx->StateLock);
     }
 
+    /* Complete pending IOCTL_GET_SYS_BUTTON_EVENT IRPs outside StateLock. */
+    if (deliverLidEvent) {
+        UkeHallDeliverLidEvent(Ctx, lidEventMask);
+        if (doFlush) {
+            telem.SysBtnEventCompCount = (ULONG)InterlockedCompareExchange(&Ctx->SysBtnEventCompCount, 0, 0);
+        }
+    }
+
     /* Perform registry I/O outside StateLock to avoid holding synchronization locks across hive ops. */
     if (tableChanged &&
         Ctx->SyncSlateModeReg != 0U &&
         (Ctx->DiagMask & UKE_HALL_DIAG_SKIP_SLATE) == 0U) {
-        UkeHallRecordStepEx(UKE_HALL_STEP_SLATE_PRE, (ULONG)snapState.PackedRaw);
+        UkeHallRecordStepEx(UKE_HALL_STEP_SLATE_PRE, (ULONG)telem.State.PackedRaw);
         UkeHallSyncConvertibleSlateMode(Ctx);
         UkeHallRecordStepEx(UKE_HALL_STEP_SLATE_POST, Ctx->LastSlateSyncStatus);
     }
 
     if (doFlush) {
         if (isInitial) {
-            UkeHallRecordStepEx(0x28U, (ULONG)snapState.PackedRaw);
+            UkeHallRecordStepEx(0x28U, (ULONG)telem.State.PackedRaw);
         }
-        UkeHallFlushTelemetrySnap(
-            isInitial,
-            status,
-            writeReadStatus,
-            initialRawSnap,
-            &snapState,
-            writeIrq,
-            irqSnap,
-            reportCountSnap
-        );
+        UkeHallFlushTelemetrySnap(&telem);
         if (isInitial) {
-            UkeHallRecordStepEx(0x29U, reportCountSnap);
+            UkeHallRecordStepEx(0x29U, telem.ReportCount);
         }
     }
 }
@@ -843,6 +1066,9 @@ static VOID EvtVhfGetFeature(
         }
         if (ctx->SnapEnableSleep != 0U) {
             hwFlags |= UKE_HALL_HW_SLEEP_ON_LID;
+        }
+        if (ctx->SnapEnableNativeLid != 0U) {
+            hwFlags |= UKE_HALL_HW_NATIVE_LID_SWITCH;
         }
         WdfSpinLockRelease(ctx->SnapLock);
     }
@@ -1106,6 +1332,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     ctx->Device = device;
     ctx->DebounceMs = UKE_HALL_DEFAULT_DEBOUNCE_MS;
     ctx->ActiveLowMask = UKE_HALL_DEFAULT_ACTIVE_LOW;
+    ctx->EnableNativeLidSwitch = 1U;
     ctx->SyncSlateModeReg = 0U;
     ctx->LastSlateSyncStatus = (ULONG)STATUS_UNSUCCESSFUL;
 
@@ -1123,6 +1350,42 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     if (!NT_SUCCESS(status)) {
         UkeHallRecordFailure(UKE_HALL_STEP_DEVICE_ADD, status);
         return status;
+    }
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
+    lockAttrs.ParentObject = device;
+    status = WdfSpinLockCreate(&lockAttrs, &ctx->LidLock);
+    if (!NT_SUCCESS(status)) {
+        UkeHallRecordFailure(UKE_HALL_STEP_DEVICE_ADD, status);
+        return status;
+    }
+
+    {
+        WDF_IO_QUEUE_CONFIG ioQCfg;
+        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&ioQCfg, WdfIoQueueDispatchParallel);
+        ioQCfg.EvtIoDeviceControl = EvtHallIoDeviceControl;
+        status = WdfIoQueueCreate(device, &ioQCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
+        if (!NT_SUCCESS(status)) {
+            UkeHallRecordFailure(UKE_HALL_STEP_DEVICE_ADD, status);
+            return status;
+        }
+    }
+
+    {
+        WDF_IO_QUEUE_CONFIG lidQCfg;
+        WDF_IO_QUEUE_CONFIG_INIT(&lidQCfg, WdfIoQueueDispatchManual);
+        status = WdfIoQueueCreate(device, &lidQCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->LidEventQueue);
+        if (!NT_SUCCESS(status)) {
+            UkeHallRecordFailure(UKE_HALL_STEP_DEVICE_ADD, status);
+            return status;
+        }
+    }
+
+    {
+        NTSTATUS sysBtnIfSt = WdfDeviceCreateDeviceInterface(device, &GUID_UKE_DEVICE_SYS_BUTTON, NULL);
+        NTSTATUS lidIfSt = WdfDeviceCreateDeviceInterface(device, &GUID_UKE_DEVICE_LID, NULL);
+        UkeHallWriteParamDword(L"HallSysBtnIfStatus", (ULONG)sysBtnIfSt);
+        UkeHallWriteParamDword(L"HallLidIfStatus", (ULONG)lidIfSt);
     }
 
     VHF_CONFIG_INIT(&vhfCfg, WdfDeviceWdmGetDeviceObject(device), UKE_HALL_HID_DESC_LEN, (PUCHAR)g_UkeHallHidDescriptor);

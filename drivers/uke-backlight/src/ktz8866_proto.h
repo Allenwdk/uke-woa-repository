@@ -47,6 +47,12 @@ typedef uint32_t uke_u32;
 
 #define KTZ8866_UEFI_INIT_PAIR_COUNT        10U
 
+/* Windows GUID_CONSOLE_DISPLAY_STATE values (PowerMonitorOff/On/Dim) */
+#define KTZ8866_DISPLAY_OFF                 0U
+#define KTZ8866_DISPLAY_ON                  1U
+#define KTZ8866_DISPLAY_DIM                 2U
+#define KTZ8866_DIM_MIN_RAW_LEVEL           102U    /* ~5% floor when dimming non-zero brightness */
+
 typedef struct _KTZ8866_REG_VAL {
     uke_u8 Reg;
     uke_u8 Val;
@@ -56,6 +62,7 @@ void Ktz8866EncodeBrightness(uke_u16 rawLevel, uke_u8 *outReg04Lsb, uke_u8 *outR
 uke_u16 Ktz8866DecodeBrightness(uke_u8 reg04Lsb, uke_u8 reg05Msb);
 uke_u16 Ktz8866PercentToRaw(uke_u8 percent);
 uke_u8 Ktz8866RawToPercent(uke_u16 rawLevel);
+uke_u16 Ktz8866ComputeDisplayTargetLevel(uke_u16 userRawLevel, uke_u32 displayState);
 int Ktz8866BuildSupportedLevels(uke_u8 *outBuf, uke_u32 bufCap, uke_u32 *outCount);
 void Ktz8866ComputeEnableReg08(uke_u8 curReg08, int enable, uke_u8 *outReg08);
 void Ktz8866ComputePowerReg09(uke_u8 curReg09, int enable, uke_u8 *outReg09);

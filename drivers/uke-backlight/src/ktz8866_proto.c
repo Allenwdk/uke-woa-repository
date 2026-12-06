@@ -67,6 +67,28 @@ uke_u8 Ktz8866RawToPercent(uke_u16 rawLevel)
     return (uke_u8)pct;
 }
 
+/* Compute effective KTZ8866 hardware level from saved user brightness and display power state. */
+uke_u16 Ktz8866ComputeDisplayTargetLevel(uke_u16 userRawLevel, uke_u32 displayState)
+{
+    uke_u16 clamped = (userRawLevel > KTZ8866_MAX_RAW_LEVEL) ? KTZ8866_MAX_RAW_LEVEL : userRawLevel;
+
+    if (displayState == KTZ8866_DISPLAY_OFF) {
+        return 0U;
+    }
+    if (displayState == KTZ8866_DISPLAY_DIM) {
+        uke_u16 dimmed;
+        if (clamped == 0U) {
+            return 0U;
+        }
+        dimmed = (uke_u16)(clamped / 3U);
+        if (dimmed < KTZ8866_DIM_MIN_RAW_LEVEL) {
+            dimmed = (clamped < KTZ8866_DIM_MIN_RAW_LEVEL) ? clamped : KTZ8866_DIM_MIN_RAW_LEVEL;
+        }
+        return dimmed;
+    }
+    return clamped;
+}
+
 /* Fill supported brightness percentages [0..100] for IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS. */
 int Ktz8866BuildSupportedLevels(uke_u8 *outBuf, uke_u32 bufCap, uke_u32 *outCount)
 {

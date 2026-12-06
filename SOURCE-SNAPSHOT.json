@@ -61,8 +61,8 @@
     },
     {
       "path": "docs/driver-status.md",
-      "size": 7724,
-      "sha256": "0c4f7d37785947866cdfaa0129574bec57611de23f8ee41893b5181fc8a79245"
+      "size": 8087,
+      "sha256": "9465309f02b6e227cd1a82b21230203a515817be4f0fcf146d4f9e0691af78f4"
     },
     {
       "path": "docs/firmware.md",
@@ -91,8 +91,8 @@
     },
     {
       "path": "docs/zh-CN/driver-status.md",
-      "size": 8438,
-      "sha256": "9ff1fce0d1d1076387623292a7b628bc97b8f73baa4dd02211961cec4d26ec03"
+      "size": 8815,
+      "sha256": "0da545e44538015bb58755d96621862d8cfe18e2f8bc872a8d33ad669d2ffe0e"
     },
     {
       "path": "docs/zh-CN/firmware.md",
@@ -361,33 +361,33 @@
     },
     {
       "path": "drivers/uke-backlight/README.md",
-      "size": 841,
-      "sha256": "bf995e486ce0bad587a7048d6a00761b717372cb9aa11987997354cff29ba9df"
+      "size": 1134,
+      "sha256": "1a0eaf106dce8aefbccca285c58f6783df6ab8b5a8d79fddce1973d9f579bf04"
     },
     {
       "path": "drivers/uke-backlight/src/ktz8866_proto.c",
-      "size": 3632,
-      "sha256": "e2eaedcff42828349c0104f64838a52b034add01208f3fa670f23bfcb4c23716"
+      "size": 4377,
+      "sha256": "abad26bde9f08525a91dc91f353ef46a5552cb83bf1e392dc47c0a9846efcdab"
     },
     {
       "path": "drivers/uke-backlight/src/ktz8866_proto.h",
-      "size": 2650,
-      "sha256": "d000fbedc71449ae58eab4b16ae81c71babfa6e7ae10eb50a2002896b21f4dd3"
+      "size": 3052,
+      "sha256": "0b90509364734cd9ad0c4feac415f0d8b291848279158ef819db066abde39f9d"
     },
     {
       "path": "drivers/uke-backlight/src/uke_backlight.c",
-      "size": 35206,
-      "sha256": "7d8e4d1dee6207cb7260aa64b90b934d19984168c75e06917bc5827a6e7b2988"
+      "size": 41440,
+      "sha256": "df1fdc2b4d50d72287e20461f6e3fce57ce0a72db6759681869788122d6233d3"
     },
     {
       "path": "drivers/uke-backlight/tests/uke_backlight_host_test.c",
-      "size": 3348,
-      "sha256": "6b20d54acb8afecce1988b8423a7c009578b393f304272fa8e5b69808bbef8e5"
+      "size": 4103,
+      "sha256": "160f89fa6f72d357d0640817d5aabb81ba79a4f96f4cd284bf92f17165218523"
     },
     {
       "path": "drivers/uke-backlight/uke_backlight.inf",
       "size": 1494,
-      "sha256": "fc60f5a327c6c00f69f0dfe9e832af1da1c0485a0435870058397948b1dbd9b7"
+      "sha256": "3c61d107fb791883e7c2bc0e0db3932f7e364f8ea71452d4b79f611387e3687b"
     },
     {
       "path": "drivers/uke-battery/build.py",
@@ -871,33 +871,33 @@
     },
     {
       "path": "drivers/uke-hall/README.md",
-      "size": 936,
-      "sha256": "7b36ed45adbade2cac92da1eef477a901bc135c0c460a256a5a3ac2f4c4152fe"
+      "size": 1254,
+      "sha256": "6cf5541cdc02e3e419b5c694aa16d9406f96925325b8214a4cc6913a76a4c0f6"
     },
     {
       "path": "drivers/uke-hall/src/uke_hall.c",
-      "size": 39056,
-      "sha256": "bcc946b9cd2116d059f0ae7798f03f76629b9be775e80a0fd3c717e524578501"
+      "size": 49763,
+      "sha256": "8198c1f74327911986b7da051f16ad57d4e838b192a0f1444e199dd993e74937"
     },
     {
       "path": "drivers/uke-hall/src/uke_hall_proto.c",
-      "size": 9367,
-      "sha256": "2bdf3aafe455cb6185564487a7df771bad49210f99bd28c470b51a099abb8299"
+      "size": 10857,
+      "sha256": "150b997b7a6f36c7354fac6fbf6103175ee66d1cb87a0ecef14965a2eef85de9"
     },
     {
       "path": "drivers/uke-hall/src/uke_hall_proto.h",
-      "size": 3211,
-      "sha256": "582279f0274e53b3a68304ff4cb112c0ce4408f3adf3ced5b7653fcadd8e7665"
+      "size": 4071,
+      "sha256": "af18c510cce1b58ee3b383e29775db5489a3ec85db62c48e077d8f6af851770a"
     },
     {
       "path": "drivers/uke-hall/tests/uke_hall_host_test.c",
-      "size": 7769,
-      "sha256": "86e47a3d163f02d133b4fd9613fef669bf0749b6dc87b420e513e43bec0f3ddf"
+      "size": 9460,
+      "sha256": "f9ab19b8f7c77c57865212b59066f63d585502449702685eb2a1dd41bf89ff76"
     },
     {
       "path": "drivers/uke-hall/uke_hall.inf",
       "size": 1282,
-      "sha256": "f909c72b31613284c1b03cb3100a79a0b9f59f3de9c6d74e5b629457469befb7"
+      "sha256": "4a3851a64f15856cac2d277b719fc8af93e8f9d4ac224342b12c3ee34867fa7b"
     },
     {
       "path": "drivers/uke-ir/build.py",
@@ -1926,8 +1926,8 @@
     },
     {
       "path": "tools/manifest/drivers.json",
-      "size": 24457,
-      "sha256": "af943cf02bd48e676c594b1df99febdb4e4189d563fa2eb8e5107e7568f4f7fd"
+      "size": 24771,
+      "sha256": "e5997b9041362fbb50d01a6fd85ba03491ebc3f14392ccafc6190790a503e80a"
     },
     {
       "path": "tools/manifest/references.json",

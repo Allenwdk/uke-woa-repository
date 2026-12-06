@@ -7,7 +7,7 @@
 
 ## Verification
 
-Host tests pass; WMI brightness control verified on device (68 -> 40 -> 68); PnP status 0.
+v1.0.0.3: Host tests pass (40 assertions); WMI brightness control (68 -> 40 -> 68) and `GUID_CONSOLE_DISPLAY_STATE` display-off/dim/restore (`BL_EN` off while preserving LCD bias rails, `BkltDisplayOffCount=5`, `BkltDisplayOnCount=5`) verified on device; PnP status 0.
 
 ## Limits
 
@@ -28,8 +28,8 @@ Outputs: `out/x64` (host tests), `out/arm64` (driver), `out/pkg` (INF/CAT).
 
 ## Scope
 
-Dual KTZ8866 I2C backlight driver with WMI brightness control.
+Dual KTZ8866 I2C backlight driver with WMI brightness control and `GUID_CONSOLE_DISPLAY_STATE` display-off/dim/restore power handling.
 
 ## 中文摘要
 
-双 KTZ8866 I2C 背光驱动，提供 WMI 亮度控制。
+双 KTZ8866 I2C 背光驱动，提供 WMI 亮度控制及现代待机/熄屏背光关闭与恢复。

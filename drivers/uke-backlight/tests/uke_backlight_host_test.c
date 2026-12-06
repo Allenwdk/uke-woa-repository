@@ -78,6 +78,16 @@ int main(void)
     assert(initTbl[8].Reg == 0x08U && initTbl[8].Val == 0x7FU);
     assert(initTbl[9].Reg == 0x0CU && initTbl[9].Val == 0x32U);
 
-    printf("UKE_BACKLIGHT_HOST_TEST=PASS (32 assertion blocks, 101 roundtrip levels passed)\n");
+    /* 7. Display power state gating (GUID_CONSOLE_DISPLAY_STATE Off / On / Dimmed) */
+    assert(Ktz8866ComputeDisplayTargetLevel(1453U, KTZ8866_DISPLAY_OFF) == 0U);
+    assert(Ktz8866ComputeDisplayTargetLevel(1453U, KTZ8866_DISPLAY_ON) == 1453U);
+    assert(Ktz8866ComputeDisplayTargetLevel(1453U, KTZ8866_DISPLAY_DIM) == 484U);
+    assert(Ktz8866ComputeDisplayTargetLevel(200U, KTZ8866_DISPLAY_DIM) == KTZ8866_DIM_MIN_RAW_LEVEL);
+    assert(Ktz8866ComputeDisplayTargetLevel(60U, KTZ8866_DISPLAY_DIM) == 60U);
+    assert(Ktz8866ComputeDisplayTargetLevel(0U, KTZ8866_DISPLAY_DIM) == 0U);
+    assert(Ktz8866ComputeDisplayTargetLevel(4095U, KTZ8866_DISPLAY_ON) == KTZ8866_MAX_RAW_LEVEL);
+    assert(Ktz8866ComputeDisplayTargetLevel(1390U, 99U) == 1390U);
+
+    printf("UKE_BACKLIGHT_HOST_TEST=PASS (40 assertion blocks, 101 roundtrip levels passed)\n");
     return 0;
 }

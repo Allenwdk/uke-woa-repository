@@ -228,10 +228,10 @@
       "devices": [
         "ACPI\\UKEL0001"
       ],
-      "verified": "Host tests pass; WMI brightness control verified on device (68 -> 40 -> 68); PnP status 0.",
+      "verified": "v1.0.0.3: Host tests pass (40 assertions); WMI brightness control (68 -> 40 -> 68) and GUID_CONSOLE_DISPLAY_STATE display-off/dim/restore (BL_EN off while preserving LCD bias rails) verified on device; PnP status 0.",
       "limits": "Panel-specific init sequence; brightness curve is device-tuned.",
-      "summary": "Dual KTZ8866 I2C backlight driver with WMI brightness control.",
-      "summary_zh": "双 KTZ8866 I2C 背光驱动，提供 WMI 亮度控制。",
+      "summary": "Dual KTZ8866 I2C backlight driver with WMI brightness control and display-state power management.",
+      "summary_zh": "双 KTZ8866 I2C 背光驱动，提供 WMI 亮度控制与现代待机熄屏背光管理。",
       "include": [
         "src",
         "tests",
@@ -394,14 +394,14 @@
       "dest": "drivers/uke-hall",
       "license": "MIT",
       "status": "ACCEPTED",
-      "role": "Dual hall sensor HID",
+      "role": "Dual hall sensor HID + native Lid Switch",
       "devices": [
         "ACPI\\UKEH0001"
       ],
-      "verified": "Host tests pass (47 assertions); PnP status 0 and problem CM_PROB_NONE in the golden baseline (device-resources.log:95).",
-      "limits": "Expects two GPIO interrupts and two GPIO I/O resources (GPIO99/100) from the ACPI node; the ASL is not part of this repository.",
-      "summary": "Dual hall sensor driver for lid and tablet-mode state, exposed as HID.",
-      "summary_zh": "双霍尔传感器驱动，上报翻盖与平板模式状态（HID）。",
+      "verified": "v1.0.0.1: Host tests pass (60 assertions); PnP status 0; native Windows Lid Switch (GUID_DEVICE_SYS_BUTTON / GUID_DEVICE_LID) verified on device (Kernel-Power 506/507 Reason: Lid).",
+      "limits": "Expects GPIO I/O resources (GPIO99/100) from the ACPI node; the ASL is maintained in Mu-Silicium-uke.",
+      "summary": "Dual hall sensor driver for lid and tablet-mode state, exposed as HID plus native Windows Lid Switch.",
+      "summary_zh": "双霍尔传感器驱动，上报翻盖与平板模式状态（HID）并实现 Windows 原生盖子开关。",
       "include": [
         "src",
         "tests",

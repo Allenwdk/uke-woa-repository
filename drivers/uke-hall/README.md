@@ -7,7 +7,7 @@
 
 ## Verification
 
-Host tests pass (47 assertions); PnP status 0 and problem CM_PROB_NONE in the golden baseline (device-resources.log:95).
+v1.0.0.1: Host tests pass (60 assertions); PnP status 0; native Windows Lid Switch (`GUID_DEVICE_SYS_BUTTON` / `GUID_DEVICE_LID`, 100 ms poll + 2-sample stability debounce) verified end-to-end on device (Kernel-Power Event 506/507 `Reason: Lid`, `HallLidCloseCount=3`, `HallLidOpenCount=3`).
 
 ## Limits
 
@@ -28,8 +28,8 @@ Outputs: `out/x64` (host tests), `out/arm64` (driver), `out/pkg` (INF/CAT).
 
 ## Scope
 
-Dual hall sensor driver for lid and tablet-mode state, exposed as HID.
+Dual hall sensor driver for lid and tablet-mode state, exposed as HID plus native Windows Lid Switch (`GUID_DEVICE_SYS_BUTTON` / `GUID_DEVICE_LID`).
 
 ## 中文摘要
 
-双霍尔传感器驱动，上报翻盖与平板模式状态（HID）。
+双霍尔传感器驱动，上报翻盖与平板模式状态（HID）并实现 Windows 原生盖子开关（合盖休眠、开盖唤醒）。

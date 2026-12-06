@@ -47,6 +47,23 @@ typedef uint32_t uke_u32;
 #define UKE_HALL_HW_DUAL_GPIO_IO        0x04U
 #define UKE_HALL_HW_HAS_INTERRUPTS      0x08U
 #define UKE_HALL_HW_SLEEP_ON_LID        0x10U
+#define UKE_HALL_HW_NATIVE_LID_SWITCH   0x20U
+
+/* Windows poclass.h SYS_BUTTON_LID event bitmask constants (tested in host unit tests) */
+#define UKE_SYS_BUTTON_LID              0x00000004U
+#define UKE_SYS_BUTTON_LID_OPEN         0x00010000U
+#define UKE_SYS_BUTTON_LID_CLOSED       0x00020000U
+#define UKE_SYS_BUTTON_LID_INITIAL      0x00040000U
+#define UKE_SYS_BUTTON_LID_CHANGED      0x00080000U
+
+/* Consecutive identical poll samples required before committing a state transition */
+#define UKE_HALL_STABLE_SAMPLES         2U
+
+typedef struct _UKE_HALL_DEBOUNCE {
+    uke_u8 HasCandidate;
+    uke_u8 CandidateRaw;
+    uke_u8 Streak;
+} UKE_HALL_DEBOUNCE;
 
 typedef struct _UKE_HALL_STATE {
     uke_u8 RawLid;
@@ -121,4 +138,13 @@ int UkeHallBuildSysCtlReport(
     uke_u8 *outBuf,
     uke_u32 outBufCap,
     uke_u32 *outBytesWritten
+);
+
+uke_u32 UkeHallBuildLidEventMask(int isInitial, uke_u8 lidClosed);
+
+int UkeHallDebounceSample(
+    UKE_HALL_DEBOUNCE *filter,
+    uke_u8 committedRaw,
+    uke_u8 sampleRaw,
+    uke_u8 requiredSamples
 );

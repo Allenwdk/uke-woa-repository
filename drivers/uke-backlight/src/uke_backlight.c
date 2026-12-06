@@ -23,6 +23,12 @@ DEFINE_GUID(
     0xFDE5BBA4U, 0xB3F9U, 0x46FBU, 0xBDU, 0xAAU, 0x07U, 0x28U, 0xCEU, 0x31U, 0x00U, 0xB4U
 );
 
+/* Standard Windows GUID_CONSOLE_DISPLAY_STATE (wdm.h: 0=Off, 1=On, 2=Dimmed) */
+DEFINE_GUID(
+    GUID_UKE_CONSOLE_DISPLAY_STATE,
+    0x6FE69556U, 0x704AU, 0x47A0U, 0x8FU, 0x24U, 0xC2U, 0x8DU, 0x93U, 0x6FU, 0xDAU, 0x47U
+);
+
 #define UKE_BKLT_POOL_TAG       'lbKU'
 #define UKE_BKLT_REG_MAX_CHARS  191U
 #define UKE_BKLT_SPB_TIMEOUT_MS 1500U
@@ -43,8 +49,11 @@ typedef struct _UKE_BKLT_CTX {
     WDFDEVICE      Device;
     WDFWAITLOCK    IoLock;
     WDFWORKITEM    ProbeWorkItem;
+    WDFWORKITEM    PowerWorkItem;
     WDFWMIINSTANCE WmiEventInstance;
+    PVOID          DisplayStateRegHandle;
     volatile LONG  DeviceReady;
+    volatile LONG  PendingDisplayState;
 
     uke_u32       BusCount;
     LARGE_INTEGER ConnIds[KTZ8866_MAX_BUSES];
@@ -56,6 +65,13 @@ typedef struct _UKE_BKLT_CTX {
     BOOLEAN       PoweredDownInD3;
     BOOLEAN       BlEnabled;
 
+    ULONG         DisplayState;
+    ULONG         DisplayOffCount;
+    ULONG         DisplayDimCount;
+    ULONG         DisplayOnCount;
+
+    uke_u16       UserRawLevel;
+    uke_u8        UserPercent;
     uke_u16       CurrentRawLevel;
     uke_u8        CurrentPercent;
     uke_u8        SavedReg08[KTZ8866_MAX_BUSES];
@@ -358,6 +374,8 @@ static VOID UkeBkltProbeAllBuses(_Inout_ PUKE_BKLT_CTX Ctx)
             (mask0 & (1UL << (KTZ8866_REG_BL_MSB - KTZ8866_PROBE_REG_FIRST))) != 0U) {
             Ctx->CurrentRawLevel = Ktz8866DecodeBrightness(regs0[KTZ8866_REG_BL_LSB], regs0[KTZ8866_REG_BL_MSB]);
             Ctx->CurrentPercent = Ktz8866RawToPercent(Ctx->CurrentRawLevel);
+            Ctx->UserRawLevel = Ctx->CurrentRawLevel;
+            Ctx->UserPercent = Ctx->CurrentPercent;
         }
         Ctx->SavedReg08[0] = regs0[KTZ8866_REG_BL_EN];
         Ctx->SavedReg09[0] = regs0[KTZ8866_REG_BL_PWR];
@@ -501,6 +519,7 @@ static NTSTATUS UkeBkltSetPercentSync(_Inout_ PUKE_BKLT_CTX Ctx, _In_ uke_u8 Per
 {
     uke_u8 clampedPct = (Percent > 100U) ? 100U : Percent;
     uke_u16 targetRaw = Ktz8866PercentToRaw(clampedPct);
+    uke_u16 effectiveRaw;
     uke_u8 appliedPct;
     NTSTATUS status;
 
@@ -509,8 +528,16 @@ static NTSTATUS UkeBkltSetPercentSync(_Inout_ PUKE_BKLT_CTX Ctx, _In_ uke_u8 Per
         UkeBkltProbeAllBuses(Ctx);
         Ctx->ProbedOnce = TRUE;
     }
-    status = UkeBkltApplyLevelLocked(Ctx, targetRaw);
-    appliedPct = Ctx->CurrentPercent;
+    Ctx->UserRawLevel = targetRaw;
+    Ctx->UserPercent = clampedPct;
+    effectiveRaw = Ktz8866ComputeDisplayTargetLevel(Ctx->UserRawLevel, Ctx->DisplayState);
+    if (Ctx->DisplayState == KTZ8866_DISPLAY_OFF) {
+        /* Keep LEDs off while display is blanked; UserRawLevel will be restored on wake. */
+        status = STATUS_SUCCESS;
+    } else {
+        status = UkeBkltApplyLevelLocked(Ctx, effectiveRaw);
+    }
+    appliedPct = Ctx->UserPercent;
     WdfWaitLockRelease(Ctx->IoLock);
 
     UkeBkltWriteParamDword(L"BkltLastSetPercent", (ULONG)clampedPct);
@@ -547,13 +574,16 @@ static NTSTATUS EvtWmiQueryBrightness(
         UkeBkltProbeAllBuses(ctx);
         ctx->ProbedOnce = TRUE;
     }
-    if (ctx->BusCount >= 1U && ctx->SpbTargets[0] != NULL &&
+    if (ctx->DisplayState == KTZ8866_DISPLAY_ON &&
+        ctx->BusCount >= 1U && ctx->SpbTargets[0] != NULL &&
         NT_SUCCESS(UkeBkltReadReg(ctx->SpbTargets[0], KTZ8866_REG_BL_LSB, &reg04)) &&
         NT_SUCCESS(UkeBkltReadReg(ctx->SpbTargets[0], KTZ8866_REG_BL_MSB, &reg05))) {
         ctx->CurrentRawLevel = Ktz8866DecodeBrightness(reg04, reg05);
         ctx->CurrentPercent = Ktz8866RawToPercent(ctx->CurrentRawLevel);
+        ctx->UserRawLevel = ctx->CurrentRawLevel;
+        ctx->UserPercent = ctx->CurrentPercent;
     }
-    pct = ctx->CurrentPercent;
+    pct = ctx->UserPercent;
     WdfWaitLockRelease(ctx->IoLock);
 
     RtlZeroMemory(OutBuffer, needed);
@@ -707,13 +737,16 @@ static VOID EvtIoDeviceControl(
             UkeBkltProbeAllBuses(ctx);
             ctx->ProbedOnce = TRUE;
         }
-        if (ctx->BusCount >= 1U && ctx->SpbTargets[0] != NULL &&
+        if (ctx->DisplayState == KTZ8866_DISPLAY_ON &&
+            ctx->BusCount >= 1U && ctx->SpbTargets[0] != NULL &&
             NT_SUCCESS(UkeBkltReadReg(ctx->SpbTargets[0], KTZ8866_REG_BL_LSB, &reg04)) &&
             NT_SUCCESS(UkeBkltReadReg(ctx->SpbTargets[0], KTZ8866_REG_BL_MSB, &reg05))) {
             ctx->CurrentRawLevel = Ktz8866DecodeBrightness(reg04, reg05);
             ctx->CurrentPercent = Ktz8866RawToPercent(ctx->CurrentRawLevel);
+            ctx->UserRawLevel = ctx->CurrentRawLevel;
+            ctx->UserPercent = ctx->CurrentPercent;
         }
-        pct = ctx->CurrentPercent;
+        pct = ctx->UserPercent;
         WdfWaitLockRelease(ctx->IoLock);
 
         outDb->ucDisplayPolicy = DISPLAYPOLICY_BOTH;
@@ -773,6 +806,104 @@ static VOID EvtProbeWorkItem(_In_ WDFWORKITEM WorkItem)
     WdfWaitLockRelease(ctx->IoLock);
 }
 
+/*
+ * Apply GUID_CONSOLE_DISPLAY_STATE transitions (0=Off, 1=On, 2=Dimmed) at PASSIVE_LEVEL.
+ * Only modulates KTZ8866 LED brightness + BL_EN (reg 0x04/0x05/0x08); never disables
+ * reg 0x09 VPOS/VNEG LCD bias rails so BasicDisplay resumes cleanly without DSI re-init.
+ */
+static VOID EvtPowerWorkItem(_In_ WDFWORKITEM WorkItem)
+{
+    PUKE_BKLT_CTX ctx = UkeBkltGetCtx(WdfWorkItemGetParentObject(WorkItem));
+    ULONG appliedState = KTZ8866_DISPLAY_ON;
+    uke_u16 appliedRaw = 0U;
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN didApply = FALSE;
+    ULONG offCnt = 0U;
+    ULONG dimCnt = 0U;
+    ULONG onCnt = 0U;
+    ULONG iter;
+
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+        return;
+    }
+
+    WdfWaitLockAcquire(ctx->IoLock, NULL);
+    for (iter = 0U; iter < 4U; ++iter) {
+        ULONG targetState;
+        uke_u16 targetRaw;
+
+        if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+            break;
+        }
+        if (!ctx->ProbedOnce) {
+            UkeBkltProbeAllBuses(ctx);
+            ctx->ProbedOnce = TRUE;
+        }
+
+        targetState = (ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0);
+        if (targetState == ctx->DisplayState) {
+            break;
+        }
+
+        ctx->DisplayState = targetState;
+        if (targetState == KTZ8866_DISPLAY_OFF) {
+            ctx->DisplayOffCount++;
+        } else if (targetState == KTZ8866_DISPLAY_DIM) {
+            ctx->DisplayDimCount++;
+        } else {
+            ctx->DisplayOnCount++;
+        }
+
+        targetRaw = Ktz8866ComputeDisplayTargetLevel(ctx->UserRawLevel, targetState);
+        status = UkeBkltApplyLevelLocked(ctx, targetRaw);
+        appliedState = targetState;
+        appliedRaw = targetRaw;
+        offCnt = ctx->DisplayOffCount;
+        dimCnt = ctx->DisplayDimCount;
+        onCnt = ctx->DisplayOnCount;
+        didApply = TRUE;
+    }
+    WdfWaitLockRelease(ctx->IoLock);
+
+    if (didApply) {
+        UkeBkltWriteParamDword(L"BkltDisplayState", appliedState);
+        UkeBkltWriteParamDword(L"BkltDisplayOffCount", offCnt);
+        UkeBkltWriteParamDword(L"BkltDisplayDimCount", dimCnt);
+        UkeBkltWriteParamDword(L"BkltDisplayOnCount", onCnt);
+        UkeBkltWriteParamDword(L"BkltAppliedRawLevel", (ULONG)appliedRaw);
+        UkeBkltWriteParamDword(L"BkltDisplayApplyStatus", (ULONG)status);
+    }
+}
+
+static NTSTATUS EvtDisplayStateCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+)
+{
+    PUKE_BKLT_CTX ctx = (PUKE_BKLT_CTX)Context;
+    ULONG newState;
+
+    if (ctx == NULL || SettingGuid == NULL || Value == NULL || ValueLength < sizeof(ULONG)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!IsEqualGUID(SettingGuid, &GUID_UKE_CONSOLE_DISPLAY_STATE)) {
+        return STATUS_SUCCESS;
+    }
+
+    newState = *(const ULONG *)Value;
+    if (newState > KTZ8866_DISPLAY_DIM) {
+        newState = KTZ8866_DISPLAY_ON;
+    }
+
+    InterlockedExchange(&ctx->PendingDisplayState, (LONG)newState);
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 && ctx->PowerWorkItem != NULL) {
+        WdfWorkItemEnqueue(ctx->PowerWorkItem);
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS EvtDevicePrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
@@ -827,6 +958,17 @@ static NTSTATUS EvtDevicePrepareHardware(
         return status;
     }
 
+    if (ctx->DisplayStateRegHandle == NULL) {
+        NTSTATUS regSt = PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(Device),
+            &GUID_UKE_CONSOLE_DISPLAY_STATE,
+            EvtDisplayStateCallback,
+            ctx,
+            &ctx->DisplayStateRegHandle
+        );
+        UkeBkltWriteParamDword(L"BkltDisplayRegStatus", (ULONG)regSt);
+    }
+
     UkeBkltRecordStep(UKE_BKLT_STEP_PREPARE_HW_OK);
     return STATUS_SUCCESS;
 }
@@ -836,7 +978,15 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     PUKE_BKLT_CTX ctx = UkeBkltGetCtx(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    if (ctx->DisplayStateRegHandle != NULL) {
+        (void)PoUnregisterPowerSettingCallback(ctx->DisplayStateRegHandle);
+        ctx->DisplayStateRegHandle = NULL;
+    }
+
     InterlockedExchange(&ctx->DeviceReady, 0);
+    if (ctx->PowerWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->PowerWorkItem);
+    }
     if (ctx->ProbeWorkItem != NULL) {
         WdfWorkItemFlush(ctx->ProbeWorkItem);
     }
@@ -852,6 +1002,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     PUKE_BKLT_CTX ctx = UkeBkltGetCtx(Device);
     NTSTATUS status;
     BOOLEAN needProbe = FALSE;
+    BOOLEAN needPowerSync = FALSE;
 
     UNREFERENCED_PARAMETER(PreviousState);
     UkeBkltRecordStep(UKE_BKLT_STEP_D0_ENTRY);
@@ -863,9 +1014,13 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         if (ctx->PoweredDownInD3) {
             /* Only re-enable reg 0x09 & brightness if we actually powered down in D0Exit; never blank UEFI state. */
             UkeBkltTogglePowerReg09Locked(ctx, TRUE);
-            (void)UkeBkltApplyLevelLocked(ctx, ctx->CurrentRawLevel);
+            (void)UkeBkltApplyLevelLocked(
+                ctx,
+                Ktz8866ComputeDisplayTargetLevel(ctx->UserRawLevel, ctx->DisplayState)
+            );
             ctx->PoweredDownInD3 = FALSE;
         }
+        needPowerSync = ((ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0) != ctx->DisplayState);
     }
     WdfWaitLockRelease(ctx->IoLock);
 
@@ -878,6 +1033,9 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     if (needProbe && ctx->ProbeWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->ProbeWorkItem);
     }
+    if (needPowerSync && ctx->PowerWorkItem != NULL) {
+        WdfWorkItemEnqueue(ctx->PowerWorkItem);
+    }
 
     UkeBkltRecordStep(UKE_BKLT_STEP_D0_ENTRY_OK);
     return STATUS_SUCCESS;
@@ -888,6 +1046,9 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     PUKE_BKLT_CTX ctx = UkeBkltGetCtx(Device);
 
     InterlockedExchange(&ctx->DeviceReady, 0);
+    if (ctx->PowerWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->PowerWorkItem);
+    }
     if (ctx->ProbeWorkItem != NULL) {
         WdfWorkItemFlush(ctx->ProbeWorkItem);
     }
@@ -943,6 +1104,8 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     ctx = UkeBkltGetCtx(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
+    ctx->DisplayState = KTZ8866_DISPLAY_ON;
+    ctx->PendingDisplayState = (LONG)KTZ8866_DISPLAY_ON;
     ctx->ConnOpenSt[0] = STATUS_NOT_FOUND;
     ctx->ConnOpenSt[1] = STATUS_NOT_FOUND;
 
@@ -961,6 +1124,19 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
         WDF_OBJECT_ATTRIBUTES_INIT(&wiAttrs);
         wiAttrs.ParentObject = device;
         status = WdfWorkItemCreate(&wiCfg, &wiAttrs, &ctx->ProbeWorkItem);
+        if (!NT_SUCCESS(status)) {
+            UkeBkltRecordFailure(UKE_BKLT_STEP_DEVICE_ADD, status);
+            return status;
+        }
+    }
+
+    {
+        WDF_WORKITEM_CONFIG pwrWiCfg;
+        WDF_OBJECT_ATTRIBUTES pwrWiAttrs;
+        WDF_WORKITEM_CONFIG_INIT(&pwrWiCfg, EvtPowerWorkItem);
+        WDF_OBJECT_ATTRIBUTES_INIT(&pwrWiAttrs);
+        pwrWiAttrs.ParentObject = device;
+        status = WdfWorkItemCreate(&pwrWiCfg, &pwrWiAttrs, &ctx->PowerWorkItem);
         if (!NT_SUCCESS(status)) {
             UkeBkltRecordFailure(UKE_BKLT_STEP_DEVICE_ADD, status);
             return status;
