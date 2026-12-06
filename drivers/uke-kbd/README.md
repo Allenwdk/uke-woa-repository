@@ -7,11 +7,11 @@
 
 ## Verification
 
-Host tests pass; PnP status 0 (1.0.0.9); Pogo hot-plug, cold boot, typing, and touchpad verified on device.
+v1.0.0.17: Host tests pass; PnP status 0; Pogo hot-plug, cold boot, typing, touchpad, and clean-room 5-step Nanosic mutual authentication via `uke-qtee` (`LastAuthStep=5`, `AuthSuccessCount=7` over continuous soak) verified on device.
 
 ## Limits
 
-Requires the Nanosic MCU firmware from the user's own device; firmware is not in this repository.
+Requires the Nanosic MCU firmware from the user's own device (and `uke-qtee` + `devauth.mbn` for mutual authentication); firmware is not in this repository.
 
 ## Build
 

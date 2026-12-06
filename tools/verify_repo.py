@@ -66,7 +66,7 @@ def main() -> int:
         if not root.is_dir():
             problems.append(f"missing driver directory: {d['dest']}")
             continue
-        if d["name"] not in ("uke-soc-arb", "uke-qtee") and not (root / "README.md").is_file():
+        if d["name"] != "uke-soc-arb" and not (root / "README.md").is_file():
             problems.append(f"missing README: {d['dest']}")
 
     # Touch components are mandatory.

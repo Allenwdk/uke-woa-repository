@@ -22,17 +22,17 @@ Xiaomi Pad 7（`uke`，Qualcomm SM7675，Adreno 732）的 Windows on ARM 驱动�
 
 | 路径 | 内容 |
 |---|---|
-| `drivers/` | 24 个 MIT 驱动 |
+| `drivers/` | 26 个 MIT 驱动 |
 | `gpl/uke-touch-thp/` | GPL-3.0-or-later 离线 THP 解码组件 |
 | `docs/` | 架构、驱动状态、构建、安全、参考、固件 |
-| `tools/` | `sync_from_woa.py`、`verify_repo.py`、`apply_license.py` |
+| `tools/` | `uke_build.py`、`verify_repo.py`、`gen_hw_db.py`、`gen_sbom.py`、`cut_release.py`、`sync_from_woa.py`、`apply_license.py` |
 | `LICENSES/` | 许可证文本 |
 
 ## 驱动状态
 
 | 驱动 | 状态 | 说明 |
 |---|---|---|
-| `uke-ufs` | ACCEPTED | SM7675 UFS 主机控制器 miniport，Windows 启动存储路径。 |
+| `uke-ufs` | ACCEPTED | SM7675 UFS 主机控制器 miniport（Windows 启动存储路径），内置只读 UFS WLUN `0xC4` RPMB 桥接。 |
 | `uke-gpio` | ACCEPTED | SM7675 TLMM GPIO 控制器驱动。 |
 | `uke-qup-i2c` | ACCEPTED | QUPv3 GENI I2C 主机控制器驱动。 |
 | `uke-qup-spi` | ACCEPTED | QUPv3 GENI SPI 主机控制器驱动。 |
@@ -46,7 +46,7 @@ Xiaomi Pad 7（`uke`，Qualcomm SM7675，Adreno 732）的 Windows on ARM 驱动�
 | `uke-tsens` | ACCEPTED | SM7675 TSENS v2 35 通道温度传感器驱动。 |
 | `uke-wpss` | PARTIAL | QCA6750 Wi-Fi 6E WLAN 驱动（PIL、QMI、SMMU、WifiCx）。 |
 | `uke-bt` | PARTIAL | WCN6750 蓝牙 UART 传输驱动。 |
-| `uke-kbd` | ACCEPTED | Nanosic Pogo 键盘/触控板 VHF 驱动。 |
+| `uke-kbd` | ACCEPTED | Nanosic Pogo 键盘/触控板 VHF 驱动，经由 `uke-qtee` 完成 5 步净室双向认证。 |
 | `uke-ir` | DEPLOYED | QUP0 SE1 SPI 红外发射驱动。 |
 | `uke-sensors` | ACCEPTED | ADSP SSC 传感器中枢驱动（QMI、TFTP、FastRPC）。 |
 | `uke-touch-hid` | ACCEPTED | Novatek NT36532 SPI 触摸屏驱动，提供 VHF HID 上报。 |
@@ -55,6 +55,8 @@ Xiaomi Pad 7（`uke`，Qualcomm SM7675，Adreno 732）的 Windows on ARM 驱动�
 | `uke-adsp` | PARTIAL | ADSP PIL/GLINK/GPR/QRTR 核心子系统驱动。 |
 | `uke-pen` | ACCEPTED | 集成手写笔 HID 驱动，融合 Novatek 触控面板手笔帧与 BLE 压感上报。 |
 | `uke-camera` | ACCEPTED | SM7675 双摄纯内核 AVStream (`ks.sys`) 驱动，单 ACPI 节点原生暴露后摄 OV13B10（1024×576@30fps NV12）与前摄 OV08D10（1600×1200@30fps NV12）Windows 相机接口。 |
+| `uke-soc-arb` | ACCEPTED | SM7675 共享 SoC 资源仲裁驱动（RPMh、apps_smmu、GCC 时钟、AOSS QMP、TCSR3）。 |
+| `uke-qtee` | ACCEPTED | 独立可复用的 SM7675 Qualcomm QTEE / Mink SMCInvoke 传输驱动，内置只读 RPMB（`0x2000`）与内存态 `FILE_SERVICE`（`0x000A`）监听器。 |
 | `uke-gpu` | RESEARCHING | Adreno 732 WDDM GPU 核心（SMMU、VA、上下文、内存、分配/故障/调度）；离线已验证，不做真机 GPU 验证声明。 |
 | `uke-touch-thp` | OFFLINE | 离线 Novatek THP 帧解码组件（5432 字节帧、60x40 矩阵、几何校验、触点跟踪）。 |
 

@@ -7,7 +7,7 @@
 
 ## Verification
 
-v1.0.0.2: Microsoft boot-drive & dump-mode compliant (dump=1/hiber=1, <=12 KiB dump pool, pure storport.sys imports, zero registry in dump mode); live-verified HS-G4 Rate-B 2-Lane boot with dump_uke_ufs.sys loaded in the crashdump stack.
+v1.0.0.3: Microsoft boot-drive & dump-mode compliant (dump=1/hiber=1, <=12 KiB dump pool, pure storport.sys imports, zero registry in dump mode) plus strictly read-only UFS WLUN `0xC4` RPMB bridge (`IOCTL_SCSI_MINIPORT` `"UKERPMB0"`, hard-blocking write/key-program frames); live-verified HS-G4 Rate-B 2-Lane boot with `dump_uke_ufs.sys` and `uke-qtee` RPMB reads.
 
 ## Limits
 

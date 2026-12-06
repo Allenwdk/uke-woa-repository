@@ -51,7 +51,7 @@ def run(cmd: list[str], env: dict[str, str], label: str) -> str:
     return res.stdout
 
 
-def main() -> int:
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-package", action="store_true", help="stop after host tests and ARM64 link")
     opts = parser.parse_args()
@@ -143,7 +143,7 @@ def main() -> int:
 
     if opts.no_package:
         print(f"[uke-qtee] PASS: {sys_path} ({sys_path.stat().st_size} bytes; not packaged)")
-        return 0
+        return
 
     OUT_PKG.mkdir(parents=True, exist_ok=True)
     shutil.copy2(sys_path, OUT_PKG / "uke_qtee.sys")
@@ -156,8 +156,7 @@ def main() -> int:
     if inf2cat.is_file():
         run([str(inf2cat), f"/driver:{OUT_PKG}", "/os:10_VB_ARM64", "/uselocaltime"], env_a64, "inf2cat")
     print(f"[uke-qtee] PASS: {sys_path} ({sys_path.stat().st_size} bytes)")
-    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

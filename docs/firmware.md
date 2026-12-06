@@ -14,6 +14,7 @@ The following drivers load firmware at runtime. File names are listed for identi
 | `uke-audio` | `%SystemRoot%\System32\drivers\uke_audio\` | `fs19xx.fsm` |
 | `uke-bt` | `%SystemRoot%\System32\drivers\` | `msbtfw12.mbn` (or `msbtfw12.tlv`), `msnv12.bin` |
 | `uke-kbd` | `%SystemRoot%\System32\drivers\` | `uke_nanosic_fw.bin` (from the Nanosic MCU package) |
+| `uke-qtee` | `%SystemRoot%\System32\drivers\uke_qtee\` | `devauth.mbn` (QTEE Trusted Application image extracted from stock device firmware, used by `uke-kbd` 5-step mutual authentication) |
 | `uke-touch-hid` | `%SystemRoot%\System32\drivers\` | `novatek_nt36532_o82_fw_csot.bin`, `novatek_nt36532_o82_fw_tm.bin` |
 | `uke-wpss` | `%SystemRoot%\UkeDrivers\uke_wpss\firmware\` | `wpss.mdt`, `wpss.b00`...`wpss.b12`, `regdb_xiaomi.bin`, `bd_o82.elf` |
 

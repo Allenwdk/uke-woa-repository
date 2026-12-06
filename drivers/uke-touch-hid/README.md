@@ -7,7 +7,7 @@
 
 ## Verification
 
-Host tests pass (375 assertions); PnP status 0 (1.0.0.11); multi-touch input and 0x1D hand-frame capture IOCTL for integrated pen handoff verified on device.
+v1.0.0.15: Host tests pass (375 assertions); PnP status 0; multi-touch input, 0x1D hand-frame capture IOCTL for integrated pen handoff, and hardened SPI transfer pacing verified on device.
 
 ## Limits
 

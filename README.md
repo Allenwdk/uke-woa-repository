@@ -22,17 +22,17 @@ Windows on ARM drivers for the Xiaomi Pad 7 (`uke`, Qualcomm SM7675, Adreno 732)
 
 | Path | Contents |
 |---|---|
-| `drivers/` | 24 MIT-licensed drivers |
+| `drivers/` | 26 MIT-licensed drivers |
 | `gpl/uke-touch-thp/` | GPL-3.0-or-later offline THP decoder |
 | `docs/` | Architecture, driver status, build, safety, references, firmware |
-| `tools/` | `sync_from_woa.py`, `verify_repo.py`, `apply_license.py` |
+| `tools/` | `uke_build.py`, `verify_repo.py`, `gen_hw_db.py`, `gen_sbom.py`, `cut_release.py`, `sync_from_woa.py`, `apply_license.py` |
 | `LICENSES/` | License texts |
 
 ## Driver status
 
 | Driver | Status | Role |
 |---|---|---|
-| `uke-ufs` | ACCEPTED | SM7675 UFS host controller miniport used as the Windows boot storage path. |
+| `uke-ufs` | ACCEPTED | SM7675 UFS host controller miniport used as the Windows boot storage path, with a strictly read-only UFS WLUN `0xC4` RPMB bridge. |
 | `uke-gpio` | ACCEPTED | SM7675 TLMM GPIO controller driver. |
 | `uke-qup-i2c` | ACCEPTED | QUPv3 GENI I2C host controller driver. |
 | `uke-qup-spi` | ACCEPTED | QUPv3 GENI SPI host controller driver. |
@@ -46,7 +46,7 @@ Windows on ARM drivers for the Xiaomi Pad 7 (`uke`, Qualcomm SM7675, Adreno 732)
 | `uke-tsens` | ACCEPTED | SM7675 TSENS v2 35-channel thermal sensor driver. |
 | `uke-wpss` | PARTIAL | QCA6750 Wi-Fi 6E WLAN driver (PIL, QMI, SMMU, WifiCx). |
 | `uke-bt` | PARTIAL | WCN6750 Bluetooth UART transport driver. |
-| `uke-kbd` | ACCEPTED | Nanosic Pogo keyboard/touchpad VHF driver. |
+| `uke-kbd` | ACCEPTED | Nanosic Pogo keyboard/touchpad VHF driver with clean-room 5-step mutual authentication via `uke-qtee`. |
 | `uke-ir` | DEPLOYED | QUP0 SE1 SPI infrared blaster driver. |
 | `uke-sensors` | ACCEPTED | ADSP SSC sensor hub driver (QMI, TFTP, FastRPC). |
 | `uke-touch-hid` | ACCEPTED | Novatek NT36532 SPI touchscreen driver with a VHF HID report path. |
@@ -55,6 +55,8 @@ Windows on ARM drivers for the Xiaomi Pad 7 (`uke`, Qualcomm SM7675, Adreno 732)
 | `uke-adsp` | PARTIAL | ADSP PIL/GLINK/GPR/QRTR core subsystem driver. |
 | `uke-pen` | ACCEPTED | Integrated stylus HID driver combining Novatek panel hand frames and BLE pressure via UkePenBridge. |
 | `uke-camera` | ACCEPTED | SM7675 dual-camera pure-kernel AVStream (ks.sys) driver exposing native Windows Camera interfaces for Rear OV13B10 and Front OV08D10. |
+| `uke-soc-arb` | ACCEPTED | SM7675 shared SoC resource arbiter (RPMh, apps_smmu, GCC clocks, AOSS QMP, TCSR3). |
+| `uke-qtee` | ACCEPTED | Standalone Qualcomm QTEE / Mink SMCInvoke transport driver with read-only RPMB (`0x2000`) and RAM `FILE_SERVICE` (`0x000A`) listeners. |
 | `uke-gpu` | RESEARCHING | Adreno 732 WDDM GPU core (SMMU, VA, context, memory, alloc/fault/sched); offline verified, no physical GPU validation claim. |
 | `uke-touch-thp` | OFFLINE | Offline decoder for the 5432-byte Novatek THP frame format (60x40 matrix, geometry check, contact tracking). |
 

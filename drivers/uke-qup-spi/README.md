@@ -7,7 +7,7 @@
 
 ## Verification
 
-Host tests pass; PnP status 0 in the golden baseline.
+v1.0.0.8: Host tests pass; PnP status 0; live-verified SE IRQ storm / `DPC_WATCHDOG_VIOLATION` fix with sustained DMA transfers (`SpiD0SeIrqEn=0`, `DbgIsrFalseCount=0`).
 
 ## Limits
 
