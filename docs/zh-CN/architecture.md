@@ -11,7 +11,7 @@
 | 系统 | Windows 11 ARM64 25H2 / Build 26200 |
 | 驱动 | `drivers/`（MIT）与 `gpl/uke-touch-thp/`（GPL-3.0-or-later） |
 
-当前开发镜像使用的 UEFI 镜像为 `Mu-uke-rev57-sensor-acpi-detachable.img`（SHA-256 `9829034a17616d89de392bdfcbf324248009d167410e2d10f73e2ef6f3fc8f87`）。UEFI 由维护者单独分发；本仓库不发布 UEFI/ACPI 源码。
+当前开发基线对应的 UEFI 与 ACPI ASL 源码发布于独立仓库 [MuxYang/Mu-Silicium-uke](https://github.com/MuxYang/Mu-Silicium-uke)（`BSD-2-Clause` / `BSD-2-Clause-Patent`，纯源码，专有 `Binaries/uke/` 与 `uke.dtb` 需从自有设备本地提取）；配套用户态工具发布于 [MuxYang/uke-woa-tools](https://github.com/MuxYang/uke-woa-tools)（`MIT`）。
 
 ## ACPI 与设备 ID
 

@@ -51,8 +51,8 @@
     },
     {
       "path": "docs/architecture.md",
-      "size": 4128,
-      "sha256": "91dc71990aa5065192066185f3d7fb6e0cb4170cbece60e94d78ea5b61b265b9"
+      "size": 4297,
+      "sha256": "15f46787a23c9a25e2468e156a3bdabb8d8db8b0f484a62a58554cf63def5f11"
     },
     {
       "path": "docs/build.md",
@@ -81,8 +81,8 @@
     },
     {
       "path": "docs/zh-CN/architecture.md",
-      "size": 3818,
-      "sha256": "484ff4a7e9efe7d9aa5c75ffea236d8d922e3eab2aaff2c35b2316bc5274010a"
+      "size": 3963,
+      "sha256": "72cb8b43095c3cf1073d6c52832b352528e9bd9cb6e60b95c8d36c772155c325"
     },
     {
       "path": "docs/zh-CN/build.md",
@@ -1866,13 +1866,13 @@
     },
     {
       "path": "README.md",
-      "size": 13225,
-      "sha256": "c8fb37245a7162501db2bcdecb347b2ba82fa2af6eb0ffa1d86949fa4f95ce99"
+      "size": 13531,
+      "sha256": "152fcfe63eae3b81ba01679b7afdd558acd073fa0f133c93ae9ac89860f67472"
     },
     {
       "path": "README.zh-CN.md",
-      "size": 13196,
-      "sha256": "1f333217c026b26356abab34de3b5f23004fcef12de8e3137502a33d2cdf2eed"
+      "size": 13516,
+      "sha256": "8a1215caa23d6544b75c93b2c08ceb26df3531041912b5b4279d49f2edd23683"
     },
     {
       "path": "REUSE.toml",

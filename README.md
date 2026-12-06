@@ -28,6 +28,11 @@ Windows on ARM drivers for the Xiaomi Pad 7 (`uke`, Qualcomm SM7675, Adreno 732)
 | `tools/` | `uke_build.py`, `verify_repo.py`, `gen_hw_db.py`, `gen_sbom.py`, `cut_release.py`, `sync_from_woa.py`, `apply_license.py` |
 | `LICENSES/` | License texts |
 
+## Related repositories
+
+- **UEFI & ACPI ASL** (`BSD-2-Clause` / `BSD-2-Clause-Patent`): [MuxYang/Mu-Silicium-uke](https://github.com/MuxYang/Mu-Silicium-uke)
+- **User-mode companion tools** (control center & auto-rotation helper, `MIT`): [MuxYang/uke-woa-tools](https://github.com/MuxYang/uke-woa-tools)
+
 ## Driver status
 
 | Driver | Status | Role |

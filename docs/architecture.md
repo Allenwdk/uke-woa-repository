@@ -11,7 +11,7 @@
 | OS | Windows 11 ARM64 25H2 / build 26200 |
 | Drivers | `drivers/` (MIT) and `gpl/uke-touch-thp/` (GPL-3.0-or-later) |
 
-The UEFI image used for the current development image is `Mu-uke-rev57-sensor-acpi-detachable.img` (SHA-256 `9829034a17616d89de392bdfcbf324248009d167410e2d10f73e2ef6f3fc8f87`). The image is distributed separately; no UEFI or ACPI source is published here.
+The UEFI image used for the current development baseline is built from [MuxYang/Mu-Silicium-uke](https://github.com/MuxYang/Mu-Silicium-uke) (`BSD-2-Clause` / `BSD-2-Clause-Patent`, source-only; proprietary `Binaries/uke/` and `uke.dtb` are extracted locally from the user's own device). Native user-mode companion tools are maintained separately in [MuxYang/uke-woa-tools](https://github.com/MuxYang/uke-woa-tools) (`MIT`).
 
 ## Device tree and ACPI
 
