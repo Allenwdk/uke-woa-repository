@@ -1866,13 +1866,13 @@
     },
     {
       "path": "README.md",
-      "size": 13867,
-      "sha256": "a87fbb1891528ba6518fd0037d846495629b8c3cad5982a20b6639ce20c1c5c8"
+      "size": 14290,
+      "sha256": "624e075a1f9601a5819cb28db80145f70241f1729d9ea5b125dceba2f43d61c9"
     },
     {
       "path": "README.zh-CN.md",
-      "size": 13853,
-      "sha256": "18347c889b99591ca26cea6cca258e321838e98366091e7cc15db5970b868f03"
+      "size": 14275,
+      "sha256": "f28183061bc09d0d8df712eb0c4591fd609c7f91261b2fcc0631cd1f31691619"
     },
     {
       "path": "REUSE.toml",
