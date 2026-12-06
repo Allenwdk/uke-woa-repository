@@ -88,6 +88,16 @@ static int IsValidPacketSubtype(uke_u8 t)
     return (t == 0x39U || t == 0x4AU || t == 0x5BU || t == 0x6CU);
 }
 
+static uke_u8 UkeKbdSumBytes(const uke_u8 *buf, uke_u32 len)
+{
+    uke_u32 i;
+    uke_u32 sum = 0U;
+    for (i = 0U; i < len; ++i) {
+        sum += (uke_u32)buf[i];
+    }
+    return (uke_u8)(sum & 0xFFU);
+}
+
 static void UkeKbdParseVendorSubPacket(
     const uke_u8 *sub,
     uke_u32 subLen,
@@ -95,6 +105,7 @@ static void UkeKbdParseVendorSubPacket(
 )
 {
     const uke_u8 *p;
+    uke_u32 i;
 
     if (ioVendorInfo == 0 || sub == 0 || subLen < 9U) {
         return;
@@ -126,6 +137,38 @@ static void UkeKbdParseVendorSubPacket(
     } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == UKE_KBD_CAPS_LED_CMD && subLen >= 7U) {
         ioVendorInfo->HasLedAck = 1U;
         ioVendorInfo->LedAckVal = sub[6];
+    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == 0x28U) {
+        /* Unsolicited keyboard keepalive / re-auth status pulse */
+        ioVendorInfo->HasAuthRequest = 1U;
+    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == UKE_KBD_AUTH_CMD_START &&
+               sub[5] == 0x1AU && subLen >= 33U) {
+        if (UkeKbdSumBytes(sub, 32U) == sub[32]) {
+            ioVendorInfo->AuthStartRsp.Valid = 1U;
+            for (i = 0U; i < UKE_KBD_AUTH_UID_LEN; ++i) {
+                ioVendorInfo->AuthStartRsp.Uid[i] = sub[8U + i];
+            }
+            for (i = 0U; i < UKE_KBD_AUTH_KEYMETA_LEN; ++i) {
+                ioVendorInfo->AuthStartRsp.KeyMeta1[i] = sub[24U + i];
+                ioVendorInfo->AuthStartRsp.KeyMeta2[i] = sub[28U + i];
+            }
+        }
+    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == UKE_KBD_AUTH_CMD_STEP3) {
+        if (sub[5] == 0x20U && subLen >= 39U && UkeKbdSumBytes(sub, 38U) == sub[38]) {
+            ioVendorInfo->AuthStep3Rsp.Valid = 1U;
+            ioVendorInfo->AuthStep3Rsp.HasKbdChallenge = 1U;
+            for (i = 0U; i < UKE_KBD_AUTH_TOKEN_LEN; ++i) {
+                ioVendorInfo->AuthStep3Rsp.KbdToken[i] = sub[6U + i];
+            }
+            for (i = 0U; i < UKE_KBD_AUTH_CHAL_LEN; ++i) {
+                ioVendorInfo->AuthStep3Rsp.KbdChallenge[i] = sub[22U + i];
+            }
+        } else if (sub[5] == 0x10U && subLen >= 23U && UkeKbdSumBytes(sub, 22U) == sub[22]) {
+            ioVendorInfo->AuthStep3Rsp.Valid = 1U;
+            ioVendorInfo->AuthStep3Rsp.HasKbdChallenge = 0U;
+            for (i = 0U; i < UKE_KBD_AUTH_TOKEN_LEN; ++i) {
+                ioVendorInfo->AuthStep3Rsp.KbdToken[i] = sub[6U + i];
+            }
+        }
     }
 }
 
@@ -456,6 +499,79 @@ int UkeKbdBuildHostCmd1(
     }
     outBuf[10] = (uke_u8)(sum & 0xFFU);
     return 1;
+}
+
+static int UkeKbdBuildAuthCmdFrame(
+    uke_u8 authCmd,
+    const uke_u8 *payload,
+    uke_u32 payloadLen,
+    uke_u8 *outBuf,
+    uke_u32 outBufCap
+)
+{
+    uke_u32 i;
+
+    if (outBuf == 0 || outBufCap < UKE_KBD_I2C_CMD_WRITE_LEN || payload == 0 ||
+        payloadLen == 0U || (9U + payloadLen + 1U) > UKE_KBD_I2C_CMD_WRITE_LEN) {
+        return 0;
+    }
+    for (i = 0U; i < outBufCap; ++i) {
+        outBuf[i] = 0U;
+    }
+    outBuf[0] = UKE_KBD_I2C_READ_CMD_BYTE;
+    outBuf[1] = 0x32U;
+    outBuf[2] = 0x00U;
+    outBuf[3] = 0x4FU;
+    outBuf[4] = 0x31U;
+    outBuf[5] = 0x80U;
+    outBuf[6] = 0x38U;
+    outBuf[7] = authCmd;
+    outBuf[8] = (uke_u8)payloadLen;
+    for (i = 0U; i < payloadLen; ++i) {
+        outBuf[9U + i] = payload[i];
+    }
+    outBuf[9U + payloadLen] = UkeKbdSumBytes(outBuf + 3U, 6U + payloadLen);
+    return 1;
+}
+
+int UkeKbdBuildAuthStartCmd(uke_u8 *outBuf, uke_u32 outBufCap)
+{
+    static const uke_u8 kMagic[6] = { 0x4DU, 0x49U, 0x41U, 0x55U, 0x54U, 0x48U }; /* "MIAUTH" */
+    return UkeKbdBuildAuthCmdFrame(UKE_KBD_AUTH_CMD_START, kMagic, 6U, outBuf, outBufCap);
+}
+
+int UkeKbdBuildAuthStep3Cmd(
+    const uke_u8 keyMeta[UKE_KBD_AUTH_KEYMETA_LEN],
+    const uke_u8 hostChallenge[UKE_KBD_AUTH_CHAL_LEN],
+    uke_u8 *outBuf,
+    uke_u32 outBufCap
+)
+{
+    uke_u8 payload[20];
+    uke_u32 i;
+
+    if (keyMeta == 0 || hostChallenge == 0) {
+        return 0;
+    }
+    for (i = 0U; i < 4U; ++i) {
+        payload[i] = keyMeta[i];
+    }
+    for (i = 0U; i < 16U; ++i) {
+        payload[4U + i] = hostChallenge[i];
+    }
+    return UkeKbdBuildAuthCmdFrame(UKE_KBD_AUTH_CMD_STEP3, payload, 20U, outBuf, outBufCap);
+}
+
+int UkeKbdBuildAuthStep5Cmd(
+    const uke_u8 hostToken[UKE_KBD_AUTH_TOKEN_LEN],
+    uke_u8 *outBuf,
+    uke_u32 outBufCap
+)
+{
+    if (hostToken == 0) {
+        return 0;
+    }
+    return UkeKbdBuildAuthCmdFrame(UKE_KBD_AUTH_CMD_STEP5, hostToken, 16U, outBuf, outBufCap);
 }
 
 int UkeKbdParseI2cPacket(

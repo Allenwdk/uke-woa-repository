@@ -460,6 +460,26 @@ static VOID HandleSscIndication(_Inout_ PUKE_DEV_CTX Dev, _In_ const UKE_SSC_QMI
     }
 }
 
+/* Enforce the requested poll interval only on failure. A disconnected ADSP
+ * can reject RECV immediately; a normal empty receive already waited. */
+static BOOL ReceiveQrtr(_In_ HANDLE Adsp, _In_ HANDLE StopEvent,
+                        _In_ UKE_ADSP_QRTR_PACKET_IO *Req, _Out_ UKE_ADSP_QRTR_PACKET_IO *Rsp)
+{
+    DWORD bytes = 0;
+    DWORD intervalMs = Req->TimeoutMs;
+    ULONGLONG started = GetTickCount64();
+    ULONGLONG elapsed;
+
+    if (DeviceIoControl(Adsp, IOCTL_UKE_ADSP_QRTR_RECV, Req, sizeof(*Req), Rsp, sizeof(*Rsp), &bytes, NULL)) {
+        return TRUE;
+    }
+    elapsed = GetTickCount64() - started;
+    if (elapsed < intervalMs) {
+        (void)WaitForSingleObject(StopEvent, intervalMs - (DWORD)elapsed);
+    }
+    return FALSE;
+}
+
 static DWORD WINAPI SscWorkerThread(_In_ LPVOID Param)
 {
     PUKE_DEV_CTX dev = (PUKE_DEV_CTX)Param;
@@ -544,12 +564,10 @@ static DWORD WINAPI SscWorkerThread(_In_ LPVOID Param)
 
         /* Poll QRTR RX on local port */
         {
-            DWORD br = 0;
             RtlZeroMemory(rxReq, sizeof(*rxReq));
             rxReq->LocalPort = UKE_SSC_LOCAL_QRTR_PORT;
             rxReq->TimeoutMs = 100U;
-            if (DeviceIoControl(dev->AdspHandle, IOCTL_UKE_ADSP_QRTR_RECV,
-                                rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), &br, NULL) &&
+            if (ReceiveQrtr(dev->AdspHandle, dev->StopEvent, rxReq, rxRsp) &&
                 rxRsp->Length >= 7U) {
                 UKE_SSC_QMI_RSP qrsp;
                 UKE_SSC_QMI_IND qind;
@@ -892,12 +910,10 @@ static DWORD WINAPI TftpWorkerThread(_In_ LPVOID Param)
         }
 
         {
-            DWORD br = 0;
             RtlZeroMemory(rxReq, sizeof(*rxReq));
             rxReq->LocalPort = UKE_TFTP_LOCAL_QRTR_PORT;
             rxReq->TimeoutMs = 200U;
-            if (DeviceIoControl(dev->TftpAdspHandle, IOCTL_UKE_ADSP_QRTR_RECV,
-                                rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), &br, NULL) &&
+            if (ReceiveQrtr(dev->TftpAdspHandle, dev->StopEvent, rxReq, rxRsp) &&
                 rxRsp->Length >= 2U) {
                 UkeTftpHandlePacket(&dev->TftpSrv, rxRsp->LocalPort, rxRsp->RemoteNode,
                                     rxRsp->RemotePort, rxRsp->Data, rxRsp->Length);

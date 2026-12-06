@@ -161,6 +161,28 @@ typedef struct _UKE_KBD_PARSED_REPORT {
     uke_u8  Data[UKE_KBD_TP_FEATURE_LEN];
 } UKE_KBD_PARSED_REPORT;
 
+#define UKE_KBD_AUTH_CMD_START      0x31U
+#define UKE_KBD_AUTH_CMD_STEP3      0x32U
+#define UKE_KBD_AUTH_CMD_STEP5      0x33U
+#define UKE_KBD_AUTH_UID_LEN        16U
+#define UKE_KBD_AUTH_KEYMETA_LEN    4U
+#define UKE_KBD_AUTH_CHAL_LEN       16U
+#define UKE_KBD_AUTH_TOKEN_LEN      16U
+
+typedef struct _UKE_KBD_AUTH_START_RSP {
+    uke_u8 Valid;
+    uke_u8 Uid[UKE_KBD_AUTH_UID_LEN];
+    uke_u8 KeyMeta1[UKE_KBD_AUTH_KEYMETA_LEN];
+    uke_u8 KeyMeta2[UKE_KBD_AUTH_KEYMETA_LEN];
+} UKE_KBD_AUTH_START_RSP;
+
+typedef struct _UKE_KBD_AUTH_STEP3_RSP {
+    uke_u8 Valid;
+    uke_u8 HasKbdChallenge;
+    uke_u8 KbdToken[UKE_KBD_AUTH_TOKEN_LEN];
+    uke_u8 KbdChallenge[UKE_KBD_AUTH_CHAL_LEN];
+} UKE_KBD_AUTH_STEP3_RSP;
+
 typedef struct _UKE_KBD_VENDOR_INFO {
     uke_u8  HasPogoStatus;
     uke_u8  PogoRawStatus;
@@ -177,6 +199,9 @@ typedef struct _UKE_KBD_VENDOR_INFO {
     uke_u16 TpVersion;
     uke_u8  HasLedAck;
     uke_u8  LedAckVal;
+    uke_u8  HasAuthRequest;
+    UKE_KBD_AUTH_START_RSP AuthStartRsp;
+    UKE_KBD_AUTH_STEP3_RSP AuthStep3Rsp;
 } UKE_KBD_VENDOR_INFO;
 
 int UkeKbdValidateFrameHeader(const uke_u8 *rawBuf, uke_u32 rawLen);
@@ -205,6 +230,18 @@ int UkeKbdBuildHostCmd1(
     uke_u8 target,
     uke_u8 cmd,
     uke_u8 val
+);
+int UkeKbdBuildAuthStartCmd(uke_u8 *outBuf, uke_u32 outBufCap);
+int UkeKbdBuildAuthStep3Cmd(
+    const uke_u8 keyMeta[UKE_KBD_AUTH_KEYMETA_LEN],
+    const uke_u8 hostChallenge[UKE_KBD_AUTH_CHAL_LEN],
+    uke_u8 *outBuf,
+    uke_u32 outBufCap
+);
+int UkeKbdBuildAuthStep5Cmd(
+    const uke_u8 hostToken[UKE_KBD_AUTH_TOKEN_LEN],
+    uke_u8 *outBuf,
+    uke_u32 outBufCap
 );
 
 int UkeKbdParseI2cPacket(

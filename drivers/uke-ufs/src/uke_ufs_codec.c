@@ -63,8 +63,82 @@ void UkeUfsEncodeQueryFlag(
     q->Hdr.TransType = UFS_UPIU_TX_QUERY_REQ;
     q->Hdr.TaskTag = taskTag;
     q->Hdr.QueryFuncOrRsvd = isWrite ? UFS_QUERY_FUNC_STD_WRITE : UFS_QUERY_FUNC_STD_READ;
-    q->Opcode = opcode;
+    if (q != NULL) {
+        q->Opcode = opcode;
+        q->Idn = idn;
+    }
+}
+
+void UkeUfsEncodeQueryDesc(
+    UKE_UFS_UCD_SLOT* slot,
+    uint8_t taskTag,
+    uint8_t idn,
+    uint8_t index,
+    uint16_t length
+) {
+    UKE_UFSHCI_QUERY_UPIU* q;
+    uke_zero(slot->ReqBytes, sizeof(slot->ReqBytes));
+    uke_zero(slot->RespBytes, sizeof(slot->RespBytes));
+    q = (UKE_UFSHCI_QUERY_UPIU*)slot->ReqBytes;
+    q->Hdr.TransType = UFS_UPIU_TX_QUERY_REQ;
+    q->Hdr.TaskTag = taskTag;
+    q->Hdr.QueryFuncOrRsvd = UFS_QUERY_FUNC_STD_READ;
+    q->Opcode = UFS_QUERY_OP_READ_DESC;
     q->Idn = idn;
+    q->Index = index;
+    q->Selector = 0u;
+    q->LengthBe = UkeSwap16(length);
+}
+
+int UkeUfsRpmbIsReadOnlyFrame(const uint8_t* frame512) {
+    uint16_t msgType;
+    if (frame512 == NULL) {
+        return 0;
+    }
+    msgType = (uint16_t)(((uint16_t)frame512[510] << 8) | (uint16_t)frame512[511]);
+    return (msgType == 0x0002u || msgType == 0x0004u || msgType == 0x0005u) ? 1 : 0;
+}
+
+void UkeUfsRpmbBuildSecOutCdb(uint8_t cdb12[12], uint32_t xferBytes) {
+    uke_zero(cdb12, 12u);
+    cdb12[0] = 0xB5u; /* SECURITY PROTOCOL OUT */
+    cdb12[1] = 0xECu; /* JEDEC UFS Security Protocol */
+    cdb12[2] = 0x00u;
+    cdb12[3] = 0x01u; /* RPMB Security Protocol Specific = 0x0001 */
+    cdb12[6] = (uint8_t)((xferBytes >> 24) & 0xFFu);
+    cdb12[7] = (uint8_t)((xferBytes >> 16) & 0xFFu);
+    cdb12[8] = (uint8_t)((xferBytes >> 8) & 0xFFu);
+    cdb12[9] = (uint8_t)(xferBytes & 0xFFu);
+}
+
+void UkeUfsRpmbBuildSecInCdb(uint8_t cdb12[12], uint32_t xferBytes) {
+    uke_zero(cdb12, 12u);
+    cdb12[0] = 0xA2u; /* SECURITY PROTOCOL IN */
+    cdb12[1] = 0xECu; /* JEDEC UFS Security Protocol */
+    cdb12[2] = 0x00u;
+    cdb12[3] = 0x01u; /* RPMB Security Protocol Specific = 0x0001 */
+    cdb12[6] = (uint8_t)((xferBytes >> 24) & 0xFFu);
+    cdb12[7] = (uint8_t)((xferBytes >> 16) & 0xFFu);
+    cdb12[8] = (uint8_t)((xferBytes >> 8) & 0xFFu);
+    cdb12[9] = (uint8_t)(xferBytes & 0xFFu);
+}
+
+uint32_t UkeUfsRpmbCalcNumSectors(uint8_t specVerHi, const uint8_t* unitDesc, uint32_t unitDescLen) {
+    if (unitDesc == NULL) {
+        return 0u;
+    }
+    /* UFS 3.0+ RPMB Unit Descriptor byte 0x13 = bRPMBRegion0Size in 128 KiB units (256 * 512B sectors). */
+    if (specVerHi > 2u && unitDescLen > 0x13u && unitDesc[0x13] != 0u) {
+        return ((uint32_t)unitDesc[0x13]) << 8u;
+    }
+    if (unitDescLen >= 0x13u) {
+        uint32_t lo32 = ((uint32_t)unitDesc[0x0F] << 24) |
+                        ((uint32_t)unitDesc[0x10] << 16) |
+                        ((uint32_t)unitDesc[0x11] << 8)  |
+                        (uint32_t)unitDesc[0x12];
+        return lo32 >> 1u;
+    }
+    return 0u;
 }
 
 void UkeUfsEncodeCommand(

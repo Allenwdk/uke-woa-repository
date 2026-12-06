@@ -539,6 +539,28 @@
       ]
     },
     {
+      "name": "uke-qtee",
+      "source": "uke-qtee",
+      "dest": "drivers/uke-qtee",
+      "license": "MIT",
+      "status": "ACCEPTED",
+      "role": "Standalone QTEE / Mink SMCInvoke transport driver",
+      "devices": [
+        "ACPI\\UKEQTEE0",
+        "ROOT\\UKE_QTEE"
+      ],
+      "verified": "v1.0.0.4: 52/52 host tests pass; ARM64 KMDF 1.33 /W4 /WX + InfVerif pass; live-verified on Pad 7 (SM7675) with lazy zero-SMC boot, stale UEFI RPMB 0x2000 deregistration, read-only UFS WLUN 0xC4 RPMB listener (0x2000), RAM VFS FILE_SERVICE (0x000A), devauth 0x2008/0x2003 ('00000002')/0x2020 (TaSt=0), and uke-kbd 5-step Nanosic mutual auth (AuthSuccessCount>=2, LastAuthStep=5).",
+      "limits": "Requires user-supplied TA image in System32\\drivers\\uke_qtee\\; RPMB listener is strictly read-only (blocks write/key-program frames) and FILE_SERVICE is RAM-backed without NTFS writes.",
+      "summary": "Standalone SM7675 Qualcomm QTEE / Mink SMCInvoke transport driver with read-only RPMB (0x2000) and RAM FILE_SERVICE (0x000A) listeners, reusable by uke-kbd and future TA clients.",
+      "summary_zh": "独立可复用的 SM7675 Qualcomm QTEE / Mink SMCInvoke 传输驱动，内置只读 RPMB (0x2000) 与内存态 FILE_SERVICE (0x000A) 监听器，供 uke-kbd 及后续 TA 客户端共享调用。",
+      "include": [
+        "src",
+        "test",
+        "inf",
+        "build.py"
+      ]
+    },
+    {
       "name": "uke-touch-thp",
       "source": "uke-touch-thp",
       "dest": "gpl/uke-touch-thp",

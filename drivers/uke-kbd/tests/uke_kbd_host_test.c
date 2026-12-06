@@ -777,6 +777,75 @@ int main(void)
     assert(featLen == 258U && feat[0] == 0x19U && feat[1] == 3U);
 
     {
+        /* 7. Clean-room mutual-auth wire builders & parsers (Steps 1, 3, 5 + 0x28 pulse) */
+        uke_u8 cmdBuf[UKE_KBD_I2C_CMD_WRITE_LEN];
+        uke_u8 authFrame[UKE_KBD_I2C_READ_LEN];
+        uke_u8 km[4] = { 0x11U, 0x22U, 0x33U, 0x44U };
+        uke_u8 chal[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+        uke_u8 tok[16] = { 16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1 };
+        UKE_KBD_VENDOR_INFO vi;
+        UKE_KBD_PARSED_REPORT tmpRep;
+        uke_u32 offAuth;
+        uke_u32 sum = 0U;
+        uke_u32 k;
+
+        assert(UkeKbdBuildAuthStartCmd(cmdBuf, sizeof(cmdBuf)) == 1);
+        assert(cmdBuf[0] == 0x4CU && cmdBuf[3] == 0x4FU && cmdBuf[7] == 0x31U && cmdBuf[8] == 6U);
+        assert(memcmp(cmdBuf + 9U, "MIAUTH", 6U) == 0);
+        for (k = 3U; k <= 14U; ++k) sum += cmdBuf[k];
+        assert(cmdBuf[15] == (uke_u8)(sum & 0xFFU));
+
+        assert(UkeKbdBuildAuthStep3Cmd(km, chal, cmdBuf, sizeof(cmdBuf)) == 1);
+        assert(cmdBuf[7] == 0x32U && cmdBuf[8] == 20U && memcmp(cmdBuf + 9U, km, 4U) == 0 && memcmp(cmdBuf + 13U, chal, 16U) == 0);
+
+        assert(UkeKbdBuildAuthStep5Cmd(tok, cmdBuf, sizeof(cmdBuf)) == 1);
+        assert(cmdBuf[7] == 0x33U && cmdBuf[8] == 16U && memcmp(cmdBuf + 9U, tok, 16U) == 0);
+
+        /* Parse Step 1 reply (0x24 vendor 64B sub-packet: 38 80 31 1A ...) */
+        memset(authFrame, 0, sizeof(authFrame));
+        memset(&vi, 0, sizeof(vi));
+        authFrame[0] = 0x57U; authFrame[1] = 0x40U; authFrame[2] = 0x39U;
+        authFrame[3] = 0x24U; authFrame[4] = 0x31U; authFrame[5] = 0x38U; authFrame[6] = 0x80U;
+        authFrame[7] = 0x31U; authFrame[8] = 0x1AU;
+        memcpy(authFrame + 3U + 8U, chal, 16U);
+        memcpy(authFrame + 3U + 24U, km, 4U);
+        authFrame[3U + 28U] = 0xAAU; authFrame[3U + 29U] = 0xBBU; authFrame[3U + 30U] = 0xCCU; authFrame[3U + 31U] = 0xDDU;
+        sum = 0U;
+        for (k = 0U; k < 32U; ++k) sum += authFrame[3U + k];
+        authFrame[3U + 32U] = (uke_u8)(sum & 0xFFU);
+        offAuth = UKE_KBD_I2C_FRAME_HDR_LEN;
+        assert(UkeKbdParseI2cFrameNext(authFrame, sizeof(authFrame), &offAuth, &tmpRep, &vi) == 0);
+        assert(vi.AuthStartRsp.Valid == 1U && memcmp(vi.AuthStartRsp.Uid, chal, 16U) == 0);
+        assert(memcmp(vi.AuthStartRsp.KeyMeta1, km, 4U) == 0 && vi.AuthStartRsp.KeyMeta2[0] == 0xAAU);
+
+        /* Parse Step 3 reply (0x24 vendor 64B sub-packet: 38 80 32 20 ...) */
+        memset(authFrame, 0, sizeof(authFrame));
+        memset(&vi, 0, sizeof(vi));
+        authFrame[0] = 0x57U; authFrame[1] = 0x40U; authFrame[2] = 0x39U;
+        authFrame[3] = 0x24U; authFrame[4] = 0x31U; authFrame[5] = 0x38U; authFrame[6] = 0x80U;
+        authFrame[7] = 0x32U; authFrame[8] = 0x20U;
+        memcpy(authFrame + 3U + 6U, tok, 16U);
+        memcpy(authFrame + 3U + 22U, chal, 16U);
+        sum = 0U;
+        for (k = 0U; k < 38U; ++k) sum += authFrame[3U + k];
+        authFrame[3U + 38U] = (uke_u8)(sum & 0xFFU);
+        offAuth = UKE_KBD_I2C_FRAME_HDR_LEN;
+        assert(UkeKbdParseI2cFrameNext(authFrame, sizeof(authFrame), &offAuth, &tmpRep, &vi) == 0);
+        assert(vi.AuthStep3Rsp.Valid == 1U && vi.AuthStep3Rsp.HasKbdChallenge == 1U);
+        assert(memcmp(vi.AuthStep3Rsp.KbdToken, tok, 16U) == 0 && memcmp(vi.AuthStep3Rsp.KbdChallenge, chal, 16U) == 0);
+
+        /* Parse 0x38 0x80 0x28 unsolicited auth/keepalive pulse */
+        memset(authFrame, 0, sizeof(authFrame));
+        memset(&vi, 0, sizeof(vi));
+        authFrame[0] = 0x57U; authFrame[1] = 0x69U; authFrame[2] = 0x39U;
+        authFrame[3] = 0x22U; authFrame[4] = 0x31U; authFrame[5] = 0x38U; authFrame[6] = 0x80U;
+        authFrame[7] = 0x28U; authFrame[8] = 0x01U; authFrame[9] = 0x00U; authFrame[10] = 0x34U;
+        offAuth = UKE_KBD_I2C_FRAME_HDR_LEN;
+        assert(UkeKbdParseI2cFrameNext(authFrame, sizeof(authFrame), &offAuth, &tmpRep, &vi) == 0);
+        assert(vi.HasAuthRequest == 1U);
+    }
+
+    {
         int extPass = 0;
         int extFail = 0;
         TestNanosicAuditExtensions(&extPass, &extFail);

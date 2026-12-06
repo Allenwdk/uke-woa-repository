@@ -45,6 +45,20 @@ void UkeUfsEncodeQueryFlag(
     uint8_t idn
 );
 
+void UkeUfsEncodeQueryDesc(
+    UKE_UFS_UCD_SLOT* slot,
+    uint8_t taskTag,
+    uint8_t idn,
+    uint8_t index,
+    uint16_t length
+);
+
+/* Strictly read-only RPMB helpers (WLUN 0xC4, blocks all write/program-key opcodes) */
+int UkeUfsRpmbIsReadOnlyFrame(const uint8_t* frame512);
+void UkeUfsRpmbBuildSecOutCdb(uint8_t cdb12[12], uint32_t xferBytes);
+void UkeUfsRpmbBuildSecInCdb(uint8_t cdb12[12], uint32_t xferBytes);
+uint32_t UkeUfsRpmbCalcNumSectors(uint8_t specVerHi, const uint8_t* unitDesc, uint32_t unitDescLen);
+
 void UkeUfsEncodeCommand(
     UKE_UFS_UCD_SLOT* slot,
     uint8_t taskTag,

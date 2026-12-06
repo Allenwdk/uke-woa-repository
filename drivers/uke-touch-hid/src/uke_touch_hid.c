@@ -1904,25 +1904,21 @@ static VOID EvtPollTimer(_In_ WDFTIMER Timer)
         return;
     }
 
-    if (!ctx->PollFallbackActive) {
-        ctx->StuckIrqTicks++;
-        if (ctx->StuckIrqTicks >= 16U) {
-            /* No GPIO ISR for >=128 ms: ensure TLMM RAW_STATUS_EN (bit 4) is set so rising edges latch */
-            ULONG cfg = READ_REGISTER_ULONG(&ctx->TlmmPin54[0x08U / 4U]);
-            if ((cfg & 0x10U) == 0U) {
-                WRITE_REGISTER_ULONG(&ctx->TlmmPin54[0x08U / 4U], cfg | 0x16U); /* rising edge + raw_status */
-            }
-            ctx->PollFallbackActive = TRUE;
-        }
-    }
-
+    /* Only uke-gpio configures and acknowledges the pin. A persistent latch
+     * can request a passive drain, at most once per four poll ticks. */
     sts = READ_REGISTER_ULONG(&ctx->TlmmPin54[0x0CU / 4U]);
-    if ((sts & 1U) != 0U && (ctx->PollFallbackActive || ctx->StuckIrqTicks >= 2U)) {
-        ctx->PollFallbackActive = TRUE;
-        WRITE_REGISTER_ULONG(&ctx->TlmmPin54[0x0CU / 4U], 0U);
-        ctx->PollTriggerCount++;
-        if (ctx->ReadWorkItem != NULL) {
-            WdfWorkItemEnqueue(ctx->ReadWorkItem);
+    if ((sts & 1U) == 0U) {
+        ctx->StuckIrqTicks = 0U;
+        ctx->PollFallbackActive = FALSE;
+    } else {
+        ctx->StuckIrqTicks++;
+        if (ctx->StuckIrqTicks >= 4U) {
+            ctx->StuckIrqTicks = 0U;
+            ctx->PollFallbackActive = TRUE;
+            ctx->PollTriggerCount++;
+            if (ctx->ReadWorkItem != NULL) {
+                WdfWorkItemEnqueue(ctx->ReadWorkItem);
+            }
         }
     }
 }
@@ -2069,7 +2065,7 @@ static NTSTATUS EvtDevicePrepareHardware(
     if (ctx->TlmmPin54 == NULL) {
         PHYSICAL_ADDRESS pa;
         pa.QuadPart = 0x0F136000LL; /* SM7675 TLMM GPIO 54 (Novatek IRQ) */
-        ctx->TlmmPin54 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
+        ctx->TlmmPin54 = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READONLY | PAGE_NOCACHE);
     }
 
     if (ctx->PenTrialTimer == NULL) {

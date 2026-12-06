@@ -36,6 +36,7 @@ FORCEINLINE VOID UkeUfsMemBarrier(VOID) {
 
 #include "uke_ufs_hw.h"
 #include "uke_ufs_codec.h"
+#include "../../common/tier0_hdr/uke_ufs_rpmb_if.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -136,6 +137,8 @@ typedef struct _UKE_UFS_EXTENSION {
     UKE_UFSHCI_UTMRD*   Utmrl;
     UKE_UFS_UCD_SLOT*   Ucds;
     UINT64              UcdsPhysBase;
+    PUCHAR              RpmbBounceVirt;  /* 16 KiB normal-mode-only RPMB bounce (NULL in dump mode) */
+    UINT64              RpmbBouncePhys;
 
     /* Active SCSI slots (0..MaxScsiSlots - 1) synchronized by StorPort StartIo/ISR */
     ULONG               ActiveSlotMask;
@@ -158,6 +161,13 @@ VOID UkeUfsReadConfig(_In_ PUKE_UFS_EXTENSION Ext);
 VOID UkeUfsSaveTelemetry(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN AtPassive);
 BOOLEAN UkeUfsSyncCacheLun(_In_ PUKE_UFS_EXTENSION Ext, _In_ UCHAR Lun);
 BOOLEAN UkeUfsSendTaskMgmt(_In_ PUKE_UFS_EXTENSION Ext, _In_ UCHAR Lun, _In_ UCHAR TmFunc, _In_ UCHAR TargetTaskTag);
+ULONG UkeUfsRpmbGetInfo(_In_ PUKE_UFS_EXTENSION Ext, _Out_ UKE_UFS_RPMB_INFO_DATA* OutInfo);
+ULONG UkeUfsRpmbReadFrames(
+    _In_ PUKE_UFS_EXTENSION Ext,
+    _Inout_ UKE_UFS_RPMB_READ_HDR* Hdr,
+    _Out_writes_bytes_(RspBufCap) PUCHAR RspBuf,
+    _In_ ULONG RspBufCap
+);
 
 BOOLEAN UkeUfsSendUic(
     _In_ PUKE_UFS_EXTENSION Ext,

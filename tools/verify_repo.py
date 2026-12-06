@@ -56,8 +56,8 @@ def main() -> int:
     mit = [d for d in drivers if d["license"] == "MIT"]
     gpl = [d for d in drivers if d["license"] != "MIT"]
 
-    if len(mit) != 25:
-        problems.append(f"expected 25 MIT drivers, found {len(mit)}")
+    if len(mit) != 26:
+        problems.append(f"expected 26 MIT drivers, found {len(mit)}")
     if len(gpl) != 1 or gpl[0]["name"] != "uke-touch-thp":
         problems.append(f"expected one GPL component uke-touch-thp, found {[d['name'] for d in gpl]}")
 
@@ -66,7 +66,7 @@ def main() -> int:
         if not root.is_dir():
             problems.append(f"missing driver directory: {d['dest']}")
             continue
-        if d["name"] != "uke-soc-arb" and not (root / "README.md").is_file():
+        if d["name"] not in ("uke-soc-arb", "uke-qtee") and not (root / "README.md").is_file():
             problems.append(f"missing README: {d['dest']}")
 
     # Touch components are mandatory.

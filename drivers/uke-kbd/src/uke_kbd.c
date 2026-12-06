@@ -10,6 +10,14 @@
 #include <ntddvdeo.h>
 #pragma warning(pop)
 #include "uke_kbd_proto.h"
+#include "../../common/tier0_hdr/uke_qtee_if.h"
+
+#define UKE_KBD_DEVAUTH_BUF_BYTES         0x1040U
+#define UKE_KBD_DEVAUTH_DATA_MAX          0x1000U
+#define UKE_KBD_DEVAUTH_CMD_CHALLENGE_GET 0x2008U
+#define UKE_KBD_DEVAUTH_CMD_TOKEN_OFFLINE 0x2020U
+#define UKE_KBD_AUTH_MIN_INTERVAL_100NS   (15ULL * 10000000ULL)
+#define UKE_KBD_AUTH_PERIODIC_100NS       (50ULL * 10000000ULL)
 
 #define UKE_KBD_POOL_TAG      'dbKU'
 #define UKE_KBD_IO_TIMEOUT_MS 1500U
@@ -195,6 +203,21 @@ typedef struct _UKE_KBD_CTX {
     UKE_KBD_TP_MOUSE_STATE TpMouseState;
     UKE_KBD_FN_STATE       FnState;
     UKE_KBD_PARSED_REPORT  ParsedRep;
+
+    /* Clean-room keyboard mutual authentication state (calls standalone uke_qtee) */
+    volatile LONG          AuthPending;
+    volatile LONG          AuthAttempts;
+    volatile LONG          AuthSuccessCount;
+    volatile LONG          AuthFailCount;
+    volatile LONG          AuthRequestCount;
+    ULONG                  LastAuthStep;
+    NTSTATUS               LastAuthStatus;
+    INT32                  LastAuthTaStatus;
+    ULONG                  AuthKeyMeta1Dw;
+    ULONG                  AuthKeyMeta2Dw;
+    volatile LONG64        LastAuthTick;
+    UKE_KBD_AUTH_START_RSP AuthStartRsp;
+    UKE_KBD_AUTH_STEP3_RSP AuthStep3Rsp;
 } UKE_KBD_CTX, *PUKE_KBD_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_KBD_CTX, UkeKbdGetCtx);
@@ -868,13 +891,25 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
         UkeKbdWriteParamDword(L"KbdVersion", (ULONG)vendorInfo.KbdVersion);
         UkeKbdWriteParamDword(L"TpVersion", (ULONG)vendorInfo.TpVersion);
     }
+    if (vendorInfo.AuthStartRsp.Valid != 0U) {
+        Ctx->AuthStartRsp = vendorInfo.AuthStartRsp;
+    }
+    if (vendorInfo.AuthStep3Rsp.Valid != 0U) {
+        Ctx->AuthStep3Rsp = vendorInfo.AuthStep3Rsp;
+    }
+    if (vendorInfo.HasAuthRequest != 0U) {
+        InterlockedIncrement(&Ctx->AuthRequestCount);
+        InterlockedExchange(&Ctx->AuthPending, 1);
+        InterlockedExchange(&Ctx->DiagDirty, 1);
+    }
 
     if (parsedReports > 0U) {
         InterlockedExchange(&Ctx->NonHidBurstStreak, 0);
         Ctx->PowerCyclesSinceInput = 0U;
     } else if (validHdr && !vendorInfo.HasPogoStatus && !vendorInfo.HasLedAck &&
                !vendorInfo.HasHallStatus && !vendorInfo.HasFwVersion &&
-               !vendorInfo.HasKbdVersion) {
+               !vendorInfo.HasKbdVersion && !vendorInfo.HasAuthRequest &&
+               !vendorInfo.AuthStartRsp.Valid && !vendorInfo.AuthStep3Rsp.Valid) {
         /* Pure telemetry for unrecognized valid 0x57 frames (e.g. 0x38 0x80 0x28 vendor acks). */
         InterlockedIncrement(&Ctx->NonHidBurstStreak);
         InterlockedIncrement(&Ctx->NoHidFrameCount);
@@ -942,6 +977,295 @@ static VOID UkeKbdResetHealthProbeState(_In_ PUKE_KBD_CTX Ctx)
 static VOID UkeKbdSleepMs(_In_ ULONG Millis);
 static VOID UkeKbdQueryFirmwareVersion(_In_ PUKE_KBD_CTX Ctx);
 static VOID UkeKbdTryBootloaderFirmwareUpload(_In_ PUKE_KBD_CTX Ctx);
+
+static NTSTATUS UkeKbdSendRawCmdBuf(_In_ PUKE_KBD_CTX Ctx, _In_reads_(UKE_KBD_I2C_CMD_WRITE_LEN) const uke_u8 *Buf)
+{
+    WDF_MEMORY_DESCRIPTOR writeDesc;
+    WDF_REQUEST_SEND_OPTIONS reqOpts;
+    ULONG_PTR written = 0;
+    NTSTATUS status;
+
+    if (Ctx->SpbTarget == NULL || Buf == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&writeDesc, (PVOID)Buf, UKE_KBD_I2C_CMD_WRITE_LEN);
+    UkeKbdInitTimeoutOpts(&reqOpts);
+    status = WdfIoTargetSendWriteSynchronously(Ctx->SpbTarget, NULL, &writeDesc, NULL, &reqOpts, &written);
+    return (NT_SUCCESS(status) && written != UKE_KBD_I2C_CMD_WRITE_LEN)
+        ? STATUS_DEVICE_DATA_ERROR : status;
+}
+
+static NTSTATUS UkeKbdCallQteeDevAuth(
+    _In_ ULONG CmdId,
+    _In_reads_bytes_opt_(CopyLen) const uke_u8 *Payload,
+    _In_ ULONG CopyLen,
+    _In_ ULONG DeclaredLen,
+    _Out_writes_bytes_to_(OutCap, *OutLen) uke_u8 *OutData,
+    _In_ ULONG OutCap,
+    _Out_ ULONG *OutLen,
+    _Out_ INT32 *OutTaStatus
+)
+{
+    UNICODE_STRING symName;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hQtee = NULL;
+    UKE_QTEE_TA_CMD_REQ *req = NULL;
+    UKE_QTEE_TA_CMD_RSP *rsp = NULL;
+    NTSTATUS st;
+    ULONG dlen;
+    ULONG toCopy;
+
+    *OutLen = 0U;
+    *OutTaStatus = -1;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || CopyLen > UKE_KBD_DEVAUTH_DATA_MAX ||
+        DeclaredLen > UKE_KBD_DEVAUTH_DATA_MAX || CopyLen > DeclaredLen) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    RtlInitUnicodeString(&symName, UKE_QTEE_DOS_NAME_W);
+    InitializeObjectAttributes(&oa, &symName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwCreateFile(
+        &hQtee,
+        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        &oa,
+        &iosb,
+        NULL,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT,
+        NULL,
+        0U
+    );
+    if (!NT_SUCCESS(st) || hQtee == NULL) {
+        return st;
+    }
+
+    req = (UKE_QTEE_TA_CMD_REQ *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*req), UKE_KBD_POOL_TAG);
+    rsp = (UKE_QTEE_TA_CMD_RSP *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rsp), UKE_KBD_POOL_TAG);
+    if (req == NULL || rsp == NULL) {
+        st = STATUS_INSUFFICIENT_RESOURCES;
+        goto Cleanup;
+    }
+
+    RtlZeroMemory(req, sizeof(*req));
+    RtlZeroMemory(rsp, sizeof(*rsp));
+    RtlCopyMemory(req->AppName, "devauth", 8U);
+    req->ReqLen = UKE_KBD_DEVAUTH_BUF_BYTES;
+    req->RspCap = UKE_KBD_DEVAUTH_BUF_BYTES;
+    /* DevAuth QSEECom frame: [0]=version(1), [4]=cmdId, [8]=data_len, [12..]=payload */
+    req->ReqData[0]  = 1U;
+    req->ReqData[4]  = (uke_u8)(CmdId & 0xFFU);
+    req->ReqData[5]  = (uke_u8)((CmdId >> 8U) & 0xFFU);
+    req->ReqData[6]  = (uke_u8)((CmdId >> 16U) & 0xFFU);
+    req->ReqData[7]  = (uke_u8)((CmdId >> 24U) & 0xFFU);
+    req->ReqData[8]  = (uke_u8)(DeclaredLen & 0xFFU);
+    req->ReqData[9]  = (uke_u8)((DeclaredLen >> 8U) & 0xFFU);
+    req->ReqData[10] = (uke_u8)((DeclaredLen >> 16U) & 0xFFU);
+    req->ReqData[11] = (uke_u8)((DeclaredLen >> 24U) & 0xFFU);
+    if (CopyLen > 0U && Payload != NULL) {
+        RtlCopyMemory(req->ReqData + 12U, Payload, CopyLen);
+    }
+
+    st = ZwDeviceIoControlFile(
+        hQtee, NULL, NULL, NULL, &iosb,
+        IOCTL_UKE_QTEE_SEND_TA_CMD,
+        req, sizeof(*req),
+        rsp, sizeof(*rsp)
+    );
+    if (!NT_SUCCESS(st)) {
+        goto Cleanup;
+    }
+    if (rsp->TzResult != 0 || rsp->RspLen < 8U) {
+        *OutTaStatus = rsp->TzResult;
+        st = STATUS_UNSUCCESSFUL;
+        goto Cleanup;
+    }
+
+    *OutTaStatus = (INT32)(((ULONG)rsp->RspData[0]) |
+                           ((ULONG)rsp->RspData[1] << 8U) |
+                           ((ULONG)rsp->RspData[2] << 16U) |
+                           ((ULONG)rsp->RspData[3] << 24U));
+    dlen = ((ULONG)rsp->RspData[4]) |
+           ((ULONG)rsp->RspData[5] << 8U) |
+           ((ULONG)rsp->RspData[6] << 16U) |
+           ((ULONG)rsp->RspData[7] << 24U);
+    if (*OutTaStatus != 0 || dlen > UKE_KBD_DEVAUTH_DATA_MAX || (8U + dlen) > rsp->RspLen) {
+        st = STATUS_UNSUCCESSFUL;
+        goto Cleanup;
+    }
+    toCopy = (dlen < OutCap) ? dlen : OutCap;
+    if (toCopy > 0U && OutData != NULL) {
+        RtlCopyMemory(OutData, rsp->RspData + 8U, toCopy);
+    }
+    *OutLen = dlen;
+    st = STATUS_SUCCESS;
+
+Cleanup:
+    if (req != NULL) { ExFreePoolWithTag(req, UKE_KBD_POOL_TAG); }
+    if (rsp != NULL) { ExFreePoolWithTag(rsp, UKE_KBD_POOL_TAG); }
+    if (hQtee != NULL) { ZwClose(hQtee); }
+    return st;
+}
+
+/*
+ * Clean-room 5-step Pogo keyboard mutual authentication executed under ReadLock
+ * at PASSIVE_LEVEL. Calls standalone uke_qtee (\DosDevices\UkeQtee) for DevAuth
+ * TA challenge (0x2008) and offline token (0x2020) generation.
+ */
+static VOID UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
+{
+    static const char kHex[] = "0123456789abcdef";
+    ULONGLONG now;
+    LONG64 lastTick;
+    NTSTATUS st;
+    INT32 taSt = 0;
+    ULONG outLen = 0U;
+    ULONG poll;
+    uke_u8 chalArg[16];
+    uke_u8 hostChal[16];
+    uke_u8 tokIn[56];
+    uke_u8 hostTok[16];
+    uke_u8 keyMeta[4];
+    ULONG i;
+
+    if (Ctx->SpbTarget == NULL || !Ctx->VhfStarted ||
+        InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0 ||
+        InterlockedCompareExchange(&Ctx->HostInitDone, 0, 0) == 0) {
+        return;
+    }
+
+    now = KeQueryInterruptTime();
+    lastTick = InterlockedCompareExchange64(&Ctx->LastAuthTick, 0, 0);
+    if (lastTick != 0LL && now >= (ULONGLONG)lastTick &&
+        (now - (ULONGLONG)lastTick) < UKE_KBD_AUTH_MIN_INTERVAL_100NS) {
+        return;
+    }
+    InterlockedExchange64(&Ctx->LastAuthTick, (LONG64)now);
+    InterlockedIncrement(&Ctx->AuthAttempts);
+
+    /* Step 1: Send AUTH_START (0x31, "MIAUTH") and wait for UID + KeyMeta1 + KeyMeta2 */
+    Ctx->LastAuthStep = 1U;
+    RtlZeroMemory(&Ctx->AuthStartRsp, sizeof(Ctx->AuthStartRsp));
+    if (!UkeKbdBuildAuthStartCmd(Ctx->CmdWriteBuf, sizeof(Ctx->CmdWriteBuf))) {
+        st = STATUS_INVALID_PARAMETER;
+        goto Fail;
+    }
+    st = UkeKbdSendRawCmdBuf(Ctx, Ctx->CmdWriteBuf);
+    if (!NT_SUCCESS(st)) {
+        goto Fail;
+    }
+    for (poll = 0U; poll < 8U && Ctx->AuthStartRsp.Valid == 0U; ++poll) {
+        UkeKbdSleepMs(25U);
+        (void)UkeKbdReadAndDispatchOnce(Ctx);
+    }
+    if (Ctx->AuthStartRsp.Valid == 0U) {
+        st = STATUS_IO_TIMEOUT;
+        goto Fail;
+    }
+    Ctx->AuthKeyMeta1Dw = ((ULONG)Ctx->AuthStartRsp.KeyMeta1[0]) |
+                          ((ULONG)Ctx->AuthStartRsp.KeyMeta1[1] << 8U) |
+                          ((ULONG)Ctx->AuthStartRsp.KeyMeta1[2] << 16U) |
+                          ((ULONG)Ctx->AuthStartRsp.KeyMeta1[3] << 24U);
+    Ctx->AuthKeyMeta2Dw = ((ULONG)Ctx->AuthStartRsp.KeyMeta2[0]) |
+                          ((ULONG)Ctx->AuthStartRsp.KeyMeta2[1] << 8U) |
+                          ((ULONG)Ctx->AuthStartRsp.KeyMeta2[2] << 16U) |
+                          ((ULONG)Ctx->AuthStartRsp.KeyMeta2[3] << 24U);
+    if (Ctx->AuthKeyMeta1Dw != 0U) {
+        RtlCopyMemory(keyMeta, Ctx->AuthStartRsp.KeyMeta1, 4U);
+    } else {
+        RtlCopyMemory(keyMeta, Ctx->AuthStartRsp.KeyMeta2, 4U);
+    }
+
+    /* Step 2: Request 16-byte host challenge from standalone uke_qtee devauth TA (0x2008) */
+    Ctx->LastAuthStep = 2U;
+    RtlZeroMemory(chalArg, sizeof(chalArg));
+    RtlZeroMemory(hostChal, sizeof(hostChal));
+    chalArg[0] = 16U;
+    st = UkeKbdCallQteeDevAuth(
+        UKE_KBD_DEVAUTH_CMD_CHALLENGE_GET,
+        chalArg, 16U, 16U,
+        hostChal, sizeof(hostChal), &outLen, &taSt
+    );
+    Ctx->LastAuthTaStatus = taSt;
+    if (!NT_SUCCESS(st) || outLen < 16U) {
+        goto Fail;
+    }
+
+    /* Step 3: Send AUTH_STEP3 (0x32, keyMeta[4] || hostChallenge[16]) -> expect kbdToken + kbdChallenge */
+    Ctx->LastAuthStep = 3U;
+    RtlZeroMemory(&Ctx->AuthStep3Rsp, sizeof(Ctx->AuthStep3Rsp));
+    if (!UkeKbdBuildAuthStep3Cmd(keyMeta, hostChal, Ctx->CmdWriteBuf, sizeof(Ctx->CmdWriteBuf))) {
+        st = STATUS_INVALID_PARAMETER;
+        goto Fail;
+    }
+    st = UkeKbdSendRawCmdBuf(Ctx, Ctx->CmdWriteBuf);
+    if (!NT_SUCCESS(st)) {
+        goto Fail;
+    }
+    for (poll = 0U; poll < 8U && Ctx->AuthStep3Rsp.Valid == 0U; ++poll) {
+        UkeKbdSleepMs(25U);
+        (void)UkeKbdReadAndDispatchOnce(Ctx);
+    }
+    if (Ctx->AuthStep3Rsp.Valid == 0U) {
+        st = STATUS_IO_TIMEOUT;
+        goto Fail;
+    }
+    if (Ctx->AuthStep3Rsp.HasKbdChallenge == 0U) {
+        /* Legacy 16-byte single-way auth response: no Step 4/5 required */
+        Ctx->LastAuthStep = 5U;
+        Ctx->LastAuthStatus = STATUS_SUCCESS;
+        InterlockedIncrement(&Ctx->AuthSuccessCount);
+        InterlockedExchange(&Ctx->DiagDirty, 1);
+        return;
+    }
+
+    /* Step 4: Compute 16-byte hostToken via standalone uke_qtee devauth TA offline key (0x2020) */
+    Ctx->LastAuthStep = 4U;
+    for (i = 0U; i < 16U; ++i) {
+        tokIn[(i * 2U) + 0U] = (uke_u8)kHex[(Ctx->AuthStartRsp.Uid[i] >> 4U) & 0xFU];
+        tokIn[(i * 2U) + 1U] = (uke_u8)kHex[Ctx->AuthStartRsp.Uid[i] & 0xFU];
+    }
+    for (i = 0U; i < 4U; ++i) {
+        tokIn[32U + (i * 2U) + 0U] = (uke_u8)kHex[(keyMeta[i] >> 4U) & 0xFU];
+        tokIn[32U + (i * 2U) + 1U] = (uke_u8)kHex[keyMeta[i] & 0xFU];
+    }
+    RtlCopyMemory(tokIn + 40U, Ctx->AuthStep3Rsp.KbdChallenge, 16U);
+    RtlZeroMemory(hostTok, sizeof(hostTok));
+    st = UkeKbdCallQteeDevAuth(
+        UKE_KBD_DEVAUTH_CMD_TOKEN_OFFLINE,
+        tokIn, sizeof(tokIn), UKE_KBD_DEVAUTH_DATA_MAX,
+        hostTok, sizeof(hostTok), &outLen, &taSt
+    );
+    Ctx->LastAuthTaStatus = taSt;
+    if (!NT_SUCCESS(st) || outLen < 16U) {
+        goto Fail;
+    }
+
+    /* Step 5: Send AUTH_STEP5 (0x33, hostToken[16]) back to keyboard */
+    Ctx->LastAuthStep = 5U;
+    if (!UkeKbdBuildAuthStep5Cmd(hostTok, Ctx->CmdWriteBuf, sizeof(Ctx->CmdWriteBuf))) {
+        st = STATUS_INVALID_PARAMETER;
+        goto Fail;
+    }
+    st = UkeKbdSendRawCmdBuf(Ctx, Ctx->CmdWriteBuf);
+    if (!NT_SUCCESS(st)) {
+        goto Fail;
+    }
+    UkeKbdSleepMs(20U);
+    (void)UkeKbdReadAndDispatchOnce(Ctx);
+
+    Ctx->LastAuthStatus = STATUS_SUCCESS;
+    InterlockedIncrement(&Ctx->AuthSuccessCount);
+    InterlockedExchange(&Ctx->DiagDirty, 1);
+    return;
+
+Fail:
+    Ctx->LastAuthStatus = st;
+    InterlockedIncrement(&Ctx->AuthFailCount);
+    InterlockedExchange(&Ctx->DiagDirty, 1);
+}
 
 static NTSTATUS UkeKbdSendHostCmd1(
     _In_ PUKE_KBD_CTX Ctx,
@@ -1129,6 +1453,7 @@ HostInitEnd:
         InterlockedExchange64(&Ctx->LastActivationRetryTick, 0);
         UkeKbdWriteParamDword(L"HostInitDone", 1U);
         UkeKbdResetHealthProbeState(Ctx);
+        InterlockedExchange(&Ctx->AuthPending, 1);
     } else {
         /* Retry required SPB transactions or a ROM reply while still in D0. */
         InterlockedExchange(&Ctx->HostInitDone, 0);
@@ -1673,6 +1998,12 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
      */
     if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
         InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) != 0 &&
+        InterlockedExchange(&ctx->AuthPending, 0) != 0) {
+        UkeKbdRunMutualAuth(ctx);
+    }
+
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
+        InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) != 0 &&
         InterlockedExchange(&ctx->ProbePending, 0) != 0) {
         UkeKbdRunHealthProbe(ctx);
         (void)UkeKbdMaybeRetryBootloaderUpload(ctx);
@@ -1980,6 +2311,15 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
     }
     UkeKbdWriteParamDword(L"LastProbeWriteStatus", (ULONG)ctx->LastProbeWriteStatus);
     UkeKbdWriteParamDword(L"LastProbeReadStatus", (ULONG)ctx->LastProbeReadStatus);
+    UkeKbdWriteParamDword(L"AuthAttempts", (ULONG)InterlockedCompareExchange(&ctx->AuthAttempts, 0, 0));
+    UkeKbdWriteParamDword(L"AuthSuccessCount", (ULONG)InterlockedCompareExchange(&ctx->AuthSuccessCount, 0, 0));
+    UkeKbdWriteParamDword(L"AuthFailCount", (ULONG)InterlockedCompareExchange(&ctx->AuthFailCount, 0, 0));
+    UkeKbdWriteParamDword(L"AuthRequestCount", (ULONG)InterlockedCompareExchange(&ctx->AuthRequestCount, 0, 0));
+    UkeKbdWriteParamDword(L"LastAuthStep", ctx->LastAuthStep);
+    UkeKbdWriteParamDword(L"LastAuthStatus", (ULONG)ctx->LastAuthStatus);
+    UkeKbdWriteParamDword(L"LastAuthTaStatus", (ULONG)ctx->LastAuthTaStatus);
+    UkeKbdWriteParamDword(L"AuthKeyMeta1", ctx->AuthKeyMeta1Dw);
+    UkeKbdWriteParamDword(L"AuthKeyMeta2", ctx->AuthKeyMeta2Dw);
 
 Done:
     UkeKbdWorkItemExit(ctx);
@@ -2224,6 +2564,16 @@ static VOID EvtDiagTimer(_In_ WDFTIMER Timer)
             LONG64 last = InterlockedCompareExchange64(&ctx->LastActivationRetryTick, 0, 0);
             if (last == 0 ||
                 (now - (ULONGLONG)last) >= UKE_KBD_ACTIVATION_RETRY_INTERVAL_100NS) {
+                enqueue = TRUE;
+            }
+        }
+        if (InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) != 0 &&
+            (ctx->LastPogoRawStatus & 0x01U) != 0U) {
+            ULONGLONG nowAuth = KeQueryInterruptTime();
+            LONG64 lastAuth = InterlockedCompareExchange64(&ctx->LastAuthTick, 0, 0);
+            if (lastAuth == 0LL ||
+                (nowAuth >= (ULONGLONG)lastAuth && (nowAuth - (ULONGLONG)lastAuth) >= UKE_KBD_AUTH_PERIODIC_100NS)) {
+                InterlockedExchange(&ctx->AuthPending, 1);
                 enqueue = TRUE;
             }
         }

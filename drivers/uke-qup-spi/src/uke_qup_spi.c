@@ -2590,7 +2590,14 @@ static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID
 
     UNREFERENCED_PARAMETER(MessageID);
 
-    if (ctx->SeBase == NULL || !ctx->ClocksReady || !ctx->EngineUsable || ctx->UseSeDma) {
+    if (ctx->SeBase == NULL || !ctx->ClocksReady || !ctx->EngineUsable) {
+        return FALSE;
+    }
+    if (ctx->UseSeDma) {
+        if (UkeRead32(ctx, UKE_GENI_SE_IRQ_EN) != 0U) {
+            UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
+            return TRUE;
+        }
         return FALSE;
     }
 
@@ -3278,18 +3285,17 @@ static NTSTATUS EvtDevicePrepareHardware(
         ctx->EngineUsable = TRUE;
     }
 
-    /* Exact qcom-geni-se geni_se_init sequence (keep M/S IRQ_EN=0 while idle) */
+    /* Keep the CPU route masked until D0 entry knows the transfer mode. */
+    UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
     UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
     UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
     UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
     UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
     UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
-    UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0xFFFFFFFFU);
     UkeWrite32(ctx, UKE_GENI_CGC_CTRL, UkeRead32(ctx, UKE_GENI_CGC_CTRL) | 0x7FU);
     UkeWrite32(ctx, UKE_SE_DMA_GENERAL_CFG, UkeRead32(ctx, UKE_SE_DMA_GENERAL_CFG) | 0xFU);
     UkeWrite32(ctx, UKE_GENI_OUTPUT_CTRL, 0x7FU);
     UkeWrite32(ctx, UKE_GENI_FORCE_DEFAULT_REG, 1U);
-    UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, UkeRead32(ctx, UKE_GENI_SE_IRQ_EN) | 0xFU);
     UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
     UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
     UkeWrite32(ctx, UKE_GENI_RX_WATERMARK, 0U);
@@ -3341,11 +3347,16 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
 {
     PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(Device);
     if (ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable) {
+        UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
         UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
         UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
         UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
         UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0xFFFFFFFFU);
+        /* SE_DMA polls DONE/ERR latches; only FIFO transfers need a CPU IRQ. */
+        if (!ctx->UseSeDma) {
+            UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0xFFFFFFFFU);
+        }
+        UkeSpiWriteParamDword(L"SpiD0SeIrqEn", UkeRead32(ctx, UKE_GENI_SE_IRQ_EN));
         ctx->SeDmaConfigValid = FALSE;
     }
     UKE_TRACE_POWER(g_UkeSpiTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);

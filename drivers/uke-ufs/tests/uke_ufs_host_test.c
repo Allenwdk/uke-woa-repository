@@ -249,6 +249,54 @@ int main(void) {
         assert(ocs == UFS_TRD_OCS_SUCCESS && svc == UFS_TM_RESP_COMPLETE);
     }
 
+    /* 7. Read-only RPMB WLUN 0xC4 helpers & strict write-blocking safety gate */
+    {
+        uint8_t frame[512];
+        uint8_t cdb[12];
+        uint8_t unitDesc[0x23];
+        const UKE_UFSHCI_QUERY_UPIU* q = (const UKE_UFSHCI_QUERY_UPIU*)slot.ReqBytes;
+
+        UkeUfsEncodeQueryDesc(&slot, 0xB1u, 0x02u, 0xC4u, 0x23u);
+        assert(q->Hdr.TransType == UFS_UPIU_TX_QUERY_REQ);
+        assert(q->Hdr.QueryFuncOrRsvd == UFS_QUERY_FUNC_STD_READ);
+        assert(q->Opcode == UFS_QUERY_OP_READ_DESC);
+        assert(q->Idn == 0x02u && q->Index == 0xC4u);
+        assert(q->LengthBe == UkeSwap16(0x23u));
+
+        memset(frame, 0, sizeof(frame));
+        /* Blocked opcodes: 0x0000, 0x0001 (Write Key), 0x0003 (Auth Write), 0xFFFF */
+        assert(UkeUfsRpmbIsReadOnlyFrame(NULL) == 0);
+        assert(UkeUfsRpmbIsReadOnlyFrame(frame) == 0);
+        frame[510] = 0x00u; frame[511] = 0x01u;
+        assert(UkeUfsRpmbIsReadOnlyFrame(frame) == 0);
+        frame[510] = 0x00u; frame[511] = 0x03u;
+        assert(UkeUfsRpmbIsReadOnlyFrame(frame) == 0);
+        frame[510] = 0xFFu; frame[511] = 0xFFu;
+        assert(UkeUfsRpmbIsReadOnlyFrame(frame) == 0);
+        /* Allowed read-only opcodes: 0x0002 (Get Counter), 0x0004 (Auth Read), 0x0005 (Read Result) */
+        frame[510] = 0x00u; frame[511] = 0x02u;
+        assert(UkeUfsRpmbIsReadOnlyFrame(frame) == 1);
+        frame[510] = 0x00u; frame[511] = 0x04u;
+        assert(UkeUfsRpmbIsReadOnlyFrame(frame) == 1);
+        frame[510] = 0x00u; frame[511] = 0x05u;
+        assert(UkeUfsRpmbIsReadOnlyFrame(frame) == 1);
+
+        UkeUfsRpmbBuildSecOutCdb(cdb, 512u);
+        assert(cdb[0] == 0xB5u && cdb[1] == 0xECu && cdb[2] == 0x00u && cdb[3] == 0x01u);
+        assert(cdb[6] == 0x00u && cdb[7] == 0x00u && cdb[8] == 0x02u && cdb[9] == 0x00u);
+
+        UkeUfsRpmbBuildSecInCdb(cdb, 4096u);
+        assert(cdb[0] == 0xA2u && cdb[1] == 0xECu && cdb[2] == 0x00u && cdb[3] == 0x01u);
+        assert(cdb[6] == 0x00u && cdb[7] == 0x00u && cdb[8] == 0x10u && cdb[9] == 0x00u);
+
+        memset(unitDesc, 0, sizeof(unitDesc));
+        unitDesc[0x13] = 0x80u; /* 128 * 128 KiB = 16 MiB = 32768 512B sectors */
+        assert(UkeUfsRpmbCalcNumSectors(0x03u, unitDesc, sizeof(unitDesc)) == 32768u);
+        unitDesc[0x13] = 0x00u;
+        unitDesc[0x10] = 0x01u; /* qLogicalBlockCount lo32 = 0x00010000 (256B units) -> 32768 512B sectors */
+        assert(UkeUfsRpmbCalcNumSectors(0x02u, unitDesc, sizeof(unitDesc)) == 32768u);
+    }
+
     puts("UKE UFS codec and UFSHCI structure unit tests PASSED.");
     return 0;
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "uke_ufs.h"
+#include <ntddscsi.h>
 
 ULONG DriverEntry(_In_ PVOID DriverObject, _In_ PVOID RegistryPath);
 HW_FIND_ADAPTER UkeUfsFindAdapter;
@@ -69,6 +70,14 @@ static BOOLEAN UkeUfsAllocatePool(
     Ext->Utmrl = (UKE_UFSHCI_UTMRD*)(Ext->PoolVirt + 1024u);
     Ext->Ucds = (UKE_UFS_UCD_SLOT*)(Ext->PoolVirt + 4096u);
     Ext->UcdsPhysBase = (UINT64)Ext->PoolPhys.QuadPart + 4096ull;
+    if (Ext->DumpMode == 0u) {
+        ULONG rpmbOff = 4096u + (UFS_MAX_TRD_SLOTS * UFS_UCD_SLOT_STRIDE_BYTES);
+        Ext->RpmbBounceVirt = Ext->PoolVirt + rpmbOff;
+        Ext->RpmbBouncePhys = (UINT64)Ext->PoolPhys.QuadPart + (UINT64)rpmbOff;
+    } else {
+        Ext->RpmbBounceVirt = NULL;
+        Ext->RpmbBouncePhys = 0ull;
+    }
     return TRUE;
 }
 
@@ -479,6 +488,47 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
             UkeUfsResetBus(ext, pathId);
         }
         SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
+        StorPortNotification(RequestComplete, ext, req);
+        return TRUE;
+    }
+    if (func == SRB_FUNCTION_IO_CONTROL) {
+        PVOID dataBuf = NULL;
+        ULONG bufLen = SrbGetDataTransferLength(req);
+        PSRB_IO_CONTROL sic;
+        UCHAR srbSt = SRB_STATUS_INVALID_REQUEST;
+
+        if (StorPortGetSystemAddress(ext, (PSCSI_REQUEST_BLOCK)req, &dataBuf) != STOR_STATUS_SUCCESS ||
+            dataBuf == NULL) {
+            dataBuf = SrbGetDataBuffer(req);
+        }
+        if (dataBuf != NULL && bufLen >= sizeof(SRB_IO_CONTROL)) {
+            sic = (PSRB_IO_CONTROL)dataBuf;
+            if (sic->HeaderLength >= sizeof(SRB_IO_CONTROL) &&
+                sic->Signature[0] == 'U' && sic->Signature[1] == 'K' &&
+                sic->Signature[2] == 'E' && sic->Signature[3] == 'R' &&
+                sic->Signature[4] == 'P' && sic->Signature[5] == 'M' &&
+                sic->Signature[6] == 'B' && sic->Signature[7] == '0') {
+                ULONG hdrLen = sic->HeaderLength;
+                ULONG payloadAvail = (bufLen >= hdrLen) ? (bufLen - hdrLen) : 0u;
+                PUCHAR payload = (PUCHAR)dataBuf + hdrLen;
+                if (sic->ControlCode == UKE_UFS_RPMB_CTL_GET_INFO &&
+                    payloadAvail >= sizeof(UKE_UFS_RPMB_INFO_DATA)) {
+                    sic->ReturnCode = UkeUfsRpmbGetInfo(ext, (UKE_UFS_RPMB_INFO_DATA*)payload);
+                    srbSt = SRB_STATUS_SUCCESS;
+                } else if (sic->ControlCode == UKE_UFS_RPMB_CTL_READ_FRAMES &&
+                           payloadAvail >= sizeof(UKE_UFS_RPMB_READ_HDR)) {
+                    UKE_UFS_RPMB_READ_HDR* rh = (UKE_UFS_RPMB_READ_HDR*)payload;
+                    PUCHAR rspPtr = payload + sizeof(UKE_UFS_RPMB_READ_HDR);
+                    ULONG rspCap = payloadAvail - (ULONG)sizeof(UKE_UFS_RPMB_READ_HDR);
+                    sic->ReturnCode = UkeUfsRpmbReadFrames(ext, rh, rspPtr, rspCap);
+                    srbSt = SRB_STATUS_SUCCESS;
+                } else {
+                    sic->ReturnCode = UKE_UFS_RPMB_ERR_INVALID;
+                    srbSt = SRB_STATUS_SUCCESS;
+                }
+            }
+        }
+        SrbSetSrbStatus(req, srbSt);
         StorPortNotification(RequestComplete, ext, req);
         return TRUE;
     }

@@ -183,6 +183,7 @@ MODULE_PREFIXES: dict[str, tuple[str, ...]] = {
     "core-bus": (
         "drivers/common/",
         "drivers/uke-soc-arb/",
+        "drivers/uke-qtee/",
         "drivers/uke-ufs/",
         "drivers/uke-gpio/",
         "drivers/uke-spmi/",

@@ -636,3 +636,268 @@ BOOLEAN UkeUfsInitController(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN AtPassive
     UkeUfsSaveTelemetry(Ext, AtPassive);
     return TRUE;
 }
+
+static BOOLEAN UkeUfsSubmitInternalRuntime(
+    _In_ PUKE_UFS_EXTENSION Ext,
+    _In_ ULONG Slot,
+    _In_ ULONG TimeoutUs
+) {
+    ULONG bit = 1u << Slot;
+    ULONG elapsedUs = 0u;
+
+    /* Do not touch UFS_REG_IS at runtime so concurrent SCSI slots 0..30 keep their UTRCS IRQ. */
+    UkeUfsMemBarrier();
+    UkeUfsRegWrite(Ext, UFS_REG_UTRLDBR, bit);
+    while ((UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & bit) != 0u) {
+        if (elapsedUs >= TimeoutUs) {
+            UkeUfsRegWrite(Ext, UFS_REG_UTRLCLR, ~bit);
+            return FALSE;
+        }
+        StorPortStallExecution(25u);
+        elapsedUs += 25u;
+    }
+    UkeUfsMemBarrier();
+    return ((Ext->Utrl[Slot].Dw2 & 0xFFu) == UFS_TRD_OCS_SUCCESS);
+}
+
+static BOOLEAN UkeUfsReadDescriptorRuntime(
+    _In_ PUKE_UFS_EXTENSION Ext,
+    _In_ UCHAR Idn,
+    _In_ UCHAR Index,
+    _Out_writes_bytes_(MaxLen) PUCHAR OutBuf,
+    _In_ ULONG MaxLen,
+    _Out_ PULONG OutActualLen
+) {
+    ULONG intSlot = Ext->InternalSlot;
+    UKE_UFS_UCD_SLOT* slot = &Ext->Ucds[intSlot];
+    uint64_t slotPhys = Ext->UcdsPhysBase + (uint64_t)intSlot * UFS_UCD_SLOT_STRIDE_BYTES;
+    const UKE_UFSHCI_QUERY_UPIU* qr;
+    ULONG respAvail = UFS_UCD_RESP_MAX_BYTES - sizeof(UKE_UFSHCI_QUERY_UPIU);
+    ULONG reqLen = (MaxLen < respAvail) ? MaxLen : respAvail;
+    ULONG dataLen;
+
+    *OutActualLen = 0u;
+    UkeUfsMemZero(OutBuf, MaxLen);
+    UkeUfsEncodeQueryDesc(slot, (uint8_t)(0xB0u | (Ext->NextTaskTag++ & 0x0Fu)), Idn, Index, (uint16_t)reqLen);
+    UkeUfsEncodeUtrd(
+        &Ext->Utrl[intSlot],
+        slotPhys,
+        UFS_TRD_DD_NONE,
+        UFS_UCD_RESP_OFFSET_BYTES,
+        UFS_UCD_RESP_MAX_BYTES,
+        UFS_UCD_PRDT_OFFSET_BYTES,
+        0u
+    );
+    if (!UkeUfsSubmitInternalRuntime(Ext, intSlot, 100000u)) {
+        return FALSE;
+    }
+    qr = (const UKE_UFSHCI_QUERY_UPIU*)slot->RespBytes;
+    if ((qr->Hdr.TransType & 0x3Fu) != UFS_UPIU_TX_QUERY_RESP || qr->Hdr.Response != 0u) {
+        return FALSE;
+    }
+    dataLen = (ULONG)UkeSwap16(qr->Hdr.DataSegLenBe);
+    if (dataLen > reqLen) {
+        dataLen = reqLen;
+    }
+    if (dataLen > 0u) {
+        StorPortCopyMemory(OutBuf, slot->RespBytes + sizeof(UKE_UFSHCI_QUERY_UPIU), dataLen);
+    }
+    *OutActualLen = dataLen;
+    return (dataLen > 0u);
+}
+
+static BOOLEAN UkeUfsRpmbScsiCmd(
+    _In_ PUKE_UFS_EXTENSION Ext,
+    _In_reads_bytes_(CdbLen) const uint8_t* Cdb,
+    _In_ uint8_t CdbLen,
+    _In_ uint32_t DataDir,
+    _In_ uint32_t XferBytes,
+    _Out_opt_ ULONG* OutScsiStatus,
+    _Out_opt_ UCHAR* OutSenseKey
+) {
+    ULONG intSlot = Ext->InternalSlot;
+    UKE_UFS_UCD_SLOT* slot = &Ext->Ucds[intSlot];
+    uint64_t slotPhys = Ext->UcdsPhysBase + (uint64_t)intSlot * UFS_UCD_SLOT_STRIDE_BYTES;
+    uint16_t prdtCount = 0u;
+    UKE_UFS_DECODED_RESULT res;
+
+    if (OutScsiStatus != NULL) {
+        *OutScsiStatus = 0xFFu;
+    }
+    if (OutSenseKey != NULL) {
+        *OutSenseKey = 0u;
+    }
+    if (XferBytes > UFS_RPMB_BOUNCE_BYTES || Ext->RpmbBounceVirt == NULL || Ext->RpmbBouncePhys == 0ull) {
+        return FALSE;
+    }
+
+    UkeUfsEncodeCommand(
+        slot,
+        (uint8_t)(0xA0u | (Ext->NextTaskTag++ & 0x0Fu)),
+        UKE_UFS_RPMB_WLUN,
+        DataDir,
+        XferBytes,
+        Cdb,
+        CdbLen
+    );
+    if (DataDir != UFS_TRD_DD_NONE && XferBytes > 0u) {
+        prdtCount = UkeUfsAppendPrdtSegment(slot->Prdt, UFS_MAX_PRDT_ENTRIES, 0u, Ext->RpmbBouncePhys, XferBytes);
+        if (prdtCount == 0u) {
+            return FALSE;
+        }
+    }
+    UkeUfsEncodeUtrd(
+        &Ext->Utrl[intSlot],
+        slotPhys,
+        DataDir,
+        UFS_UCD_RESP_OFFSET_BYTES,
+        UFS_UCD_RESP_MAX_BYTES,
+        UFS_UCD_PRDT_OFFSET_BYTES,
+        prdtCount
+    );
+    if (!UkeUfsSubmitInternalRuntime(Ext, intSlot, 100000u)) {
+        return FALSE;
+    }
+    UkeUfsDecodeResponse(&Ext->Utrl[intSlot], slot, &res);
+    if (OutScsiStatus != NULL) {
+        *OutScsiStatus = (ULONG)res.ScsiStatus;
+    }
+    if (OutSenseKey != NULL && res.SenseLength >= 3u) {
+        *OutSenseKey = (UCHAR)(res.SenseData[2] & 0x0Fu);
+    }
+    return (res.Ocs == UFS_TRD_OCS_SUCCESS && res.UpiuResponse == 0u && res.ScsiStatus == 0u);
+}
+
+static VOID UkeUfsRpmbClearUnitAttention(_In_ PUKE_UFS_EXTENSION Ext) {
+    uint8_t senseCdb[6];
+    UkeUfsMemZero(senseCdb, sizeof(senseCdb));
+    senseCdb[0] = 0x03u; /* REQUEST SENSE */
+    senseCdb[4] = 18u;
+    if (Ext->RpmbBounceVirt != NULL) {
+        UkeUfsMemZero(Ext->RpmbBounceVirt, 32u);
+        (VOID)UkeUfsRpmbScsiCmd(Ext, senseCdb, sizeof(senseCdb), UFS_TRD_DD_READ, 18u, NULL, NULL);
+    }
+}
+
+ULONG UkeUfsRpmbGetInfo(_In_ PUKE_UFS_EXTENSION Ext, _Out_ UKE_UFS_RPMB_INFO_DATA* OutInfo) {
+    UCHAR devDesc[0x40];
+    UCHAR geoDesc[0x48];
+    UCHAR unitDesc[0x24];
+    ULONG devLen = 0u, geoLen = 0u, unitLen = 0u;
+    ULONG rawRwSize;
+    ULONG effRwSize;
+
+    UkeUfsMemZero(OutInfo, sizeof(*OutInfo));
+    if (Ext->DumpMode != 0u || !Ext->AdapterReady || Ext->MmioBase == NULL ||
+        Ext->Ucds == NULL || Ext->Utrl == NULL || Ext->RpmbBounceVirt == NULL) {
+        return UKE_UFS_RPMB_ERR_NOT_READY;
+    }
+    if ((Ext->ActiveSlotMask & (1u << Ext->InternalSlot)) != 0u) {
+        return UKE_UFS_RPMB_ERR_BUSY;
+    }
+
+    if (!UkeUfsReadDescriptorRuntime(Ext, 0x00u, 0x00u, devDesc, sizeof(devDesc), &devLen) || devLen < 0x12u) {
+        return UKE_UFS_RPMB_ERR_IO;
+    }
+    if (!UkeUfsReadDescriptorRuntime(Ext, 0x07u, 0x00u, geoDesc, sizeof(geoDesc), &geoLen) || geoLen < 0x18u) {
+        return UKE_UFS_RPMB_ERR_IO;
+    }
+    if (!UkeUfsReadDescriptorRuntime(Ext, 0x02u, UKE_UFS_RPMB_WLUN, unitDesc, 0x23u, &unitLen) || unitLen < 0x14u) {
+        return UKE_UFS_RPMB_ERR_IO;
+    }
+
+    UkeUfsRpmbClearUnitAttention(Ext);
+
+    rawRwSize = (ULONG)geoDesc[0x17];
+    effRwSize = (rawRwSize == 0u) ? 1u : rawRwSize;
+    if (effRwSize > UKE_UFS_RPMB_MAX_RSP_FRAMES) {
+        effRwSize = UKE_UFS_RPMB_MAX_RSP_FRAMES;
+    }
+
+    OutInfo->SpecVersionHi  = (uint32_t)devDesc[0x10];
+    OutInfo->RawRwSize      = (uint32_t)rawRwSize;
+    OutInfo->RawUnitByte13  = (uint32_t)unitDesc[0x13];
+    OutInfo->RelWrCount     = (uint32_t)effRwSize;
+    OutInfo->DevType        = UKE_UFS_RPMB_DEV_TYPE_UFS;
+    OutInfo->RpmbNumSectors = UkeUfsRpmbCalcNumSectors(devDesc[0x10], unitDesc, unitLen);
+    return UKE_UFS_RPMB_OK;
+}
+
+ULONG UkeUfsRpmbReadFrames(
+    _In_ PUKE_UFS_EXTENSION Ext,
+    _Inout_ UKE_UFS_RPMB_READ_HDR* Hdr,
+    _Out_writes_bytes_(RspBufCap) PUCHAR RspBuf,
+    _In_ ULONG RspBufCap
+) {
+    uint8_t secOutCdb[12];
+    uint8_t secInCdb[12];
+    ULONG xferBytes;
+    ULONG scsiSt = 0u;
+    UCHAR senseKey = 0u;
+    BOOLEAN ok;
+
+    Hdr->OutRspBytes = 0u;
+    Hdr->OutScsiStatus = 0u;
+    Hdr->OutStage = 0u;
+
+    if (Ext->DumpMode != 0u || !Ext->AdapterReady || Ext->MmioBase == NULL ||
+        Ext->Ucds == NULL || Ext->Utrl == NULL || Ext->RpmbBounceVirt == NULL) {
+        return UKE_UFS_RPMB_ERR_NOT_READY;
+    }
+    if ((Ext->ActiveSlotMask & (1u << Ext->InternalSlot)) != 0u) {
+        return UKE_UFS_RPMB_ERR_BUSY;
+    }
+    if (Hdr->RspFrameCount == 0u || Hdr->RspFrameCount > UKE_UFS_RPMB_MAX_RSP_FRAMES) {
+        return UKE_UFS_RPMB_ERR_INVALID;
+    }
+    xferBytes = Hdr->RspFrameCount * UKE_UFS_RPMB_FRAME_BYTES;
+    if (xferBytes > RspBufCap || xferBytes > UFS_RPMB_BOUNCE_BYTES) {
+        return UKE_UFS_RPMB_ERR_INVALID;
+    }
+
+    /* Strictly READ-ONLY hardware safety gate: unconditionally reject write/key-program frames. */
+    if (!UkeUfsRpmbIsReadOnlyFrame(Hdr->ReqFrame)) {
+        return UKE_UFS_RPMB_ERR_WRITE_BLOCKED;
+    }
+
+    UkeUfsRpmbBuildSecOutCdb(secOutCdb, UKE_UFS_RPMB_FRAME_BYTES);
+    UkeUfsRpmbBuildSecInCdb(secInCdb, xferBytes);
+
+    StorPortCopyMemory(Ext->RpmbBounceVirt, Hdr->ReqFrame, UKE_UFS_RPMB_FRAME_BYTES);
+    UkeUfsMemBarrier();
+    ok = UkeUfsRpmbScsiCmd(
+        Ext, secOutCdb, sizeof(secOutCdb), UFS_TRD_DD_WRITE, UKE_UFS_RPMB_FRAME_BYTES, &scsiSt, &senseKey
+    );
+    if (!ok && scsiSt == SCSISTAT_CHECK_CONDITION && senseKey == 0x06u) {
+        /* UNIT ATTENTION on first WLUN 0xC4 access: clear and retry once. */
+        UkeUfsRpmbClearUnitAttention(Ext);
+        StorPortCopyMemory(Ext->RpmbBounceVirt, Hdr->ReqFrame, UKE_UFS_RPMB_FRAME_BYTES);
+        UkeUfsMemBarrier();
+        ok = UkeUfsRpmbScsiCmd(
+            Ext, secOutCdb, sizeof(secOutCdb), UFS_TRD_DD_WRITE, UKE_UFS_RPMB_FRAME_BYTES, &scsiSt, &senseKey
+        );
+    }
+    if (!ok) {
+        Hdr->OutScsiStatus = scsiSt;
+        Hdr->OutStage = 1u;
+        return UKE_UFS_RPMB_ERR_IO;
+    }
+
+    UkeUfsMemZero(Ext->RpmbBounceVirt, xferBytes);
+    UkeUfsMemBarrier();
+    ok = UkeUfsRpmbScsiCmd(
+        Ext, secInCdb, sizeof(secInCdb), UFS_TRD_DD_READ, xferBytes, &scsiSt, &senseKey
+    );
+    if (!ok) {
+        Hdr->OutScsiStatus = scsiSt;
+        Hdr->OutStage = 2u;
+        return UKE_UFS_RPMB_ERR_IO;
+    }
+
+    UkeUfsMemBarrier();
+    StorPortCopyMemory(RspBuf, Ext->RpmbBounceVirt, xferBytes);
+    Hdr->OutRspBytes = xferBytes;
+    Hdr->OutScsiStatus = scsiSt;
+    Hdr->OutStage = 0u;
+    return UKE_UFS_RPMB_OK;
+}
