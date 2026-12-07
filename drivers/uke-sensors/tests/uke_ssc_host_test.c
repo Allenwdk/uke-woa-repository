@@ -197,7 +197,18 @@ int main(void)
         CHECK(UkeSscDecodeStdSample(el.Events[0].Payload, el.Events[0].PayloadLen, &smp) == 1, "decode sample");
         CHECK(smp.Count == 3U && smp.Status == 3U, "sample count & status");
         UkeSscAccelMs2ToGs(smp.Values, gs);
-        CHECK(fabsf(gs[2] - 1.0f) < 0.001f, "accel 9.80665 m/s^2 -> 1.0 G");
+        CHECK(fabsf(gs[0]) < 0.001f && fabsf(gs[1]) < 0.001f && fabsf(gs[2] + 1.0f) < 0.001f,
+              "accel face-up (0, 0, +9.80665) -> (0, 0, -1.0 G)");
+        {
+            float uprightMs2[3] = { 9.80665f, 0.0f, 0.0f };
+            float portraitCcwMs2[3] = { 0.0f, -9.80665f, 0.0f };
+            UkeSscAccelMs2ToGs(uprightMs2, gs);
+            CHECK(fabsf(gs[0]) < 0.001f && fabsf(gs[1] + 1.0f) < 0.001f && fabsf(gs[2]) < 0.001f,
+                  "accel landscape upright (+9.80665, 0, 0) -> (0, -1.0 G, 0)");
+            UkeSscAccelMs2ToGs(portraitCcwMs2, gs);
+            CHECK(fabsf(gs[0] + 1.0f) < 0.001f && fabsf(gs[1]) < 0.001f && fabsf(gs[2]) < 0.001f,
+                  "accel 90 CCW portrait (0, -9.80665, 0) -> (-1.0 G, 0, 0)");
+        }
     }
 
     /* 5. SUID discovery event decoding */
@@ -282,12 +293,15 @@ int main(void)
               "front and rear ALS hold distinct SUIDs");
     }
 
-    /* 6. Gyro rad/s -> deg/s */
+    /* 6. Gyro rad/s -> deg/s with portrait-to-landscape axis remap */
     {
-        float rad[3] = { 3.14159265f, 0.0f, -1.57079633f };
+        float rad[3] = { 3.14159265f, 1.57079633f, -1.57079633f };
         float deg[3];
         UkeSscGyroRadToDeg(rad, deg);
-        CHECK(fabsf(deg[0] - 180.0f) < 0.01f && fabsf(deg[2] + 90.0f) < 0.01f, "gyro rad->deg");
+        CHECK(fabsf(deg[0] + 90.0f) < 0.01f &&
+              fabsf(deg[1] - 180.0f) < 0.01f &&
+              fabsf(deg[2] + 90.0f) < 0.01f,
+              "gyro rad->deg landscape remap");
     }
 
     /* 7. QRTR TFTP (service 4096) sanitizer & RRQ/OACK/DATA/ACK tests */

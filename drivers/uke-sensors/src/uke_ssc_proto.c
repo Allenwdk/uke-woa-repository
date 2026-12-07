@@ -665,15 +665,25 @@ int UkeSscDecodeAttrEvent(const uint8_t *pb, uint32_t pbLen, UKE_SSC_ATTRS *outA
 void UkeSscAccelMs2ToGs(const float inMs2[3], float outGs[3])
 {
     const float invG = 1.0f / 9.80665f;
-    outGs[0] = inMs2[0] * invG;
-    outGs[1] = inMs2[1] * invG;
-    outGs[2] = inMs2[2] * invG;
+    float ax = inMs2[0] * invG;
+    float ay = inMs2[1] * invG;
+    float az = inMs2[2] * invG;
+    /* Remap Xiaomi Pad 7 Android SSC portrait proper-acceleration (+X=top, +Y=left, +Z=out)
+     * to Windows SensorsCx landscape gravity (+X=right, +Y=top, +Z=out, -g down). */
+    outGs[0] =  ay;
+    outGs[1] = -ax;
+    outGs[2] = -az;
 }
 
 void UkeSscGyroRadToDeg(const float inRad[3], float outDeg[3])
 {
     const float r2d = 57.2957795f;
-    outDeg[0] = inRad[0] * r2d;
-    outDeg[1] = inRad[1] * r2d;
-    outDeg[2] = inRad[2] * r2d;
+    float gx = inRad[0] * r2d;
+    float gy = inRad[1] * r2d;
+    float gz = inRad[2] * r2d;
+    /* Right-handed rotation from SSC portrait (+X=top, +Y=left, +Z=out) to
+     * Windows landscape (+X=right, +Y=top, +Z=out). */
+    outDeg[0] = -gy;
+    outDeg[1] =  gx;
+    outDeg[2] =  gz;
 }
