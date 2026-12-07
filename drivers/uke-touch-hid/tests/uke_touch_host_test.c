@@ -855,6 +855,129 @@ int main(void)
         CHECK(UkeTouchIsPenHandFrameTorn(handRaw, sizeof(handRaw)) == 1);
     }
 
+    /* 19. Baseline poisoning protection & auto-rebaseline deadlock recovery (1.0.0.18) */
+    {
+        static UKE_TOUCH_TRACK_CORE blCore;
+        UKE_TOUCH_CONTACT blContacts[UKE_TOUCH_MAX_CONTACTS];
+        uke_u32 blCount = 0U;
+        uke_u32 nodeIdx;
+        uke_u32 fr;
+        uke_u8 *mat = frame + UKE_TOUCH_THP_HDR_OFFSET + 64U;
+
+        /* 19a. Negative-dip tear protection: 1 torn frame with half-screen 0 must not pull Reference[] down */
+        UkeTouchTrackCoreReset(&blCore, 0U, 1U);
+        BuildValidThpFrame(frame, 500U, 0);
+        for (nodeIdx = 0U; nodeIdx < UKE_TOUCH_NODES; ++nodeIdx) {
+            WriteLe16(mat + (nodeIdx * 2U), 10000U);
+        }
+        CHECK(UkeTouchTrackProcessThp(&blCore, frame, blContacts, UKE_TOUCH_MAX_CONTACTS, &blCount) == 1);
+        CHECK(blCore.HaveReference == 1U && blCount == 0U);
+
+        BuildValidThpFrame(frame, 501U, 0);
+        frame[UKE_TOUCH_THP_HDR_OFFSET + 24U] = 4U;
+        for (nodeIdx = 0U; nodeIdx < UKE_TOUCH_NODES; ++nodeIdx) {
+            WriteLe16(mat + (nodeIdx * 2U), (nodeIdx < (UKE_TOUCH_NODES / 2U)) ? 0U : 10000U);
+        }
+        CHECK(UkeTouchTrackProcessThp(&blCore, frame, blContacts, UKE_TOUCH_MAX_CONTACTS, &blCount) == 1);
+        CHECK(blCore.Reference[0] == 10000);
+        CHECK(blCore.Reference[UKE_TOUCH_NODES - 1U] == 10000);
+
+        BuildValidThpFrame(frame, 502U, 0);
+        frame[UKE_TOUCH_THP_HDR_OFFSET + 24U] = 4U;
+        for (nodeIdx = 0U; nodeIdx < UKE_TOUCH_NODES; ++nodeIdx) {
+            WriteLe16(mat + (nodeIdx * 2U), 10000U);
+        }
+        CHECK(UkeTouchTrackProcessThp(&blCore, frame, blContacts, UKE_TOUCH_MAX_CONTACTS, &blCount) == 1);
+        CHECK(blCount == 0U);
+
+        /* 19b. Quiet drift clamping: +180 quiet frame moves Reference[] by at most +4 (not 180/32=5) */
+        BuildValidThpFrame(frame, 503U, 0);
+        frame[UKE_TOUCH_THP_HDR_OFFSET + 24U] = 4U;
+        for (nodeIdx = 0U; nodeIdx < UKE_TOUCH_NODES; ++nodeIdx) {
+            WriteLe16(mat + (nodeIdx * 2U), 10180U);
+        }
+        CHECK(UkeTouchTrackProcessThp(&blCore, frame, blContacts, UKE_TOUCH_MAX_CONTACTS, &blCount) == 1);
+        CHECK(blCore.Reference[0] == 10004);
+
+        /* 19c. Global baseline jump deadlock recovery: 9600 baseline -> 10007 +/- 40 flat noise */
+        UkeTouchTrackCoreReset(&blCore, 0U, 1U);
+        BuildValidThpFrame(frame, 510U, 0);
+        for (nodeIdx = 0U; nodeIdx < UKE_TOUCH_NODES; ++nodeIdx) {
+            WriteLe16(mat + (nodeIdx * 2U), 9600U);
+        }
+        CHECK(UkeTouchTrackProcessThp(&blCore, frame, blContacts, UKE_TOUCH_MAX_CONTACTS, &blCount) == 1);
+        CHECK(blCore.HaveReference == 1U && blCount == 0U);
+
+        for (fr = 0U; fr < 8U; ++fr) {
+            BuildValidThpFrame(frame, (uke_u16)(511U + fr), 0);
+            frame[UKE_TOUCH_THP_HDR_OFFSET + 24U] = 4U;
+            for (nodeIdx = 0U; nodeIdx < UKE_TOUCH_NODES; ++nodeIdx) {
+                uke_i32 ripple = (uke_i32)((nodeIdx * 17U + fr * 7U) % 81U) - 40;
+                WriteLe16(mat + (nodeIdx * 2U), (uke_u16)(10007 + ripple));
+            }
+            CHECK(UkeTouchTrackProcessThp(&blCore, frame, blContacts, UKE_TOUCH_MAX_CONTACTS, &blCount) == 1);
+        }
+        CHECK(blCount == 0U);
+        CHECK(blCore.Reference[0] >= 9967 && blCore.Reference[0] <= 10047);
+        BuildValidThpFrame(frame, 520U, 0);
+        frame[UKE_TOUCH_THP_HDR_OFFSET + 24U] = 4U;
+        for (nodeIdx = 0U; nodeIdx < UKE_TOUCH_NODES; ++nodeIdx) {
+            WriteLe16(mat + (nodeIdx * 2U), 10007U);
+        }
+        CHECK(UkeTouchTrackProcessThp(&blCore, frame, blContacts, UKE_TOUCH_MAX_CONTACTS, &blCount) == 1);
+        CHECK(blCount == 0U);
+
+        /* 19d. Partial poisoned baseline (100 nodes at 9600) with flat 10007 +/- 40 recovers in 8 frames */
+        UkeTouchTrackCoreReset(&blCore, 0U, 1U);
+        BuildValidThpFrame(frame, 530U, 0);
+        for (nodeIdx = 0U; nodeIdx < UKE_TOUCH_NODES; ++nodeIdx) {
+            WriteLe16(mat + (nodeIdx * 2U), 10000U);
+        }
+        CHECK(UkeTouchTrackProcessThp(&blCore, frame, blContacts, UKE_TOUCH_MAX_CONTACTS, &blCount) == 1);
+        for (nodeIdx = 0U; nodeIdx < 100U; ++nodeIdx) {
+            blCore.Reference[nodeIdx] = 9600;
+        }
+        for (fr = 0U; fr < 8U; ++fr) {
+            BuildValidThpFrame(frame, (uke_u16)(531U + fr), 0);
+            frame[UKE_TOUCH_THP_HDR_OFFSET + 24U] = 4U;
+            for (nodeIdx = 0U; nodeIdx < UKE_TOUCH_NODES; ++nodeIdx) {
+                uke_i32 ripple = (uke_i32)((nodeIdx * 13U + fr * 5U) % 81U) - 40;
+                WriteLe16(mat + (nodeIdx * 2U), (uke_u16)(10007 + ripple));
+            }
+            CHECK(UkeTouchTrackProcessThp(&blCore, frame, blContacts, UKE_TOUCH_MAX_CONTACTS, &blCount) == 1);
+        }
+        CHECK(blCount == 0U);
+        CHECK(blCore.Reference[0] >= 9967 && blCore.Reference[0] <= 10047);
+
+        /* 19e. No false re-baseline during a 30-frame localized finger hold */
+        UkeTouchTrackCoreReset(&blCore, 0U, 1U);
+        BuildValidThpFrame(frame, 550U, 0);
+        for (nodeIdx = 0U; nodeIdx < UKE_TOUCH_NODES; ++nodeIdx) {
+            WriteLe16(mat + (nodeIdx * 2U), 10000U);
+        }
+        CHECK(UkeTouchTrackProcessThp(&blCore, frame, blContacts, UKE_TOUCH_MAX_CONTACTS, &blCount) == 1);
+        for (fr = 0U; fr < 30U; ++fr) {
+            uke_i32 dr, dc;
+            BuildValidThpFrame(frame, (uke_u16)(551U + fr), 0);
+            frame[UKE_TOUCH_THP_HDR_OFFSET + 24U] = 4U;
+            for (nodeIdx = 0U; nodeIdx < UKE_TOUCH_NODES; ++nodeIdx) {
+                WriteLe16(mat + (nodeIdx * 2U), 10000U);
+            }
+            for (dr = -1; dr <= 1; ++dr) {
+                for (dc = -1; dc <= 1; ++dc) {
+                    uke_u32 idx = ((15U + (uke_u32)dr) * UKE_TOUCH_COLS) + (25U + (uke_u32)dc);
+                    uke_u16 add = (dr == 0 && dc == 0) ? 600U : 250U;
+                    WriteLe16(mat + (idx * 2U), (uke_u16)(10000U + add));
+                }
+            }
+            CHECK(UkeTouchTrackProcessThp(&blCore, frame, blContacts, UKE_TOUCH_MAX_CONTACTS, &blCount) == 1);
+            if (fr >= 1U) {
+                CHECK(blCount == 1U && blContacts[0].TipSwitch == 1U);
+            }
+        }
+        CHECK(blCore.Reference[(15U * UKE_TOUCH_COLS) + 25U] == 10000);
+    }
+
     printf("UKE_TOUCH_HID_HOST_TEST=PASS (%u assertions)\n", g_UkeTouchChecks);
     return 0;
 }
