@@ -74,9 +74,11 @@ typedef int64_t  uke_i64;
 #define UKE_PEN_MODEL_M80P            1U  /* Focus Pen 0x4D80 (max 8191) */
 #define UKE_PEN_MODEL_P81C            2U  /* Focus Pen Pro 0x5081 (max 16383) */
 
-/* Tilt is reported in whole degrees (Digitizer X-Tilt / Y-Tilt). */
+/* Tilt is reported in whole degrees (legacy ABI) and centi-degrees (HID report). */
 #define UKE_PEN_TILT_MAX              60
 #define UKE_PEN_TILT_MIN              (-UKE_PEN_TILT_MAX)
+#define UKE_PEN_TILT_CENTI_MAX        7000
+#define UKE_PEN_TILT_CENTI_MIN        (-UKE_PEN_TILT_CENTI_MAX)
 
 /* PenPanelSource registry values.  Only an explicit 1 selects the kernel
  * touch-interface poller; every other value keeps the user-mode bridge
@@ -91,24 +93,83 @@ typedef int64_t  uke_i64;
 #define UKE_PEN_PRESSURE_LEAD          (8ULL * UKE_PEN_MS)
 #define UKE_PEN_PRESSURE_START_WAIT    (16ULL * UKE_PEN_MS)
 #define UKE_PEN_LIFT_CONFIRM           (16ULL * UKE_PEN_MS)
+#define UKE_PEN_EDGE_LIFT_CONFIRM      (32ULL * UKE_PEN_MS)
 #define UKE_PEN_PANEL_TIMEOUT          (50ULL * UKE_PEN_MS)
 #define UKE_PEN_HOVER_MAX_AGE          (100ULL * UKE_PEN_MS)
+#define UKE_PEN_HAPTIC_COOLDOWN        (60ULL * UKE_PEN_MS)
+#define UKE_PEN_HAPTIC_EXPIRE          (125ULL * UKE_PEN_MS)
+#define UKE_PEN_SQUEEZE_TIMEOUT        (5000ULL * UKE_PEN_MS)
+#define UKE_PEN_BLE_HISTORY_CAP        32U
+#define UKE_PEN_AUX_QUEUE_CAP          16U
+#define UKE_PEN_HAPTIC_QUEUE_CAP       8U
+#define UKE_PEN_EDGE_INSET_PX          48U
 
 /* The kernel poller releases a contact when no new producer Sequence arrived
  * within this window.  It matches the bridge panel timeout so both sources
  * age out identically. */
 #define UKE_PEN_PANEL_SOURCE_STALE     UKE_PEN_PANEL_TIMEOUT
 
-/* HID integrated pen input report: id + flags + X + Y + pressure + tilt. */
+/* HID report IDs & lengths exposed by uke_pen VHF device. */
 #define UKE_PEN_REPORT_ID             1U
-#define UKE_PEN_REPORT_LEN            10U
-#define UKE_PEN_DESC_LEN              106U
+#define UKE_PEN_REPORT_LEN            23U
+#define UKE_PEN_KEY_REPORT_ID         2U
+#define UKE_PEN_KEY_REPORT_LEN        3U
+#define UKE_PEN_RADIAL_REPORT_ID      3U
+#define UKE_PEN_RADIAL_REPORT_LEN     3U
+#define UKE_PEN_HAPTICS_CAPS_REPORT_ID 4U
+#define UKE_PEN_HAPTICS_CAPS_LEN      51U
+#define UKE_PEN_HAPTICS_OUT_REPORT_ID 5U
+#define UKE_PEN_HAPTICS_OUT_LEN       7U
+#define UKE_PEN_DESC_LEN              444U
 
-/* Bit order follows the descriptor's usage order: In Range is bit0,
- * Tip Switch bit1, Barrel Button bit2. */
+/* Default Xiaomi VID and P81c vendor product id for Transducer Vendor ID. */
+#define UKE_PEN_VENDOR_ID_XIAOMI      0x2717U
+
+/* Bit order follows the descriptor's usage order: In Range bit0,
+ * Tip Switch bit1, Barrel bit2, Invert bit3, Eraser bit4, SecondaryBarrel bit5. */
 #define UKE_PEN_FLAG_INRANGE          0x01U
 #define UKE_PEN_FLAG_TIP              0x02U
 #define UKE_PEN_FLAG_BARREL           0x04U
+#define UKE_PEN_FLAG_INVERT           0x08U
+#define UKE_PEN_FLAG_ERASER           0x10U
+#define UKE_PEN_FLAG_SECONDARY_BARREL 0x20U
+
+/* Gesture & native feature modes (matches registry PenDoubleTapMode / PenSlideMode / PenTwistMode). */
+#define UKE_PEN_DOUBLE_TAP_ERASER     0U
+#define UKE_PEN_DOUBLE_TAP_SECONDARY  1U
+#define UKE_PEN_DOUBLE_TAP_DISABLED   2U
+
+#define UKE_PEN_SLIDE_RADIAL          0U
+#define UKE_PEN_SLIDE_ZOOM            1U
+#define UKE_PEN_SLIDE_UNDO_REDO       2U
+#define UKE_PEN_SLIDE_PAGE_NAV        3U
+#define UKE_PEN_SLIDE_DISABLED        4U
+
+#define UKE_PEN_TWIST_DEFAULT         0U
+#define UKE_PEN_TWIST_IMU             1U
+
+/* Aux report packet queued for VHF submission (Keyboard Report 2 or Radial Report 3). */
+typedef struct _UKE_PEN_AUX_REPORT {
+    uke_u8 Data[UKE_PEN_KEY_REPORT_LEN];
+    uke_u8 Len;
+} UKE_PEN_AUX_REPORT;
+
+/* Coalesced outgoing FE11 haptic request for ProRadio/FE11 sender. */
+typedef struct _UKE_PEN_HAPTIC_ITEM {
+    uke_u64 QueuedTime;
+    uke_u64 ExpireTime;
+    uke_u16 Waveform;
+    uke_u8  Intensity;
+    uke_u8  RepeatCount;
+    uke_u16 RetriggerMs;
+    uke_u8  Fe11Texture;
+} UKE_PEN_HAPTIC_ITEM;
+
+typedef struct _UKE_PEN_BLE_HIST_ENTRY {
+    uke_u64 Time;
+    uke_u16 Pressure;
+    uke_u8  Valid;
+} UKE_PEN_BLE_HIST_ENTRY;
 
 /* Status counters exposed through the driver IOCTL and registry telemetry. */
 typedef struct _UKE_PEN_STATE {
@@ -122,6 +183,9 @@ typedef struct _UKE_PEN_STATE {
     uke_u16 PanelPressure;
     uke_i32 PanelTiltX;
     uke_i32 PanelTiltY;
+    uke_i32 PanelTiltXCenti;
+    uke_i32 PanelTiltYCenti;
+    uke_u16 PanelTwist;
     uke_u8  PanelTip;
     uke_u8  PanelHover;
     uke_u8  PanelValid;
@@ -156,6 +220,47 @@ typedef struct _UKE_PEN_STATE {
     uke_u8  BarrelPressed;
     uke_u8  HandFusionActive;
 
+    /* Stroke continuity & 32-entry BLE pressure history (NativeFocusPenPro). */
+    UKE_PEN_BLE_HIST_ENTRY BleHist[UKE_PEN_BLE_HISTORY_CAP];
+    uke_u8  BleHistHead;
+    uke_u64 BleZeroStartTime;
+    uke_u64 EdgeHoverStartTime;
+    uke_u16 LastContactX;
+    uke_u16 LastContactY;
+    uke_u16 PanelMaxX;
+    uke_u16 PanelMaxY;
+    uke_u8  EdgeStrokeActive;
+    uke_u8  OnsetWaitEnabled;
+    uke_u8  OnsetPending;
+
+    /* Gesture state & configuration. */
+    uke_u8  SqueezeDown;
+    uke_u64 SqueezePressTime;
+    uke_u8  EraserMode;
+    uke_u8  SecondaryBarrel;
+    uke_u8  DoubleTapMode;
+    uke_u8  SlideMode;
+    uke_u8  HapticsEnabled;
+    uke_u8  TwistMode;
+
+    /* Metadata & telemetry reported in Report 1 and Report 6 motion cache. */
+    uke_u8  BatteryPct;
+    uke_u8  BatteryCharging;
+    uke_u8  Docked;
+    uke_u32 TransducerSerial;
+    uke_u16 TransducerVendorId;
+    uke_u8  LastMotionReport[UKE_PEN_BLE_BODY_LEN_MOTION];
+    uke_u8  MotionValid;
+
+    /* Queues for native shortcuts/radial dial and haptics feedback. */
+    UKE_PEN_AUX_REPORT AuxQueue[UKE_PEN_AUX_QUEUE_CAP];
+    uke_u8  AuxHead;
+    uke_u8  AuxCount;
+    UKE_PEN_HAPTIC_ITEM HapticQueue[UKE_PEN_HAPTIC_QUEUE_CAP];
+    uke_u8  HapticHead;
+    uke_u8  HapticCount;
+    uke_u64 LastHapticTickTime;
+
     /* Fusion state. */
     uke_u64 StrokeStart;
     uke_u64 StrokeLastContact;
@@ -182,9 +287,19 @@ typedef struct _UKE_PEN_REPORT {
     uke_u8  Tip;
     uke_u8  InRange;
     uke_u8  Barrel;
+    uke_u8  Invert;
+    uke_u8  Eraser;
+    uke_u8  SecondaryBarrel;
     uke_u8  Changed;
     uke_i32 TiltX;
     uke_i32 TiltY;
+    uke_i32 TiltXCenti;
+    uke_i32 TiltYCenti;
+    uke_u16 Twist;
+    uke_u16 ScanTime;
+    uke_u32 TransducerSerial;
+    uke_u16 TransducerVendorId;
+    uke_u8  BatteryStrength;
 } UKE_PEN_REPORT;
 
 typedef struct _UKE_PEN_BLE_FRAME {
@@ -266,9 +381,65 @@ int UkePenHandFuse(
     uke_u64 now100ns,
     UKE_PEN_REPORT *out
 );
+int UkePenHandFuseEx(
+    UKE_PEN_STATE *state,
+    uke_u8 present,
+    uke_u8 hover,
+    uke_u16 x,
+    uke_u16 y,
+    uke_i32 tiltX,
+    uke_i32 tiltY,
+    uke_i32 tiltXCenti,
+    uke_i32 tiltYCenti,
+    uke_u16 twist,
+    uke_u64 now100ns,
+    UKE_PEN_REPORT *out
+);
 void UkePenSetBlePressureMax(UKE_PEN_STATE *state, uke_u16 rawMax);
 void UkePenSetBarrel(UKE_PEN_STATE *state, uke_u8 pressed);
+void UkePenSetOnsetWait(UKE_PEN_STATE *state, uke_u8 enabled);
+void UkePenSetPanelPixels(UKE_PEN_STATE *state, uke_u16 maxX, uke_u16 maxY);
+int UkePenAtPanelEdge(const UKE_PEN_STATE *state, uke_u16 x, uke_u16 y);
+void UkePenSetBattery(
+    UKE_PEN_STATE *state,
+    uke_u8 batteryPct,
+    uke_u8 charging,
+    uke_u8 docked,
+    uke_u32 serial,
+    uke_u16 vendorId
+);
+void UkePenSetConfig(
+    UKE_PEN_STATE *state,
+    uke_u8 doubleTapMode,
+    uke_u8 slideMode,
+    uke_u8 hapticsEnabled,
+    uke_u8 twistMode
+);
 uke_u16 UkePenConsumeBlePressure(UKE_PEN_STATE *state, uke_u64 now100ns);
+int UkePenAuxPop(UKE_PEN_STATE *state, UKE_PEN_AUX_REPORT *out);
+void UkePenPackKeyReport(uke_u8 modifiers, uke_u8 keycode, uke_u8 out[UKE_PEN_KEY_REPORT_LEN]);
+void UkePenPackRadialReport(uke_u8 button, uke_i32 dialDelta, uke_u8 out[UKE_PEN_RADIAL_REPORT_LEN]);
+void UkePenPackHapticsCaps(uke_u8 out[UKE_PEN_HAPTICS_CAPS_LEN]);
+int UkePenHapticsHandleOutput(
+    UKE_PEN_STATE *state,
+    const uke_u8 *report,
+    uke_u32 reportLen,
+    uke_u64 now100ns
+);
+int UkePenHapticsEnqueue(
+    UKE_PEN_STATE *state,
+    uke_u16 waveform,
+    uke_u8 intensity,
+    uke_u8 repeatCount,
+    uke_u16 retriggerMs,
+    uke_u8 fe11Texture,
+    uke_u64 now100ns
+);
+int UkePenHapticsDequeue(
+    UKE_PEN_STATE *state,
+    uke_u64 now100ns,
+    UKE_PEN_HAPTIC_ITEM *out
+);
 int UkePenPanelPenSample(
     UKE_PEN_STATE *state,
     const UKE_PEN_PEN_SAMPLE *sample,

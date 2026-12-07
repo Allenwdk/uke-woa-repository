@@ -64,7 +64,7 @@ _触摸/笔协议或驱动参考；除标注外未复制代码。_
 | [edk2-porting/nt36xxx_win](https://github.com/edk2-porting/nt36xxx_win) | MIT | GitHub license API | Novatek touch reference | 否 |
 | [gus33000/FocalTechTouch](https://github.com/gus33000/FocalTechTouch) | MIT | GitHub license API | touch driver reference | 否 |
 | [theR4K/SynapticsTouch](https://github.com/theR4K/SynapticsTouch) | not recorded | not verified | touch driver reference | 否 |
-| [Allenwdk/NativeFocusPenPro](https://github.com/Allenwdk/NativeFocusPenPro) | BSD-2-Clause-Patent | SOURCES SRC-10 | pen report map reference | 否 |
+| [Allenwdk/NativeFocusPenPro](https://github.com/Allenwdk/NativeFocusPenPro) | BSD-2-Clause-Patent | SOURCES SRC-10 | 笔报告描述符、CSOT/Tianma 边缘校准与笔迹连续性常量参考（由上游原作者以 MIT 协议贡献至 `drivers/uke-pen`；BSD-2-Clause-Patent 原文见 `LICENSES/BSD-2-Clause-Patent.txt`） | 原作者 MIT 贡献 |
 | [Allenwdk/UniXNU-uke](https://github.com/Allenwdk/UniXNU-uke) | BSD-2-Clause-Patent | raw LICENSE probe | uke prior art | 否 |
 
 ### GPU 与着色器工具链

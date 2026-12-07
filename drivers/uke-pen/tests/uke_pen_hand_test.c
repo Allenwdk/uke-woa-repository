@@ -331,6 +331,53 @@ static void TestTiltLutAndRotation(void)
     CHECK_EQ(r.tilt_y, 0);
 }
 
+static void TestCentiDegreeAndPanelCalibration(void)
+{
+    UKE_PEN_HAND_CONFIG cfg = UkePenHandDefaultConfig();
+    UKE_PEN_HAND_RESULT r;
+    uke_u16 outX = 0U;
+    uke_u16 outY = 0U;
+
+    /* Centi-degree tilt clamping (-7000..+7000). */
+    CHECK_EQ(UkePenHandTiltCentiFromDiff(0, UKE_PEN_MODEL_P81C), 0);
+    CHECK_EQ(UkePenHandTiltCentiFromDiff(10000, UKE_PEN_MODEL_P81C), 7000);
+    CHECK_EQ(UkePenHandTiltCentiFromDiff(-10000, UKE_PEN_MODEL_P81C), -7000);
+
+    /* CSOT corner calibration pulls in border points cleanly and stays bounded. */
+    UkePenHandCalibratePanelPoint(0U, 0U, UKE_PEN_X_MAX, UKE_PEN_Y_MAX,
+                                  UKE_PEN_PANEL_CALIB_CSOT, &outX, &outY);
+    CHECK_EQ(outX, 0U);
+    CHECK_EQ(outY, 0U);
+
+    UkePenHandCalibratePanelPoint(250U, 260U, UKE_PEN_X_MAX, UKE_PEN_Y_MAX,
+                                  UKE_PEN_PANEL_CALIB_CSOT, &outX, &outY);
+    CHECK(outX < 250U);
+    CHECK(outY < 260U);
+
+    UkePenHandCalibratePanelPoint(UKE_PEN_X_MAX, UKE_PEN_Y_MAX,
+                                  UKE_PEN_X_MAX, UKE_PEN_Y_MAX,
+                                  UKE_PEN_PANEL_CALIB_CSOT, &outX, &outY);
+    CHECK_EQ(outX, UKE_PEN_X_MAX);
+    CHECK_EQ(outY, UKE_PEN_Y_MAX);
+
+    /* Midpoint remains invariant for both Tianma and CSOT panels. */
+    UkePenHandCalibratePanelPoint(UKE_PEN_X_MAX / 2U, UKE_PEN_Y_MAX / 2U,
+                                  UKE_PEN_X_MAX, UKE_PEN_Y_MAX,
+                                  UKE_PEN_PANEL_CALIB_TIANMA, &outX, &outY);
+    CHECK_EQ(outX, UKE_PEN_X_MAX / 2U);
+    CHECK_EQ(outY, UKE_PEN_Y_MAX / 2U);
+
+    /* P81c CSOT parse emits centi-degree fields as well as whole-degree fields. */
+    cfg.model = UKE_PEN_MODEL_P81C;
+    cfg.panel_type = UKE_PEN_PANEL_CALIB_CSOT;
+    MakeHandFrame(0U, UKE_PEN_HAND_MARKER_CONTACT);
+    PutTip(20U, 5U, 900, 3U, 30U, 900);
+    PutRing(22U, 5U, 500, 3U, 31U, 500);
+    CHECK_EQ(UkePenHandParseEx(g_frame, sizeof g_frame, &cfg, 0U, &r), 1);
+    CHECK_EQ(r.valid, 1U);
+    CHECK(r.tilt_x_centi != 0 || r.tilt_y_centi != 0);
+}
+
 int main(void)
 {
     TestConstants();
@@ -339,6 +386,7 @@ int main(void)
     TestBaselineAndAdjacentBandBlending();
     TestPresenceHysteresis();
     TestTiltLutAndRotation();
+    TestCentiDegreeAndPanelCalibration();
 
     printf("UKE_PEN_HAND_TEST checks=%u failures=%u\n", g_checks, g_failures);
     if (g_failures == 0U) {

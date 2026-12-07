@@ -154,6 +154,33 @@ def build_arm64_driver() -> dict:
     return {"path": sys_unsigned, "binds": verify_wdf_bind(sys_unsigned)}
 
 
+def build_arm64_hidfix() -> dict:
+    e = env_arm64()
+    sys_unsigned = OUT_ARM64 / "uke_pen_hidfix_unsigned.sys"
+    run_step([
+        str(VC / "bin/Hostx64/arm64/cl.exe"),
+        "/nologo", "/TC", "/W4", "/WX", "/wd4324", "/O2", "/Brepro", "/Zi", "/kernel", "/GS", "/Zl",
+        "/D_ARM64_", "/DARM64", "/DUKE_KERNEL_BUILD=1",
+        "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33",
+        "/DKMDF_MINIMUM_VERSION_REQUIRED=33",
+        "/DNTDDI_VERSION=0x0A00000C", "/D_WIN32_WINNT=0x0A00",
+        "/I" + str(ROOT / "hidfix"),
+        "/I" + str(ROOT / "src"),
+        str(ROOT / "hidfix/uke_pen_hidfix_proto.c"),
+        str(ROOT / "hidfix/uke_pen_hidfix.c"),
+        "/Fe" + str(sys_unsigned),
+        "/link", "/driver", "/subsystem:native", "/entry:FxDriverEntry", "/DEBUG",
+        "/nodefaultlib", "/incremental:no", "/integritycheck",
+        "bufferoverflowfastfailk.lib",
+        "wdfdriverentry.lib", "wdfldr.lib", "libcntpr.lib",
+        "ntoskrnl.lib", "hal.lib",
+    ], OUT_ARM64, e, OUT_ARM64 / "hidfix-build.log")
+
+    run_step([str(VC / "bin/Hostx64/arm64/dumpbin.exe"), "/headers", str(sys_unsigned)],
+             OUT_ARM64, e, OUT_ARM64 / "hidfix-headers.log")
+    return {"path": sys_unsigned, "binds": verify_wdf_bind(sys_unsigned)}
+
+
 def env_arm64_user() -> dict:
     e = os.environ.copy()
     e["PATH"] = str(VC / "bin/Hostx64/arm64") + os.pathsep + e["PATH"]
@@ -240,9 +267,25 @@ def main() -> None:
                         OUT_X64 / "hand-test.log").strip()
     print(hand_out)
 
+    hidfix_test_exe = OUT_X64 / "uke_pen_hidfix_test.exe"
+    run_step([
+        str(VC / "bin/Hostx64/x64/cl.exe"),
+        "/nologo", "/TC", "/std:c11", "/W4", "/WX", "/O2", "/Brepro",
+        "/D_CRT_SECURE_NO_WARNINGS",
+        "/I" + str(ROOT / "hidfix"),
+        "/I" + str(ROOT / "src"),
+        str(ROOT / "tests/uke_pen_hidfix_test.c"),
+        str(ROOT / "hidfix/uke_pen_hidfix_proto.c"),
+        "/Fe" + str(hidfix_test_exe),
+    ], OUT_X64, e64, OUT_X64 / "hidfix-build.log")
+    hidfix_out = run_step([str(hidfix_test_exe)], OUT_X64, e64,
+                          OUT_X64 / "hidfix-test.log").strip()
+    print(hidfix_out)
+
     bridge = build_bridge()
     build_panel_capture()
     driver = build_arm64_driver()
+    hidfix = build_arm64_hidfix()
     sys_unsigned = driver["path"]
     pdb_dst = OUT_SYM / "uke_pen.pdb"
     pdb_src = OUT_ARM64 / "uke_pen_unsigned.pdb"
@@ -254,15 +297,28 @@ def main() -> None:
     shutil.copy2(sys_unsigned, pkg_sys)
     shutil.copy2(ROOT / "uke_pen.inf", pkg_inf)
 
+    pkg_hidfix_dir = OUT_PKG / "hidfix"
+    pkg_hidfix_dir.mkdir(parents=True, exist_ok=True)
+    pkg_hidfix_sys = pkg_hidfix_dir / "uke_pen_hidfix.sys"
+    pkg_hidfix_inf = pkg_hidfix_dir / "uke_pen_hidfix.inf"
+    shutil.copy2(hidfix["path"], pkg_hidfix_sys)
+    shutil.copy2(ROOT / "hidfix/uke_pen_hidfix.inf", pkg_hidfix_inf)
+
     infverif = WDK_X64 / f"tools/{VERSION}/x64/infverif.exe"
     run_step([str(infverif), "/v", str(pkg_inf)], OUT_PKG,
              os.environ.copy(), OUT_PKG / "infverif.log")
+    run_step([str(infverif), "/v", str(pkg_hidfix_inf)], pkg_hidfix_dir,
+             os.environ.copy(), pkg_hidfix_dir / "infverif.log")
 
     inf2cat = WDK_X64 / f"bin/{VERSION}/x86/Inf2Cat.exe"
     run_step([str(inf2cat), f"/driver:{OUT_PKG}", "/os:10_VB_ARM64"],
              OUT_PKG, os.environ.copy(), OUT_PKG / "inf2cat.log")
+    run_step([str(inf2cat), f"/driver:{pkg_hidfix_dir}", "/os:10_VB_ARM64"],
+             pkg_hidfix_dir, os.environ.copy(), pkg_hidfix_dir / "inf2cat.log")
     pkg_cat = OUT_PKG / "uke_pen.cat"
     assert pkg_cat.exists(), "Inf2Cat did not produce uke_pen.cat"
+    pkg_hidfix_cat = pkg_hidfix_dir / "uke_pen_hidfix.cat"
+    assert pkg_hidfix_cat.exists(), "Inf2Cat did not produce uke_pen_hidfix.cat"
 
     headers = (OUT_ARM64 / "headers.log").read_text(encoding="utf-8", errors="replace")
     machine_ok = "AA64" in headers
@@ -274,11 +330,16 @@ def main() -> None:
         "x64_unit_test_output": test_out,
         "x64_hand_test_passed": "UKE_PEN_HAND_TEST=PASS" in hand_out,
         "x64_hand_test_output": hand_out,
+        "x64_hidfix_test_passed": "UKE_PEN_HIDFIX_TEST=PASS" in hidfix_out,
+        "x64_hidfix_test_output": hidfix_out,
         "hand_test_sha256": sha(hand_test_exe),
         "hand_parser_source_sha256": sha(ROOT / "src/uke_pen_hand.c"),
         "hand_parser_header_sha256": sha(ROOT / "src/uke_pen_hand.h"),
         "bridge": {k: str(v) for k, v in bridge.items()} if bridge else None,
         "binds": driver["binds"],
+        "hidfix_binds": hidfix["binds"],
+        "hidfix_arm64_sys_sha256": sha(hidfix["path"]),
+        "hidfix_cat_sha256": sha(pkg_hidfix_cat),
         "arm64_machine_aa64": machine_ok,
         "arm64_sys_bytes": sys_unsigned.stat().st_size,
         "arm64_sys_sha256": sha(sys_unsigned),

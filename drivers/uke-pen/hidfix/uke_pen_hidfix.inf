@@ -10,7 +10,7 @@ Signature   = "$WINDOWS NT$"
 Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ProviderName%
-DriverVer   = 12/05/2026,1.0.0.7
+DriverVer   = 12/07/2026,1.0.0.8
 CatalogFile = uke_pen_hidfix.cat
 PnpLockdown = 1
 
@@ -31,6 +31,7 @@ ExcludeFromSelect = *
 
 [UkePenHidFixModels.NTarm64.10.0...16299]
 %UkePenHidFix.DeviceDesc% = UkePenHidFix_Inst, BTHLEDevice\{00001812-0000-1000-8000-00805f9b34fb}_Dev_VID&010022_PID&5081
+%UkePenHidFixM80p.DeviceDesc% = UkePenHidFix_Inst, BTHLEDevice\{00001812-0000-1000-8000-00805f9b34fb}_Dev_VID&010022_PID&4D80
 
 [UkePenHidFix_Inst.NT]
 Include   = hidbthle.inf
@@ -77,5 +78,6 @@ KmdfLibraryVersion = 1.33
 ProviderName              = "UKE WoA Project"
 ManufacturerName          = "Xiaomi-UKE Community"
 DiskName                  = "Xiaomi Focus Pen Pro HID Descriptor Fix Disk"
-UkePenHidFix.DeviceDesc   = "Xiaomi Focus Pen Pro BLE HID Device (Descriptor Fix)"
-UkePenHidFix.ServiceDesc  = "Xiaomi Focus Pen Pro HID Descriptor Filter"
+UkePenHidFix.DeviceDesc     = "Xiaomi Focus Pen Pro BLE HID Device (Native Filter)"
+UkePenHidFixM80p.DeviceDesc = "Xiaomi Focus Pen BLE HID Device (Native Filter)"
+UkePenHidFix.ServiceDesc    = "Xiaomi Focus Pen BLE HID Filter"

@@ -34,7 +34,7 @@ CoreConfig MakeDefaultConfig() {
 
 bool HasServiceEvidence(const Advertisement& ad) {
     return ad.hasHidService || ad.hasBatteryService ||
-           ad.hasXiaomiManufacturerData;
+           ad.hasXiaomiPenService || ad.hasXiaomiManufacturerData;
 }
 
 }  // namespace
@@ -120,8 +120,12 @@ MatchResult MatchAdvertisement(const PenIdentity& identity,
 
     const std::string adName = NormalizeName(ad.localName);
     const std::string penName = NormalizeName(identity.name);
-    const bool nameMatches =
+    const std::string penProName = NormalizeName(identity.secondaryName);
+    const bool primaryMatch =
         !penName.empty() && EqualsCaseInsensitiveAscii(adName, penName);
+    const bool secondaryMatch =
+        !penProName.empty() && EqualsCaseInsensitiveAscii(adName, penProName);
+    const bool nameMatches = primaryMatch || secondaryMatch;
     const bool addressMatches =
         identity.address != 0 && ad.address == identity.address;
     const bool evidence = HasServiceEvidence(ad);
@@ -494,6 +498,15 @@ Decision AutoPairCore::OnActionDropped(std::int64_t nowMs) {
     }
 
     return decision;
+}
+
+bool AutoPairCore::SetTargetAddress(std::uint64_t newAddress) {
+    if (newAddress == 0 || newAddress == config_.identity.address) {
+        return false;
+    }
+    config_.identity.address = newAddress;
+    Reset();
+    return true;
 }
 
 void AutoPairCore::Reset() {

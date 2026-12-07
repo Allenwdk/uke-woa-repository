@@ -805,6 +805,56 @@ int main(void)
         CHECK(UkeTouchHandCaptureReady(&slot, t0 + 300000ULL) == 0);
     }
 
+    /* 18. Persistent pen mode request, palm rejection window, disable plan & torn-frame checks */
+    {
+        UKE_TOUCH_PEN_MODE_REQ modeReq;
+        UKE_TOUCH_PEN_INIT_PLAN disablePlan;
+        uke_u8 handRaw[UKE_TOUCH_THP_FRAME_SIZE];
+        uke_u32 en = 0U, sw = 0U;
+        uke_u64 deadline;
+
+        CHECK(sizeof(UKE_TOUCH_PEN_MODE_REQ) == 16U);
+        CHECK(sizeof(UKE_TOUCH_PEN_ACTIVE_REQ) == 16U);
+        CHECK((uke_u32)IOCTL_UKE_TOUCH_SET_PEN_MODE == 0x0022A418U);
+        CHECK((uke_u32)IOCTL_UKE_TOUCH_SET_PEN_ACTIVE == 0x0022A41CU);
+
+        memset(&modeReq, 0, sizeof(modeReq));
+        CHECK(UkeTouchValidatePenModeReq(&modeReq, &en, &sw) == 0);
+        modeReq.Size = sizeof(modeReq);
+        modeReq.Version = UKE_TOUCH_PEN_ABI_VERSION;
+        modeReq.Enable = 1U;
+        modeReq.SwitchState = 0U;
+        CHECK(UkeTouchValidatePenModeReq(&modeReq, &en, &sw) == 1);
+        CHECK(en == 1U && sw == UKE_TOUCH_PEN_SWITCH_P81C);
+        modeReq.SwitchState = UKE_TOUCH_PEN_SWITCH_M80P;
+        CHECK(UkeTouchValidatePenModeReq(&modeReq, &en, &sw) == 1);
+        CHECK(en == 1U && sw == UKE_TOUCH_PEN_SWITCH_M80P);
+        modeReq.Enable = 0U;
+        CHECK(UkeTouchValidatePenModeReq(&modeReq, &en, &sw) == 1);
+        CHECK(en == 0U);
+
+        UkeTouchPenBuildDisablePlan(0x11C400U, &disablePlan);
+        CHECK(disablePlan.Count == 1U);
+        CHECK(disablePlan.Steps[0].WireLen == 6U);
+        CHECK(disablePlan.Steps[0].Wire[1] == 0xBFU && disablePlan.Steps[0].Wire[4] == 0x00U);
+
+        deadline = UkeTouchComputePalmRejectDeadline(1000000ULL, 1U, 0U);
+        CHECK(deadline == 1000000ULL + 2500000ULL);
+        CHECK(UkeTouchPalmRejectActive(1000000ULL, deadline) == 1);
+        CHECK(UkeTouchPalmRejectActive(deadline - 1ULL, deadline) == 1);
+        CHECK(UkeTouchPalmRejectActive(deadline, deadline) == 0);
+        CHECK(UkeTouchPalmRejectActive(1000000ULL, 0ULL) == 0);
+        CHECK(UkeTouchComputePalmRejectDeadline(1000000ULL, 1U, 5000U) == 1000000ULL + 10000000ULL);
+        CHECK(UkeTouchComputePalmRejectDeadline(1000000ULL, 0U, 5000U) == 1000000ULL + 2500000ULL);
+
+        BuildValidThpFrame(handRaw, 400U, 0);
+        handRaw[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] = UKE_TOUCH_PEN_SUBTYPE_HAND;
+        CHECK(UkeTouchIsPenHandFrameTorn(handRaw, sizeof(handRaw)) == 0);
+        /* Corrupt outer crc complement */
+        handRaw[UKE_TOUCH_THP_HDR_OFFSET + 12U] ^= 0x01U;
+        CHECK(UkeTouchIsPenHandFrameTorn(handRaw, sizeof(handRaw)) == 1);
+    }
+
     printf("UKE_TOUCH_HID_HOST_TEST=PASS (%u assertions)\n", g_UkeTouchChecks);
     return 0;
 }

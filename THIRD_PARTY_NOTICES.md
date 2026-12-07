@@ -64,7 +64,7 @@ _Touch/pen protocol or driver reference; no code copied unless marked._
 | [edk2-porting/nt36xxx_win](https://github.com/edk2-porting/nt36xxx_win) | MIT | GitHub license API | Novatek touch reference | no |
 | [gus33000/FocalTechTouch](https://github.com/gus33000/FocalTechTouch) | MIT | GitHub license API | touch driver reference | no |
 | [theR4K/SynapticsTouch](https://github.com/theR4K/SynapticsTouch) | not recorded | not verified | touch driver reference | no |
-| [Allenwdk/NativeFocusPenPro](https://github.com/Allenwdk/NativeFocusPenPro) | BSD-2-Clause-Patent | SOURCES SRC-10 | pen report map reference | no |
+| [Allenwdk/NativeFocusPenPro](https://github.com/Allenwdk/NativeFocusPenPro) | BSD-2-Clause-Patent | SOURCES SRC-10 | pen report map, CSOT/Tianma edge calibration, and stroke continuity constants (contributed by upstream author under MIT in `drivers/uke-pen`; BSD-2-Clause-Patent text in `LICENSES/BSD-2-Clause-Patent.txt`) | author-contributed (MIT) |
 | [Allenwdk/UniXNU-uke](https://github.com/Allenwdk/UniXNU-uke) | BSD-2-Clause-Patent | raw LICENSE probe | uke prior art | no |
 
 ### GPU and shader toolchain

@@ -9,7 +9,7 @@ Signature   = "$WINDOWS NT$"
 Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ProviderName%
-DriverVer   = 12/06/2026,1.0.0.15
+DriverVer   = 12/07/2026,1.0.0.16
 CatalogFile = uke_touch_hid.cat
 PnpLockdown = 1
 
@@ -42,6 +42,9 @@ AddReg = UkeTouch_HW_AddReg
 
 [UkeTouch_HW_AddReg]
 HKR,,"LowerFilters",0x00010000,"vhf"
+HKR,,"PenEnable",0x00010001,1
+HKR,,"PenSwitchState",0x00010001,3
+HKR,,"PenPalmReject",0x00010001,1
 
 [UkeTouch_Inst.NT.Services]
 AddService = uke_touch_hid, 0x00000002, UkeTouch_Service_Inst

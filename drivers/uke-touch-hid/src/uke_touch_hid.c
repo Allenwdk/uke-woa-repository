@@ -125,6 +125,12 @@ typedef struct _UKE_TOUCH_CTX {
     uke_u32         PenTouchFrames;
     BOOLEAN         PenHandPresent;
     BOOLEAN         PenEnable;
+    BOOLEAN         PenPalmRejectEnabled;
+    BOOLEAN         PenModeApplied;
+    uke_u32         PenModeAppliedState;
+    UINT64          PenPalmRejectUntil100ns;
+    LONG            PenPalmSuppressedFrames;
+    LONG            PenTornRetries;
     uke_u32         PenSwitchState;
     NTSTATUS        PenStylusStatus;
     NTSTATUS        PenSwitchStatus;
@@ -1156,8 +1162,17 @@ static VOID UkeTouchProbeTrim(PUKE_TOUCH_CTX Ctx)
                     }
                 }
 
+                if (Ctx->PenEnable != FALSE && Ctx->FwScanning != FALSE) {
+                    NTSTATUS penSt = UkeTouchPenIssueInitCommands(Ctx);
+                    if (NT_SUCCESS(penSt)) {
+                        WdfSpinLockAcquire(Ctx->PenLock);
+                        Ctx->PenModeApplied = TRUE;
+                        Ctx->PenModeAppliedState = Ctx->PenSwitchState;
+                        WdfSpinLockRelease(Ctx->PenLock);
+                        (void)UkeTouchStartScanning(Ctx);
+                    }
+                }
                 (void)UkeTouchSpiSetPage(Ctx, Ctx->EventBufAddr);
-                /* D0 always starts in touch-only mode. */
                 InterlockedExchange(&Ctx->TrimReady, 1);
                 Ctx->LastProbeStatus = STATUS_SUCCESS;
                 return;
@@ -1266,6 +1281,8 @@ static VOID UkeTouchRecordTelemetry(PUKE_TOUCH_CTX Ctx)
     DECLARE_CONST_UNICODE_STRING(uHandFrames, L"HandFrames");
     DECLARE_CONST_UNICODE_STRING(uPostureFrames, L"PostureFrames");
     DECLARE_CONST_UNICODE_STRING(uTouchFrames, L"TouchFrames");
+    DECLARE_CONST_UNICODE_STRING(uPalmSupp, L"PenPalmSuppressedFrames");
+    DECLARE_CONST_UNICODE_STRING(uTornRetries, L"PenTornRetries");
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
@@ -1356,6 +1373,8 @@ static VOID UkeTouchRecordTelemetry(PUKE_TOUCH_CTX Ctx)
         (void)WdfRegistryAssignULong(key, &uHandFrames, penHandFrames);
         (void)WdfRegistryAssignULong(key, &uPostureFrames, penPostureFrames);
         (void)WdfRegistryAssignULong(key, &uTouchFrames, penTouchFrames);
+        (void)WdfRegistryAssignULong(key, &uPalmSupp, (ULONG)InterlockedCompareExchange(&Ctx->PenPalmSuppressedFrames, 0, 0));
+        (void)WdfRegistryAssignULong(key, &uTornRetries, (ULONG)InterlockedCompareExchange(&Ctx->PenTornRetries, 0, 0));
         WdfRegistryClose(key);
     }
 }
@@ -1458,6 +1477,12 @@ static VOID UkeTouchPenFillInfo(PUKE_TOUCH_CTX Ctx, UKE_PEN_INFO *OutInfo)
             OutInfo->Flags |= UKE_PEN_INFO_FLAG_PEN_SWITCH_OK;
         }
     }
+    if (Ctx->LcdIdValue != 0U && Ctx->LcdIdValue != 0xFFU) {
+        OutInfo->Flags |= UKE_PEN_INFO_FLAG_PANEL_CSOT;
+    }
+    if (Ctx->PenPalmRejectEnabled != FALSE) {
+        OutInfo->Flags |= UKE_PEN_INFO_FLAG_PALM_REJECT;
+    }
     OutInfo->Sequence = Ctx->PenSequence;
     OutInfo->LastFrameFlags = Ctx->PenFrame.Flags;
     OutInfo->FramesCaptured = Ctx->PenFramesPublished;
@@ -1529,6 +1554,78 @@ static NTSTATUS UkeTouchStartPenTrial(PUKE_TOUCH_CTX Ctx, ULONG PenSwitchState)
     return status;
 }
 
+static NTSTATUS UkeTouchSetPenModePersistent(
+    PUKE_TOUCH_CTX Ctx,
+    ULONG Enable,
+    ULONG SwitchState
+)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG normState = (SwitchState == UKE_TOUCH_PEN_SWITCH_M80P)
+        ? UKE_TOUCH_PEN_SWITCH_M80P : UKE_TOUCH_PEN_SWITCH_P81C;
+    BOOLEAN needApply = FALSE;
+    BOOLEAN wasApplied = FALSE;
+
+    if (Ctx == NULL || Ctx->ReadLock == NULL || Ctx->PenLock == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    WdfWaitLockAcquire(Ctx->ReadLock, NULL);
+    if (Ctx->PenTrialTimer != NULL) {
+        (void)WdfTimerStop(Ctx->PenTrialTimer, FALSE);
+    }
+    Ctx->TrialUsed = FALSE;
+
+    WdfSpinLockAcquire(Ctx->PenLock);
+    Ctx->PenEnable = (Enable != 0U) ? TRUE : FALSE;
+    Ctx->PenSwitchState = normState;
+    wasApplied = Ctx->PenModeApplied;
+    needApply = (Ctx->PenEnable != FALSE &&
+                 (!Ctx->PenModeApplied || Ctx->PenModeAppliedState != normState))
+        ? TRUE : FALSE;
+    WdfSpinLockRelease(Ctx->PenLock);
+
+    if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) != 0 &&
+        InterlockedCompareExchange(&Ctx->TrimReady, 0, 0) != 0 &&
+        Ctx->FwScanning != FALSE) {
+        if (Enable != 0U) {
+            if (needApply) {
+                WdfSpinLockAcquire(Ctx->PenLock);
+                Ctx->PenStylusStatus = STATUS_PENDING;
+                Ctx->PenSwitchStatus = STATUS_PENDING;
+                WdfSpinLockRelease(Ctx->PenLock);
+                status = UkeTouchPenIssueInitCommands(Ctx);
+                if (NT_SUCCESS(status)) {
+                    WdfSpinLockAcquire(Ctx->PenLock);
+                    Ctx->PenModeApplied = TRUE;
+                    Ctx->PenModeAppliedState = normState;
+                    WdfSpinLockRelease(Ctx->PenLock);
+                    status = UkeTouchStartScanning(Ctx);
+                    if (NT_SUCCESS(status)) {
+                        status = UkeTouchSpiSetPage(Ctx, Ctx->EventBufAddr);
+                    }
+                }
+            }
+        } else if (wasApplied) {
+            UKE_TOUCH_PEN_INIT_PLAN disablePlan;
+            uke_u32 attempts = 0U;
+            UkeTouchPenBuildDisablePlan(Ctx->EventBufAddr, &disablePlan);
+            status = UkeTouchPenSendInitStep(Ctx, &disablePlan.Steps[0], &attempts);
+            WdfSpinLockAcquire(Ctx->PenLock);
+            Ctx->PenModeApplied = FALSE;
+            Ctx->PenStylusStatus = status;
+            Ctx->PenStylusAttempts = attempts;
+            WdfSpinLockRelease(Ctx->PenLock);
+            (void)UkeTouchStartScanning(Ctx);
+            (void)UkeTouchSpiSetPage(Ctx, Ctx->EventBufAddr);
+            UkeTouchPenPublishInvalid(Ctx);
+        }
+    }
+    UkeTouchRecordTelemetry(Ctx);
+    WdfWaitLockRelease(Ctx->ReadLock);
+    return status;
+}
+
 /*
  * Producer IOCTLs.  GET_PEN_INFO always answers with UKE_PEN_INFO.
  * GET_PEN_FRAME answers with the 40-byte UKE_PEN_FRAME record, plus the raw
@@ -1587,6 +1684,48 @@ static VOID EvtIoDeviceControl(
             ? UKE_TOUCH_PEN_SWITCH_P81C : UKE_TOUCH_PEN_SWITCH_M80P;
         status = (InputBufferLength || OutputBufferLength)
             ? STATUS_INVALID_PARAMETER : UkeTouchStartPenTrial(ctx, penSwitchState);
+        WdfRequestComplete(Request, status);
+        return;
+    }
+    if (IoControlCode == IOCTL_UKE_TOUCH_SET_PEN_MODE) {
+        UKE_TOUCH_PEN_MODE_REQ *req = NULL;
+        uke_u32 en = 0U;
+        uke_u32 sw = UKE_TOUCH_PEN_SWITCH_P81C;
+        if (OutputBufferLength != 0U || InputBufferLength < sizeof(*req)) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (UkeTouchValidatePenModeReq(req, &en, &sw) == 0) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = UkeTouchSetPenModePersistent(ctx, (ULONG)en, (ULONG)sw);
+            }
+        }
+        WdfRequestComplete(Request, status);
+        return;
+    }
+    if (IoControlCode == IOCTL_UKE_TOUCH_SET_PEN_ACTIVE) {
+        UKE_TOUCH_PEN_ACTIVE_REQ *req = NULL;
+        if (OutputBufferLength != 0U || InputBufferLength < sizeof(*req)) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (req->Size != (UINT32)sizeof(*req) ||
+                req->Version != UKE_TOUCH_PEN_ABI_VERSION) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                UINT64 deadline = UkeTouchComputePalmRejectDeadline(
+                    KeQueryInterruptTime(), req->PenInRange, req->HoldMs);
+                WdfSpinLockAcquire(ctx->PenLock);
+                ctx->PenPalmRejectUntil100ns = deadline;
+                WdfSpinLockRelease(ctx->PenLock);
+                status = STATUS_SUCCESS;
+            }
+        }
         WdfRequestComplete(Request, status);
         return;
     }
@@ -1688,6 +1827,16 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         WdfWaitLockRelease(ctx->ReadLock);
         return;
     }
+    if (ctx->PenEnable != FALSE &&
+        UkeTouchIsPenHandFrameTorn(ctx->ThpFrameBuf, UKE_TOUCH_THP_FRAME_SIZE) != 0) {
+        InterlockedIncrement(&ctx->PenTornRetries);
+        status = UkeTouchSpiReadAddr(ctx, ctx->EventBufAddr, ctx->ThpFrameBuf, UKE_TOUCH_THP_FRAME_SIZE);
+        if (!NT_SUCCESS(status) ||
+            UkeTouchIsPenHandFrameTorn(ctx->ThpFrameBuf, UKE_TOUCH_THP_FRAME_SIZE) != 0) {
+            WdfWaitLockRelease(ctx->ReadLock);
+            return;
+        }
+    }
     ctx->ThpFramesRead++;
 
     /*
@@ -1715,6 +1864,49 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         }
         WdfWaitLockRelease(ctx->ReadLock);
         return;
+    }
+
+    {
+        UINT64 palmDeadline = 0ULL;
+        BOOLEAN palmRejectOn = FALSE;
+
+        WdfSpinLockAcquire(ctx->PenLock);
+        palmRejectOn = ctx->PenPalmRejectEnabled;
+        palmDeadline = ctx->PenPalmRejectUntil100ns;
+        WdfSpinLockRelease(ctx->PenLock);
+
+        if (palmRejectOn != FALSE &&
+            UkeTouchPalmRejectActive(KeQueryInterruptTime(), palmDeadline) != 0) {
+            if (ctx->PrevContactCount > 0U) {
+                UKE_TOUCH_CONTACT releaseContacts[UKE_TOUCH_MAX_CONTACTS];
+                uke_u32 releaseCount = 0U;
+                ctx->ScanTicks += 80U;
+                UkeTouchMergeLiftContacts(
+                    ctx->PrevContacts,
+                    ctx->PrevContactCount,
+                    NULL,
+                    0U,
+                    releaseContacts,
+                    UKE_TOUCH_MAX_CONTACTS,
+                    &releaseCount
+                );
+                if (releaseCount > 0U) {
+                    HID_XFER_PACKET pkt;
+                    UkeTouchBuildInputReport(releaseContacts, releaseCount, ctx->ScanTicks, ctx->InputReport);
+                    pkt.reportBuffer = ctx->InputReport;
+                    pkt.reportBufferLen = UKE_TOUCH_INPUT_REPORT_LEN;
+                    pkt.reportId = UKE_TOUCH_REPORT_ID_INPUT;
+                    if (NT_SUCCESS(VhfReadReportSubmit(ctx->VhfHandle, &pkt))) {
+                        ctx->HidReportsSent++;
+                    }
+                }
+                ctx->PrevContactCount = 0U;
+                ctx->LastContactCount = 0U;
+            }
+            InterlockedIncrement(&ctx->PenPalmSuppressedFrames);
+            WdfWaitLockRelease(ctx->ReadLock);
+            return;
+        }
     }
 
     {
@@ -2146,10 +2338,20 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
     ctx->TrialUsed = FALSE;
     ctx->TrialBaselineFrames = 0;
-    WdfSpinLockAcquire(ctx->PenLock);
-    ctx->PenEnable = FALSE;
-    ctx->PenSwitchState = UKE_TOUCH_PEN_SWITCH_M80P;
-    WdfSpinLockRelease(ctx->PenLock);
+    {
+        ULONG regPenEn = UkeTouchReadDeviceDword(Device, L"PenEnable", 0U);
+        ULONG regPenSw = UkeTouchReadDeviceDword(Device, L"PenSwitchState", UKE_TOUCH_PEN_SWITCH_P81C);
+        ULONG regPalm = UkeTouchReadDeviceDword(Device, L"PenPalmReject", 1U);
+        WdfSpinLockAcquire(ctx->PenLock);
+        ctx->PenEnable = (regPenEn != 0U) ? TRUE : FALSE;
+        ctx->PenSwitchState = (regPenSw == UKE_TOUCH_PEN_SWITCH_M80P)
+            ? UKE_TOUCH_PEN_SWITCH_M80P : UKE_TOUCH_PEN_SWITCH_P81C;
+        ctx->PenPalmRejectEnabled = (regPalm != 0U) ? TRUE : FALSE;
+        ctx->PenModeApplied = FALSE;
+        ctx->PenModeAppliedState = 0U;
+        ctx->PenPalmRejectUntil100ns = 0ULL;
+        WdfSpinLockRelease(ctx->PenLock);
+    }
     WdfWaitLockRelease(ctx->ReadLock);
     /* A new power session starts with no published capture. */
     UkeTouchPenPublishInvalid(ctx);

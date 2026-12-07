@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+/* SPDX-License-Identifier: MIT */
 #pragma once
 
 /*
@@ -93,6 +93,14 @@ DEFINE_GUID(
  * and returns the most recent capture of any subtype. */
 #define IOCTL_UKE_TOUCH_GET_HAND_CAPTURE CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_TOUCH_PEN_IOCTL_BASE + 4U, METHOD_BUFFERED, FILE_READ_DATA)
 
+#define IOCTL_UKE_TOUCH_TRIAL_P81C CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_TOUCH_PEN_IOCTL_BASE + 5U, METHOD_BUFFERED, FILE_WRITE_DATA)
+
+#define IOCTL_UKE_TOUCH_SET_PEN_MODE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_TOUCH_PEN_IOCTL_BASE + 6U, METHOD_BUFFERED, FILE_WRITE_DATA)
+
+#define IOCTL_UKE_TOUCH_SET_PEN_ACTIVE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, UKE_TOUCH_PEN_IOCTL_BASE + 7U, METHOD_BUFFERED, FILE_WRITE_DATA)
+
 /*
  * Raw capture geometry.  The Novatek THP frame is 5432 bytes; the final 296
  * bytes (offset 5136) are outside the touch checksum.  The frame subtype byte
@@ -133,6 +141,8 @@ DEFINE_GUID(
 #define UKE_PEN_FRAME_FLAG_POSTURE          0x00000002U  /* subtype 0x11 auxiliary stylus/posture */
 #define UKE_PEN_FRAME_FLAG_VALID            0x00000004U  /* record carries a captured SPI frame */
 #define UKE_PEN_FRAME_FLAG_TAIL_NONZERO     0x00000008U  /* bytes 5136..5431 are not all zero */
+#define UKE_PEN_FRAME_FLAG_MODE_M80P        0x00000010U  /* panel acknowledged mode 1 */
+#define UKE_PEN_FRAME_FLAG_MODE_P81C        0x00000020U  /* panel acknowledged mode 3 */
 
 /*
  * Published capture record.  Exactly 40 bytes on x64 and ARM64; unchanged
@@ -178,6 +188,22 @@ typedef struct _UKE_TOUCH_HAND_CAPTURE {
 #define UKE_PEN_INFO_FLAG_PEN_ENABLE        0x00000002U  /* registry PenEnable == 1 */
 #define UKE_PEN_INFO_FLAG_PEN_SWITCH_OK     0x00000004U  /* stylus-enable and pen-switch acknowledged */
 #define UKE_PEN_INFO_FLAG_HAND_CAPTURE      0x00000008U  /* GET_HAND_CAPTURE supported, even when empty */
+#define UKE_PEN_INFO_FLAG_PANEL_CSOT        0x00000010U  /* LcdId != 0 (CSOT panel); 0 = Tianma */
+#define UKE_PEN_INFO_FLAG_PALM_REJECT       0x00000020U  /* pen-in-range palm suppression enabled */
+
+typedef struct _UKE_TOUCH_PEN_MODE_REQ {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 Enable;
+    UINT32 SwitchState;
+} UKE_TOUCH_PEN_MODE_REQ;
+
+typedef struct _UKE_TOUCH_PEN_ACTIVE_REQ {
+    UINT32 Size;
+    UINT32 Version;
+    UINT32 PenInRange;
+    UINT32 HoldMs;
+} UKE_TOUCH_PEN_ACTIVE_REQ;
 
 /*
  * Diagnostic snapshot for IOCTL_UKE_TOUCH_GET_PEN_INFO.  Exactly 132 bytes.
@@ -278,6 +304,8 @@ C_ASSERT((UKE_PEN_FRAME_FLAG_HAND & UKE_PEN_FRAME_FLAG_POSTURE) == 0U);
 C_ASSERT((UKE_PEN_FRAME_FLAG_HAND & UKE_PEN_FRAME_FLAG_VALID) == 0U);
 C_ASSERT((UKE_PEN_FRAME_FLAG_POSTURE & UKE_PEN_FRAME_FLAG_VALID) == 0U);
 C_ASSERT((UKE_PEN_FRAME_FLAG_VALID & UKE_PEN_FRAME_FLAG_TAIL_NONZERO) == 0U);
+C_ASSERT(sizeof(UKE_TOUCH_PEN_MODE_REQ) == 16U);
+C_ASSERT(sizeof(UKE_TOUCH_PEN_ACTIVE_REQ) == 16U);
 #endif
 
 #ifdef __cplusplus

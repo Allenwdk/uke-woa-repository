@@ -1537,3 +1537,138 @@ uke_u32 UkeTouchPenFrameResponseLength(uke_u32 outputBufferLength)
     }
     return 0U;
 }
+
+void UkeTouchPenBuildDisablePlan(
+    uke_u32 eventBufAddr,
+    UKE_TOUCH_PEN_INIT_PLAN *outPlan
+)
+{
+    UKE_TOUCH_PEN_INIT_STEP *step;
+
+    if (outPlan == 0) {
+        return;
+    }
+    UkePenZeroBytes(outPlan, (uke_u32)sizeof(*outPlan));
+    outPlan->Count = 1U;
+    outPlan->SwitchState = UKE_TOUCH_PEN_SWITCH_P81C;
+    step = &outPlan->Steps[0];
+    step->Addr = eventBufAddr | UKE_NVT_EVENT_HOST_CMD_OFF;
+    UkeTouchBuildSetPageCmd(step->Addr, step->PageCmd);
+    /* Raw CTP_SPI_WRITE {0x50|0x80, 0xBF, 0x04, 0x00, 0x00, 0x00} = stylus disable */
+    step->Wire[0] = (uke_u8)(UKE_NVT_EVENT_HOST_CMD_OFF | 0x80U);
+    step->Wire[1] = 0xBFU;
+    step->Wire[2] = 0x04U;
+    step->Wire[3] = 0x00U;
+    step->Wire[4] = 0x00U;
+    step->Wire[5] = 0x00U;
+    step->WireLen = 6U;
+    step->AckTx[0] = (uke_u8)UKE_NVT_EVENT_HOST_CMD_OFF;
+    step->AckTx[1] = 0xFFU;
+    step->AckTx[2] = 0U;
+    step->AckLen = 3U;
+    step->AckIndex = 2U;
+    step->MaxAttempts = UKE_TOUCH_PEN_STYLUS_RETRIES;
+    step->DelayMs = UKE_TOUCH_PEN_CMD_DELAY_MS;
+    step->RetryDelayMs = UKE_TOUCH_PEN_CMD_RETRY_DELAY_MS;
+}
+
+int UkeTouchValidatePenModeReq(
+    const UKE_TOUCH_PEN_MODE_REQ *req,
+    uke_u32 *outEnable,
+    uke_u32 *outSwitchState
+)
+{
+    if (req == 0 ||
+        req->Size != (UINT32)sizeof(*req) ||
+        req->Version != UKE_TOUCH_PEN_ABI_VERSION) {
+        return 0;
+    }
+    if (outEnable != 0) {
+        *outEnable = (req->Enable != 0U) ? 1U : 0U;
+    }
+    if (outSwitchState != 0) {
+        *outSwitchState = (req->SwitchState == UKE_TOUCH_PEN_SWITCH_M80P)
+            ? UKE_TOUCH_PEN_SWITCH_M80P : UKE_TOUCH_PEN_SWITCH_P81C;
+    }
+    return 1;
+}
+
+uke_u64 UkeTouchComputePalmRejectDeadline(
+    uke_u64 now100ns,
+    uke_u32 penInRange,
+    uke_u32 holdMs
+)
+{
+    uke_u32 clamped = holdMs;
+
+    if (clamped == 0U) {
+        clamped = 250U;
+    } else if (clamped < 50U) {
+        clamped = 50U;
+    } else if (clamped > 1000U) {
+        clamped = 1000U;
+    }
+    if (penInRange == 0U && clamped > 250U) {
+        clamped = 250U;
+    }
+    return now100ns + ((uke_u64)clamped * 10000ULL);
+}
+
+int UkeTouchPalmRejectActive(
+    uke_u64 now100ns,
+    uke_u64 deadline100ns
+)
+{
+    return (deadline100ns != 0ULL && now100ns < deadline100ns) ? 1 : 0;
+}
+
+int UkeTouchIsPenHandFrameTorn(
+    const uke_u8 *frame5432,
+    uke_u32 frameLen
+)
+{
+    const uke_u8 *h;
+    const uke_u8 *trailer;
+    uke_u16 crc;
+    uke_u16 invCrc;
+    uke_u32 mk;
+    uke_u32 invMk;
+    uke_u32 count;
+    uke_u32 limit;
+    uke_u32 sum;
+    uke_u32 off;
+
+    if (frame5432 == 0 || frameLen < UKE_TOUCH_THP_FRAME_SIZE) {
+        return 0;
+    }
+    if (UkeTouchFrameSubtype(frame5432, frameLen) != UKE_TOUCH_PEN_SUBTYPE_HAND) {
+        return 0;
+    }
+    h = frame5432 + UKE_TOUCH_THP_HDR_OFFSET;
+    crc = ReadLe16(h + 4);
+    invCrc = ReadLe16(h + 12);
+    mk = ReadLe32(h + 8);
+    invMk = ReadLe32(h + 16);
+    if (invCrc != (uke_u16)(crc ^ 0xFFFFU) || invMk != ~mk) {
+        return 1;
+    }
+
+    /* Check inner pen additive checksum trailer at packet + 3940 if present. */
+    trailer = h + 3940U;
+    crc = ReadLe16(trailer + 4);
+    invCrc = ReadLe16(trailer + 12);
+    count = ReadLe32(trailer + 8);
+    invMk = ReadLe32(trailer + 16);
+    if (count > 0U && count <= 980U &&
+        invCrc == (uke_u16)(crc ^ 0xFFFFU) && invMk == ~count) {
+        limit = 20U + (count * 4U);
+        sum = (uke_u32)crc;
+        for (off = 20U; off < limit; off += 2U) {
+            sum += (uke_u32)ReadLe16(h + off);
+        }
+        if ((sum & 0xFFFFU) != 0U) {
+            return 1;
+        }
+    }
+    return 0;
+}

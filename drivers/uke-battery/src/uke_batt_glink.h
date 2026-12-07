@@ -113,9 +113,13 @@ extern "C" {
  * and live pen-pmic-attached.json capture. */
 #define UKE_PMIC_XM_PROP_PEN_MAC_LO         0x5FU   /* bits 31..0 of 48-bit pen BLE address */
 #define UKE_PMIC_XM_PROP_PEN_MAC_HI         0x60U   /* bits 47..32 of 48-bit pen BLE address */
+#define UKE_PMIC_XM_PROP_PEN_TX_CURRENT     0x61U   /* wireless TX current (signed) */
+#define UKE_PMIC_XM_PROP_PEN_TX_VOLTAGE     0x62U   /* wireless TX voltage */
 #define UKE_PMIC_XM_PROP_PEN_SOC            0x63U   /* 0..100 % */
 #define UKE_PMIC_XM_PROP_PEN_HALL3          0x64U   /* 0/1 (attached = 0) */
 #define UKE_PMIC_XM_PROP_PEN_HALL4          0x65U   /* 0/1 (attached = 1) */
+#define UKE_PMIC_XM_PROP_PEN_TX_STATE       0x6AU   /* 0=off, 201=active wireless TX */
+#define UKE_PMIC_PEN_TX_STATE_CHARGING      201U
 
 #define UKE_PEN_VALID_MAC_LO                0x01U
 #define UKE_PEN_VALID_MAC_HI                0x02U
@@ -124,6 +128,10 @@ extern "C" {
 #define UKE_PEN_VALID_HALL4                 0x10U
 #define UKE_PEN_VALID_MAC                   (UKE_PEN_VALID_MAC_LO | UKE_PEN_VALID_MAC_HI)
 #define UKE_PEN_VALID_ALL                   0x1FU
+
+#define UKE_PEN_VALID_TX_CURRENT            0x20U
+#define UKE_PEN_VALID_TX_VOLTAGE            0x40U
+#define UKE_PEN_VALID_TX_STATE              0x80U
 
 /* Atomic v1 volatile dock snapshot contract (PEN-DOCK-2026-12-02.md / UkePenAutoPair 1.2.3). */
 #define UKE_PEN_DOCK_PUBLISHER_VERSION      1U
@@ -208,13 +216,18 @@ typedef struct _UKE_PMIC_BATT_DATA {
     uke_u32 ChargePumpMainCurrentRaw;
     uke_u32 ChargePumpSlaveCurrentRaw;
     uke_u32 ChargePumpBusVoltageRaw;
-    /* Read-only pen charger/identification telemetry (XM_GET 0x5F/0x60/0x63/0x64/0x65). */
+    /* Read-only pen charger/identification telemetry (XM_GET 0x5F/0x60/0x61/0x62/0x63/0x64/0x65/0x6A). */
     uke_u32 PenMacLo;
     uke_u32 PenMacHi;
     uke_u32 PenSoc;
     uke_u32 PenHall3;
     uke_u32 PenHall4;
     uke_u32 PenValidMask;
+    uke_i32 PenTxCurrent;
+    uke_u32 PenTxVoltage;
+    uke_u32 PenTxState;
+    uke_u8  PenCharging;
+    uke_u32 PenTxValidMask;
 } UKE_PMIC_BATT_DATA;
 
 /* Exact 48-byte REG_BINARY written atomically to Parameters\PenDockLive\PenDockSnapshot. */
@@ -278,6 +291,7 @@ int UkePmicCombinePenMac(uke_u32 macLo, uke_u32 macHi16, uke_u64 *outMac);
 int UkePmicIsValidPenMac(uke_u64 mac);
 int UkePmicFormatPenMac(uke_u64 mac, uke_wchar out[18]);
 int UkePmicGetPenMac(const UKE_PMIC_BATT_DATA *data, uke_u64 *outMac);
+uke_u32 UkePmicIsPenCharging(const UKE_PMIC_BATT_DATA *data);
 void UkePmicBuildPenDockSnapshot(
     const UKE_PMIC_BATT_DATA *data,
     uke_u64 *inoutSequence,
