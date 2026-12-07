@@ -22,7 +22,7 @@ Windows on ARM drivers for the Xiaomi Pad 7 (`uke`, Qualcomm SM7675, Adreno 732)
 
 | Path | Contents |
 |---|---|
-| `drivers/` | 26 MIT-licensed drivers |
+| `drivers/` | 27 MIT-licensed drivers |
 | `gpl/uke-touch-thp/` | GPL-3.0-or-later offline THP decoder |
 | `docs/` | Architecture, driver status, build, safety, references, firmware |
 | `tools/` | `uke_build.py`, `verify_repo.py`, `gen_hw_db.py`, `gen_sbom.py`, `cut_release.py`, `sync_from_woa.py`, `apply_license.py` |
@@ -62,6 +62,7 @@ Windows on ARM drivers for the Xiaomi Pad 7 (`uke`, Qualcomm SM7675, Adreno 732)
 | `uke-camera` | ACCEPTED | SM7675 dual-camera pure-kernel AVStream (ks.sys) driver exposing native Windows Camera interfaces for Rear OV13B10 and Front OV08D10. |
 | `uke-soc-arb` | ACCEPTED | SM7675 shared SoC resource arbiter (RPMh, apps_smmu, GCC clocks, AOSS QMP, TCSR3). |
 | `uke-qtee` | ACCEPTED | Standalone Qualcomm QTEE / Mink SMCInvoke transport driver with read-only RPMB (`0x2000`) and RAM `FILE_SERVICE` (`0x000A`) listeners. |
+| `uke-ppm-pep` | ACCEPTED | Native Windows PPM PEP (`PoFxRegisterPlugin`) driving SM7675 3-cluster EPSS DVFS across Silver, Gold, and Prime cores. |
 | `uke-gpu` | RESEARCHING | Adreno 732 WDDM GPU core (SMMU, VA, context, memory, alloc/fault/sched); offline verified, no physical GPU validation claim. |
 | `uke-touch-thp` | OFFLINE | Offline decoder for the 5432-byte Novatek THP frame format (60x40 matrix, geometry check, contact tracking). |
 

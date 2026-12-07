@@ -1,0 +1,66 @@
+; SPDX-License-Identifier: MIT
+;
+; uke_ppm_pep.inf
+; Xiaomi Pad 7 (SM7675 / xiaomi-uke) Native Windows PPM PEP Driver (WDM)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/06/2026,1.0.0.3
+CatalogFile = uke_ppm_pep.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+uke_ppm_pep.sys = 1
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%ManufacturerName% = UkePpmPepModels,NTarm64.10.0...16299
+
+[UkePpmPepModels.NTarm64.10.0...16299]
+%UkePpmPep.DeviceDesc% = UkePpmPep_Inst, ROOT\UKE_PPM_PEP
+
+[UkePpmPep_Inst.NT]
+CopyFiles = UkePpmPep_CopyFiles
+
+[UkePpmPep_CopyFiles]
+uke_ppm_pep.sys,,,0x00000100
+
+[UkePpmPep_Inst.NT.HW]
+AddReg = UkePpmPep_Security_AddReg
+
+[UkePpmPep_Security_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[UkePpmPep_Inst.NT.Services]
+AddService = uke_ppm_pep, 0x00000002, UkePpmPep_Service_Inst
+
+[UkePpmPep_Service_Inst]
+DisplayName    = %UkePpmPep.ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 1 ; SERVICE_SYSTEM_START (must register PEP before FxPPM initializes)
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\uke_ppm_pep.sys
+LoadOrderGroup = System Bus Extender
+AddReg         = UkePpmPep_Params_AddReg
+
+[UkePpmPep_Params_AddReg]
+HKR,Parameters,ReadOnlyProbe,0x00010001,0
+
+[Strings]
+ProviderName          = "UKE WoA Project"
+ManufacturerName      = "Xiaomi-UKE Community"
+DiskName              = "UKE SM7675 Native PPM PEP Driver Disk"
+UkePpmPep.DeviceDesc  = "UKE SM7675 Native Processor Power Management PEP"
+UkePpmPep.ServiceDesc = "UKE SM7675 Native PPM PEP Driver"

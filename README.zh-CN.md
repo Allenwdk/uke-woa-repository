@@ -22,7 +22,7 @@ Xiaomi Pad 7（`uke`，Qualcomm SM7675，Adreno 732）的 Windows on ARM 驱动�
 
 | 路径 | 内容 |
 |---|---|
-| `drivers/` | 26 个 MIT 驱动 |
+| `drivers/` | 27 个 MIT 驱动 |
 | `gpl/uke-touch-thp/` | GPL-3.0-or-later 离线 THP 解码组件 |
 | `docs/` | 架构、驱动状态、构建、安全、参考、固件 |
 | `tools/` | `uke_build.py`、`verify_repo.py`、`gen_hw_db.py`、`gen_sbom.py`、`cut_release.py`、`sync_from_woa.py`、`apply_license.py` |
@@ -62,6 +62,7 @@ Xiaomi Pad 7（`uke`，Qualcomm SM7675，Adreno 732）的 Windows on ARM 驱动�
 | `uke-camera` | ACCEPTED | SM7675 双摄纯内核 AVStream (`ks.sys`) 驱动，单 ACPI 节点原生暴露后摄 OV13B10（1024×576@30fps NV12）与前摄 OV08D10（1600×1200@30fps NV12）Windows 相机接口。 |
 | `uke-soc-arb` | ACCEPTED | SM7675 共享 SoC 资源仲裁驱动（RPMh、apps_smmu、GCC 时钟、AOSS QMP、TCSR3）。 |
 | `uke-qtee` | ACCEPTED | 独立可复用的 SM7675 Qualcomm QTEE / Mink SMCInvoke 传输驱动，内置只读 RPMB（`0x2000`）与内存态 `FILE_SERVICE`（`0x000A`）监听器。 |
+| `uke-ppm-pep` | ACCEPTED | 原生 Windows PPM PEP（`PoFxRegisterPlugin`）驱动，基于硬件 EPSS LUT 提供 Silver/Gold/Prime 三簇异构 DVFS 调频。 |
 | `uke-gpu` | RESEARCHING | Adreno 732 WDDM GPU 核心（SMMU、VA、上下文、内存、分配/故障/调度）；离线已验证，不做真机 GPU 验证声明。 |
 | `uke-touch-thp` | OFFLINE | 离线 Novatek THP 帧解码组件（5432 字节帧、60x40 矩阵、几何校验、触点跟踪）。 |
 

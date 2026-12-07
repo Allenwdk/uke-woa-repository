@@ -184,6 +184,7 @@ MODULE_PREFIXES: dict[str, tuple[str, ...]] = {
         "drivers/common/",
         "drivers/uke-soc-arb/",
         "drivers/uke-qtee/",
+        "drivers/uke-ppm-pep/",
         "drivers/uke-ufs/",
         "drivers/uke-gpio/",
         "drivers/uke-spmi/",
