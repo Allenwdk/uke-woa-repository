@@ -7,7 +7,7 @@
 
 ## Verification
 
-v1.0.0.4: Microsoft boot-drive & dump-mode compliant, strictly read-only UFS WLUN `0xC4` RPMB bridge (`"UKERPMB0"`), plus surgical GPT-metadata-only A/B slot switch & `bBootLunEn` miniport IOCTL (`"UKEGPT00"`, restricted to Primary LBA 1..5 / Backup last 16 LBAs on LUN 0/1/2/4); live-verified Slot B Windows <-> Slot A Android round-trip.
+v1.0.0.5: Fixed DIRQL `UkeUfsInterrupt` W1C ordering (`UFS_REG_IS` cleared with full `__dsb(_ARM64_BARRIER_SY)` barrier before sampling `UFS_REG_UTRLDBR`, plus bounded drain loop), added `StorPortSynchronizeAccess` slot synchronization across `HwStorStartIo`/`Abort`/`ResetLun`/`ResetBus`, and moved slot release after response decode; live-verified on Pad 7 under concurrent 4-worker random 4K/64K write/flush/read + DVFS stress with 0 Event ID 129/153 stalls. Builds cleanly on v1.0.0.4 boot-drive & dump-mode compliance, strictly read-only WLUN `0xC4` RPMB bridge (`"UKERPMB0"`), and surgical GPT-metadata-only A/B slot switch (`"UKEGPT00"`).
 
 ## Limits
 
