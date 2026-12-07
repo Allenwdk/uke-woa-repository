@@ -99,6 +99,8 @@ typedef uint64_t uke_u64;
 #define UKE_USB_SCPQ_TYPEC_REG_SNK_STS      0x06U
 #define UKE_USB_SCPQ_TYPEC_REG_SRC_STS      0x08U
 #define UKE_USB_SCPQ_TYPEC_REG_MISC_STS     0x0BU
+#define UKE_USB_SCPQ_TYPEC_CC_ATTACHED_BIT  (1U << 0U)
+#define UKE_USB_SCPQ_TYPEC_CC_ORIENT_BIT    (1U << 1U)
 #define UKE_USB_SCPQ_TYPEC_REG_MODE_CFG     0x44U
 #define UKE_USB_SCPQ_TYPEC_REG_VCONN_CTL    0x46U
 #define UKE_USB_SCPQ_TYPEC_EN_SNK_ONLY      0x02U
@@ -133,8 +135,11 @@ typedef uint64_t uke_u64;
 /* --- QMP USB3 Combo PHY (ssphy@0x088E8000, size 0x3000) --- */
 #define UKE_USB_QMP_PHY_BASE                0x088E8000ULL
 #define UKE_USB_QMP_PHY_SPAN                0x00003000U
-#define UKE_USB_QMP_COM_TYPEC_CTRL          0x0008U
+#define UKE_USB_QMP_COM_PHY_MODE_CTRL       0x0008U
+#define UKE_USB_QMP_COM_TYPEC_CTRL          0x0010U
 #define UKE_USB_QMP_COM_TYPEC_STATUS        0x0010U
+#define UKE_USB_QMP_TYPEC_SW_PORTSELECT     (1U << 0U)
+#define UKE_USB_QMP_TYPEC_SW_PORTSELECT_MUX (1U << 1U)
 #define UKE_USB_QMP_PCS_SW_RESET            0x1C00U
 #define UKE_USB_QMP_PCS_STATUS              0x1C14U
 #define UKE_USB_QMP_PCS_STATUS_PHYSTATUS    (1U << 6)
@@ -142,29 +147,60 @@ typedef uint64_t uke_u64;
 #define UKE_USB_QMP_PCS_START_CTRL          0x1C44U
 #define UKE_USB_QMP_INIT_SEQ_COUNT          167U
 
-/* --- WCD939x USB-C Audio/USB2 D+/D- Switch (I2C0 addr 0x0E, GPIO 119 reset) --- */
+#define UKE_USB_GCC_USB3_PHY_AUX_CBCR_OFF   0x0060U /* relative to UKE_USB_GCC_PRIM_BASE (0x00139000) */
+
+/* --- WCD939x USB-C Audio/USB2 D+/D- & DP AUX Switch (I2C0 addr 0x0E, GPIO 119 reset) --- */
 #define UKE_USB_WCD939X_I2C_ADDR            0x0EU
 #define UKE_USB_WCD939X_RESET_GPIO          119U
 #define UKE_USB_WCD939X_REG_PAGE_SEL        0x00U
+#define UKE_USB_WCD939X_REG_SBU_080         0x0080U
+#define UKE_USB_WCD939X_REG_SBU_081         0x0081U
+#define UKE_USB_WCD939X_REG_SBU_082         0x0082U
 #define UKE_USB_WCD939X_REG_SW_EN           0x0403U
 #define UKE_USB_WCD939X_REG_SW_SEL0         0x0404U
 #define UKE_USB_WCD939X_REG_SW_SEL1         0x0405U
+#define UKE_USB_WCD939X_REG_SW_STS0         0x0407U
 #define UKE_USB_WCD939X_REG_EQ1             0x0415U
 #define UKE_USB_WCD939X_REG_FUNC_EN         0x0419U
 #define UKE_USB_WCD939X_REG_USB_SS_CNTL     0x0433U
 #define UKE_USB_WCD939X_REG_CHIP_ID1        0x0439U
 #define UKE_USB_WCD939X_HOST_EQ_BW          0x08U /* DTS wcd-equ-bw-settings-host = <0x08> */
 
-/* --- DWC3 / xHCI Telemetry Offsets (0x0A600000, Read-Only in Windows companion) --- */
+/* --- DWC3 / xHCI Telemetry & Host Quirk Offsets (0x0A600000) --- */
+#define UKE_USB_GCC_PRIM_BASE               0x00139000ULL
+#define UKE_USB_GCC_USB30_PRIM_GDSCR_OFF    0x0004U
+#define UKE_USB_GCC_USB30_PRIM_MASTER_OFF   0x000CU
+#define UKE_USB_GCC_GDSCR_PWR_ON            (1U << 31U)
+#define UKE_USB_GCC_GDSCR_SW_COLLAPSE       (1U << 0U)
+#define UKE_USB_GCC_CBCR_CLK_OFF            (1U << 31U)
+
 #define UKE_USB_DWC3_BASE                   0x0A600000ULL
 #define UKE_USB_XHCI_USBCMD_OFF             0x0020U
 #define UKE_USB_XHCI_USBSTS_OFF             0x0024U
 #define UKE_USB_XHCI_PORTSC1_OFF            0x0420U
 #define UKE_USB_XHCI_PORTSC2_OFF            0x0430U
+#define UKE_USB_DWC3_GRXTHRCFG_OFF          0xC10CU
 #define UKE_USB_DWC3_GCTL_OFF               0xC110U
 #define UKE_USB_DWC3_GUSB2PHYCFG_OFF        0xC200U
 #define UKE_USB_DWC3_GUSB3PIPECTL_OFF       0xC2C0U
 #define UKE_USB_QSCRATCH_GENERAL_CFG_OFF    0xF8808U
+#define UKE_USB_QSCRATCH_PWR_STAT_OFF       0xF8858U
+#define UKE_USB_QSCRATCH_PWR_MASK_OFF       0xF885CU
+
+#define UKE_USB_DWC3_GCTL_PRTCAP_MASK       (0x3U << 12U)
+#define UKE_USB_DWC3_GCTL_PRTCAP_HOST       (0x1U << 12U)
+#define UKE_USB_DWC3_GCTL_DSBLCLKGTNG       (1U << 5U)
+#define UKE_USB_DWC3_GCTL_U2EXIT_LFPS       (1U << 6U)
+#define UKE_USB_DWC3_GUSB2PHYCFG_SUSPHY     (1U << 6U)
+#define UKE_USB_DWC3_GUSB2PHYCFG_ENBLSLPM   (1U << 8U)
+#define UKE_USB_DWC3_GUSB3PIPECTL_UXEXIT    (1U << 10U)
+#define UKE_USB_DWC3_GUSB3PIPECTL_UX_IN_PX  (1U << 27U)
+
+#define UKE_USB_QUIRK_DRIFT_GRXTHRCFG       (1U << 0U)
+#define UKE_USB_QUIRK_DRIFT_GCTL            (1U << 1U)
+#define UKE_USB_QUIRK_DRIFT_GUSB2PHYCFG     (1U << 2U)
+#define UKE_USB_QUIRK_DRIFT_GUSB3PIPECTL    (1U << 3U)
+#define UKE_USB_QUIRK_DRIFT_QSCRATCH_MASK   (1U << 4U)
 
 typedef struct _UKE_USB_REG_PAIR8 {
     uke_u8 Offset;
@@ -225,5 +261,29 @@ static __inline uke_u8 UkeUsbWcdOffsetOf(uke_u16 reg)
     return (uke_u8)(reg & 0xFFU);
 }
 
+typedef struct _UKE_USB_DWC3_QUIRK_EVAL {
+    uke_u32 TargetGrxThrCfg;
+    uke_u32 TargetGctl;
+    uke_u32 TargetGusb2PhyCfg;
+    uke_u32 TargetGusb3PipeCtl;
+    uke_u32 TargetQscratchPwrMask;
+    uke_u32 NeedsUpdateMask;
+} UKE_USB_DWC3_QUIRK_EVAL;
+
 void UkeUsbDecodePortSc(uke_u32 portsc, UKE_USB_PORTSC_INFO *outInfo);
 uke_u32 UkeUsbDecodeDwc3Role(uke_u32 gctl);
+int UkeUsbIsDwc3Clocked(uke_u32 gdscr, uke_u32 masterCbcr);
+int UkeUsbEvalTypecOrientation(
+    uke_u8 typecMiscSts,
+    uke_u32 qmpTypecCtrl,
+    uke_u32 *outTargetTypecCtrl
+);
+void UkeUsbEvalDwc3HostQuirks(
+    uke_u32 grxthrcfg,
+    uke_u32 gctl,
+    uke_u32 gusb2phycfg,
+    uke_u32 gusb3pipectl,
+    uke_u32 qscratchPwrMask,
+    UKE_USB_DWC3_QUIRK_EVAL *outEval
+);
+int UkeUsbWcdVerifyDpAuxStatus(int lane, uke_u8 reg407);

@@ -231,3 +231,114 @@ uke_u32 UkeUsbDecodeDwc3Role(uke_u32 gctl)
 {
     return (gctl >> 12U) & 0x03U;
 }
+
+int UkeUsbIsDwc3Clocked(uke_u32 gdscr, uke_u32 masterCbcr)
+{
+    if (gdscr == 0xFFFFFFFFU || masterCbcr == 0xFFFFFFFFU) {
+        return 0;
+    }
+    if ((gdscr & UKE_USB_GCC_GDSCR_PWR_ON) == 0U) {
+        return 0;
+    }
+    if ((gdscr & UKE_USB_GCC_GDSCR_SW_COLLAPSE) != 0U) {
+        return 0;
+    }
+    if ((masterCbcr & UKE_USB_GCC_CBCR_CLK_OFF) != 0U) {
+        return 0;
+    }
+    return 1;
+}
+
+int UkeUsbEvalTypecOrientation(
+    uke_u8 typecMiscSts,
+    uke_u32 qmpTypecCtrl,
+    uke_u32 *outTargetTypecCtrl
+)
+{
+    uke_u32 cc2;
+    uke_u32 target;
+
+    if ((typecMiscSts & UKE_USB_SCPQ_TYPEC_CC_ATTACHED_BIT) == 0U) {
+        return 0;
+    }
+    if (qmpTypecCtrl == 0xFFFFFFFFU) {
+        return 0;
+    }
+
+    cc2 = ((typecMiscSts & UKE_USB_SCPQ_TYPEC_CC_ORIENT_BIT) != 0U) ? UKE_USB_QMP_TYPEC_SW_PORTSELECT : 0U;
+    target = UKE_USB_QMP_TYPEC_SW_PORTSELECT_MUX | cc2;
+    if (outTargetTypecCtrl != 0) {
+        *outTargetTypecCtrl = target;
+    }
+    return ((qmpTypecCtrl & 0x03U) != target) ? 1 : 0;
+}
+
+void UkeUsbEvalDwc3HostQuirks(
+    uke_u32 grxthrcfg,
+    uke_u32 gctl,
+    uke_u32 gusb2phycfg,
+    uke_u32 gusb3pipectl,
+    uke_u32 qscratchPwrMask,
+    UKE_USB_DWC3_QUIRK_EVAL *outEval
+)
+{
+    uke_u32 mask = 0U;
+
+    if (outEval == 0) {
+        return;
+    }
+
+    outEval->TargetGrxThrCfg = 0U;
+    outEval->TargetGctl = gctl;
+    outEval->TargetGusb2PhyCfg = gusb2phycfg;
+    outEval->TargetGusb3PipeCtl = gusb3pipectl;
+    outEval->TargetQscratchPwrMask = 0U;
+    outEval->NeedsUpdateMask = 0U;
+
+    /* Skip evaluation when the DWC3 core registers read as unclocked/dead bus fabric. */
+    if (gctl == 0U || gctl == 0xFFFFFFFFU) {
+        return;
+    }
+
+    outEval->TargetGctl = (gctl & ~UKE_USB_DWC3_GCTL_PRTCAP_MASK) |
+                          UKE_USB_DWC3_GCTL_PRTCAP_HOST |
+                          UKE_USB_DWC3_GCTL_DSBLCLKGTNG |
+                          UKE_USB_DWC3_GCTL_U2EXIT_LFPS;
+    outEval->TargetGusb2PhyCfg = gusb2phycfg &
+                                 ~(UKE_USB_DWC3_GUSB2PHYCFG_SUSPHY | UKE_USB_DWC3_GUSB2PHYCFG_ENBLSLPM);
+    outEval->TargetGusb3PipeCtl = gusb3pipectl |
+                                  UKE_USB_DWC3_GUSB3PIPECTL_UXEXIT |
+                                  UKE_USB_DWC3_GUSB3PIPECTL_UX_IN_PX;
+
+    if (grxthrcfg != outEval->TargetGrxThrCfg) {
+        mask |= UKE_USB_QUIRK_DRIFT_GRXTHRCFG;
+    }
+    if (gctl != outEval->TargetGctl) {
+        mask |= UKE_USB_QUIRK_DRIFT_GCTL;
+    }
+    if (gusb2phycfg != outEval->TargetGusb2PhyCfg) {
+        mask |= UKE_USB_QUIRK_DRIFT_GUSB2PHYCFG;
+    }
+    if (gusb3pipectl != outEval->TargetGusb3PipeCtl) {
+        mask |= UKE_USB_QUIRK_DRIFT_GUSB3PIPECTL;
+    }
+    if (qscratchPwrMask != 0xFFFFFFFFU && qscratchPwrMask != outEval->TargetQscratchPwrMask) {
+        mask |= UKE_USB_QUIRK_DRIFT_QSCRATCH_MASK;
+    }
+
+    outEval->NeedsUpdateMask = mask;
+}
+
+int UkeUsbWcdVerifyDpAuxStatus(int lane, uke_u8 reg407)
+{
+    if (lane < 0) {
+        return 1;
+    }
+    if (lane == 0) {
+        return ((reg407 & 0xCCU) == 0x48U) ? 1 : 0;
+    }
+    if (lane == 1) {
+        return ((reg407 & 0xCCU) == 0x84U) ? 1 : 0;
+    }
+    return 0;
+}
