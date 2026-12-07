@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04T13:02:37",
+  "generated_at": "2026-12-07T07:31:03",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 394,
@@ -1445,41 +1445,6 @@
       "sha256": "fc37a6eb323d5c7fd7d6aa190ddc6de96f31966479e52171a586496e4f712dcd"
     },
     {
-      "path": "drivers/uke-spmi-buttons/README.md",
-      "size": 720,
-      "sha256": "51fe39e95f304ce23462cc634d023ad745f74517c4ef99885a34cf6cf71b88ab"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/build.py",
-      "size": 11879,
-      "sha256": "7494c605a30e77b9da923e34701b3c3d7d5c9d19b9fd0da1e789d42735155a9b"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/src/uke_spmi_buttons.c",
-      "size": 30538,
-      "sha256": "e09a04a58cd988d64e148516e278a09940e9409b55aeb0c9d1ecbb1b28339c31"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/src/uke_spmi_hw.c",
-      "size": 17341,
-      "sha256": "e2e083f27f1714cf1d953271953535e1d72d64692dd247f89c4f8cfca6f508f4"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/src/uke_spmi_hw.h",
-      "size": 8718,
-      "sha256": "46812e1669fd8a478f951152e0a2bd280e9187d11447aed04956e4f305b1d37a"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/tests/uke_spmi_buttons_host_test.c",
-      "size": 24315,
-      "sha256": "fbf22c7b171098219ef9e9bf304675f828a378a17498d5d018ae152c8e4972e7"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/uke_spmi_buttons.inf",
-      "size": 1671,
-      "sha256": "b82c450f624f168867ab47a15f3c35897f58e5d307a5a165dd8d2992fa19482d"
-    },
-    {
       "path": "drivers/uke-spmi/README.md",
       "size": 733,
       "sha256": "5b2542f2393bb1166879e37e64c188bbc5fcb029397ca64c0d95f489a2d11f17"
@@ -1518,6 +1483,41 @@
       "path": "drivers/uke-spmi/uke_spmi.inf",
       "size": 1449,
       "sha256": "263221c2b96b1ed11a21fca1f1b15aa6f868347cfa30d125cbe11541a3aabf71"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/README.md",
+      "size": 720,
+      "sha256": "51fe39e95f304ce23462cc634d023ad745f74517c4ef99885a34cf6cf71b88ab"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/build.py",
+      "size": 11879,
+      "sha256": "7494c605a30e77b9da923e34701b3c3d7d5c9d19b9fd0da1e789d42735155a9b"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/src/uke_spmi_buttons.c",
+      "size": 30538,
+      "sha256": "e09a04a58cd988d64e148516e278a09940e9409b55aeb0c9d1ecbb1b28339c31"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/src/uke_spmi_hw.c",
+      "size": 17341,
+      "sha256": "e2e083f27f1714cf1d953271953535e1d72d64692dd247f89c4f8cfca6f508f4"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/src/uke_spmi_hw.h",
+      "size": 8718,
+      "sha256": "46812e1669fd8a478f951152e0a2bd280e9187d11447aed04956e4f305b1d37a"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/tests/uke_spmi_buttons_host_test.c",
+      "size": 24315,
+      "sha256": "fbf22c7b171098219ef9e9bf304675f828a378a17498d5d018ae152c8e4972e7"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/uke_spmi_buttons.inf",
+      "size": 1671,
+      "sha256": "b82c450f624f168867ab47a15f3c35897f58e5d307a5a165dd8d2992fa19482d"
     },
     {
       "path": "drivers/uke-touch-hid/README.md",
@@ -1646,8 +1646,8 @@
     },
     {
       "path": "drivers/uke-usb-phy/README.md",
-      "size": 811,
-      "sha256": "80b613f7c9c614138e3aaf36e1f89c75c194fcf00ae1093e758a2c365b0a9182"
+      "size": 956,
+      "sha256": "a28d1f9d753de6b5ee14272801febaf8dd47c2dfb246fbf8460a797d97944173"
     },
     {
       "path": "drivers/uke-usb-phy/build.py",
@@ -1656,8 +1656,8 @@
     },
     {
       "path": "drivers/uke-usb-phy/src/uke_usb_phy.c",
-      "size": 44288,
-      "sha256": "4c1f229d6f4a83cc55f7d3153789b27a768c45fc1cdb844c6cc44cade59aa000"
+      "size": 45589,
+      "sha256": "6ff9aa20a0f28c4f437e9c70d1241bb7b0a3e01f7228d5600c110ddbd52a1045"
     },
     {
       "path": "drivers/uke-usb-phy/src/uke_usb_phy_hw.c",
@@ -1666,8 +1666,8 @@
     },
     {
       "path": "drivers/uke-usb-phy/src/uke_usb_phy_hw.h",
-      "size": 9266,
-      "sha256": "6710be15513f445767de0b9874103a96bf170ead3f2e1e9bebe002ef797fb8a1"
+      "size": 9474,
+      "sha256": "0209d2ba9c18ce7669c510a0d22db4e0cdea7416d1a1df7e6a5e62f26e0ab89f"
     },
     {
       "path": "drivers/uke-usb-phy/src/uke_usb_phy_ioctl.h",
@@ -1682,7 +1682,7 @@
     {
       "path": "drivers/uke-usb-phy/uke_usb_phy.inf",
       "size": 1714,
-      "sha256": "3da51a335dc50c79751366bb5cf90f5fe10967e65df4d0224bc7fb913abef4c9"
+      "sha256": "8540f94a369ba37dae05adf074dc1370cf58b81eada94e92b9810942c972e219"
     },
     {
       "path": "drivers/uke-wpss/README.md",
@@ -1946,8 +1946,8 @@
     },
     {
       "path": "tools/manifest/drivers.json",
-      "size": 25217,
-      "sha256": "6be6787a19052d2682f802365fe2b42f27936ff6678b1ab64a0de04f2ebe580c"
+      "size": 25294,
+      "sha256": "4340d61105830bcb1a68e38294d3ce914a2e6aba04fd4a93f834fd3a17333fdd"
     },
     {
       "path": "tools/manifest/references.json",

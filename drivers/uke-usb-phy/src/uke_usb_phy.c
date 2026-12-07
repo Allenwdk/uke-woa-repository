@@ -732,6 +732,7 @@ static VOID UkeUsbRefreshPhyAndControllerTelemetry(_Inout_ PUKE_USB_PHY_CTX Ctx,
         Ctx->Status.XhciUsbSts  = READ_REGISTER_ULONG(&page[UKE_USB_XHCI_USBSTS_OFF / 4U]);
         Ctx->Status.XhciPortSc1 = READ_REGISTER_ULONG(&page[UKE_USB_XHCI_PORTSC1_OFF / 4U]);
         Ctx->Status.XhciPortSc2 = READ_REGISTER_ULONG(&page[UKE_USB_XHCI_PORTSC2_OFF / 4U]);
+        UkeUsbWriteParamDword(L"XhciPortLi2", READ_REGISTER_ULONG(&page[UKE_USB_XHCI_PORTLI2_OFF / 4U]));
         MmUnmapIoSpace((PVOID)page, 0x1000U);
     }
 
@@ -741,6 +742,7 @@ static VOID UkeUsbRefreshPhyAndControllerTelemetry(_Inout_ PUKE_USB_PHY_CTX Ctx,
         Ctx->Status.Dwc3Gctl         = READ_REGISTER_ULONG(&page[(UKE_USB_DWC3_GCTL_OFF - 0xC000U) / 4U]);
         Ctx->Status.Dwc3Gusb2PhyCfg  = READ_REGISTER_ULONG(&page[(UKE_USB_DWC3_GUSB2PHYCFG_OFF - 0xC000U) / 4U]);
         Ctx->Status.Dwc3Gusb3PipeCtl = READ_REGISTER_ULONG(&page[(UKE_USB_DWC3_GUSB3PIPECTL_OFF - 0xC000U) / 4U]);
+        UkeUsbWriteParamDword(L"Dwc3GrxThrCfg", READ_REGISTER_ULONG(&page[(UKE_USB_DWC3_GRXTHRCFG_OFF - 0xC000U) / 4U]));
         MmUnmapIoSpace((PVOID)page, 0x1000U);
     }
 
@@ -845,6 +847,27 @@ static VOID UkeUsbPublishUefiTelemetry(VOID)
     }
 }
 
+static VOID UkeUsbTuneDwc31RxThreshold(VOID)
+{
+    PHYSICAL_ADDRESS pa;
+    volatile ULONG *page = NULL;
+
+    /* Clear UEFI-inherited DWC3.1 GRXTHRCFG (0xC10C) to prevent SuperSpeed RX throttling. */
+    pa.QuadPart = (LONGLONG)(UKE_USB_DWC3_BASE + 0xC000ULL);
+    page = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
+    if (page != NULL) {
+        ULONG gsnpsid = READ_REGISTER_ULONG(&page[(UKE_USB_DWC3_GSNPSID_OFF - 0xC000U) / 4U]);
+        ULONG grx     = READ_REGISTER_ULONG(&page[(UKE_USB_DWC3_GRXTHRCFG_OFF - 0xC000U) / 4U]);
+        if ((gsnpsid >> 16U) == UKE_USB_DWC31_GSNPSID_PREFIX && grx != 0x00000000U) {
+            UkeUsbWriteParamDword(L"Dwc3GrxThrCfgBefore", grx);
+            WRITE_REGISTER_ULONG(&page[(UKE_USB_DWC3_GRXTHRCFG_OFF - 0xC000U) / 4U], 0x00000000U);
+            UkeUsbBarrier();
+            UkeUsbWriteParamDword(L"Dwc3GrxThrCfg", READ_REGISTER_ULONG(&page[(UKE_USB_DWC3_GRXTHRCFG_OFF - 0xC000U) / 4U]));
+        }
+        MmUnmapIoSpace((PVOID)page, 0x1000U);
+    }
+}
+
 static VOID UkeUsbExecuteBringupLocked(_Inout_ PUKE_USB_PHY_CTX Ctx, _In_ BOOLEAN ApplyHost)
 {
     Ctx->Status.StructSize = (unsigned int)sizeof(UKE_USB_PHY_STATUS);
@@ -855,6 +878,7 @@ static VOID UkeUsbExecuteBringupLocked(_Inout_ PUKE_USB_PHY_CTX Ctx, _In_ BOOLEA
         (void)UkeUsbEnsureSmmuBypass(Ctx);
         (void)UkeUsbConfigureEusb2Repeater(Ctx, TRUE);
         (void)UkeUsbConfigureWcd939x(Ctx, TRUE);
+        UkeUsbTuneDwc31RxThreshold();
         UkeUsbRefreshPhyAndControllerTelemetry(Ctx, TRUE);
         Ctx->Status.ApplyCount++;
     } else {

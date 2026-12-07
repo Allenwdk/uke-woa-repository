@@ -7,7 +7,7 @@
 
 ## Verification
 
-Host tests pass; USB host gate passed; PnP status 0 in the golden baseline.
+v1.0.0.2: Host tests pass; USB host gate passed; PnP status 0; live-verified `UkeUsbTuneDwc31RxThreshold()` clearing DWC3.1 `GRXTHRCFG` (`0xC10C`) on `GSNPSID 0x3331xxxx` to restore full USB 3.2 Gen2 throughput on Pad 7.
 
 ## Limits
 

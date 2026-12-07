@@ -122,7 +122,7 @@
       "devices": [
         "ACPI\\UKEU0001"
       ],
-      "verified": "Host tests pass; USB host gate passed; PnP status 0 in the golden baseline.",
+      "verified": "v1.0.0.2: Host tests pass; USB host gate passed; PnP status 0; live-verified clearing DWC3.1 GRXTHRCFG (0xC10C) to restore full USB 3.2 Gen2 throughput.",
       "limits": "Companion driver only; the USB host controller stack is inbox Windows.",
       "summary": "SM7675 USB Type-C PHY and switch companion driver.",
       "summary_zh": "SM7675 USB Type-C PHY 与切换 companion 驱动。",
