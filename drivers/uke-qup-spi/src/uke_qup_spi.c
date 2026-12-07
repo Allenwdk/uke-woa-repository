@@ -32,6 +32,7 @@ ZwFlushBuffersFile(
 #define UKE_SPI_TIMEOUT_MS      500U
 #define UKE_GSI_CMD_TIMEOUT_MS  250U
 #define UKE_SPI_REG_MAX_CHARS   260U
+#define UKE_SPI_TELEMETRY_INTERVAL_100NS 100000000ULL /* 10 s */
 
 typedef struct _UKE_DMA_BUF {
     PVOID            Va;
@@ -209,6 +210,7 @@ typedef struct _UKE_SPI_DEV_CTX {
     WDFSPINLOCK     ReqLock;
     WDFTIMER        WatchdogTimer;
     WDFWORKITEM     TelemetryWorkItem;
+    ULONGLONG       LastTelemetryTime;
 
     PHYSICAL_ADDRESS SePhysBase;
     ULONG           SeSpan;
@@ -2499,7 +2501,13 @@ static VOID UkeSpiFinishRequest(
         Ctx->RtTraceCount++;
     }
     if (Ctx->TelemetryWorkItem != NULL) {
-        WdfWorkItemEnqueue(Ctx->TelemetryWorkItem);
+        ULONGLONG now100ns = KeQueryInterruptTime();
+        if (!NT_SUCCESS(FinalStatus) ||
+            Ctx->RtTraceCount <= 4U ||
+            (now100ns - Ctx->LastTelemetryTime) >= UKE_SPI_TELEMETRY_INTERVAL_100NS) {
+            Ctx->LastTelemetryTime = now100ns;
+            WdfWorkItemEnqueue(Ctx->TelemetryWorkItem);
+        }
     }
     SpbRequestComplete(Req, FinalStatus);
 }
@@ -2525,57 +2533,88 @@ static VOID UkeSpiCompleteRequest(PUKE_SPI_DEV_CTX Ctx, uke_u32 ExpectedSeq, NTS
     UkeSpiFinishRequest(Ctx, req, Ctx->NumSegments, Ctx->Segments, FinalStatus);
 }
 
+static VOID UkeSpiSetOpenKeyDword(_In_ HANDLE ParamsKey, _In_ PCWSTR ValueName, _In_ ULONG Value)
+{
+    UNICODE_STRING uValName;
+    RtlInitUnicodeString(&uValName, ValueName);
+    (void)ZwSetValueKey(ParamsKey, &uValName, 0, REG_DWORD, &Value, (ULONG)sizeof(Value));
+}
+
 static VOID EvtTelemetryWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(WdfWorkItemGetParentObject(WorkItem));
+    OBJECT_ATTRIBUTES oaSvc;
+    OBJECT_ATTRIBUTES oaParams;
+    HANDLE svcKey = NULL;
+    HANDLE paramsKey = NULL;
+    UNICODE_STRING paramsSubkey;
+    NTSTATUS status;
 
-    UkeSpiWriteParamDword(L"DbgKickCount", ctx->KickCount);
-    UkeSpiWriteParamDword(L"DbgIsrTotal", ctx->IsrTotal);
-    UkeSpiWriteParamDword(L"DbgIsrFalseCount", ctx->IsrFalseCount);
-    UkeSpiWriteParamDword(L"DbgDpcCount", ctx->DpcCount);
-    UkeSpiWriteParamDword(L"DbgTmoCount", ctx->TmoCount);
-    UkeSpiWriteParamDword(L"DbgLastMCmd0", ctx->LastMCmd0);
-    UkeSpiWriteParamDword(L"DbgLastSerClk", ctx->LastSerClk);
-    UkeSpiWriteParamDword(L"DbgKickMStat", ctx->LastKickMStat);
-    UkeSpiWriteParamDword(L"DbgKickGeniStat", ctx->LastKickGeniStat);
-    UkeSpiWriteParamDword(L"DbgKickGeniIos", ctx->LastKickGeniIos);
-    UkeSpiWriteParamDword(L"DbgKickTxStat", ctx->LastKickTxStat);
-    UkeSpiWriteParamDword(L"DbgIsrRawM", ctx->LastIsrRawM);
-    UkeSpiWriteParamDword(L"DbgIsrEnM", ctx->LastIsrEnM);
-    UkeSpiWriteParamDword(L"DbgIsrRawS", ctx->LastIsrRawS);
-    UkeSpiWriteParamDword(L"DbgIsrDmaTx", ctx->LastIsrDmaTx);
-    UkeSpiWriteParamDword(L"DbgIsrDmaRx", ctx->LastIsrDmaRx);
-    UkeSpiWriteParamDword(L"DbgIsrGeniStat", ctx->LastIsrGeniStat);
-    UkeSpiWriteParamDword(L"DbgTmoMStat", ctx->LastTmoMStat);
-    UkeSpiWriteParamDword(L"DbgTmoSStat", ctx->LastTmoSStat);
-    UkeSpiWriteParamDword(L"DbgTmoGeniStat", ctx->LastTmoGeniStat);
-    UkeSpiWriteParamDword(L"DbgTmoGeniIos", ctx->LastTmoGeniIos);
-    UkeSpiWriteParamDword(L"DbgTmoSeIrqEn", ctx->LastTmoSeIrqEn);
-    UkeSpiWriteParamDword(L"DbgTmoDmaMode", ctx->LastTmoDmaMode);
-    UkeSpiWriteParamDword(L"DbgTmoTxStat", ctx->LastTmoTxStat);
-    UkeSpiWriteParamDword(L"DbgTmoRxStat", ctx->LastTmoRxStat);
-    UkeSpiWriteParamDword(L"DbgTmoMCmdCtrl", ctx->LastTmoMCmdCtrl);
-    UkeSpiWriteParamDword(L"DbgLastFinalStatus", ctx->LastFinalStatus);
-    UkeSpiWriteParamDword(L"SpiRtStep", ctx->RtStep);
-    UkeSpiWriteParamDword(L"SpiRtTraceCount", ctx->RtTraceCount);
-    UkeSpiWriteParamDword(L"SpiRtIrql", ctx->RtIrql);
-    UkeSpiWriteParamDword(L"SpiRtForceFd", ctx->RtForceFd);
-    UkeSpiWriteParamDword(L"SpiRtXferCount", ctx->RtXferCount);
-    UkeSpiWriteParamDword(L"SpiRtDfsSlot", ctx->RtDfsSlot);
-    UkeSpiWriteParamDword(L"SpiRtDfsCoreHz", ctx->RtDfsCoreHz);
-    UkeSpiWriteParamDword(L"SpiRtLastStatus", ctx->RtLastStatus);
-
-    if (ctx->UseSeDma) {
-        UkeSpiWriteParamDword(L"SpiSeDmaXferCount", ctx->SeDmaXferCount);
-        UkeSpiWriteParamDword(L"SpiSeDmaErrCount", ctx->SeDmaErrCount);
-        UkeSpiWriteParamDword(L"SpiSeDmaTmoCount", ctx->SeDmaTmoCount);
-        UkeSpiWriteParamDword(L"SpiSeDmaLastStatus", ctx->SeDmaLastStatus);
-        UkeSpiWriteParamDword(L"SpiSeDmaLastTxIn", ctx->SeDmaLastTxIn);
-        UkeSpiWriteParamDword(L"SpiSeDmaLastRxIn", ctx->SeDmaLastRxIn);
-        UkeSpiWriteParamDword(L"SpiSeDmaLastDmaTxStat", ctx->SeDmaLastDmaTxStat);
-        UkeSpiWriteParamDword(L"SpiSeDmaLastDmaRxStat", ctx->SeDmaLastDmaRxStat);
-        UkeSpiWriteParamDword(L"SpiSeDmaLastMStat", ctx->SeDmaLastMStat);
+    if (ctx == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        g_UkeSpiSvcPath.Length == 0 || g_UkeSpiSvcPath.Buffer == NULL) {
+        return;
     }
+
+    InitializeObjectAttributes(&oaSvc, &g_UkeSpiSvcPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = ZwOpenKey(&svcKey, KEY_CREATE_SUB_KEY | KEY_SET_VALUE, &oaSvc);
+    if (!NT_SUCCESS(status)) {
+        return;
+    }
+
+    RtlInitUnicodeString(&paramsSubkey, L"Parameters");
+    InitializeObjectAttributes(&oaParams, &paramsSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, svcKey, NULL);
+    status = ZwCreateKey(&paramsKey, KEY_SET_VALUE, &oaParams, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
+    if (NT_SUCCESS(status)) {
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgKickCount", ctx->KickCount);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgIsrTotal", ctx->IsrTotal);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgIsrFalseCount", ctx->IsrFalseCount);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgDpcCount", ctx->DpcCount);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgTmoCount", ctx->TmoCount);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgLastMCmd0", ctx->LastMCmd0);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgLastSerClk", ctx->LastSerClk);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgKickMStat", ctx->LastKickMStat);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgKickGeniStat", ctx->LastKickGeniStat);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgKickGeniIos", ctx->LastKickGeniIos);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgKickTxStat", ctx->LastKickTxStat);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgIsrRawM", ctx->LastIsrRawM);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgIsrEnM", ctx->LastIsrEnM);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgIsrRawS", ctx->LastIsrRawS);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgIsrDmaTx", ctx->LastIsrDmaTx);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgIsrDmaRx", ctx->LastIsrDmaRx);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgIsrGeniStat", ctx->LastIsrGeniStat);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgTmoMStat", ctx->LastTmoMStat);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgTmoSStat", ctx->LastTmoSStat);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgTmoGeniStat", ctx->LastTmoGeniStat);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgTmoGeniIos", ctx->LastTmoGeniIos);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgTmoSeIrqEn", ctx->LastTmoSeIrqEn);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgTmoDmaMode", ctx->LastTmoDmaMode);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgTmoTxStat", ctx->LastTmoTxStat);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgTmoRxStat", ctx->LastTmoRxStat);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgTmoMCmdCtrl", ctx->LastTmoMCmdCtrl);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgLastFinalStatus", ctx->LastFinalStatus);
+        UkeSpiSetOpenKeyDword(paramsKey, L"SpiRtStep", ctx->RtStep);
+        UkeSpiSetOpenKeyDword(paramsKey, L"SpiRtTraceCount", ctx->RtTraceCount);
+        UkeSpiSetOpenKeyDword(paramsKey, L"SpiRtIrql", ctx->RtIrql);
+        UkeSpiSetOpenKeyDword(paramsKey, L"SpiRtForceFd", ctx->RtForceFd);
+        UkeSpiSetOpenKeyDword(paramsKey, L"SpiRtXferCount", ctx->RtXferCount);
+        UkeSpiSetOpenKeyDword(paramsKey, L"SpiRtDfsSlot", ctx->RtDfsSlot);
+        UkeSpiSetOpenKeyDword(paramsKey, L"SpiRtDfsCoreHz", ctx->RtDfsCoreHz);
+        UkeSpiSetOpenKeyDword(paramsKey, L"SpiRtLastStatus", ctx->RtLastStatus);
+
+        if (ctx->UseSeDma) {
+            UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaXferCount", ctx->SeDmaXferCount);
+            UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaErrCount", ctx->SeDmaErrCount);
+            UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaTmoCount", ctx->SeDmaTmoCount);
+            UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLastStatus", ctx->SeDmaLastStatus);
+            UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLastTxIn", ctx->SeDmaLastTxIn);
+            UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLastRxIn", ctx->SeDmaLastRxIn);
+            UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLastDmaTxStat", ctx->SeDmaLastDmaTxStat);
+            UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLastDmaRxStat", ctx->SeDmaLastDmaRxStat);
+            UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLastMStat", ctx->SeDmaLastMStat);
+        }
+        ZwClose(paramsKey);
+    }
+    ZwClose(svcKey);
 }
 
 static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)

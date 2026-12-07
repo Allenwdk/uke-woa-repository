@@ -410,6 +410,7 @@ static NTSTATUS UkeGpioEnableInterrupt(
     UkeGpioWriteReg(ctx, cfgOff, cfg);
     /* Clear any latched phantom interrupt on initial enable (pinctrl-msm.c L1186) */
     UkeGpioWriteReg(ctx, statusOff, 0U);
+    (void)UkeGpioReadReg(ctx, statusOff);
     if (EnableParameters->BankId < UKE_TLMM_TOTAL_BANKS &&
         EnableParameters->PinNumber < UKE_TLMM_PINS_PER_BANK) {
         ctx->TrackedIntrMask[EnableParameters->BankId] |= (1ULL << EnableParameters->PinNumber);
@@ -454,6 +455,7 @@ static NTSTATUS UkeGpioDisableInterrupt(
     cfg &= ~(UKE_TLMM_INTR_ENABLE_BIT | UKE_TLMM_INTR_RAW_STATUS_BIT | UKE_TLMM_INTR_WAKEUP_ENABLE_BIT);
     UkeGpioWriteReg(ctx, cfgOff, cfg);
     UkeGpioWriteReg(ctx, statusOff, 0U);
+    (void)UkeGpioReadReg(ctx, statusOff);
     if (DisableParameters->BankId < UKE_TLMM_TOTAL_BANKS &&
         DisableParameters->PinNumber < UKE_TLMM_PINS_PER_BANK) {
         ctx->TrackedIntrMask[DisableParameters->BankId] &= ~(1ULL << DisableParameters->PinNumber);
@@ -496,6 +498,7 @@ static NTSTATUS UkeGpioMaskInterrupts(
             newCfg = UkeGpioMaskIntrCfgValue(oldCfg);
             if (newCfg != oldCfg) {
                 UkeGpioWriteReg(ctx, cfgOff, newCfg);
+                (void)UkeGpioReadReg(ctx, cfgOff);
             }
         }
     }
@@ -532,6 +535,7 @@ static NTSTATUS UkeGpioUnmaskInterrupt(
         UkeGpioTranslatePolarity(InterruptParameters->Polarity)
     );
     UkeGpioWriteReg(ctx, cfgOff, cfg);
+    (void)UkeGpioReadReg(ctx, cfgOff);
     return STATUS_SUCCESS;
 }
 
@@ -566,11 +570,17 @@ static NTSTATUS UkeGpioQueryActiveInterrupts(
     }
 
     if (active == 0ULL) {
-        /* Scrub any untracked KPSS-targeted TLMM pin stuck asserting the shared level GSI 240 */
+        /* Scrub any untracked KPSS-targeted TLMM pin stuck asserting the shared level GSI 240.
+         * Never scrub pins in TrackedIntrMask: EnableInterrupt arms hardware before GpioClx
+         * updates EnabledMask, so a fast edge (e.g. NT36532 on wake) can race EnabledMask. */
         ULONG64 valid = UkeGpioBankValidMask(QueryActiveParameters->BankId);
+        ULONG64 tracked = (QueryActiveParameters->BankId < UKE_TLMM_TOTAL_BANKS)
+            ? ctx->TrackedIntrMask[QueryActiveParameters->BankId]
+            : 0ULL;
+        ULONG64 protectedMask = enabled | tracked;
         for (pin = 0; pin < pinCount; pin++) {
             uke_u32 cfgOff, statusOff;
-            if ((valid & (1ULL << pin)) == 0ULL || (enabled & (1ULL << pin)) != 0ULL) {
+            if ((valid & (1ULL << pin)) == 0ULL || (protectedMask & (1ULL << pin)) != 0ULL) {
                 continue;
             }
             if (UkeGpioPinOffset(ctx->TileOffset, QueryActiveParameters->BankId, pin, UKE_TLMM_REG_INTR_CFG, &cfgOff) &&
@@ -581,6 +591,7 @@ static NTSTATUS UkeGpioQueryActiveInterrupts(
                     (UkeGpioReadReg(ctx, statusOff) & UKE_TLMM_INTR_STATUS_BIT) != 0U) {
                     UkeGpioWriteReg(ctx, cfgOff, cfg & ~(UKE_TLMM_INTR_ENABLE_BIT | UKE_TLMM_INTR_RAW_STATUS_BIT));
                     UkeGpioWriteReg(ctx, statusOff, 0U);
+                    (void)UkeGpioReadReg(ctx, statusOff);
                 }
             }
         }
@@ -617,6 +628,7 @@ static NTSTATUS UkeGpioClearActiveInterrupts(
         }
         if (UkeGpioPinOffset(ctx->TileOffset, ClearParameters->BankId, pin, UKE_TLMM_REG_INTR_STATUS, &statusOff)) {
             UkeGpioWriteReg(ctx, statusOff, 0U);
+            (void)UkeGpioReadReg(ctx, statusOff);
         }
     }
 
@@ -704,6 +716,7 @@ static NTSTATUS UkeGpioReconfigureInterrupt(
     if (newCfg != oldCfg) {
         UkeGpioWriteReg(ctx, cfgOff, newCfg);
         UkeGpioWriteReg(ctx, statusOff, 0U);
+        (void)UkeGpioReadReg(ctx, statusOff);
     }
 
     return STATUS_SUCCESS;

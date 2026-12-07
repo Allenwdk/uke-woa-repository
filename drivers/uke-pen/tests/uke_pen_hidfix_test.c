@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <stdio.h>
 #include <string.h>
-#include "uke_pen_hidfix_proto.h"
+#include "../hidfix/uke_pen_hidfix_proto.h"
 
 static unsigned g_checks = 0U;
 static unsigned g_failures = 0U;

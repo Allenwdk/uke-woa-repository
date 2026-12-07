@@ -16,22 +16,30 @@
 #define UKE_TOUCH_POOL_TAG       'hcTU'
 #define UKE_TOUCH_SPI_BUF_SIZE   (UKE_TOUCH_MAX_SPI_PAYLOAD + UKE_TOUCH_SPI_TURNAROUND)
 #define UKE_TOUCH_SPB_TIMEOUT_MS 1500U
+#define UKE_TOUCH_POLL_IDLE_MS   50U
+#define UKE_TOUCH_POLL_CONFIRM_MS 10U
+#define UKE_TOUCH_POLL_FALLBACK_MS 4U
+#define UKE_TOUCH_TELEMETRY_INTERVAL_100NS 50000000ULL /* 5 s */
 
 typedef struct _UKE_TOUCH_CTX {
     WDFDEVICE       Device;
     WDFINTERRUPT    Interrupt;
     WDFWORKITEM     ReadWorkItem;
     WDFWORKITEM     ProbeWorkItem;
+    WDFWORKITEM     TelemetryWorkItem;
     WDFTIMER        PollTimer;
     WDFTIMER        PenTrialTimer;
     ULONG           TrialBaselineFrames;
     BOOLEAN         TrialUsed;
     WDFWAITLOCK     ReadLock;
+    WDFSPINLOCK     PollLock;
+    BOOLEAN         PollStopping;
     volatile ULONG *TlmmPin54;
     LONG            LastPollIsrCount;
     ULONG           StuckIrqTicks;
     ULONG           PollTriggerCount;
     BOOLEAN         PollFallbackActive;
+    ULONGLONG       LastTelemetryFlushTime;
     VHFHANDLE       VhfHandle;
     BOOLEAN         VhfStarted;
     volatile LONG   DeviceReady;
@@ -1283,6 +1291,15 @@ static VOID UkeTouchRecordTelemetry(PUKE_TOUCH_CTX Ctx)
     DECLARE_CONST_UNICODE_STRING(uTouchFrames, L"TouchFrames");
     DECLARE_CONST_UNICODE_STRING(uPalmSupp, L"PenPalmSuppressedFrames");
     DECLARE_CONST_UNICODE_STRING(uTornRetries, L"PenTornRetries");
+    DECLARE_CONST_UNICODE_STRING(uPollTrig, L"PollTriggerCount");
+    DECLARE_CONST_UNICODE_STRING(uPollFall, L"PollFallbackActive");
+    DECLARE_CONST_UNICODE_STRING(uWdgRst, L"WatchdogResets");
+    DECLARE_CONST_UNICODE_STRING(uPin54Cfg, L"Pin54Cfg");
+    DECLARE_CONST_UNICODE_STRING(uPin54Sts, L"Pin54Sts");
+    ULONG pin54Cfg = 0xFFFFFFFFU;
+    ULONG pin54Sts = 0xFFFFFFFFU;
+    ULONG pollTrig = 0U;
+    ULONG pollFall = 0U;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
@@ -1310,6 +1327,17 @@ static VOID UkeTouchRecordTelemetry(PUKE_TOUCH_CTX Ctx)
         penPostureFrames = (ULONG)Ctx->PenPostureFrames;
         penTouchFrames = (ULONG)Ctx->PenTouchFrames;
         WdfSpinLockRelease(Ctx->PenLock);
+    }
+
+    if (Ctx->PollLock != NULL) {
+        WdfSpinLockAcquire(Ctx->PollLock);
+        pollTrig = Ctx->PollTriggerCount;
+        pollFall = Ctx->PollFallbackActive ? 1U : 0U;
+        WdfSpinLockRelease(Ctx->PollLock);
+    }
+    if (Ctx->TlmmPin54 != NULL) {
+        pin54Cfg = READ_REGISTER_ULONG(&Ctx->TlmmPin54[0x08U / 4U]);
+        pin54Sts = READ_REGISTER_ULONG(&Ctx->TlmmPin54[0x0CU / 4U]);
     }
 
     if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
@@ -1375,7 +1403,37 @@ static VOID UkeTouchRecordTelemetry(PUKE_TOUCH_CTX Ctx)
         (void)WdfRegistryAssignULong(key, &uTouchFrames, penTouchFrames);
         (void)WdfRegistryAssignULong(key, &uPalmSupp, (ULONG)InterlockedCompareExchange(&Ctx->PenPalmSuppressedFrames, 0, 0));
         (void)WdfRegistryAssignULong(key, &uTornRetries, (ULONG)InterlockedCompareExchange(&Ctx->PenTornRetries, 0, 0));
+        (void)WdfRegistryAssignULong(key, &uPollTrig, pollTrig);
+        (void)WdfRegistryAssignULong(key, &uPollFall, pollFall);
+        (void)WdfRegistryAssignULong(key, &uWdgRst, Ctx->WatchdogResets);
+        (void)WdfRegistryAssignULong(key, &uPin54Cfg, pin54Cfg);
+        (void)WdfRegistryAssignULong(key, &uPin54Sts, pin54Sts);
         WdfRegistryClose(key);
+    }
+}
+
+static VOID EvtTelemetryWorkItem(_In_ WDFWORKITEM WorkItem)
+{
+    PUKE_TOUCH_CTX ctx = UkeTouchGetCtx(WdfWorkItemGetParentObject(WorkItem));
+
+    if (ctx == NULL || InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+        return;
+    }
+    UkeTouchRecordTelemetry(ctx);
+}
+
+static VOID UkeTouchMaybeScheduleTelemetry(PUKE_TOUCH_CTX Ctx, BOOLEAN Force)
+{
+    ULONGLONG now100ns;
+
+    if (Ctx == NULL || Ctx->TelemetryWorkItem == NULL ||
+        InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
+        return;
+    }
+    now100ns = KeQueryInterruptTime();
+    if (Force || (now100ns - Ctx->LastTelemetryFlushTime) >= UKE_TOUCH_TELEMETRY_INTERVAL_100NS) {
+        Ctx->LastTelemetryFlushTime = now100ns;
+        WdfWorkItemEnqueue(Ctx->TelemetryWorkItem);
     }
 }
 
@@ -1854,15 +1912,9 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
      * have already been published above with HAND/POSTURE in UKE_PEN_FRAME.
      */
     if (!UkeTouchFrameIsTouch(ctx->ThpFrameBuf, UKE_TOUCH_THP_FRAME_SIZE)) {
-        BOOLEAN shouldFlush = (ctx->ThpFramesRead == 1U);
-        if (!shouldFlush) {
-            ++ctx->TelemetryFlushCounter;
-            shouldFlush = ((ctx->TelemetryFlushCounter & 63U) == 0U);
-        }
-        if (shouldFlush) {
-            UkeTouchRecordTelemetry(ctx);
-        }
+        BOOLEAN forceFlush = (ctx->ThpFramesRead == 1U);
         WdfWaitLockRelease(ctx->ReadLock);
+        UkeTouchMaybeScheduleTelemetry(ctx, forceFlush);
         return;
     }
 
@@ -1930,10 +1982,18 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
                 (void)UkeTouchSpiWriteByte(ctx, ctx->SwrstN8Addr, UKE_NVT_CMD_SW_RST_IDLE);
                 if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
                     UkeTouchDelayMs(15U);
+                    (void)UkeTouchStartScanning(ctx);
+                    if (ctx->PenEnable) {
+                        (void)UkeTouchPenIssueInitCommands(ctx);
+                        (void)UkeTouchStartScanning(ctx);
+                    }
                     (void)UkeTouchSpiSetPage(ctx, ctx->EventBufAddr);
                 }
             }
             WdfWaitLockRelease(ctx->ReadLock);
+            if (resetCode != 0U) {
+                UkeTouchMaybeScheduleTelemetry(ctx, TRUE);
+            }
             return;
         }
 
@@ -1941,6 +2001,14 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
             ctx->ThpStrictOk++;
         } else if (relaxOk) {
             ctx->ThpRelaxedOk++;
+        }
+
+        if (relaxOk && ctx->PollFallbackActive && ctx->ThpFramesValid > 0U &&
+            (ULONG)fCnt == ctx->ThpLastCounter) {
+            /* High-res poll fallback read the same hardware scan counter twice; skip duplicate tracking. */
+            WdfWaitLockRelease(ctx->ReadLock);
+            UkeTouchMaybeScheduleTelemetry(ctx, FALSE);
+            return;
         }
 
         if (relaxOk && ctx->TrackCore != NULL &&
@@ -1991,11 +2059,6 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
             }
             if (ctx->ThpFramesValid == 1U) {
                 flushTelemetry = TRUE;
-            } else {
-                ++ctx->TelemetryFlushCounter;
-                if ((ctx->TelemetryFlushCounter & 63U) == 0U) {
-                    flushTelemetry = TRUE;
-                }
             }
         } else if (UkeTouchValidatePointChecksum(ctx->ThpFrameBuf, 65U)) {
             ctx->PointChecksumsOk++;
@@ -2003,12 +2066,10 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
             flushTelemetry = TRUE;
         }
 
-        if (flushTelemetry) {
-            UkeTouchRecordTelemetry(ctx);
-        }
+        WdfWaitLockRelease(ctx->ReadLock);
+        UkeTouchMaybeScheduleTelemetry(ctx, flushTelemetry);
+        return;
     }
-
-    WdfWaitLockRelease(ctx->ReadLock);
 }
 
 static VOID EvtProbeWorkItem(_In_ WDFWORKITEM WorkItem)
@@ -2080,38 +2141,62 @@ static VOID EvtPollTimer(_In_ WDFTIMER Timer)
     PUKE_TOUCH_CTX ctx = UkeTouchGetCtx(WdfTimerGetParentObject(Timer));
     LONG curIsr;
     ULONG sts;
+    ULONG nextMs = UKE_TOUCH_POLL_IDLE_MS;
+    BOOLEAN enqueueRead = FALSE;
 
-    if (ctx == NULL || ctx->TlmmPin54 == NULL ||
-        InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0 ||
-        InterlockedCompareExchange(&ctx->ProbeDone, 0, 0) == 0 ||
-        InterlockedCompareExchange(&ctx->TrimReady, 0, 0) == 0) {
+    if (ctx == NULL || ctx->PollLock == NULL) {
         return;
     }
 
-    curIsr = InterlockedCompareExchange(&ctx->IsrCount, 0, 0);
-    if (curIsr != ctx->LastPollIsrCount) {
-        ctx->LastPollIsrCount = curIsr;
-        ctx->StuckIrqTicks = 0U;
-        ctx->PollFallbackActive = FALSE;
+    WdfSpinLockAcquire(ctx->PollLock);
+    if (ctx->PollStopping || InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+        WdfSpinLockRelease(ctx->PollLock);
         return;
     }
 
-    /* Only uke-gpio configures and acknowledges the pin. A persistent latch
-     * can request a passive drain, at most once per four poll ticks. */
-    sts = READ_REGISTER_ULONG(&ctx->TlmmPin54[0x0CU / 4U]);
-    if ((sts & 1U) == 0U) {
-        ctx->StuckIrqTicks = 0U;
-        ctx->PollFallbackActive = FALSE;
-    } else {
-        ctx->StuckIrqTicks++;
-        if (ctx->StuckIrqTicks >= 4U) {
+    if (ctx->TlmmPin54 != NULL &&
+        InterlockedCompareExchange(&ctx->ProbeDone, 0, 0) != 0 &&
+        InterlockedCompareExchange(&ctx->TrimReady, 0, 0) != 0) {
+        curIsr = InterlockedCompareExchange(&ctx->IsrCount, 0, 0);
+        if (curIsr != ctx->LastPollIsrCount) {
+            ctx->LastPollIsrCount = curIsr;
             ctx->StuckIrqTicks = 0U;
-            ctx->PollFallbackActive = TRUE;
-            ctx->PollTriggerCount++;
-            if (ctx->ReadWorkItem != NULL) {
-                WdfWorkItemEnqueue(ctx->ReadWorkItem);
+            ctx->PollFallbackActive = FALSE;
+            nextMs = UKE_TOUCH_POLL_IDLE_MS;
+        } else {
+            /* H9: Only uke-gpio configures and acknowledges pin 54. If the edge
+             * latch stays asserted with no ISR progress, shift smoothly into
+             * 4 ms (~250 Hz) high-resolution passive drain until ISRs resume. */
+            sts = READ_REGISTER_ULONG(&ctx->TlmmPin54[0x0CU / 4U]);
+            if ((sts & 1U) == 0U) {
+                ctx->StuckIrqTicks = 0U;
+                ctx->PollFallbackActive = FALSE;
+                nextMs = UKE_TOUCH_POLL_IDLE_MS;
+            } else {
+                if (!ctx->PollFallbackActive) {
+                    ctx->StuckIrqTicks++;
+                    if (ctx->StuckIrqTicks >= 2U) {
+                        ctx->PollFallbackActive = TRUE;
+                    }
+                }
+                if (ctx->PollFallbackActive) {
+                    ctx->PollTriggerCount++;
+                    enqueueRead = TRUE;
+                    nextMs = UKE_TOUCH_POLL_FALLBACK_MS;
+                } else {
+                    nextMs = UKE_TOUCH_POLL_CONFIRM_MS;
+                }
             }
         }
+    }
+
+    if (!ctx->PollStopping && InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
+        (void)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(nextMs));
+    }
+    WdfSpinLockRelease(ctx->PollLock);
+
+    if (enqueueRead && ctx->ReadWorkItem != NULL) {
+        WdfWorkItemEnqueue(ctx->ReadWorkItem);
     }
 }
 
@@ -2244,6 +2329,16 @@ static NTSTATUS EvtDevicePrepareHardware(
         }
     }
 
+    if (ctx->TelemetryWorkItem == NULL) {
+        WDF_WORKITEM_CONFIG wiCfg;
+        WDF_OBJECT_ATTRIBUTES wiAttrs;
+        WDF_WORKITEM_CONFIG_INIT(&wiCfg, EvtTelemetryWorkItem);
+        wiCfg.AutomaticSerialization = FALSE;
+        WDF_OBJECT_ATTRIBUTES_INIT(&wiAttrs);
+        wiAttrs.ParentObject = Device;
+        (void)WdfWorkItemCreate(&wiCfg, &wiAttrs, &ctx->TelemetryWorkItem);
+    }
+
     if (ctx->SpbTarget == NULL && ctx->HasSpb) {
         UkeTouchRecordPrepStep(UKE_TOUCH_PREP_OPEN_SPB);
         UkeTouchRecordStep(UKE_TOUCH_STEP_OPEN_SPB);
@@ -2275,8 +2370,9 @@ static NTSTATUS EvtDevicePrepareHardware(
     if (ctx->PollTimer == NULL) {
         WDF_TIMER_CONFIG tCfg;
         WDF_OBJECT_ATTRIBUTES tAttrs;
-        WDF_TIMER_CONFIG_INIT_PERIODIC(&tCfg, EvtPollTimer, 8U);
+        WDF_TIMER_CONFIG_INIT(&tCfg, EvtPollTimer);
         tCfg.AutomaticSerialization = FALSE;
+        tCfg.UseHighResolutionTimer = TRUE;
         WDF_OBJECT_ATTRIBUTES_INIT(&tAttrs);
         tAttrs.ParentObject = Device;
         (void)WdfTimerCreate(&tCfg, &tAttrs, &ctx->PollTimer);
@@ -2303,6 +2399,11 @@ static NTSTATUS EvtDeviceReleaseHardware(
      * readiness check must finish under ReadLock before targets/timers drain. */
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
     WdfWaitLockRelease(ctx->ReadLock);
+    if (ctx->PollLock != NULL) {
+        WdfSpinLockAcquire(ctx->PollLock);
+        ctx->PollStopping = TRUE;
+        WdfSpinLockRelease(ctx->PollLock);
+    }
     if (ctx->PenTrialTimer != NULL) WdfTimerStop(ctx->PenTrialTimer, TRUE);
     if (ctx->PollTimer != NULL) {
         WdfTimerStop(ctx->PollTimer, TRUE);
@@ -2312,6 +2413,9 @@ static NTSTATUS EvtDeviceReleaseHardware(
     }
     if (ctx->ReadWorkItem != NULL) {
         WdfWorkItemFlush(ctx->ReadWorkItem);
+    }
+    if (ctx->TelemetryWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->TelemetryWorkItem);
     }
     /* No producer can run after the flush: invalidate the published capture. */
     UkeTouchPenPublishInvalid(ctx);
@@ -2379,8 +2483,16 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     }
 
     InterlockedExchange(&ctx->DeviceReady, 1);
-    if (ctx->PollTimer != NULL) {
-        WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(8U));
+    if (ctx->PollLock != NULL) {
+        WdfSpinLockAcquire(ctx->PollLock);
+        ctx->PollStopping = FALSE;
+        ctx->StuckIrqTicks = 0U;
+        ctx->PollFallbackActive = FALSE;
+        ctx->LastPollIsrCount = InterlockedCompareExchange(&ctx->IsrCount, 0, 0);
+        if (ctx->PollTimer != NULL) {
+            (void)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(UKE_TOUCH_POLL_IDLE_MS));
+        }
+        WdfSpinLockRelease(ctx->PollLock);
     }
     if (ctx->ProbeWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->ProbeWorkItem);
@@ -2402,6 +2514,11 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
      * readiness check must finish under ReadLock before targets/timers drain. */
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
     WdfWaitLockRelease(ctx->ReadLock);
+    if (ctx->PollLock != NULL) {
+        WdfSpinLockAcquire(ctx->PollLock);
+        ctx->PollStopping = TRUE;
+        WdfSpinLockRelease(ctx->PollLock);
+    }
     if (ctx->PenTrialTimer != NULL) WdfTimerStop(ctx->PenTrialTimer, TRUE);
     if (ctx->PollTimer != NULL) {
         WdfTimerStop(ctx->PollTimer, TRUE);
@@ -2411,6 +2528,9 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     }
     if (ctx->ReadWorkItem != NULL) {
         WdfWorkItemFlush(ctx->ReadWorkItem);
+    }
+    if (ctx->TelemetryWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->TelemetryWorkItem);
     }
     UkeTouchPenPublishInvalid(ctx);
     return STATUS_SUCCESS;
@@ -2523,6 +2643,14 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
     lockAttrs.ParentObject = device;
     status = WdfSpinLockCreate(&lockAttrs, &ctx->PenLock);
+    if (!NT_SUCCESS(status)) {
+        UkeTouchRecordFailure(UKE_TOUCH_STEP_ADD_LOCKS, status);
+        return status;
+    }
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
+    lockAttrs.ParentObject = device;
+    status = WdfSpinLockCreate(&lockAttrs, &ctx->PollLock);
     if (!NT_SUCCESS(status)) {
         UkeTouchRecordFailure(UKE_TOUCH_STEP_ADD_LOCKS, status);
         return status;
