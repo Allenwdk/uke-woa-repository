@@ -717,6 +717,157 @@ static void TestHealthWatchdog(int *passCount, int *failCount)
     }
 }
 
+static void TestSlateModeLogic(int *passCount, int *failCount)
+{
+    int ok = 1;
+
+    /* Pogo connected & not folded back -> Laptop mode (1); otherwise Slate mode (0). */
+    ok &= (UkeKbdComputeLaptopMode(0U, 0U) == 0U);
+    ok &= (UkeKbdComputeLaptopMode(0U, 1U) == 0U);
+    ok &= (UkeKbdComputeLaptopMode(1U, 0U) == 1U);
+    ok &= (UkeKbdComputeLaptopMode(1U, 1U) == 0U);
+    ok &= (UkeKbdComputeLaptopMode(0x23U, 0U) == 1U);
+    ok &= (UkeKbdComputeLaptopMode(1U, 0xFFU) == 0U);
+
+    /* msgpiowin32 WriteFile is a pure toggle: toggle iff boolean states differ. */
+    ok &= (UkeKbdSlateNeedsToggle(0U, 0U) == 0);
+    ok &= (UkeKbdSlateNeedsToggle(1U, 1U) == 0);
+    ok &= (UkeKbdSlateNeedsToggle(0U, 1U) == 1);
+    ok &= (UkeKbdSlateNeedsToggle(1U, 0U) == 1);
+    ok &= (UkeKbdSlateNeedsToggle(0x02U, 0xFFU) == 0);
+    ok &= (UkeKbdSlateNeedsToggle(0x00U, 0xFFU) == 1);
+
+    if (ok) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+}
+
+static void TestNativeBacklightProto(int *passCount, int *failCount)
+{
+    uke_u8 fbuf[16];
+    uke_u32 flen = 0U;
+    uke_u8 lvl = 0xFFU;
+    uke_u8 out2[2] = { UKE_KBD_REPORT_ID_BL, 45U };
+    uke_u8 outClamp[2] = { UKE_KBD_REPORT_ID_BL, 200U };
+    uke_u8 out1[1] = { 75U };
+    uke_u8 outCaps[2] = { UKE_KBD_REPORT_ID_KBD, 0x02U };
+    const uke_u32 col6Start = 532U;
+    int ok = 1;
+
+    /* Col6 descriptor appended after Col5 (532..616) */
+    ok &= (UKE_KBD_HID_DESC_LEN == 617U);
+    ok &= (g_UkeKbdHidDescriptor[col6Start + 8U] == 0x05U &&
+           g_UkeKbdHidDescriptor[col6Start + 9U] == 0x0CU &&
+           g_UkeKbdHidDescriptor[col6Start + 10U] == 0x09U &&
+           g_UkeKbdHidDescriptor[col6Start + 11U] == 0x07U &&
+           g_UkeKbdHidDescriptor[col6Start + 12U] == 0xA1U &&
+           g_UkeKbdHidDescriptor[col6Start + 13U] == 0x01U);
+
+    /* Feature 0x08 (Suggested Levels) */
+    memset(fbuf, 0xAA, sizeof(fbuf));
+    ok &= (UkeKbdBuildBacklightFeatureReport(UKE_KBD_REPORT_ID_BL_SUGGEST, 0x3CU, fbuf, sizeof(fbuf), &flen) == 1 &&
+           flen == 5U && fbuf[0] == 0x08U && fbuf[1] == 0U && fbuf[2] == 30U && fbuf[3] == 60U && fbuf[4] == 100U);
+    ok &= (UkeKbdBuildBacklightFeatureReport(UKE_KBD_REPORT_ID_BL_SUGGEST, 0x3CU, fbuf, 4U, &flen) == 0);
+
+    /* Feature 0x09 (Initial Level) */
+    ok &= (UkeKbdBuildBacklightFeatureReport(UKE_KBD_REPORT_ID_BL_INIT, 0x3CU, fbuf, sizeof(fbuf), &flen) == 1 &&
+           flen == 2U && fbuf[0] == 0x09U && fbuf[1] == 60U);
+    ok &= (UkeKbdBuildBacklightFeatureReport(UKE_KBD_REPORT_ID_BL_INIT, 250U, fbuf, sizeof(fbuf), &flen) == 1 &&
+           flen == 2U && fbuf[1] == 100U);
+    ok &= (UkeKbdBuildBacklightFeatureReport(UKE_KBD_REPORT_ID_BL_INIT, 0U, fbuf, 1U, &flen) == 0);
+    ok &= (UkeKbdBuildBacklightFeatureReport(UKE_KBD_REPORT_ID_BL, 0U, fbuf, sizeof(fbuf), &flen) == 0);
+
+    /* Output 0x07 SetLevel parsing */
+    ok &= (UkeKbdParseBacklightOutputReport(UKE_KBD_REPORT_ID_BL, out2, sizeof(out2), &lvl) == 1 && lvl == 45U);
+    ok &= (UkeKbdParseBacklightOutputReport(0U, out2, sizeof(out2), &lvl) == 1 && lvl == 45U);
+    ok &= (UkeKbdParseBacklightOutputReport(UKE_KBD_REPORT_ID_BL, outClamp, sizeof(outClamp), &lvl) == 1 && lvl == 100U);
+    ok &= (UkeKbdParseBacklightOutputReport(UKE_KBD_REPORT_ID_BL, out1, sizeof(out1), &lvl) == 1 && lvl == 75U);
+    ok &= (UkeKbdParseBacklightOutputReport(0U, out1, sizeof(out1), &lvl) == 0);
+    ok &= (UkeKbdParseBacklightOutputReport(UKE_KBD_REPORT_ID_KBD, outCaps, sizeof(outCaps), &lvl) == 0);
+    ok &= (UkeKbdParseBacklightOutputReport(UKE_KBD_REPORT_ID_BL, 0, sizeof(out2), &lvl) == 0);
+
+    /* Input button mapping */
+    ok &= (UkeKbdMapBacklightKeyToButtonMask(1U, 0U) == UKE_KBD_BL_BTN_NEXT);
+    ok &= (UkeKbdMapBacklightKeyToButtonMask(0U, 0x0079U) == UKE_KBD_BL_BTN_INC);
+    ok &= (UkeKbdMapBacklightKeyToButtonMask(0U, 0x007AU) == UKE_KBD_BL_BTN_DEC);
+    ok &= (UkeKbdMapBacklightKeyToButtonMask(0U, 0x007CU) == UKE_KBD_BL_BTN_OOC);
+    ok &= (UkeKbdMapBacklightKeyToButtonMask(0U, 0x007FU) == UKE_KBD_BL_BTN_AUTO);
+    ok &= (UkeKbdMapBacklightKeyToButtonMask(0U, 0x00E9U) == 0U);
+    ok &= (UkeKbdMapBacklightKeyToButtonMask(0U, 0x006FU) == 0U);
+
+    if (ok) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+}
+
+static void TestWinCtrlBacklightCombo(int *passCount, int *failCount)
+{
+    UKE_KBD_FN_STATE st;
+    uke_u8 rep[UKE_KBD_REPORT_LEN_KBD];
+    uke_u8 mask = 0U;
+    int ok = 1;
+
+    memset(&st, 0, sizeof(st));
+
+    /* 1. Left Win+Ctrl+Up (mod=0x09, key=0x52) -> strip 0x52, emit INC once */
+    memset(rep, 0, sizeof(rep));
+    rep[0] = UKE_KBD_REPORT_ID_KBD; rep[1] = 0x09U; rep[3] = UKE_KBD_HID_KEY_UP;
+    ok &= (UkeKbdFilterBacklightCombo(&st, rep, &mask) == 1 && mask == UKE_KBD_BL_BTN_INC && rep[3] == 0U);
+
+    /* Holding Win+Ctrl+Up does not re-trigger, still strips 0x52 */
+    rep[1] = 0x09U; rep[3] = UKE_KBD_HID_KEY_UP;
+    ok &= (UkeKbdFilterBacklightCombo(&st, rep, &mask) == 1 && mask == 0U && rep[3] == 0U);
+
+    /* Releasing Up while keeping Win+Ctrl held resets edge */
+    rep[1] = 0x09U; rep[3] = 0U;
+    ok &= (UkeKbdFilterBacklightCombo(&st, rep, &mask) == 0 && mask == 0U);
+
+    /* Re-pressing Up while Win+Ctrl held triggers INC again */
+    rep[1] = 0x09U; rep[3] = UKE_KBD_HID_KEY_UP;
+    ok &= (UkeKbdFilterBacklightCombo(&st, rep, &mask) == 1 && mask == UKE_KBD_BL_BTN_INC && rep[3] == 0U);
+
+    /* 2. Right Win+Ctrl+Down (mod=0x90, key=0x51) -> strip 0x51, emit DEC */
+    memset(rep, 0, sizeof(rep));
+    rep[0] = UKE_KBD_REPORT_ID_KBD; rep[1] = 0x90U; rep[3] = UKE_KBD_HID_KEY_DOWN;
+    ok &= (UkeKbdFilterBacklightCombo(&st, rep, &mask) == 1 && mask == UKE_KBD_BL_BTN_DEC && rep[3] == 0U);
+
+    /* 3. Non-matching combos must NOT be stripped or trigger */
+    /* Win+Ctrl+Shift+Up (mod=0x0B) */
+    memset(rep, 0, sizeof(rep));
+    rep[0] = UKE_KBD_REPORT_ID_KBD; rep[1] = 0x0BU; rep[3] = UKE_KBD_HID_KEY_UP;
+    ok &= (UkeKbdFilterBacklightCombo(&st, rep, &mask) == 0 && mask == 0U && rep[3] == UKE_KBD_HID_KEY_UP);
+
+    /* Ctrl+Alt+Up (mod=0x05, reserved for IDE multi-cursor) */
+    rep[1] = 0x05U; rep[3] = UKE_KBD_HID_KEY_UP;
+    ok &= (UkeKbdFilterBacklightCombo(&st, rep, &mask) == 0 && mask == 0U && rep[3] == UKE_KBD_HID_KEY_UP);
+
+    /* Win+Alt+Up (mod=0x0C, Windows 11 Snap top half) */
+    rep[1] = 0x0CU; rep[3] = UKE_KBD_HID_KEY_UP;
+    ok &= (UkeKbdFilterBacklightCombo(&st, rep, &mask) == 0 && mask == 0U && rep[3] == UKE_KBD_HID_KEY_UP);
+
+    /* Plain Up (mod=0x00) */
+    rep[1] = 0x00U; rep[3] = UKE_KBD_HID_KEY_UP;
+    ok &= (UkeKbdFilterBacklightCombo(&st, rep, &mask) == 0 && mask == 0U && rep[3] == UKE_KBD_HID_KEY_UP);
+
+    /* Ctrl+Up only (mod=0x01) */
+    rep[1] = 0x01U; rep[3] = UKE_KBD_HID_KEY_UP;
+    ok &= (UkeKbdFilterBacklightCombo(&st, rep, &mask) == 0 && mask == 0U && rep[3] == UKE_KBD_HID_KEY_UP);
+
+    /* Win+Up only (mod=0x08, Maximize window) */
+    rep[1] = 0x08U; rep[3] = UKE_KBD_HID_KEY_UP;
+    ok &= (UkeKbdFilterBacklightCombo(&st, rep, &mask) == 0 && mask == 0U && rep[3] == UKE_KBD_HID_KEY_UP);
+
+    if (ok) {
+        (*passCount)++;
+    } else {
+        (*failCount)++;
+    }
+}
+
 int main(void)
 {
     UKE_KBD_PARSED_REPORT rep;
@@ -870,7 +1021,10 @@ int main(void)
         TestNanosicAuditExtensions(&extPass, &extFail);
         TestHealthWatchdog(&extPass, &extFail);
         TestInputRelease();
-        if (extFail != 0 || extPass != 27) {
+        TestSlateModeLogic(&extPass, &extFail);
+        TestNativeBacklightProto(&extPass, &extFail);
+        TestWinCtrlBacklightCombo(&extPass, &extFail);
+        if (extFail != 0 || extPass != 30) {
             printf("UKE_KBD_HOST_TEST=FAIL (extPass=%d extFail=%d)\n", extPass, extFail);
             return 1;
         }

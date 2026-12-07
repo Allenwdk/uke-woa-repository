@@ -61,8 +61,8 @@
     },
     {
       "path": "docs/driver-status.md",
-      "size": 8469,
-      "sha256": "014e38667ed7f43375c84339708790f9ba10dd1e71efc5cc06242525c0d3422b"
+      "size": 8737,
+      "sha256": "90648116497d88cee17117fd0b637e791cff872b952c4aef7215bc080f367b14"
     },
     {
       "path": "docs/firmware.md",
@@ -91,8 +91,8 @@
     },
     {
       "path": "docs/zh-CN/driver-status.md",
-      "size": 9161,
-      "sha256": "8a5a11eb26d1d90693c89e5dd1a7a22702d9f91be421117be9994aeb06011fe2"
+      "size": 9448,
+      "sha256": "77fc431aceb8b898f9b2f3d2b0d20fbe3e9b273156d69adcb60db1060d24d5bf"
     },
     {
       "path": "docs/zh-CN/firmware.md",
@@ -941,33 +941,33 @@
     },
     {
       "path": "drivers/uke-kbd/README.md",
-      "size": 1106,
-      "sha256": "41a77ab4df5cf24ab2a1ed4e630605ae7ca49fdf37887ea66a304d943f79029f"
+      "size": 1466,
+      "sha256": "80e4e22ff91a06932cc3247ec31da8e285356390d6d8f2af5d669dcc5cbeb1ff"
     },
     {
       "path": "drivers/uke-kbd/src/uke_kbd.c",
-      "size": 121859,
-      "sha256": "3cf253e57c7013954b1f5a05e8ae3c63b0ca27d3d432146d7953020b550588d2"
+      "size": 141413,
+      "sha256": "3dde3dd403c5a2a1082364ab4e52d885186f293ae82e0bbe93e077a2b570fc5f"
     },
     {
       "path": "drivers/uke-kbd/src/uke_kbd_proto.c",
-      "size": 40932,
-      "sha256": "7dbe20daa7ae9a419d6779b36176b100fcf85bf58df83e50a517bdcee250f555"
+      "size": 45810,
+      "sha256": "096be6cb4b9cf9f27dade5ecb19cefe8fc5700d9c01b762332ed4db908f66a00"
     },
     {
       "path": "drivers/uke-kbd/src/uke_kbd_proto.h",
-      "size": 11807,
-      "sha256": "70b2823a89ce76ba0f3624a174d179a4947c17e7ca082ea3494a68d81b21ef21"
+      "size": 13783,
+      "sha256": "b52a5e843e1155601e2bd3e644354ed2ea29f30d7a2f3540328564a7fc84f89d"
     },
     {
       "path": "drivers/uke-kbd/tests/uke_kbd_host_test.c",
-      "size": 39920,
-      "sha256": "7510b4d4f8c2c7dd1a1deb112ca9c298f1ec889859d7d93e93acc71d814a0be4"
+      "size": 47170,
+      "sha256": "2bcd77454987b683533ef06c35d8ffa0d277720e0c19db482c5d973d472c9c17"
     },
     {
       "path": "drivers/uke-kbd/uke_kbd.inf",
-      "size": 1562,
-      "sha256": "93fa73fca56e343fc5345f8a0523048ee2970fb8b38e82258e675aeaf13a8bbc"
+      "size": 1981,
+      "sha256": "84303e3f21504073fc013d9bf2fe92cf29d28d69d0615d86c1f1837a622c47de"
     },
     {
       "path": "drivers/uke-pen/autopair/package/AppxManifest.xml",
@@ -1881,8 +1881,8 @@
     },
     {
       "path": "platform/sm7675/hw_db.json",
-      "size": 11806,
-      "sha256": "b726ef6de02eb298678ba388ecd9bf7d299b90d90a2b6c4d29ce83d7ebcb2e4b"
+      "size": 11824,
+      "sha256": "5daf252aac2c15dee64e6bb085d284f0b4d3247ae42762a4b76a7de69d39d00a"
     },
     {
       "path": "README.md",
@@ -1946,8 +1946,8 @@
     },
     {
       "path": "tools/manifest/drivers.json",
-      "size": 24959,
-      "sha256": "bc4ee3f2c0899316e597dfd61d48d0c0d9e129f604979e8354a0f66715caf4b3"
+      "size": 25217,
+      "sha256": "6be6787a19052d2682f802365fe2b42f27936ff6678b1ab64a0de04f2ebe580c"
     },
     {
       "path": "tools/manifest/references.json",

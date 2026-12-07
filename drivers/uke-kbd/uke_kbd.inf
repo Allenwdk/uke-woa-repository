@@ -9,7 +9,7 @@ Signature   = "$WINDOWS NT$"
 Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ProviderName%
-DriverVer   = 12/06/2026,1.0.0.18
+DriverVer   = 12/07/2026,1.0.0.21
 CatalogFile = uke_kbd.cat
 PnpLockdown = 1
 
@@ -30,6 +30,19 @@ ExcludeFromSelect = *
 
 [UkeKbdModels.NTarm64.10.0...16299]
 %UkeKbd.DeviceDesc% = UkeKbd_Inst, ACPI\UKEK0001
+%UkeSlateBind.DeviceDesc% = UkeSlateBind_Inst, ACPI\UKES0060
+
+[UkeSlateBind_Inst.NT]
+Include = msgpiowin32.inf
+Needs   = GPIO_Inst_Sensors.NT
+
+[UkeSlateBind_Inst.NT.HW]
+Include = msgpiowin32.inf
+Needs   = GPIO_Inst_Sensors.NT.HW
+
+[UkeSlateBind_Inst.NT.Services]
+Include = msgpiowin32.inf
+Needs   = GPIO_Inst_Sensors.NT.Services
 
 [UkeKbd_Inst.NT]
 CopyFiles = UkeKbd_CopyFiles
@@ -63,5 +76,6 @@ KmdfLibraryVersion = 1.33
 ProviderName        = "UKE WoA Project"
 ManufacturerName    = "Xiaomi-UKE Community"
 DiskName            = "UKE Nanosic Pogo Keyboard HID Driver Disk"
-UkeKbd.DeviceDesc   = "UKE Nanosic Pogo Keyboard & Touchpad (VHF)"
-UkeKbd.ServiceDesc  = "UKE Nanosic Pogo Keyboard VHF Driver"
+UkeKbd.DeviceDesc      = "UKE Nanosic Pogo Keyboard & Touchpad (VHF)"
+UkeKbd.ServiceDesc     = "UKE Nanosic Pogo Keyboard VHF Driver"
+UkeSlateBind.DeviceDesc = "GPIO Laptop or Slate Indicator Driver (UKE ACPI Binding)"
