@@ -9,6 +9,8 @@
 
 #include "uke_spmi_hw.h"
 #include <uke/spmi_bus_if.h>
+#include <uke/spmi_button_irq.h>
+#include "uke_spmi_buttons_irq.h"
 
 #define UKE_SPMI_BTN_POOL_TAG               'BtSU'
 #define UKE_SPMI_BTN_POLL_INTERVAL_MS       20U
@@ -43,6 +45,12 @@ typedef struct _UKE_SPMI_BTN_DEV_CTX {
     UKE_SPMI_BUS         Bus;
     BOOLEAN              UseBusInterface;
     UKE_SPMI_BUS_INTERFACE SpmiIf;
+    UKE_SPMI_BUTTON_IRQ_INTERFACE IrqIf;
+    volatile LONG        IrqMode;
+    volatile LONG        IrqEvents;
+    volatile LONG        IrqFallback;
+    volatile LONG        IrqNotifyPending;
+    UKE_SPMI_BUTTON_DEBOUNCE Debounce;
 
     ULONG                DiagStep;
     ULONG                ResAcpiMask;
@@ -198,6 +206,9 @@ UkeSpmiBtnPublishTelemetry(
         { L"HwApidCount",     (ULONG)ctx->HwApidCount },
         { L"SpmiPowerApid",   (ULONG)ctx->PowerApid },
         { L"SpmiVolUpApid",   (ULONG)ctx->VolUpApid },
+        { L"IrqMode", (ULONG)ctx->IrqMode },
+        { L"IrqEvents", (ULONG)ctx->IrqEvents },
+        { L"IrqFallback", (ULONG)ctx->IrqFallback },
         { L"PowerOwner",      (ULONG)ctx->PowerOwner },
         { L"VolUpOwner",      (ULONG)ctx->VolUpOwner },
         { L"VhfCreateStatus", (ULONG)ctx->VhfCreateStatus },
@@ -454,8 +465,12 @@ UkeSpmiBtnSampleButtonsLocked(
         nextState |= UkeSpmiButtonsDecode(0U, 0, gpio6Raw, 1);
     }
 
-    edges = UkeSpmiButtonsCountPressEdges(prevState, nextState);
     ctx->PollCount += 1ULL;
+    if (ctx->IrqMode != 0 &&
+        !UkeSpmiButtonConfirm(&ctx->Debounce, prevState, nextState, KeQueryInterruptTime())) {
+        return;
+    }
+    edges = UkeSpmiButtonsCountPressEdges(prevState, nextState);
     ctx->PressCount += (ULONGLONG)edges;
     ctx->LastBtnState = nextState;
 
@@ -537,12 +552,47 @@ UkeSpmiBtnHasActiveChannel(
            ((ctx->VolUpApid != UKE_SPMI_INVALID_APID) && !ctx->VolUpPollDisabled);
 }
 
+static VOID UkeSpmiBtnIrqNotify(PVOID Context, ULONG Events)
+{
+    PUKE_SPMI_BTN_DEV_CTX ctx = (PUKE_SPMI_BTN_DEV_CTX)Context;
+    if (ctx->PollingActive == 0) {
+        return;
+    }
+    if ((Events & UKE_SPMI_BUTTON_IRQ_LOST) != 0U) {
+        InterlockedExchange(&ctx->IrqFallback, 1);
+        InterlockedExchange(&ctx->IrqMode, 0);
+    } else {
+        InterlockedIncrement(&ctx->IrqEvents);
+    }
+    InterlockedExchange(&ctx->IrqNotifyPending, 1);
+    WdfWorkItemEnqueue(ctx->PollWorkItem);
+}
+
+static VOID UkeSpmiBtnDisconnectIrq(PUKE_SPMI_BTN_DEV_CTX Ctx)
+{
+    if (Ctx->IrqIf.Unsubscribe != NULL) {
+        Ctx->IrqIf.Unsubscribe(Ctx->IrqIf.Header.Context, Ctx);
+    }
+    if (Ctx->IrqIf.Header.InterfaceDereference != NULL) {
+        Ctx->IrqIf.Header.InterfaceDereference(Ctx->IrqIf.Header.Context);
+    }
+    RtlZeroMemory(&Ctx->IrqIf, sizeof(Ctx->IrqIf));
+}
+
 static VOID
 UkeSpmiBtnStopPolling(
     _Inout_ PUKE_SPMI_BTN_DEV_CTX ctx
     )
 {
     InterlockedExchange(&ctx->PollingActive, 0L);
+    if (ctx->IrqIf.Unsubscribe != NULL) {
+        ctx->IrqIf.Unsubscribe(ctx->IrqIf.Header.Context, ctx);
+    }
+    if (ctx->PollLock != NULL) {
+        WdfWaitLockAcquire(ctx->PollLock, NULL);
+        InterlockedExchange(&ctx->IrqMode, 0);
+        WdfWaitLockRelease(ctx->PollLock);
+    }
     if (ctx->PollTimer != NULL) {
         (VOID)WdfTimerStop(ctx->PollTimer, TRUE);
     }
@@ -621,11 +671,7 @@ UkeSpmiBtnEvtDeviceAdd(
         return status;
     }
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(
-        &timerCfg,
-        UkeSpmiBtnEvtPollTimer,
-        UKE_SPMI_BTN_POLL_INTERVAL_MS
-        );
+    WDF_TIMER_CONFIG_INIT(&timerCfg, UkeSpmiBtnEvtPollTimer);
     timerCfg.AutomaticSerialization = FALSE;
 
     WDF_OBJECT_ATTRIBUTES_INIT(&objAttrs);
@@ -695,6 +741,7 @@ UkeSpmiBtnEvtPrepareHardware(
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
+    UkeSpmiBtnDisconnectIrq(ctx);
     if (ctx->UseBusInterface) {
         if (ctx->SpmiIf.InterfaceHeader.InterfaceDereference != NULL) {
             ctx->SpmiIf.InterfaceHeader.InterfaceDereference(ctx->SpmiIf.InterfaceHeader.Context);
@@ -757,6 +804,10 @@ UkeSpmiBtnEvtPrepareHardware(
             ctx->VolUpOwner = owner;
         }
 
+        if (UkeSpmiButtonIrqUsable(1, ctx->PowerApid, ctx->VolUpApid, ctx->PowerOwner, ctx->VolUpOwner)) {
+            (void)WdfFdoQueryForInterface(Device, &GUID_UKE_SPMI_BUTTON_IRQ_INTERFACE,
+                (PINTERFACE)&ctx->IrqIf, (USHORT)sizeof(ctx->IrqIf), UKE_SPMI_BUTTON_IRQ_VERSION, NULL);
+        }
         ctx->DiagStep = 4U;
         UkeSpmiBtnPublishTelemetry(ctx);
         return STATUS_SUCCESS;
@@ -890,6 +941,7 @@ UkeSpmiBtnEvtReleaseHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     UkeSpmiBtnStopPolling(ctx);
+    UkeSpmiBtnDisconnectIrq(ctx);
     UkeSpmiBtnPublishTelemetry(ctx);
     if (ctx->UseBusInterface) {
         if (ctx->SpmiIf.InterfaceHeader.InterfaceDereference != NULL) {
@@ -934,15 +986,24 @@ UkeSpmiBtnEvtD0Entry(
     WdfWaitLockAcquire(ctx->PollLock, NULL);
     UkeSpmiBtnSampleButtonsLocked(ctx, TRUE);
     hasActiveChannel = UkeSpmiBtnHasActiveChannel(ctx);
-    WdfWaitLockRelease(ctx->PollLock);
-
     ctx->DiagStep = 6U;
+    ctx->Debounce.Due = 0U;
+    InterlockedExchange(&ctx->IrqNotifyPending, 0);
+    InterlockedExchange(&ctx->IrqFallback, 0);
     if (hasActiveChannel) {
         InterlockedExchange(&ctx->PollingActive, 1L);
-        (VOID)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(UKE_SPMI_BTN_POLL_INTERVAL_MS));
-    } else {
-        InterlockedExchange(&ctx->PollingActive, 0L);
+        InterlockedExchange(&ctx->IrqMode, 1);
+        if (ctx->IrqIf.Subscribe == NULL ||
+            !NT_SUCCESS(ctx->IrqIf.Subscribe(ctx->IrqIf.Header.Context, UkeSpmiBtnIrqNotify, ctx))) {
+            InterlockedExchange(&ctx->IrqMode, 0);
+            InterlockedExchange(&ctx->IrqFallback, 1);
+            (VOID)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(UKE_SPMI_BTN_POLL_INTERVAL_MS));
+        } else {
+            /* Close the sample/arm race even if no interrupt followed arming. */
+            WdfWorkItemEnqueue(ctx->PollWorkItem);
+        }
     }
+    WdfWaitLockRelease(ctx->PollLock);
 
     UkeSpmiBtnPublishTelemetry(ctx);
     return STATUS_SUCCESS;
@@ -1001,6 +1062,7 @@ UkeSpmiBtnEvtPollWorkItem(
     ULONGLONG pollCount;
     BOOLEAN hasActiveChannel;
     BOOLEAN shouldFlushTelemetry;
+    BOOLEAN irqNotify;
 
     if (InterlockedCompareExchange(&ctx->PollingActive, 1L, 1L) != 1L) {
         return;
@@ -1012,15 +1074,35 @@ UkeSpmiBtnEvtPollWorkItem(
         return;
     }
 
+    irqNotify = InterlockedExchange(&ctx->IrqNotifyPending, 0) != 0;
+    if (irqNotify && ctx->IrqFallback != 0) {
+        ctx->PowerPollDisabled = FALSE;
+        ctx->VolUpPollDisabled = FALSE;
+        ctx->PowerConsecErrs = 0U;
+        ctx->VolUpConsecErrs = 0U;
+        ctx->Debounce.Due = 0U;
+    }
     prevState = ctx->LastBtnState;
     UkeSpmiBtnSampleButtonsLocked(ctx, FALSE);
     curState = ctx->LastBtnState;
     pollCount = ctx->PollCount;
     hasActiveChannel = UkeSpmiBtnHasActiveChannel(ctx);
+    if (ctx->IrqMode != 0 && (ctx->PowerConsecErrs != 0U || ctx->VolUpConsecErrs != 0U)) {
+        InterlockedExchange(&ctx->IrqFallback, 1);
+        InterlockedExchange(&ctx->IrqMode, 0);
+        ctx->IrqIf.Unsubscribe(ctx->IrqIf.Header.Context, ctx);
+        ctx->Debounce.Due = 0;
+        irqNotify = TRUE;
+    }
     if (!hasActiveChannel) {
         InterlockedExchange(&ctx->PollingActive, 0L);
-        if (ctx->PollTimer != NULL) {
-            (VOID)WdfTimerStop(ctx->PollTimer, FALSE);
+    } else if (ctx->PollingActive != 0) {
+        if (ctx->IrqMode == 0) {
+            (VOID)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(UKE_SPMI_BTN_POLL_INTERVAL_MS));
+        } else if (ctx->Debounce.Due != 0U) {
+            ULONGLONG now = KeQueryInterruptTime();
+            LONGLONG wait = ctx->Debounce.Due > now ? -(LONGLONG)(ctx->Debounce.Due - now) : -1LL;
+            (VOID)WdfTimerStart(ctx->PollTimer, wait);
         }
     }
     WdfWaitLockRelease(ctx->PollLock);
@@ -1029,7 +1111,7 @@ UkeSpmiBtnEvtPollWorkItem(
         ctx->DiagStep = 7U;
     }
 
-    shouldFlushTelemetry = !hasActiveChannel ||
+    shouldFlushTelemetry = irqNotify || !hasActiveChannel ||
                            (curState != prevState) ||
                            (pollCount == 2ULL) ||
                            ((pollCount % UKE_SPMI_BTN_TELEMETRY_POLL_STRIDE) == 0ULL);

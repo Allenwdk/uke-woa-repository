@@ -8,6 +8,8 @@
 
 #include "uke_spmi_hw.h"
 #include "uke_spmi_bus_if.h"
+#include "uke_spmi_irq.h"
+#include "../../common/include/uke/spmi_button_irq.h"
 #include "../../common/tier3_km/uke_km_trace.h"
 
 UKE_TRACE_DEFINE_PROVIDER(g_UkeSpmiTrace, "UkeWoA.Spmi", UKE_ETW_GUID_SPMI);
@@ -21,6 +23,19 @@ typedef struct _UKE_SPMI_MMIO_REGION {
     BOOLEAN          FromAcpi;
 } UKE_SPMI_MMIO_REGION;
 
+typedef struct _UKE_SPMI_IRQ_CHANNEL {
+    ULONG Apid;
+    UCHAR Sid;
+    UCHAR Periph;
+    UCHAR Mask;
+    PUCHAR Va;
+    ULONG SavedGate;
+    UCHAR SavedConfig[3];
+    UCHAR SavedEnable;
+    BOOLEAN ConfigSaved;
+    volatile LONG PendingMask;
+} UKE_SPMI_IRQ_CHANNEL;
+
 typedef struct _UKE_SPMI_BUS_CTX {
     WDFDEVICE            Device;
     WDFWAITLOCK          BusLock;
@@ -30,6 +45,17 @@ typedef struct _UKE_SPMI_BUS_CTX {
 
     UKE_SPMI_MMIO_REGION Regions[4];
     UKE_SPMI_BUS         Bus;
+    PUCHAR               IrqOwnerVa;
+    WDFINTERRUPT         Interrupt;
+    WDFWORKITEM          IrqWorker;
+    UKE_SPMI_IRQ_CHANNEL IrqChannels[2];
+    PFN_UKE_SPMI_IRQ_NOTIFY IrqNotify;
+    PVOID                IrqClient;
+    volatile LONG        IrqPending;
+    volatile LONG        IrqConnected;
+    volatile LONG        IrqArmed;
+    volatile LONG        IrqStormFallback;
+    unsigned int         IrqEmpty;
 
     ULONG                DiagStep;
     ULONG                ResAcpiMask;
@@ -86,7 +112,8 @@ static VOID UkeSpmiBusPublishTelemetry(_In_ const UKE_SPMI_BUS_CTX *Ctx)
         { L"HwApidCount",   Ctx->HwApidCount },
         { L"ChildCount",    Ctx->ChildCount },
         { L"TotalReads",    (ULONG)Ctx->TotalReads },
-        { L"ReadErrors",    Ctx->ReadErrors }
+        { L"ReadErrors",    Ctx->ReadErrors },
+        { L"IrqStormFallback", (ULONG)Ctx->IrqStormFallback }
     };
     OBJECT_ATTRIBUTES oaSvc, oaParams;
     HANDLE svcKey = NULL, paramsKey = NULL;
@@ -388,6 +415,302 @@ static NTSTATUS UkeSpmiBusIfGetInfo(
     return STATUS_SUCCESS;
 }
 
+static ULONG UkeSpmiIrqRead(const UKE_SPMI_IRQ_CHANNEL *Channel, ULONG Offset)
+{
+    return READ_REGISTER_ULONG((volatile ULONG *)(Channel->Va + Offset));
+}
+
+static VOID UkeSpmiIrqWrite(const UKE_SPMI_IRQ_CHANNEL *Channel, ULONG Offset, ULONG Value)
+{
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Channel->Va + Offset), Value);
+}
+
+/* BusLock serializes this borrowed channel page with peer WriteBytes and observer IO. */
+static UKE_SPMI_STATUS UkeSpmiIrqPmicWrite(PUKE_SPMI_BUS_CTX Ctx, UKE_SPMI_IRQ_CHANNEL *Channel,
+                                         UCHAR Register, const UCHAR *Data, ULONG Bytes)
+{
+    UKE_SPMI_STATUS status;
+    Ctx->ActiveChnlVa = Channel->Va;
+    Ctx->ActiveChnlApid = Channel->Apid;
+    Ctx->Bus.ChnlsSpanBytes = (Channel->Apid + 1U) * UKE_SPMI_V7_CHNLS_STRIDE;
+    status = UkeSpmiWriteBytesApid(&Ctx->Bus, Channel->Apid, Register, Data, Bytes);
+    Ctx->Bus.ChnlsSpanBytes = 0U;
+    Ctx->ActiveChnlVa = NULL;
+    Ctx->ActiveChnlApid = 0U;
+    return status;
+}
+
+static BOOLEAN UkeSpmiIrqConfigure(PUKE_SPMI_BUS_CTX Ctx, UKE_SPMI_IRQ_CHANNEL *Channel)
+{
+    UCHAR config[3];
+    if (UkeSpmiReadBytesApid(&Ctx->Bus, Channel->Apid, UKE_SPMI_PMIC_INT_SET_TYPE,
+                            Channel->SavedConfig, sizeof(config)) != UKE_SPMI_OK ||
+        UkeSpmiReadBytesApid(&Ctx->Bus, Channel->Apid, UKE_SPMI_PMIC_INT_EN_SET,
+                            &Channel->SavedEnable, 1U) != UKE_SPMI_OK) {
+        return FALSE;
+    }
+    /* ACC_ENABLE gates the whole APID. Leave APIDs with other enabled PMIC
+     * sources to their existing owner, even if the channel belongs to EE0. */
+    if ((Channel->SavedEnable & ~Channel->Mask) != 0U) {
+        return FALSE;
+    }
+    Channel->ConfigSaved = TRUE;
+    UkeSpmiIrqWrite(Channel, UKE_SPMI_IRQ_ACC_ENABLE, 0U);
+    for (ULONG i = 0U; i < ARRAYSIZE(config); ++i) {
+        config[i] = (UCHAR)(Channel->SavedConfig[i] | Channel->Mask);
+    }
+    if (UkeSpmiIrqPmicWrite(Ctx, Channel, UKE_SPMI_PMIC_INT_EN_CLR, &Channel->Mask, 1U) != UKE_SPMI_OK ||
+        UkeSpmiIrqPmicWrite(Ctx, Channel, UKE_SPMI_PMIC_INT_SET_TYPE, config, sizeof(config)) != UKE_SPMI_OK ||
+        UkeSpmiIrqPmicWrite(Ctx, Channel, UKE_SPMI_PMIC_INT_LATCHED_CLR, &Channel->Mask, 1U) != UKE_SPMI_OK ||
+        UkeSpmiIrqPmicWrite(Ctx, Channel, UKE_SPMI_PMIC_INT_EN_SET, &Channel->Mask, 1U) != UKE_SPMI_OK) {
+        return FALSE;
+    }
+    {
+        UCHAR observed[3];
+        UCHAR enabled;
+        return UkeSpmiReadBytesApid(&Ctx->Bus, Channel->Apid, UKE_SPMI_PMIC_INT_SET_TYPE,
+                                   observed, sizeof(observed)) == UKE_SPMI_OK &&
+               RtlCompareMemory(observed, config, sizeof(config)) == sizeof(config) &&
+               UkeSpmiReadBytesApid(&Ctx->Bus, Channel->Apid, UKE_SPMI_PMIC_INT_EN_SET,
+                                   &enabled, 1U) == UKE_SPMI_OK && enabled == Channel->Mask;
+    }
+}
+
+static BOOLEAN UkeSpmiIrqSetGates(WDFINTERRUPT Interrupt, WDFCONTEXT Context)
+{
+    PUKE_SPMI_BUS_CTX ctx = UkeSpmiBusGetCtx(WdfInterruptGetDevice(Interrupt));
+    ULONG bits = (ULONG)(ULONG_PTR)Context;
+    BOOLEAN armed = bits != 0U && ctx->IrqStormFallback == 0 && ctx->IrqConnected != 0;
+    for (ULONG i = 0U; i < ARRAYSIZE(ctx->IrqChannels); ++i) {
+        UKE_SPMI_IRQ_CHANNEL *channel = &ctx->IrqChannels[i];
+        if (armed && channel->Va != NULL && channel->ConfigSaved && (bits & (1U << i)) != 0U) {
+            UkeSpmiIrqWrite(channel, UKE_SPMI_IRQ_ACC_ENABLE, 1U);
+            if (UkeSpmiIrqRead(channel, UKE_SPMI_IRQ_ACC_ENABLE) != 1U) {
+                armed = FALSE;
+                InterlockedExchange(&ctx->IrqStormFallback, 1);
+            }
+        }
+    }
+    if (!armed) {
+        for (ULONG i = 0U; i < ARRAYSIZE(ctx->IrqChannels); ++i) {
+            UKE_SPMI_IRQ_CHANNEL *channel = &ctx->IrqChannels[i];
+            if (channel->Va != NULL && channel->ConfigSaved) {
+                UkeSpmiIrqWrite(channel, UKE_SPMI_IRQ_ACC_ENABLE, 0U);
+            }
+        }
+    }
+    InterlockedExchange(&ctx->IrqArmed, armed ? 1 : 0);
+    return TRUE;
+}
+
+static VOID UkeSpmiIrqDetachLocked(PUKE_SPMI_BUS_CTX Ctx, BOOLEAN RestoreGate)
+{
+    if (Ctx->Interrupt != NULL && Ctx->IrqConnected != 0) {
+        (void)WdfInterruptSynchronize(Ctx->Interrupt, UkeSpmiIrqSetGates, NULL);
+    }
+    InterlockedExchange(&Ctx->IrqArmed, 0);
+    InterlockedExchange(&Ctx->IrqPending, 0);
+    Ctx->IrqNotify = NULL;
+    Ctx->IrqClient = NULL;
+    for (ULONG i = 0U; i < ARRAYSIZE(Ctx->IrqChannels); ++i) {
+        UKE_SPMI_IRQ_CHANNEL *channel = &Ctx->IrqChannels[i];
+        if (channel->Va == NULL) {
+            continue;
+        }
+        if (channel->ConfigSaved) {
+            UCHAR enabled = (UCHAR)(channel->SavedEnable & channel->Mask);
+            UkeSpmiIrqWrite(channel, UKE_SPMI_IRQ_ACC_ENABLE, 0U);
+            (void)UkeSpmiIrqPmicWrite(Ctx, channel, UKE_SPMI_PMIC_INT_EN_CLR, &channel->Mask, 1U);
+            (void)UkeSpmiIrqPmicWrite(Ctx, channel, UKE_SPMI_PMIC_INT_SET_TYPE,
+                                    channel->SavedConfig, sizeof(channel->SavedConfig));
+            if (enabled != 0U) {
+                (void)UkeSpmiIrqPmicWrite(Ctx, channel, UKE_SPMI_PMIC_INT_EN_SET, &enabled, 1U);
+            }
+            if (RestoreGate && Ctx->IrqStormFallback == 0) {
+                UkeSpmiIrqWrite(channel, UKE_SPMI_IRQ_ACC_ENABLE, channel->SavedGate);
+            }
+        }
+        MmUnmapIoSpace(channel->Va, UKE_SPMI_V7_CHNLS_STRIDE);
+        channel->Va = NULL;
+        channel->ConfigSaved = FALSE;
+    }
+}
+
+static NTSTATUS UkeSpmiIrqSubscribe(PVOID Context, PFN_UKE_SPMI_IRQ_NOTIFY Notify, PVOID Client)
+{
+    static const UKE_SPMI_IRQ_CHANNEL keys[] = {
+        { UKE_SPMI_BUTTON_PON_APID, 0U, 0x13U, 0xC0U, NULL, 0U, {0U}, 0U, FALSE, 0 },
+        { UKE_SPMI_BUTTON_GPIO_APID, 1U, 0x8DU, 0x01U, NULL, 0U, {0U}, 0U, FALSE, 0 }
+    };
+    PUKE_SPMI_BUS_CTX ctx = (PUKE_SPMI_BUS_CTX)Context;
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+
+    if (Notify == NULL || Client == NULL || !ExAcquireRundownProtection(&ctx->InterfaceRundown)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    WdfWaitLockAcquire(ctx->BusLock, NULL);
+    if (ctx->Interrupt == NULL || ctx->IrqConnected == 0 || ctx->IrqStormFallback != 0 ||
+        ctx->IrqNotify != NULL || ctx->HwReady == 0) {
+        goto Exit;
+    }
+    for (ULONG i = 0U; i < ARRAYSIZE(keys); ++i) {
+        UKE_SPMI_IRQ_CHANNEL *channel = &ctx->IrqChannels[i];
+        PHYSICAL_ADDRESS pa;
+        uke_u32 apid;
+        uke_u8 owner;
+        *channel = keys[i];
+        if (UkeSpmiFindApid(&ctx->Bus, channel->Sid, channel->Periph, &apid, &owner) != UKE_SPMI_OK ||
+            !UkeSpmiIrqAuthorized(ctx->Bus.Ee, owner,
+                UkeSpmiBusMmioRead32(ctx, UkeSpmiRegionCore, UKE_SPMI_CORE_APID_MAP_OFF + apid * 4U),
+                apid, channel->Apid)) {
+            goto Rollback;
+        }
+        pa.QuadPart = ctx->Regions[UkeSpmiRegionChnls].PhysAddr.QuadPart +
+                     (LONGLONG)apid * UKE_SPMI_V7_CHNLS_STRIDE;
+        channel->Va = (PUCHAR)MmMapIoSpaceEx(pa, UKE_SPMI_V7_CHNLS_STRIDE, PAGE_READWRITE | PAGE_NOCACHE);
+        if (channel->Va == NULL) {
+            goto Rollback;
+        }
+        channel->SavedGate = UkeSpmiIrqRead(channel, UKE_SPMI_IRQ_ACC_ENABLE);
+        if (channel->SavedGate > 1U || !UkeSpmiIrqConfigure(ctx, channel)) {
+            goto Rollback;
+        }
+        UkeSpmiIrqWrite(channel, UKE_SPMI_IRQ_CLEAR, channel->Mask);
+    }
+    ctx->IrqClient = Client;
+    ctx->IrqNotify = Notify;
+    (void)WdfInterruptSynchronize(ctx->Interrupt, UkeSpmiIrqSetGates, (PVOID)(ULONG_PTR)3U);
+    if (ctx->IrqArmed != 0) {
+        status = STATUS_SUCCESS;
+        goto Exit;
+    }
+Rollback:
+    UkeSpmiIrqDetachLocked(ctx, TRUE);
+    if (ctx->IrqStormFallback != 0) {
+        WdfWorkItemEnqueue(ctx->IrqWorker);
+    }
+Exit:
+    WdfWaitLockRelease(ctx->BusLock);
+    ExReleaseRundownProtection(&ctx->InterfaceRundown);
+    return status;
+}
+
+static VOID UkeSpmiIrqUnsubscribe(PVOID Context, PVOID Client)
+{
+    PUKE_SPMI_BUS_CTX ctx = (PUKE_SPMI_BUS_CTX)Context;
+    WdfWaitLockAcquire(ctx->BusLock, NULL);
+    if (ctx->IrqClient == Client && Client != NULL) {
+        UkeSpmiIrqDetachLocked(ctx, TRUE);
+    }
+    WdfWaitLockRelease(ctx->BusLock);
+}
+
+static BOOLEAN UkeSpmiEvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageId)
+{
+    PUKE_SPMI_BUS_CTX ctx = UkeSpmiBusGetCtx(WdfInterruptGetDevice(Interrupt));
+    ULONG pending = 0;
+    UNREFERENCED_PARAMETER(MessageId);
+
+    if (ctx->IrqStormFallback != 0) {
+        (void)WdfInterruptQueueWorkItemForIsr(Interrupt);
+        return TRUE;
+    }
+    if (ctx->IrqArmed != 0) {
+        for (ULONG i = 0U; i < ARRAYSIZE(ctx->IrqChannels); ++i) {
+            UKE_SPMI_IRQ_CHANNEL *channel = &ctx->IrqChannels[i];
+            ULONG summary = READ_REGISTER_ULONG((volatile ULONG *)(ctx->IrqOwnerVa +
+                            UkeSpmiIrqOwnerOffset(0, channel->Apid)));
+            if (summary != 0xFFFFFFFFU && (summary & (1U << (channel->Apid % 32U))) != 0U) {
+                ULONG match = UkeSpmiIrqPending(channel->Apid, summary,
+                              UkeSpmiIrqRead(channel, UKE_SPMI_IRQ_STATUS), channel->Mask);
+                if (match != 0U) {
+                    /* Hold the APID until PASSIVE can clear the PMIC latch. */
+                    UkeSpmiIrqWrite(channel, UKE_SPMI_IRQ_ACC_ENABLE, 0U);
+                    UkeSpmiIrqWrite(channel, UKE_SPMI_IRQ_CLEAR, match);
+                    (void)InterlockedOr(&channel->PendingMask, (LONG)match);
+                    pending |= 1U << i;
+                }
+            }
+        }
+    }
+    if (UkeSpmiIrqStorm(&ctx->IrqEmpty, pending)) {
+        InterlockedExchange(&ctx->IrqStormFallback, 1);
+        if (ctx->IrqArmed != 0) {
+            (void)UkeSpmiIrqSetGates(Interrupt, NULL);
+        }
+        pending |= UKE_SPMI_BUTTON_IRQ_LOST;
+    }
+    if (pending != 0U) {
+        InterlockedOr(&ctx->IrqPending, (LONG)pending);
+        (void)WdfInterruptQueueWorkItemForIsr(Interrupt);
+    }
+    return TRUE;
+}
+
+static VOID UkeSpmiEvtInterruptWork(WDFINTERRUPT Interrupt, WDFOBJECT Device)
+{
+    PUKE_SPMI_BUS_CTX ctx = UkeSpmiBusGetCtx(WdfInterruptGetDevice(Interrupt));
+    UNREFERENCED_PARAMETER(Device);
+    WdfWorkItemEnqueue(ctx->IrqWorker);
+}
+
+static VOID UkeSpmiEvtIrqWorker(WDFWORKITEM WorkItem)
+{
+    PUKE_SPMI_BUS_CTX ctx = UkeSpmiBusGetCtx(WdfWorkItemGetParentObject(WorkItem));
+    ULONG pending;
+
+    WdfWaitLockAcquire(ctx->BusLock, NULL);
+    pending = (ULONG)InterlockedExchange(&ctx->IrqPending, 0);
+    if (ctx->IrqArmed != 0 && ctx->IrqNotify != NULL) {
+        for (ULONG i = 0U; i < ARRAYSIZE(ctx->IrqChannels); ++i) {
+            UKE_SPMI_IRQ_CHANNEL *channel = &ctx->IrqChannels[i];
+            if ((pending & (1U << i)) != 0U) {
+                UCHAR match = (UCHAR)InterlockedExchange(&channel->PendingMask, 0);
+                if (match != 0U && UkeSpmiIrqPmicWrite(ctx, channel, UKE_SPMI_PMIC_INT_LATCHED_CLR,
+                                                      &match, 1U) != UKE_SPMI_OK) {
+                    InterlockedExchange(&ctx->IrqStormFallback, 1);
+                }
+            }
+        }
+        if (ctx->IrqStormFallback == 0 && pending != 0U) {
+            (void)WdfInterruptSynchronize(ctx->Interrupt, UkeSpmiIrqSetGates,
+                                          (PVOID)(ULONG_PTR)(pending & 3U));
+            ctx->IrqNotify(ctx->IrqClient, pending);
+        }
+    }
+    if (ctx->IrqStormFallback != 0) {
+        if (ctx->IrqNotify != NULL) {
+            ctx->IrqNotify(ctx->IrqClient, UKE_SPMI_BUTTON_IRQ_LOST);
+            UkeSpmiIrqDetachLocked(ctx, FALSE);
+        }
+        if (ctx->IrqConnected != 0) {
+            WdfInterruptReportInactive(ctx->Interrupt);
+            WdfInterruptDisable(ctx->Interrupt);
+        }
+        UkeSpmiBusPublishTelemetry(ctx);
+    }
+    WdfWaitLockRelease(ctx->BusLock);
+}
+
+static NTSTATUS UkeSpmiEvtInterruptEnable(WDFINTERRUPT Interrupt, WDFDEVICE Device)
+{
+    PUKE_SPMI_BUS_CTX ctx = UkeSpmiBusGetCtx(Device);
+    UNREFERENCED_PARAMETER(Interrupt);
+    ctx->IrqEmpty = 0U;
+    InterlockedExchange(&ctx->IrqConnected, 1);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS UkeSpmiEvtInterruptDisable(WDFINTERRUPT Interrupt, WDFDEVICE Device)
+{
+    PUKE_SPMI_BUS_CTX ctx = UkeSpmiBusGetCtx(Device);
+    if (ctx->IrqArmed != 0) {
+        (void)UkeSpmiIrqSetGates(Interrupt, NULL);
+    }
+    InterlockedExchange(&ctx->IrqConnected, 0);
+    return STATUS_SUCCESS;
+}
+
 static BOOLEAN UkeSpmiBusClassifyResource(
     _In_ ULONGLONG physStart,
     _In_ ULONG length,
@@ -498,6 +821,23 @@ static NTSTATUS UkeSpmiBusCreateStaticChild(
         return status;
     }
 
+    {
+        const UNICODE_STRING buttonsId = RTL_CONSTANT_STRING(L"UKE\\SPMI_BUTTONS");
+        if (RtlEqualUnicodeString(&devId, &buttonsId, TRUE)) {
+            UKE_SPMI_BUTTON_IRQ_INTERFACE irqIf = {0};
+            irqIf.Header = busIf.InterfaceHeader;
+            irqIf.Header.Size = (USHORT)sizeof(irqIf);
+            irqIf.Header.Version = UKE_SPMI_BUTTON_IRQ_VERSION;
+            irqIf.Subscribe = UkeSpmiIrqSubscribe;
+            irqIf.Unsubscribe = UkeSpmiIrqUnsubscribe;
+            WDF_QUERY_INTERFACE_CONFIG_INIT(&qiCfg, (PINTERFACE)&irqIf, &GUID_UKE_SPMI_BUTTON_IRQ_INTERFACE, NULL);
+            status = WdfDeviceAddQueryInterface(childPdo, &qiCfg);
+            if (!NT_SUCCESS(status)) {
+                WdfObjectDelete(childPdo);
+                return status;
+            }
+        }
+    }
     status = WdfFdoAddStaticChild(ParentFdo, childPdo);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(childPdo);
@@ -530,7 +870,13 @@ static NTSTATUS EvtDevicePrepareHardware(
     ULONG i;
     UKE_SPMI_STATUS spmiSt;
 
-    UNREFERENCED_PARAMETER(ResourcesRaw);
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR irqRaw = NULL;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR irqTranslated = NULL;
+    PHYSICAL_ADDRESS intrPa = {0};
+    BOOLEAN validChannelSpan = FALSE;
+    ctx->Interrupt = NULL;
+    ctx->IrqOwnerVa = NULL;
+    InterlockedExchange(&ctx->IrqStormFallback, 0);
 
     WdfWaitLockAcquire(ctx->BusLock, NULL);
     InterlockedExchange(&ctx->HwReady, 0L);
@@ -543,6 +889,24 @@ static NTSTATUS EvtDevicePrepareHardware(
         PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
         UKE_SPMI_REGION region;
 
+        if (desc != NULL && desc->Type == CmResourceTypeInterrupt) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR raw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
+            if (raw != NULL && raw->Type == CmResourceTypeInterrupt &&
+                raw->u.Interrupt.Vector == UKE_SPMI_IRQ_GSI &&
+                (raw->ShareDisposition == CmResourceShareDeviceExclusive ||
+                 raw->ShareDisposition == CmResourceShareDriverExclusive) &&
+                (raw->Flags & (CM_RESOURCE_INTERRUPT_LATCHED | CM_RESOURCE_INTERRUPT_MESSAGE)) == 0U) {
+                irqRaw = raw;
+                irqTranslated = desc;
+            }
+        }
+        if (desc != NULL && desc->Type == CmResourceTypeMemory &&
+            desc->u.Memory.Start.QuadPart == UKE_SPMI_PHYS_INTR &&
+            desc->u.Memory.Length == UKE_SPMI_SPAN_INTR) {
+            intrPa = desc->u.Memory.Start;
+            ctx->ResAcpiMask |= 1U << 4U;
+        }
+
         if (desc == NULL || desc->Type != CmResourceTypeMemory) {
             continue;
         }
@@ -552,6 +916,10 @@ static NTSTATUS EvtDevicePrepareHardware(
                 ctx->Regions[idx].PhysAddr = desc->u.Memory.Start;
                 ctx->Regions[idx].SpanBytes = desc->u.Memory.Length;
                 ctx->Regions[idx].FromAcpi = TRUE;
+                if (region == UkeSpmiRegionChnls) {
+                    validChannelSpan = desc->u.Memory.Length >=
+                        (UKE_SPMI_BUTTON_GPIO_APID + 1U) * UKE_SPMI_V7_CHNLS_STRIDE;
+                }
                 ctx->ResAcpiMask |= (1U << idx);
             }
         }
@@ -621,6 +989,29 @@ static NTSTATUS EvtDevicePrepareHardware(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
+    if (intrPa.QuadPart != 0 && irqRaw != NULL && ctx->HwApidCount == UKE_SPMI_UEFI_MAX_APIDS &&
+        validChannelSpan &&
+        ctx->Regions[UkeSpmiRegionChnls].PhysAddr.QuadPart == UKE_SPMI_PHYS_CHNLS) {
+        ctx->IrqOwnerVa = (PUCHAR)MmMapIoSpaceEx(intrPa, UKE_SPMI_SPAN_INTR, PAGE_READONLY | PAGE_NOCACHE);
+        if (ctx->IrqOwnerVa != NULL) {
+            WDF_INTERRUPT_CONFIG config;
+            /* A level IRQ at DIRQL can starve its own DPC during an unknown-source
+             * storm. KMDF masks the level line while dispatching a passive ISR. */
+            WDF_INTERRUPT_CONFIG_INIT(&config, UkeSpmiEvtInterruptIsr, NULL);
+            config.PassiveHandling = TRUE;
+            config.EvtInterruptWorkItem = UkeSpmiEvtInterruptWork;
+            config.InterruptRaw = irqRaw;
+            config.InterruptTranslated = irqTranslated;
+            config.EvtInterruptEnable = UkeSpmiEvtInterruptEnable;
+            config.EvtInterruptDisable = UkeSpmiEvtInterruptDisable;
+            if (NT_SUCCESS(WdfInterruptCreate(Device, &config, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt))) {
+                ctx->ResMappedMask |= 1U << 4U;
+            } else {
+                MmUnmapIoSpace(ctx->IrqOwnerVa, UKE_SPMI_SPAN_INTR);
+                ctx->IrqOwnerVa = NULL;
+            }
+        }
+    }
     ctx->DiagStep = 3U;
     ExReInitializeRundownProtection(&ctx->InterfaceRundown);
     InterlockedExchange(&ctx->HwReady, 1L);
@@ -638,7 +1029,16 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
 
     InterlockedExchange(&ctx->HwReady, 0L);
     ExWaitForRundownProtectionRelease(&ctx->InterfaceRundown);
+    if (ctx->Interrupt != NULL) {
+        WdfWorkItemFlush(ctx->IrqWorker);
+    }
     WdfWaitLockAcquire(ctx->BusLock, NULL);
+    UkeSpmiIrqDetachLocked(ctx, FALSE);
+    ctx->Interrupt = NULL;
+    if (ctx->IrqOwnerVa != NULL) {
+        MmUnmapIoSpace(ctx->IrqOwnerVa, UKE_SPMI_SPAN_INTR);
+        ctx->IrqOwnerVa = NULL;
+    }
     UkeSpmiBusUnmapAll(ctx);
     WdfWaitLockRelease(ctx->BusLock);
 
@@ -689,6 +1089,16 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     status = WdfWaitLockCreate(&attrs, &ctx->BusLock);
     if (!NT_SUCCESS(status)) {
         return status;
+    }
+
+    {
+        WDF_WORKITEM_CONFIG config;
+        WDF_WORKITEM_CONFIG_INIT(&config, UkeSpmiEvtIrqWorker);
+        config.AutomaticSerialization = FALSE;
+        status = WdfWorkItemCreate(&config, &attrs, &ctx->IrqWorker);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
     }
 
     for (i = 0U; i < UKE_SPMI_STATIC_CHILD_COUNT; ++i) {
