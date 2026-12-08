@@ -18,6 +18,264 @@ static int g_AssertCount = 0;
     } \
 } while (0)
 
+static void PutWire32(uke_u8 *p, uke_u32 value)
+{
+    unsigned i;
+    for (i = 0; i < 4U; ++i) {
+        p[i] = (uke_u8)(value >> (8U * i));
+    }
+}
+
+static void TestCapacityFreshness(void)
+{
+    UKE_PMIC_SOC_CACHE cache = { 0 };
+    UKE_PMIC_BATT_DATA sample = { 0 };
+    uke_u32 round;
+
+    UkePmicAdvanceGlinkGen(&cache);
+    CHECK(UkePmicCapacityAgeMs(&cache, 500U) == UKE_SOC_AGE_UNKNOWN, "initial capacity has no timestamp");
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_RECEIVED, 8379, 500U, 520U) == UKE_SOC_GLINK_FRESH,
+          "first valid wire capacity is fresh");
+    CHECK(cache.GlinkGen == 1U && cache.LastFreshCapacityMs == 500U &&
+          cache.CapFreshCount == 1U && sample.SocPercent == 83U, "record decode time and truncate OEM capacity");
+    CHECK(UkePmicCapacityAgeMs(&cache, 520U) == 20U, "age starts at decode, before publication");
+
+    for (round = 1U; round <= 30U; ++round) {
+        UKE_PMIC_CAP_RESULT result = round % 2U ? UKE_PMIC_CAP_TIMEOUT : UKE_PMIC_CAP_MISSING;
+        uke_u64 now = 500U + round * 3000U;
+        UKE_SOC_SOURCE source;
+        memset(&sample, 0, sizeof(sample));
+        UkePmicApplyPropValue(&sample, UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_STATUS, 2);
+        UkePmicApplyPropValue(&sample, UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_VOLTAGE_NOW, 3863000);
+        UkePmicApplyPropValue(&sample, UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CURRENT_NOW, 600000);
+        UkePmicApplyPropValue(&sample, UKE_PMIC_OP_USB_GET, UKE_PMIC_USB_PROP_ONLINE, 0);
+        UkePmicApplyPropValue(&sample, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_FG1_RSOC, 9000);
+        UkePmicApplyPropValue(&sample, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_PEN_SOC, 70);
+
+        source = UkePmicResolveCapacity(&cache, &sample, result, 0, 0U, now);
+        if (round <= 3U) {
+            CHECK(source == UKE_SOC_GLINK_CACHED && sample.SocPercent == 83U &&
+                  (sample.ValidMask & UKE_PMIC_VALID_CAPACITY) != 0U, "three missed capacity rounds may use the cache");
+        } else {
+            CHECK(source == UKE_SOC_NONE && (sample.ValidMask & UKE_PMIC_VALID_CAPACITY) == 0U,
+                  "non-capacity property replies cannot keep the gauge SOC alive");
+        }
+        CHECK(cache.LastFreshCapacityMs == 500U && UkePmicCapacityAgeMs(&cache, now) == round * 3000U &&
+              cache.CapacityMissStreak == round, "each miss advances age/streak without changing fresh timestamp");
+    }
+    CHECK(cache.CapFreshCount == 1U && cache.CapMissCount == 30U, "counters separate good capacity from thirty misses");
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_RECEIVED, 7300, 100000U, 100000U) == UKE_SOC_GLINK_FRESH &&
+          cache.CapacityMissStreak == 0U, "valid capacity arrives again and clears misses");
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_TIMEOUT, 0, 0U, 115000U) == UKE_SOC_GLINK_CACHED,
+          "capacity grace includes exactly 15 seconds");
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_TIMEOUT, 0, 0U, 115001U) == UKE_SOC_NONE,
+          "time grace expires even with consecutive misses below the round limit");
+
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_RECEIVED, 99, 116000U, 116000U) == UKE_SOC_GLINK_FRESH &&
+          sample.SocCentiPct == 99U && sample.SocPercent == 0U &&
+          UkeBattCapacityMwh(UKE_BATT_FULL_CAP_MWH, sample.SocPercent * 100U) == 0U,
+          "fresh fractional zero is published as exactly 0 mWh");
+    CHECK(cache.LastNonZeroSoc == 73U, "the preceding nonzero value is available to catch accidental backfill");
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_RECEIVED, -1, 116010U, 116010U) == UKE_SOC_GLINK_CACHED &&
+          cache.LastRawCap == -1 && sample.SocPercent == 0U, "wire -1 is invalid and cannot resurrect 73 percent");
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_RECEIVED, 10001, 116020U, 116020U) == UKE_SOC_GLINK_CACHED &&
+          cache.LastRawCap == 10001 && sample.SocPercent == 0U, "10001 is invalid and cannot become 100 or 73 percent");
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_TIMEOUT, 0, 0U, 116030U) == UKE_SOC_GLINK_CACHED &&
+          sample.SocPercent == 0U && cache.LastFreshCapacityMs == 116000U, "timeout also preserves a confirmed zero");
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_RECEIVED, 10000, 118000U, 118000U) == UKE_SOC_GLINK_FRESH &&
+          sample.SocPercent == 100U, "accept the inclusive upper capacity bound");
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_RECEIVED, 0, 120000U, 120000U) == UKE_SOC_GLINK_FRESH &&
+          sample.SocPercent == 0U, "accept the inclusive lower capacity bound");
+}
+
+static void TestTimedFallbackAndGlinkGeneration(void)
+{
+    const uke_u64 irregularMs[] = { 2000U, 13000U, 1000U, 15000U };
+    UKE_BATT_FILTER_STATE filter = { 0 }, rapid = { 0 };
+    UKE_PMIC_SOC_CACHE cache = { 0 };
+    UKE_PMIC_BATT_DATA sample = { 0 };
+    uke_u32 soc, ocv, power;
+    unsigned i;
+
+    UkeBattFilterUpdateElapsed(&filter, 3863U, 0, 1U, 0U, 0U, 0U,
+                               &ocv, &soc, &power, NULL, NULL);
+    CHECK(soc == 41U && power == UKE_BATT_DISCHARGING, "3.863 V discharging starting point");
+    for (i = 0U; i < 30U; ++i) {
+        UkeBattFilterUpdateElapsed(&filter, i % 2U ? 3882U : 3900U, 0, 1U, 0U, 0U,
+                                   6000U, &ocv, &soc, &power, NULL, NULL);
+        CHECK(soc == 41U && power == UKE_BATT_DISCHARGING, "BCL unplugged OCV rebound cannot raise SOC");
+    }
+    CHECK(ocv >= 3882U, "OCV really rebounded while published SOC stayed flat");
+
+    UkeBattFilterAnchor(&filter, 80U, UKE_BATT_DISCHARGING);
+    UkeBattFilterAnchor(&rapid, 80U, UKE_BATT_DISCHARGING);
+    UkeBattFilterUpdateElapsed(&filter, 3600U, 0, 1U, 0U, 0U, 0U, NULL, &soc, NULL, NULL, NULL);
+    UkeBattFilterUpdateElapsed(&rapid, 3600U, 0, 1U, 0U, 0U, 0U, NULL, NULL, NULL, NULL, NULL);
+    CHECK(soc == 80U, "first fallback sample seeds filter without stepping the gauge anchor");
+    for (i = 0U; i < sizeof(irregularMs) / sizeof(irregularMs[0]); ++i) {
+        UkeBattFilterUpdateElapsed(&filter, 3600U, 0, 1U, 0U, 0U, irregularMs[i],
+                                   NULL, &soc, NULL, NULL, NULL);
+        UkeBattFilterUpdateElapsed(&rapid, 3600U, 0, 1U, 0U, 0U, 1000U,
+                                   NULL, NULL, NULL, NULL, NULL);
+    }
+    CHECK(soc == 75U && rapid.StableSocPercent == 80U, "31 seconds converge by 5 points; four rapid polls do not");
+
+    UkeBattFilterAnchor(&filter, 41U, UKE_BATT_DISCHARGING);
+    UkeBattFilterUpdateElapsed(&filter, 3882U, 0, 1U, 1U, 0U, 0U, NULL, NULL, NULL, NULL, NULL);
+    UkeBattFilterUpdateElapsed(&filter, 3910U, 0, 1U, 1U, 0U, 30000U, NULL, &soc, &power, NULL, NULL);
+    CHECK(soc == 41U && power == UKE_BATT_POWER_ON_LINE, "USB online without charging is not allowed to raise SOC");
+    UkeBattFilterUpdateElapsed(&filter, 3960U, -500, 1U, 1U, 1U, 18000U, NULL, &soc, &power, NULL, NULL);
+    CHECK(soc == 42U && (power & UKE_BATT_CHARGING) != 0U, "confirmed charge permits upward timed step");
+
+    UkePmicAdvanceGlinkGen(&cache);
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_RECEIVED, 4187, 1000U, 1100U) == UKE_SOC_GLINK_FRESH,
+          "valid gauge takes precedence over fallback");
+    UkeBattFilterAnchor(&filter, sample.SocPercent, UKE_BATT_DISCHARGING);
+    CHECK(filter.StableSocPercent == 41U && filter.HasHistory == 0U && filter.SocStepMs == 0U &&
+          filter.FilteredOcvMv16 == 0U && filter.FilteredIbatMa16 == 0, "gauge anchor clears EMA and step credit");
+    UkePmicAdvanceGlinkGen(&cache);
+    CHECK(cache.GlinkGen == 2U && cache.LastFreshCapacityMs == 0U && cache.LastNonZeroSoc == 0U &&
+          cache.CapacityMissStreak == 0U && cache.CapFreshCount == 1U, "target close resets state, retaining cumulative diagnostics");
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_TIMEOUT, 0, 0U, 2000U) == UKE_SOC_NONE &&
+          (sample.ValidMask & UKE_PMIC_VALID_CAPACITY) == 0U, "closed generation cannot reuse its previous gauge sample");
+    UkeBattFilterUpdateElapsed(&filter, 3882U, 0, 1U, 0U, 0U, 30000U, &ocv, &soc, &power, NULL, NULL);
+    CHECK(soc == 41U && ocv == 3882U, "first SPMI snapshot preserves gauge SOC and uses its own new OCV");
+    UkePmicAdvanceGlinkGen(&cache);
+    CHECK(cache.GlinkGen == 3U && cache.CapacityMissStreak == 0U && UkePmicCapacityAgeMs(&cache, 2500U) == UKE_SOC_AGE_UNKNOWN,
+          "reopened target starts a new generation with unknown age");
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_RECEIVED, 4100, 3000U, 3020U) == UKE_SOC_GLINK_FRESH &&
+          sample.SocPercent == soc && UkePmicCapacityAgeMs(&cache, 3020U) == 20U,
+          "reopened gauge can publish a fresh continuous SOC");
+}
+
+static void TestSharedChannelDispatch(void)
+{
+    uke_u8 pan[32] = { 0 }, ucsi[16] = { 0 }, notify[16] = { 0 }, control[16] = { 0 };
+    uke_u8 stale[24] = { 0 }, capacity[24] = { 0 };
+    const uke_u8 *frames[] = { pan, ucsi, notify, stale, pan, notify, ucsi, stale,
+                               control, pan, ucsi, notify, capacity };
+    const uke_u32 lengths[] = { 32U, 16U, 16U, 24U, 32U, 16U, 16U, 24U, 16U, 32U, 16U, 16U, 24U };
+    uke_u32 slots = 0U, panCount = 0U, ucsiCount = 0U, notifyCount = 0U;
+    uke_i32 raw = -1;
+    unsigned i;
+
+    PutWire32(pan, UKE_PMIC_GLINK_OWNER_PAN);
+    PutWire32(pan + 4U, UKE_PMIC_GLINK_TYPE_NOTIFY);
+    PutWire32(pan + 8U, (UKE_PMIC_PAN_SVID_DP << 16U) | UKE_PMIC_PAN_OP_NOTIFY);
+    pan[20] = 0x44U;
+    PutWire32(ucsi, UKE_PMIC_GLINK_OWNER_USBC);
+    PutWire32(ucsi + 4U, UKE_PMIC_GLINK_TYPE_NOTIFY);
+    PutWire32(ucsi + 8U, UKE_PMIC_UCSI_OP_NOTIFY);
+    PutWire32(ucsi + 12U, 2U);
+    PutWire32(notify, UKE_PMIC_GLINK_OWNER_BATTMGR);
+    PutWire32(notify + 4U, UKE_PMIC_GLINK_TYPE_NOTIFY);
+    PutWire32(notify + 8U, UKE_PMIC_OP_NOTIFICATION);
+    memcpy(control, notify, sizeof(control));
+    PutWire32(control + 8U, UKE_PMIC_OP_ENABLE_NOTIFY);
+    PutWire32(capacity, UKE_PMIC_GLINK_OWNER_BATTMGR);
+    PutWire32(capacity + 4U, UKE_PMIC_GLINK_TYPE_REQ);
+    PutWire32(capacity + 8U, UKE_PMIC_OP_BATTERY_GET);
+    PutWire32(capacity + 12U, UKE_PMIC_BATT_PROP_CAPACITY);
+    PutWire32(capacity + 16U, 6378U);
+    memcpy(stale, capacity, sizeof(stale));
+    PutWire32(stale + 12U, UKE_PMIC_BATT_PROP_STATUS);
+
+    for (i = 0U; i < sizeof(frames) / sizeof(frames[0]) && slots < UKE_PMIC_RX_PROP_MISMATCH_BUDGET; ++i) {
+        UKE_PMIC_RX_ROUTE route = UkePmicRouteRx(frames[i], lengths[i], UKE_PMIC_GLINK_OWNER_BATTMGR,
+                                                UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CAPACITY);
+        slots += UkePmicRxConsumesSlot(route);
+        if (route == UKE_PMIC_RX_REPLY) {
+            CHECK(UkePmicParsePropRsp(frames[i], lengths[i], UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CAPACITY, &raw),
+                  "routed reply decodes capacity");
+            break;
+        }
+        if (route == UKE_PMIC_RX_PAN) {
+            UKE_PMIC_PAN_EVENT ev;
+            CHECK(UkePmicParsePanNotify(frames[i], lengths[i], &ev) &&
+                  UkePmicPackDpAltModeEvent(&ev) == 0x5A011010U, "PAN continues to dispatch original DP packed event");
+            ++panCount;
+        }
+        if (route == UKE_PMIC_RX_UCSI) {
+            uke_u32 cci;
+            CHECK(UkePmicIsUcsiNotify(frames[i], lengths[i], &cci) && UKE_UCSI_CCI_CONN_CHG(cci) == 1U,
+                  "UCSI connector-change notification is preserved");
+            ++ucsiCount;
+        }
+        if (route == UKE_PMIC_RX_BC_NOTIFY) {
+            ++notifyCount;
+        }
+    }
+    CHECK(i == 12U && raw == 6378 && slots == 2U, "capacity survives 10 sideband messages and two wrong properties");
+    CHECK(panCount == 3U && ucsiCount == 3U && notifyCount == 3U, "each notification owner reached its handler");
+    CHECK(UkePmicRouteRx(control, sizeof(control), UKE_PMIC_GLINK_OWNER_BATTMGR,
+                         UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CAPACITY) == UKE_PMIC_RX_BC_CONTROL,
+          "battery notify registration response is separate from refresh notification");
+    PutWire32(capacity + 4U, UKE_PMIC_GLINK_TYPE_NOTIFY);
+    CHECK(UkePmicRouteRx(capacity, sizeof(capacity), UKE_PMIC_GLINK_OWNER_BATTMGR,
+                         UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CAPACITY) == UKE_PMIC_RX_UNRELATED,
+          "same property with wrong type cannot be mistaken for the awaited reply");
+}
+
+static void TestCapacityTagAndNotify(void)
+{
+    uke_u32 full = UkeBattLearnedCapacityMwh(0U, 8635U);
+    uke_u32 design = UkeBattLearnedCapacityMwh(0U, 8850U);
+    uke_u32 tag = 7U;
+    uke_u32 soc = 41U;
+    uke_u32 remaining = UkeBattCapacityMwh(full, soc * 100U);
+    uke_u32 power = UKE_BATT_DISCHARGING;
+    int pending;
+    unsigned i;
+
+    CHECK(full == 33590U && design == 34427U, "first valid full and design are learned immediately");
+    for (i = 0U; i < 24U; ++i) {
+        uke_u32 nextFull = UkeBattLearnedCapacityMwh(full, i % 2U ? 8670U : 8590U);
+        uke_u32 nextDesign = UkeBattLearnedCapacityMwh(design, i % 2U ? 8860U : 8820U);
+        tag = UkeBattTagForCapacity(tag, full, design, nextFull, nextDesign);
+        CHECK(tag == 7U && nextFull == full && nextDesign == design,
+              "small design/full jitter leaves mWh denominator and tag unchanged");
+    }
+    CHECK(UkeBattLearnedCapacityMwh(full, 100U) == full, "invalid learned capacity is ignored");
+    CHECK(UkeBattTagForCapacity(tag, full, design, UkeBattLearnedCapacityMwh(full, 8500U), design) == 8U,
+          "material learned full capacity change increments the tag");
+    CHECK(UkeBattTagForCapacity(0xFFFFFFFFU, full, design, full, design + 400U) == 1U,
+          "tag increment skips invalid zero");
+    CHECK(remaining * 100U / full == soc, "atomic snapshot's numerator and denominator encode the displayed SOC");
+    for (i = 0U; i <= 100U; ++i) {
+        CHECK(UkeBattCapacityMwh(full, i * 100U) * 100U / full == i,
+              "each truncated OEM percent survives the Windows mWh representation");
+    }
+
+    CHECK(!UkeBattShouldNotify(tag, power, remaining, tag, power, remaining, 1, 0, power, 0U, remaining + 1U),
+          "unchanged sample within subscribed bounds does not notify");
+    pending = UkeBattStatusOutsideLimits(power, remaining, power, 0U, remaining);
+    CHECK(pending, "new subscription whose capacity is already at its upper bound queues notification");
+    CHECK(UkeBattShouldNotify(tag, power, remaining, tag, power, remaining, 1, pending, power, 0U, remaining),
+          "pending subscription notifies even when capacity equals last notified capacity");
+    CHECK(!UkeBattShouldNotify(tag, power, remaining, tag, power, remaining, 1, 0, power, 0U, remaining),
+          "same capacity does not repeatedly notify once delivered");
+    CHECK(UkeBattShouldNotify(tag, power, remaining - 2U, tag, power, remaining, 1, 0, power, remaining - 1U, full),
+          "a later capacity crossing still compares against the last actually notified capacity");
+    CHECK(!UkeBattStatusOutsideLimits(power, 0xFFFFFFFFU, power, 0U, full),
+          "unknown capacity does not look like an upper bound crossing");
+    CHECK(UkeBattShouldNotify(tag, power, 0xFFFFFFFFU, tag, power, remaining, 0, 0, power, 0U, full),
+          "capacity loss independently notifies the class");
+    CHECK(UkeBattShouldNotify(tag, power, remaining, tag, power, 0xFFFFFFFFU, 0, 0, power, 0U, full),
+          "capacity recovery independently notifies the class");
+}
+
+static void TestOneShotPollDelay(void)
+{
+    CHECK(UkeBattNextPollDelayMs(0U, 0) == 3000U, "idle core polling uses a 3 second interval");
+    CHECK(UkeBattNextPollDelayMs(1200U, 0) == 1800U, "idle timer subtracts time spent in the core round");
+    CHECK(UkeBattNextPollDelayMs(500U, 0) == 2500U, "no queued BC notification means no 500 ms wake");
+    CHECK(UkeBattNextPollDelayMs(0U, 1) == 500U, "pending BC notification is throttled to 500 ms");
+    CHECK(UkeBattNextPollDelayMs(375U, 1) == 125U, "pending notification uses the remaining throttle time");
+    CHECK(UkeBattNextPollDelayMs(500U, 1) == 1U, "notification deadline at expiry uses a nonzero relative timer");
+    CHECK(UkeBattNextPollDelayMs(3000U, 0) == 1U, "core deadline at expiry uses the minimum delay");
+    CHECK(UkeBattNextPollDelayMs(12000U, 0) == 1U, "long work round schedules the next sample immediately");
+}
+
 int main(void)
 {
     uke_u8 raw2[2] = { 0, 0 };
@@ -467,6 +725,12 @@ int main(void)
         ucsiMsg[12] = 0x02U; ucsiMsg[15] = 0x80U;
         CHECK(UkePmicIsUcsiNotify(ucsiMsg, 24U, &cci) == 1 && cci == 0x80000002U, "UCSI notify parsed");
     }
+
+    TestCapacityFreshness();
+    TestTimedFallbackAndGlinkGeneration();
+    TestSharedChannelDispatch();
+    TestCapacityTagAndNotify();
+    TestOneShotPollDelay();
 
     printf("UKE_BATTERY_HOST_TEST=PASS (%d assertions passed)\n", g_AssertCount);
     return 0;

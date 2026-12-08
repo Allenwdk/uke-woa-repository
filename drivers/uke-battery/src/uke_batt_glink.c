@@ -16,6 +16,108 @@ static uke_u32 GetLe32(const uke_u8 *p)
            (((uke_u32)p[2]) << 16U) | (((uke_u32)p[3]) << 24U);
 }
 
+UKE_PMIC_RX_ROUTE UkePmicRouteRx(
+    const uke_u8 *buf, uke_u32 len, uke_u32 owner, uke_u32 opcode, uke_u32 property)
+{
+    uke_u32 rxOwner, rxType, rxOpcode;
+
+    if (buf == 0 || len < 12U) {
+        return UKE_PMIC_RX_UNRELATED;
+    }
+    rxOwner = GetLe32(buf);
+    rxType = GetLe32(buf + 4U);
+    rxOpcode = GetLe32(buf + 8U);
+    if (rxOwner == owner && rxType == UKE_PMIC_GLINK_TYPE_REQ && rxOpcode == opcode &&
+        (property == UKE_PMIC_RX_NO_PROPERTY ||
+         (len >= 24U && GetLe32(buf + 12U) == property) ||
+         (len == 16U && (opcode == UKE_PMIC_OP_BATTERY_SET || opcode == UKE_PMIC_OP_XM_SET ||
+                        opcode == UKE_PMIC_OP_USB_SET)))) {
+        return UKE_PMIC_RX_REPLY;
+    }
+    if (rxOwner == UKE_PMIC_GLINK_OWNER_PAN) {
+        return UKE_PMIC_RX_PAN;
+    }
+    if (rxOwner == UKE_PMIC_GLINK_OWNER_USBC) {
+        return UKE_PMIC_RX_UCSI;
+    }
+    if (rxOwner == UKE_PMIC_GLINK_OWNER_BATTMGR) {
+        if (rxType == UKE_PMIC_GLINK_TYPE_NOTIFY && rxOpcode == UKE_PMIC_OP_NOTIFICATION) {
+            return UKE_PMIC_RX_BC_NOTIFY;
+        }
+        if (rxOpcode == UKE_PMIC_OP_ENABLE_NOTIFY) {
+            return UKE_PMIC_RX_BC_CONTROL;
+        }
+    }
+    return UKE_PMIC_RX_UNRELATED;
+}
+
+uke_u32 UkePmicRxConsumesSlot(UKE_PMIC_RX_ROUTE route)
+{
+    return route == UKE_PMIC_RX_UNRELATED;
+}
+
+void UkePmicAdvanceGlinkGen(UKE_PMIC_SOC_CACHE *cache)
+{
+    ++cache->GlinkGen;
+    cache->LastFreshCapacityMs = 0U;
+    cache->HasFreshCapacity = 0U;
+    cache->LastFreshRaw = 0U;
+    cache->LastNonZeroSoc = 0U;
+    cache->CapacityMissStreak = 0U;
+    cache->LastRawCap = -1;
+}
+
+uke_u32 UkePmicCapacityAgeMs(const UKE_PMIC_SOC_CACHE *cache, uke_u64 nowMs)
+{
+    uke_u64 age;
+    if (cache->HasFreshCapacity == 0U || nowMs < cache->LastFreshCapacityMs) {
+        return UKE_SOC_AGE_UNKNOWN;
+    }
+    age = nowMs - cache->LastFreshCapacityMs;
+    return age < UKE_SOC_AGE_UNKNOWN ? (uke_u32)age : UKE_SOC_AGE_UNKNOWN;
+}
+
+UKE_SOC_SOURCE UkePmicResolveCapacity(
+    UKE_PMIC_SOC_CACHE *cache, UKE_PMIC_BATT_DATA *sample, UKE_PMIC_CAP_RESULT result,
+    uke_i32 wireValue, uke_u64 receivedMs, uke_u64 nowMs)
+{
+    sample->ValidMask &= ~UKE_PMIC_VALID_CAPACITY;
+    sample->SocCentiPct = 0U;
+    sample->SocPercent = 0U;
+    if (result == UKE_PMIC_CAP_RECEIVED) {
+        cache->LastRawCap = wireValue;
+        sample->LastNonZeroSoc = cache->LastNonZeroSoc;
+        UkePmicApplyPropValue(sample, UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CAPACITY, wireValue);
+        if ((sample->ValidMask & UKE_PMIC_VALID_CAPACITY) != 0U) {
+            cache->LastFreshCapacityMs = receivedMs;
+            cache->HasFreshCapacity = 1U;
+            cache->LastFreshRaw = sample->SocCentiPct;
+            cache->LastNonZeroSoc = sample->LastNonZeroSoc;
+            cache->CapacityMissStreak = 0U;
+            ++cache->CapFreshCount;
+            return UKE_SOC_GLINK_FRESH;
+        }
+    }
+    ++cache->CapMissCount;
+    if (cache->CapacityMissStreak < UKE_SOC_AGE_UNKNOWN) {
+        ++cache->CapacityMissStreak;
+    }
+    if (cache->CapacityMissStreak > UKE_PMIC_CAPACITY_GRACE_ROUNDS ||
+        UkePmicCapacityAgeMs(cache, nowMs) > UKE_PMIC_CAPACITY_GRACE_MS) {
+        return UKE_SOC_NONE;
+    }
+    sample->SocCentiPct = cache->LastFreshRaw;
+    sample->SocPercent = UkePmicComputeOemSocPercentEx(
+        cache->LastFreshRaw, sample->VoltageMv, cache->LastNonZeroSoc,
+        result == UKE_PMIC_CAP_TIMEOUT);
+    /* A transport failure cannot reverse a zero already confirmed by the gauge. */
+    if (cache->LastFreshRaw < 100U) {
+        sample->SocPercent = 0U;
+    }
+    sample->ValidMask |= UKE_PMIC_VALID_CAPACITY;
+    return UKE_SOC_GLINK_CACHED;
+}
+
 uke_u32 UkePmicBuildGetPropReq(uke_u32 opcode, uke_u32 propId, uke_u8 outBuf[UKE_PMIC_REQ_BYTES])
 {
     PutLe32(outBuf + 0U, UKE_PMIC_GLINK_OWNER_BATTMGR);
@@ -218,14 +320,16 @@ int UkePmicParseUcsiWriteRsp(const uke_u8 *buf, uke_u32 len, uke_u32 *outRc)
 
 int UkePmicIsUcsiNotify(const uke_u8 *buf, uke_u32 len, uke_u32 *outCci)
 {
-    uke_u32 owner, opcode;
+    uke_u32 owner, type, opcode;
 
     if (buf == 0 || len < 16U) {
         return 0;
     }
     owner  = GetLe32(buf + 0U);
     opcode = GetLe32(buf + 8U);
-    if (owner != UKE_PMIC_GLINK_OWNER_USBC || opcode != UKE_PMIC_UCSI_OP_NOTIFY) {
+    type   = GetLe32(buf + 4U);
+    if (owner != UKE_PMIC_GLINK_OWNER_USBC || opcode != UKE_PMIC_UCSI_OP_NOTIFY ||
+        (type != UKE_PMIC_GLINK_TYPE_REQ && type != UKE_PMIC_GLINK_TYPE_NOTIFY)) {
         return 0;
     }
     if (outCci != 0) {
@@ -449,7 +553,7 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
     if (opcode == UKE_PMIC_OP_BATTERY_GET) {
         switch (propId) {
         case UKE_PMIC_BATT_PROP_STATUS:
-            if (val >= 0 && val <= 4) { d->Status = (uke_u32)val; d->ValidMask |= (1U << 0); }
+            if (val >= 0 && val <= 4) { d->Status = (uke_u32)val; d->ValidMask |= UKE_PMIC_VALID_STATUS; }
             break;
         case UKE_PMIC_BATT_PROP_PRESENT:
             d->Present = (val != 0) ? 1U : 0U;
@@ -460,14 +564,14 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
             break;
         case UKE_PMIC_BATT_PROP_CAPACITY:
             if (val >= 0 && val <= 10000) {
-                uke_u32 vbat = ((d->ValidMask & (1U << 3)) != 0U) ? d->VoltageMv : 0U;
+                uke_u32 vbat = ((d->ValidMask & UKE_PMIC_VALID_VOLTAGE) != 0U) ? d->VoltageMv : 0U;
                 uke_u32 pct = UkePmicComputeOemSocPercentEx((uke_u32)val, vbat, d->LastNonZeroSoc, 0U);
                 d->SocCentiPct = (uke_u32)val;
                 d->SocPercent = pct;
                 if ((uke_u32)val >= 100U && pct > 0U) {
                     d->LastNonZeroSoc = pct;
                 }
-                d->ValidMask |= (1U << 2);
+                d->ValidMask |= UKE_PMIC_VALID_CAPACITY;
             }
             break;
         case UKE_PMIC_BATT_PROP_SOH:
@@ -479,20 +583,20 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
         case UKE_PMIC_BATT_PROP_VOLTAGE_OCV:
             if (val >= 2500000 && val <= 5500000) {
                 d->OcvMv = (uke_u32)(val / 1000);
-                d->ValidMask |= (1U << 17);
+                d->ValidMask |= UKE_PMIC_VALID_OCV;
             }
             break;
         case UKE_PMIC_BATT_PROP_VOLTAGE_NOW:
             if (val >= 2500000 && val <= 5500000) {
                 d->VoltageMv = (uke_u32)(val / 1000);
-                d->ValidMask |= (1U << 3);
+                d->ValidMask |= UKE_PMIC_VALID_VOLTAGE;
             }
             break;
         case UKE_PMIC_BATT_PROP_CURRENT_NOW:
-            if ((uke_u32)val != 0x80000000U) {
+            if (val >= -20000000 && val <= 20000000) {
                 /* Firmware reports discharge-positive uA; convert to charge-positive mA */
                 d->CurrentMa = (uke_i32)(-((uke_i64)val) / 1000LL);
-                d->ValidMask |= (1U << 4);
+                d->ValidMask |= UKE_PMIC_VALID_CURRENT;
             }
             break;
         case UKE_PMIC_BATT_PROP_THERMAL_LEVEL:
@@ -511,7 +615,7 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
             if (val >= -4000 && val <= 9000) {
                 d->TempCentiC = val;
                 d->TempValid = 1U;
-                d->ValidMask |= (1U << 5);
+                d->ValidMask |= UKE_PMIC_VALID_TEMP;
             }
             break;
         case UKE_PMIC_BATT_PROP_CHARGE_COUNTER:
@@ -525,10 +629,10 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
             if (val >= 0 && val < 100000) { d->Cycles = (uke_u32)val; d->ValidMask |= (1U << 7); }
             break;
         case UKE_PMIC_BATT_PROP_FULL_DESIGN:
-            if (val > 0) { d->DesignMah = (uke_u32)(val / 1000); d->ValidMask |= (1U << 8); }
+            if (val >= 2000000 && val <= 20000000) { d->DesignMah = (uke_u32)(val / 1000); d->ValidMask |= UKE_PMIC_VALID_DESIGN; }
             break;
         case UKE_PMIC_BATT_PROP_FULL_CHARGE:
-            if (val > 0) { d->FullMah = (uke_u32)(val / 1000); d->ValidMask |= (1U << 9); }
+            if (val >= 2000000 && val <= 20000000) { d->FullMah = (uke_u32)(val / 1000); d->ValidMask |= UKE_PMIC_VALID_FULL; }
             break;
         case UKE_PMIC_BATT_PROP_TIME_TO_EMPTY:
             d->TimeToEmptySec = (val > 0 && val < 360000) ? val : -1;
@@ -546,7 +650,7 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
         case UKE_PMIC_USB_PROP_ONLINE:
             if (val == 0 || val == 1) {
                 d->UsbOnline = (uke_u32)val;
-                d->ValidMask |= (1U << 12);
+                d->ValidMask |= UKE_PMIC_VALID_USB_ONLINE;
             }
             break;
         case UKE_PMIC_USB_PROP_VOLTAGE_NOW:
@@ -558,7 +662,7 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
             d->ValidMask |= (1U << 21);
             break;
         case UKE_PMIC_USB_PROP_CURRENT_NOW:
-            if ((uke_u32)val != 0x80000000U) {
+            if (val >= -20000000 && val <= 20000000) {
                 d->AdapterMa = (uke_u32)((val < 0 ? -val : val) / 1000);
                 d->ValidMask |= (1U << 14);
             }

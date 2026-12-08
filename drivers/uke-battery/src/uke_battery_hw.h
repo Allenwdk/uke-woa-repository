@@ -72,6 +72,9 @@ typedef int64_t  uke_i64;
 #define UKE_BATT_CHARGING                   0x00000004U
 #define UKE_BATT_CRITICAL                   0x00000008U
 
+#define UKE_BATT_POLL_INTERVAL_MS           3000U
+#define UKE_BATT_NOTIFY_MIN_MS              500U
+
 #define UKE_BATTERY_DIAG_VERSION            1U
 
 #ifdef CTL_CODE
@@ -139,7 +142,9 @@ typedef struct _UKE_BATT_FILTER_STATE {
     uke_u32 StablePowerState;
     uke_u32 ConsecChgSamples;
     uke_u32 ConsecDischgSamples;
-    uke_u32 PollsSinceSocStep;
+    uke_u32 HasHistory;
+    uke_u32 SocStepMs;
+    uke_i32 SocStepDirection;
 } UKE_BATT_FILTER_STATE;
 
 int UkeBclDecodeVbatMv(uke_u8 digMajor, const uke_u8 rawBytes[2], uke_u32 *outMv);
@@ -153,6 +158,7 @@ int UkeBclDecodeIbatMa(
 uke_u32 UkeBattEstimateOcvMv(uke_u32 vbatMv, uke_i32 ibatMa);
 uke_u32 UkeBattOcvToSocPercent(uke_u32 ocvMv);
 uke_u32 UkeBattCapacityMwh(uke_u32 fullMwh, uke_u32 socCentiPct);
+uke_u32 UkeBattNextPollDelayMs(uke_u64 ageMs, int coreRefreshPending);
 uke_u32 UkeBattEstimateRuntimeSeconds(
     uke_u32 capacityMwh, uke_u32 powerState, uke_i32 rateMw, uke_i32 atRateMw, uke_i32 gaugeSeconds);
 void UkeBattComputeWinStatus(
@@ -163,6 +169,31 @@ void UkeBattComputeWinStatus(
     uke_u32 *outCapacityMwh,
     uke_i32 *outRateMw
 );
+void UkeBattFilterAnchor(UKE_BATT_FILTER_STATE *state, uke_u32 socPct, uke_u32 powerState);
+void UkeBattFilterUpdateElapsed(
+    UKE_BATT_FILTER_STATE *state,
+    uke_u32 vbatMv,
+    uke_i32 ibatMa,
+    uke_u32 hwChargerValid,
+    uke_u32 hwUsbPresent,
+    uke_u32 hwChgrActive,
+    uke_u64 elapsedMs,
+    uke_u32 *outOcvMv,
+    uke_u32 *outSocPct,
+    uke_u32 *outPowerState,
+    uke_u32 *outCapacityMwh,
+    uke_i32 *outRateMw
+);
+uke_u32 UkeBattLearnedCapacityMwh(uke_u32 learnedMwh, uke_u32 reportedMah);
+uke_u32 UkeBattTagForCapacity(
+    uke_u32 tag, uke_u32 oldFull, uke_u32 oldDesign, uke_u32 full, uke_u32 design);
+int UkeBattStatusOutsideLimits(
+    uke_u32 power, uke_u32 capacity, uke_u32 wantedPower, uke_u32 low, uke_u32 high);
+int UkeBattShouldNotify(
+    uke_u32 tag, uke_u32 power, uke_u32 capacity,
+    uke_u32 lastTag, uke_u32 lastPower, uke_u32 lastCapacity,
+    int active, int pending, uke_u32 wantedPower, uke_u32 low, uke_u32 high);
+
 void UkeBattFilterUpdate(
     UKE_BATT_FILTER_STATE *state,
     uke_u32 vbatMv,
