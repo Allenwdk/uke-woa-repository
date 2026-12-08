@@ -27,11 +27,48 @@ typedef wchar_t  uke_wchar;
 extern "C" {
 #endif
 
-/* Qualcomm PMIC GLINK Battery Manager (PMIC_RTR_ADSP_APPS, owner 32778) */
+/* Qualcomm PMIC GLINK Battery Manager (PMIC_RTR_ADSP_APPS, owner 32778) & PAN Alt-Mode (owner 32780) */
 #define UKE_PMIC_GLINK_OWNER_BATTMGR        32778U
 #define UKE_PMIC_GLINK_OWNER_USBC           32779U
+#define UKE_PMIC_GLINK_OWNER_PAN            32780U
 #define UKE_PMIC_GLINK_TYPE_REQ             1U
 #define UKE_PMIC_GLINK_TYPE_NOTIFY          2U
+
+#define UKE_PMIC_PAN_OP_WRITE               0x15U
+#define UKE_PMIC_PAN_OP_NOTIFY              0x16U
+#define UKE_PMIC_PAN_CMD_ENABLE             0x10U
+#define UKE_PMIC_PAN_CMD_ACK                0x11U
+#define UKE_PMIC_PAN_SVID_DP                0xFF01U
+#define UKE_PMIC_PAN_REQ_BYTES              24U
+#define UKE_PMIC_PAN_NOTIFY_BYTES           32U
+#define UKE_DP_ALTMODE_MAGIC                0x5AU
+#define UKE_DP_ALTMODE_REQ_RESYNC           0x5A000001U
+
+/* PMIC GLINK UCSI (PMIC_RTR_ADSP_APPS, owner 32779) */
+#define UKE_PMIC_UCSI_OP_READ               0x11U
+#define UKE_PMIC_UCSI_OP_WRITE              0x12U
+#define UKE_PMIC_UCSI_OP_NOTIFY             0x13U
+#define UKE_PMIC_UCSI_BUF_V1                48U
+#define UKE_PMIC_UCSI_BUF_V2                528U
+#define UKE_PMIC_UCSI_READ_REQ_BYTES        12U
+#define UKE_PMIC_UCSI_MAX_MSG_BYTES         (12U + UKE_PMIC_UCSI_BUF_V2 + 4U)
+
+#define UKE_UCSI_CCI_RESET_COMPLETE         (1U << 27U)
+#define UKE_UCSI_CCI_BUSY                   (1U << 28U)
+#define UKE_UCSI_CCI_ACK_COMPLETE           (1U << 29U)
+#define UKE_UCSI_CCI_ERROR                  (1U << 30U)
+#define UKE_UCSI_CCI_CMD_COMPLETE           (1U << 31U)
+#define UKE_UCSI_CCI_DATA_LEN(c)            (((c) >> 8U) & 0xFFU)
+#define UKE_UCSI_CCI_CONN_CHG(c)            (((c) >> 1U) & 0x7FU)
+
+#define UKE_UCSI_CMD_PPM_RESET              0x01ULL
+#define UKE_UCSI_CMD_CLEAR_RESET            0x05ULL
+#define UKE_UCSI_CMD_ENABLE_ALL             (0x05ULL | 0xDBE70000ULL)
+#define UKE_UCSI_CMD_ACK_CMD                (0x04ULL | (1ULL << 17))
+#define UKE_UCSI_CMD_ACK_CHG                (0x04ULL | (1ULL << 16))
+#define UKE_UCSI_CMD_GET_ALTMODES_SOP       (0x0CULL | (1ULL << 16) | (1ULL << 24) | (1ULL << 40))
+#define UKE_UCSI_CMD_GET_CURRENT_CAM        (0x0EULL | (1ULL << 16))
+#define UKE_UCSI_CMD_GET_CONN_STATUS        (0x12ULL | (1ULL << 16))
 
 #define UKE_PMIC_OP_ENABLE_NOTIFY           0x04U
 #define UKE_PMIC_OP_NOTIFICATION            0x07U
@@ -250,9 +287,33 @@ C_ASSERT(FIELD_OFFSET(UKE_PEN_DOCK_SNAPSHOT, Sequence) == 32U);
 C_ASSERT(FIELD_OFFSET(UKE_PEN_DOCK_SNAPSHOT, InterruptTime100ns) == 40U);
 #endif
 
+typedef struct _UKE_PMIC_PAN_EVENT {
+    uke_u16 svid;
+    uke_u8  rawOrient;
+    uke_u8  mux;
+    uke_u8  pin;
+    uke_u8  hpd;
+    uke_u8  irq;
+} UKE_PMIC_PAN_EVENT;
+
 uke_u32 UkePmicBuildGetPropReq(uke_u32 opcode, uke_u32 propId, uke_u8 outBuf[UKE_PMIC_REQ_BYTES]);
 uke_u32 UkePmicBuildSetPropReq(uke_u32 opcode, uke_u32 propId, uke_u32 value, uke_u8 outBuf[UKE_PMIC_REQ_BYTES]);
 uke_u32 UkePmicBuildEnableNotifyReq(uke_u8 outBuf[UKE_PMIC_NOTIFY_REQ_BYTES]);
+uke_u32 UkePmicBuildPanReq(uke_u32 cmd, uke_u8 outBuf[UKE_PMIC_PAN_REQ_BYTES]);
+int UkePmicParsePanNotify(const uke_u8 *buf, uke_u32 len, UKE_PMIC_PAN_EVENT *out);
+uke_u32 UkePmicPackDpAltModeEvent(const UKE_PMIC_PAN_EVENT *ev);
+uke_u32 UkePmicBuildUcsiReadReq(uke_u8 outBuf[UKE_PMIC_UCSI_READ_REQ_BYTES]);
+uke_u32 UkePmicBuildUcsiWriteReq(uke_u32 bufBytes, uke_u64 control, uke_u8 *outBuf);
+int UkePmicParseUcsiReadRsp(
+    const uke_u8 *buf,
+    uke_u32 len,
+    uke_u32 *outBufBytes,
+    uke_u32 *outVersion,
+    uke_u32 *outCci,
+    uke_u8 outMsgIn[16]
+);
+int UkePmicParseUcsiWriteRsp(const uke_u8 *buf, uke_u32 len, uke_u32 *outRc);
+int UkePmicIsUcsiNotify(const uke_u8 *buf, uke_u32 len, uke_u32 *outCci);
 int UkePmicParsePropRsp(
     const uke_u8 *buf,
     uke_u32 len,

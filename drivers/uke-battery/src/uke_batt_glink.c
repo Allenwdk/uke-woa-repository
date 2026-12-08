@@ -51,6 +51,189 @@ uke_u32 UkePmicBuildEnableNotifyReq(uke_u8 outBuf[UKE_PMIC_NOTIFY_REQ_BYTES])
     return UKE_PMIC_NOTIFY_REQ_BYTES;
 }
 
+uke_u32 UkePmicBuildPanReq(uke_u32 cmd, uke_u8 outBuf[UKE_PMIC_PAN_REQ_BYTES])
+{
+    PutLe32(outBuf + 0U, UKE_PMIC_GLINK_OWNER_PAN);
+    PutLe32(outBuf + 4U, UKE_PMIC_GLINK_TYPE_REQ);
+    PutLe32(outBuf + 8U, UKE_PMIC_PAN_OP_WRITE);
+    PutLe32(outBuf + 12U, cmd);
+    PutLe32(outBuf + 16U, 0U); /* PAN port 0 */
+    PutLe32(outBuf + 20U, 0U);
+    return UKE_PMIC_PAN_REQ_BYTES;
+}
+
+int UkePmicParsePanNotify(const uke_u8 *buf, uke_u32 len, UKE_PMIC_PAN_EVENT *out)
+{
+    uke_u32 owner, type, opcode;
+    if (buf == 0 || out == 0 || len != UKE_PMIC_PAN_NOTIFY_BYTES) {
+        return 0;
+    }
+    owner  = GetLe32(buf + 0U);
+    type   = GetLe32(buf + 4U);
+    opcode = GetLe32(buf + 8U);
+    if (owner != UKE_PMIC_GLINK_OWNER_PAN ||
+        (type != UKE_PMIC_GLINK_TYPE_REQ && type != UKE_PMIC_GLINK_TYPE_NOTIFY) ||
+        (opcode & 0xFFFFU) != UKE_PMIC_PAN_OP_NOTIFY ||
+        buf[12] != 0U) {
+        return 0;
+    }
+    out->svid      = (uke_u16)(opcode >> 16U);
+    out->rawOrient = buf[13];
+    out->mux       = buf[14];
+    if (out->svid == UKE_PMIC_PAN_SVID_DP) {
+        uke_u8 dp = buf[20];
+        out->pin = (uke_u8)(dp & 0x3FU);
+        out->hpd = (uke_u8)((dp & 0x40U) != 0U ? 1U : 0U);
+        out->irq = (uke_u8)((dp & 0x80U) != 0U ? 1U : 0U);
+    } else {
+        out->pin = 0U;
+        out->hpd = 0U;
+        out->irq = 0U;
+    }
+    return 1;
+}
+
+uke_u32 UkePmicPackDpAltModeEvent(const UKE_PMIC_PAN_EVENT *ev)
+{
+    uke_u32 orient;
+    uke_u32 pin = 0U;
+    uke_u32 hpd = 0U;
+    uke_u32 irq = 0U;
+    if (ev == 0) {
+        return 0U;
+    }
+    if (ev->rawOrient == 0U) {
+        orient = 1U; /* Normal (CC1) */
+    } else if (ev->rawOrient == 1U) {
+        orient = 2U; /* Reverse (CC2) */
+    } else {
+        orient = 0U; /* None / Disconnected */
+    }
+    if (ev->svid == UKE_PMIC_PAN_SVID_DP) {
+        pin = (uke_u32)(ev->pin & 0x3FU);
+        hpd = ev->hpd ? 1U : 0U;
+        irq = ev->irq ? 1U : 0U;
+    }
+    return ((uke_u32)UKE_DP_ALTMODE_MAGIC << 24U) |
+           ((irq & 1U) << 17U) |
+           ((hpd & 1U) << 16U) |
+           ((pin & 0x3FU) << 10U) |
+           (((uke_u32)ev->mux & 0x0FU) << 6U) |
+           ((orient & 0x03U) << 4U) |
+           0U; /* port 0 */
+}
+
+uke_u32 UkePmicBuildUcsiReadReq(uke_u8 outBuf[UKE_PMIC_UCSI_READ_REQ_BYTES])
+{
+    PutLe32(outBuf + 0U, UKE_PMIC_GLINK_OWNER_USBC);
+    PutLe32(outBuf + 4U, UKE_PMIC_GLINK_TYPE_REQ);
+    PutLe32(outBuf + 8U, UKE_PMIC_UCSI_OP_READ);
+    return UKE_PMIC_UCSI_READ_REQ_BYTES;
+}
+
+uke_u32 UkePmicBuildUcsiWriteReq(uke_u32 bufBytes, uke_u64 control, uke_u8 *outBuf)
+{
+    uke_u32 total;
+    uke_u32 i;
+
+    if (outBuf == 0 || (bufBytes != UKE_PMIC_UCSI_BUF_V1 && bufBytes != UKE_PMIC_UCSI_BUF_V2)) {
+        return 0U;
+    }
+    total = 12U + bufBytes + 4U;
+    for (i = 0U; i < total; ++i) {
+        outBuf[i] = 0U;
+    }
+    PutLe32(outBuf + 0U, UKE_PMIC_GLINK_OWNER_USBC);
+    PutLe32(outBuf + 4U, UKE_PMIC_GLINK_TYPE_REQ);
+    PutLe32(outBuf + 8U, UKE_PMIC_UCSI_OP_WRITE);
+    PutLe32(outBuf + 12U + 8U, (uke_u32)(control & 0xFFFFFFFFULL));
+    PutLe32(outBuf + 12U + 12U, (uke_u32)(control >> 32ULL));
+    return total;
+}
+
+int UkePmicParseUcsiReadRsp(
+    const uke_u8 *buf,
+    uke_u32 len,
+    uke_u32 *outBufBytes,
+    uke_u32 *outVersion,
+    uke_u32 *outCci,
+    uke_u8 outMsgIn[16]
+)
+{
+    uke_u32 owner, type, opcode, bytes, rc, i;
+
+    if (buf == 0 || (len != (12U + UKE_PMIC_UCSI_BUF_V1 + 4U) &&
+                     len != (12U + UKE_PMIC_UCSI_BUF_V2 + 4U))) {
+        return 0;
+    }
+    owner  = GetLe32(buf + 0U);
+    type   = GetLe32(buf + 4U);
+    opcode = GetLe32(buf + 8U);
+    if (owner != UKE_PMIC_GLINK_OWNER_USBC || type != UKE_PMIC_GLINK_TYPE_REQ ||
+        opcode != UKE_PMIC_UCSI_OP_READ) {
+        return 0;
+    }
+    bytes = len - 16U;
+    rc = GetLe32(buf + 12U + bytes);
+    if (rc != 0U) {
+        return 0;
+    }
+    if (outBufBytes != 0) {
+        *outBufBytes = bytes;
+    }
+    if (outVersion != 0) {
+        *outVersion = GetLe32(buf + 12U) & 0xFFFFU;
+    }
+    if (outCci != 0) {
+        *outCci = GetLe32(buf + 16U);
+    }
+    if (outMsgIn != 0) {
+        for (i = 0U; i < 16U; ++i) {
+            outMsgIn[i] = buf[28U + i];
+        }
+    }
+    return 1;
+}
+
+int UkePmicParseUcsiWriteRsp(const uke_u8 *buf, uke_u32 len, uke_u32 *outRc)
+{
+    uke_u32 owner, type, opcode, rc;
+
+    if (buf == 0 || len != 16U) {
+        return 0;
+    }
+    owner  = GetLe32(buf + 0U);
+    type   = GetLe32(buf + 4U);
+    opcode = GetLe32(buf + 8U);
+    if (owner != UKE_PMIC_GLINK_OWNER_USBC || type != UKE_PMIC_GLINK_TYPE_REQ ||
+        opcode != UKE_PMIC_UCSI_OP_WRITE) {
+        return 0;
+    }
+    rc = GetLe32(buf + 12U);
+    if (outRc != 0) {
+        *outRc = rc;
+    }
+    return 1;
+}
+
+int UkePmicIsUcsiNotify(const uke_u8 *buf, uke_u32 len, uke_u32 *outCci)
+{
+    uke_u32 owner, opcode;
+
+    if (buf == 0 || len < 16U) {
+        return 0;
+    }
+    owner  = GetLe32(buf + 0U);
+    opcode = GetLe32(buf + 8U);
+    if (owner != UKE_PMIC_GLINK_OWNER_USBC || opcode != UKE_PMIC_UCSI_OP_NOTIFY) {
+        return 0;
+    }
+    if (outCci != 0) {
+        *outCci = GetLe32(buf + 12U);
+    }
+    return 1;
+}
+
 int UkePmicParsePropRsp(
     const uke_u8 *buf,
     uke_u32 len,

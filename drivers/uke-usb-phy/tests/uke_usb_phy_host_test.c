@@ -156,12 +156,88 @@ static void TestQmpInitTableAndPortScDecode(void)
     CHECK(sizeof(UKE_USB_PHY_STATUS) == (35U * sizeof(unsigned int)));
 }
 
+static void TestDwc3HostQuirkEvaluation(void)
+{
+    UKE_USB_DWC3_QUIRK_EVAL eval;
+
+    /* Clean SM7675 host configuration should require zero updates. */
+    UkeUsbEvalDwc3HostQuirks(
+        0x00000000U,
+        0x30C11060U,
+        0x00000400U,
+        0x08000400U,
+        0x00000000U,
+        &eval
+    );
+    CHECK(eval.NeedsUpdateMask == 0U);
+    CHECK(eval.TargetGrxThrCfg == 0U);
+    CHECK(eval.TargetGctl == 0x30C11060U);
+    CHECK(eval.TargetGusb2PhyCfg == 0x00000400U);
+    CHECK(eval.TargetGusb3PipeCtl == 0x08000400U);
+
+    /* Post-HCRST drift: GRXTHRCFG=0x04F30000, SUSPHY/ENBLSLPM set, DSBLCLKGTNG cleared, QIMK non-zero. */
+    UkeUsbEvalDwc3HostQuirks(
+        0x04F30000U,
+        0x30C12000U,
+        0x00000540U,
+        0x00000000U,
+        0x0000003FU,
+        &eval
+    );
+    CHECK(eval.NeedsUpdateMask == (UKE_USB_QUIRK_DRIFT_GRXTHRCFG |
+                                   UKE_USB_QUIRK_DRIFT_GCTL |
+                                   UKE_USB_QUIRK_DRIFT_GUSB2PHYCFG |
+                                   UKE_USB_QUIRK_DRIFT_GUSB3PIPECTL |
+                                   UKE_USB_QUIRK_DRIFT_QSCRATCH_MASK));
+    CHECK(eval.TargetGrxThrCfg == 0U);
+    CHECK(eval.TargetGctl == 0x30C11060U);
+    CHECK(eval.TargetGusb2PhyCfg == 0x00000400U);
+    CHECK(eval.TargetGusb3PipeCtl == 0x08000400U);
+    CHECK(eval.TargetQscratchPwrMask == 0U);
+
+    /* Dead/unclocked core reads must not trigger register writes. */
+    UkeUsbEvalDwc3HostQuirks(0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, &eval);
+    CHECK(eval.NeedsUpdateMask == 0U);
+
+    /* GCC USB30_PRIM GDSC / MASTER_CBCR clock-gate validation (matches SM7675 live values) */
+    CHECK(UkeUsbIsDwc3Clocked(0xF822F800U, 0x0002022AU) == 1);
+    CHECK(UkeUsbIsDwc3Clocked(0x0022F800U, 0x0002022AU) == 0); /* PWR_ON=0 */
+    CHECK(UkeUsbIsDwc3Clocked(0xF822F801U, 0x0002022AU) == 0); /* SW_COLLAPSE=1 */
+    CHECK(UkeUsbIsDwc3Clocked(0xF822F800U, 0x8002022AU) == 0); /* CLK_OFF=1 */
+    CHECK(UkeUsbIsDwc3Clocked(0xFFFFFFFFU, 0xFFFFFFFFU) == 0);
+
+    /* Type-C CC orientation -> QMP TYPEC_CTRL mapping (matches SM7675 Pad 7 SCPQ_TYPEC 0x0B) */
+    {
+        uke_u32 target = 0U;
+        CHECK(UkeUsbEvalTypecOrientation(0xA9U, 0x02020202U, &target) == 0); /* CC1 already active */
+        CHECK(target == 0x02U);
+        CHECK(UkeUsbEvalTypecOrientation(0x2BU, 0x02020202U, &target) == 1); /* CC2 needs flip */
+        CHECK(target == 0x03U);
+        CHECK(UkeUsbEvalTypecOrientation(0x2BU, 0x03030303U, &target) == 0); /* CC2 already active */
+        CHECK(UkeUsbEvalTypecOrientation(0xA9U, 0x03030303U, &target) == 1); /* Flip back to CC1 */
+        CHECK(target == 0x02U);
+        CHECK(UkeUsbEvalTypecOrientation(0x00U, 0x02020202U, &target) == 0); /* Detached: no switch */
+        CHECK(UkeUsbEvalTypecOrientation(0x2BU, 0xFFFFFFFFU, &target) == 0); /* Unclocked guard */
+    }
+
+    /* WCD939x DP AUX switch status verification (reg 0x407 masked with 0xCC) */
+    CHECK(UkeUsbWcdVerifyDpAuxStatus(0, 0x48U) == 1);
+    CHECK(UkeUsbWcdVerifyDpAuxStatus(0, 0x7BU) == 1);
+    CHECK(UkeUsbWcdVerifyDpAuxStatus(0, 0x84U) == 0);
+    CHECK(UkeUsbWcdVerifyDpAuxStatus(1, 0x84U) == 1);
+    CHECK(UkeUsbWcdVerifyDpAuxStatus(1, 0xB7U) == 1);
+    CHECK(UkeUsbWcdVerifyDpAuxStatus(1, 0x48U) == 0);
+    CHECK(UkeUsbWcdVerifyDpAuxStatus(-1, 0x00U) == 1);
+    CHECK(UkeUsbWcdVerifyDpAuxStatus(2, 0x48U) == 0);
+}
+
 int main(void)
 {
     TestSmmuGeometryAndSid40();
     TestSpmiAndEusb2Repeater();
     TestWcd939xSwitchSequence();
     TestQmpInitTableAndPortScDecode();
+    TestDwc3HostQuirkEvaluation();
     printf("UKE_USB_PHY_HOST_TEST=PASS (%u assertions passed)\n", g_Checks);
     return 0;
 }
