@@ -1241,8 +1241,8 @@
     },
     {
       "path": "drivers/uke-ppm-pep/README.md",
-      "size": 1771,
-      "sha256": "32e830d078916b1715bad482c4d75cdbe4e9aa52a1d1158b3df0ff10777e348f"
+      "size": 1987,
+      "sha256": "e2d10a8c81b639763396efe55d44f1c68c144f912165b2ba5eb4dd75de78ad72"
     },
     {
       "path": "drivers/uke-ppm-pep/build.py",
@@ -1271,8 +1271,8 @@
     },
     {
       "path": "drivers/uke-ppm-pep/uke_ppm_pep.inf",
-      "size": 1726,
-      "sha256": "1b253102c574ba2bec1dfad2834054b551ba544bb12d34955b41001075636668"
+      "size": 14029,
+      "sha256": "16c22ea1ddeebc7ec73512a664eab1f469ecb90dcb0b23c8dc71e57dcc4ef4ef"
     },
     {
       "path": "drivers/uke-qtee/README.md",
