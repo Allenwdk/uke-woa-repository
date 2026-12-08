@@ -49,9 +49,6 @@ C_ASSERT(UKE_PEN_HAND_PACKET_SIZE == UKE_TOUCH_PEN_HAND_SIZE);
  * pen timer forever. */
 #define UKE_PEN_PANEL_IOCTL_TIMEOUT_MS 50U
 
-/* High-resolution panel poll cadence (~333 Hz ceiling for 240 Hz NT36532 SPI). */
-#define UKE_PEN_POLL_INTERVAL_MS 3U
-
 /* Full pen capture buffer: UKE_TOUCH_HAND_CAPTURE holds the 40-byte producer
  * record + 5432-byte raw THP frame + 8-byte interrupt timestamp (5480 B).
  * Works for both IOCTL_UKE_TOUCH_GET_HAND_CAPTURE (uke_touch_hid 1.0.0.11+)
@@ -92,7 +89,14 @@ typedef struct _UKE_PEN_CTX {
     PFILE_OBJECT PanelFileObject;
     LONGLONG PanelNextOpenTime;
     ULONG PanelPressureRawMax;
-    LONG PanelPollBusy;
+    WDFWAITLOCK PanelWorkLock;
+    PCALLBACK_OBJECT PanelCallback;
+    PVOID PanelSubscription;
+    PVOID PanelPnpRegistration;
+    volatile LONG PanelPending;
+    volatile LONG PanelNotifyCount;
+    ULONGLONG PanelNotifyNextPublish;
+    volatile LONG64 PanelLastNotice;
     UKE_PEN_PANEL_POLL PanelPoll;
     LONG PanelPolls;
     LONG PanelFrames;
@@ -203,6 +207,8 @@ static VOID UkePenWriteTelemetry(PUKE_PEN_CTX ctx)
     RtlInitUnicodeString(&name, L"PenHandParseErrors");
     (void)WdfRegistryAssignULong(key, &name,
                                  (ULONG)InterlockedCompareExchange(&ctx->HandParseErrors, 0, 0));
+    RtlInitUnicodeString(&name, L"PanelNotifyCount");
+    (void)WdfRegistryAssignULong(key, &name, (ULONG)InterlockedCompareExchange(&ctx->PanelNotifyCount, 0, 0));
     RtlInitUnicodeString(&name, L"PenPanelPolls");
     (void)WdfRegistryAssignULong(key, &name,
                                  (ULONG)InterlockedCompareExchange(&ctx->PanelPolls, 0, 0));
@@ -677,13 +683,72 @@ static VOID UkePenPanelPollBody(PUKE_PEN_CTX ctx)
     WdfSpinLockRelease(ctx->Lock);
 }
 
-static VOID UkePenPanelPollOnce(PUKE_PEN_CTX ctx)
+static VOID UkePenPanelCaptureNotify(PVOID Context, PVOID Sequence, PVOID Kind)
 {
-    if (InterlockedCompareExchange(&ctx->PanelPollBusy, 1, 0) != 0) {
+    PUKE_PEN_CTX ctx = (PUKE_PEN_CTX)Context;
+    LONG64 notice = 1 + ((LONG64)(ULONG_PTR)Kind << 32) + (ULONG)(ULONG_PTR)Sequence;
+    if (ctx->DeviceReady == 0 ||
+        (ctx->HandParseEnabled && (ULONG_PTR)Kind == UKE_TOUCH_PEN_NOTIFY_OTHER)) {
         return;
     }
-    UkePenPanelPollBody(ctx);
-    InterlockedExchange(&ctx->PanelPollBusy, 0);
+    if (InterlockedExchange64(&ctx->PanelLastNotice, notice) == notice) {
+        return;
+    }
+    InterlockedIncrement(&ctx->PanelNotifyCount);
+    InterlockedExchange(&ctx->PanelPending, 1);
+    WdfWorkItemEnqueue(ctx->PollWorkItem);
+}
+
+static NTSTATUS UkePenPanelInterfaceChange(PVOID Notification, PVOID Context)
+{
+    PUKE_PEN_CTX ctx = (PUKE_PEN_CTX)Context;
+    UNREFERENCED_PARAMETER(Notification);
+    if (ctx->DeviceReady != 0) {
+        InterlockedExchange(&ctx->PanelPending, 1);
+        WdfWorkItemEnqueue(ctx->PollWorkItem);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS UkePenSubscribePanel(PUKE_PEN_CTX Ctx)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attrs;
+    NTSTATUS status;
+
+    RtlInitUnicodeString(&name, UKE_TOUCH_PEN_CAPTURE_CALLBACK);
+    InitializeObjectAttributes(&attrs, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+    status = ExCreateCallback(&Ctx->PanelCallback, &attrs, TRUE, TRUE);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    Ctx->PanelSubscription = ExRegisterCallback(Ctx->PanelCallback, UkePenPanelCaptureNotify, Ctx);
+    if (Ctx->PanelSubscription == NULL) {
+        ObDereferenceObject(Ctx->PanelCallback);
+        Ctx->PanelCallback = NULL;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    (void)IoRegisterPlugPlayNotification(
+        EventCategoryDeviceInterfaceChange, PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
+        (PVOID)&GUID_DEVINTERFACE_UKE_TOUCH_PEN, WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Ctx->Device)),
+        UkePenPanelInterfaceChange, Ctx, &Ctx->PanelPnpRegistration);
+    return STATUS_SUCCESS;
+}
+
+static VOID UkePenUnsubscribePanel(PUKE_PEN_CTX Ctx)
+{
+    if (Ctx->PanelPnpRegistration != NULL) {
+        (void)IoUnregisterPlugPlayNotificationEx(Ctx->PanelPnpRegistration);
+        Ctx->PanelPnpRegistration = NULL;
+    }
+    if (Ctx->PanelSubscription != NULL) {
+        ExUnregisterCallback(Ctx->PanelSubscription);
+        Ctx->PanelSubscription = NULL;
+    }
+    if (Ctx->PanelCallback != NULL) {
+        ObDereferenceObject(Ctx->PanelCallback);
+        Ctx->PanelCallback = NULL;
+    }
 }
 
 static VOID UkePenSyncTouchStatePassive(PUKE_PEN_CTX ctx)
@@ -812,23 +877,46 @@ static VOID UkePenPollWorkItemCb(WDFWORKITEM WorkItem)
         return;
     }
 
-    /* The panel poll runs at PASSIVE_LEVEL and must not hold ctx->Lock while
-     * the synchronous IOCTL is in flight. */
-    if (ctx->PanelSourceEnabled) {
-        UkePenPanelPollOnce(ctx);
-        UkePenSyncTouchStatePassive(ctx);
+    WdfWaitLockAcquire(ctx->PanelWorkLock, NULL);
+    if (ctx->DeviceReady != 0 && ctx->PanelSourceEnabled &&
+        InterlockedExchange(&ctx->PanelPending, 0) != 0) {
+        /* Subscribe before the initial read; a concurrent sequence update queues another read. */
+        ctx->PanelNextOpenTime = 0;
+        UkePenPanelPollBody(ctx);
+        if (KeQueryInterruptTime() >= ctx->PanelNotifyNextPublish) {
+            ctx->PanelNotifyNextPublish = KeQueryInterruptTime() + 10000000ULL;
+            UkePenWriteTelemetry(ctx);
+        }
     }
 
     now = UkePenNow();
     WdfSpinLockAcquire(ctx->Lock);
     if (!ctx->Stopping) {
+        uke_u64 deadline;
+        uke_u32 stale = ctx->PanelPoll.StaleReleases;
+        RtlZeroMemory(&report, sizeof(report));
+        (void)UkePenPanelPollAge(&ctx->State, &ctx->PanelPoll, (uke_u64)now, &report);
+        UkePenEmitLocked(ctx, &report);
+        if (stale != ctx->PanelPoll.StaleReleases) {
+            ctx->HandWasPresent = FALSE;
+            InterlockedIncrement(&ctx->PanelStaleReleases);
+        }
         (void)UkePenTick(&ctx->State, (uke_u64)now, &report);
         UkePenEmitLocked(ctx, &report);
+        deadline = UkePenNextDeadline(&ctx->State);
+        if (deadline != 0U) {
+            (void)WdfTimerStart(ctx->Timer, deadline > (uke_u64)now ?
+                                -(LONGLONG)(deadline - (uke_u64)now) : -1LL);
+        } else {
+            (void)WdfTimerStop(ctx->Timer, FALSE);
+        }
         ctx->TimerTicks++;
-        // D0Exit sets Stopping under this same lock before draining the timer and work item.
-        (void)WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(UKE_PEN_POLL_INTERVAL_MS));
     }
     WdfSpinLockRelease(ctx->Lock);
+    if (ctx->PanelSourceEnabled) {
+        UkePenSyncTouchStatePassive(ctx);
+    }
+    WdfWaitLockRelease(ctx->PanelWorkLock);
 }
 
 static VOID UkePenTimerCb(WDFTIMER Timer)
@@ -961,6 +1049,9 @@ static VOID EvtIoSubmit(PUKE_PEN_CTX ctx, WDFREQUEST Request, size_t InputBuffer
         ctx->SubmitCount++;
     }
     WdfSpinLockRelease(ctx->Lock);
+    if (NT_SUCCESS(status)) {
+        WdfWorkItemEnqueue(ctx->PollWorkItem);
+    }
     WdfRequestComplete(Request, status);
 }
 
@@ -1012,6 +1103,7 @@ static VOID EvtIoReset(PUKE_PEN_CTX ctx, WDFREQUEST Request)
     WdfSpinLockAcquire(ctx->Lock);
     UkePenReset(&ctx->State);
     WdfSpinLockRelease(ctx->Lock);
+    WdfWorkItemEnqueue(ctx->PollWorkItem);
     WdfRequestComplete(Request, STATUS_SUCCESS);
 }
 
@@ -1102,6 +1194,7 @@ static VOID EvtIoSetBattery(PUKE_PEN_CTX ctx, WDFREQUEST Request, size_t InputBu
     UkePenEmitLocked(ctx, &report);
     WdfSpinLockRelease(ctx->Lock);
 
+    WdfWorkItemEnqueue(ctx->PollWorkItem);
     WdfRequestComplete(Request, STATUS_SUCCESS);
 }
 
@@ -1138,6 +1231,7 @@ static VOID EvtIoSetConfig(PUKE_PEN_CTX ctx, WDFREQUEST Request, size_t InputBuf
     UkePenEmitLocked(ctx, &report);
     WdfSpinLockRelease(ctx->Lock);
 
+    WdfWorkItemEnqueue(ctx->PollWorkItem);
     WdfRequestComplete(Request, STATUS_SUCCESS);
 }
 
@@ -1398,6 +1492,13 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         }
     }
 
+    WDF_OBJECT_ATTRIBUTES_INIT(&timerAttributes);
+    timerAttributes.ParentObject = device;
+    status = WdfWaitLockCreate(&timerAttributes, &ctx->PanelWorkLock);
+    if (!NT_SUCCESS(status)) {
+        return UkePenStartupResult(Driver, 5, status);
+    }
+
     // Use a high-resolution DISPATCH_LEVEL one-shot timer to avoid Windows's
     // default 15.625 ms tick (~64 Hz cap), dispatching the PASSIVE_LEVEL panel
     // IOCTL poll through PollWorkItem.
@@ -1432,6 +1533,7 @@ static NTSTATUS EvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetS
     InterlockedExchange(&ctx->DeviceReady, 0);
     UkePenPanelPollReset(&ctx->PanelPoll);
     WdfSpinLockRelease(ctx->Lock);
+    UkePenUnsubscribePanel(ctx);
     WdfTimerStop(ctx->Timer, TRUE);
     if (ctx->PollWorkItem != NULL) {
         WdfWorkItemFlush(ctx->PollWorkItem);
@@ -1459,12 +1561,21 @@ static NTSTATUS EvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previo
     InterlockedExchange(&ctx->DeviceReady, 1);
     UkePenPanelPollReset(&ctx->PanelPoll);
     WdfSpinLockRelease(ctx->Lock);
-    InterlockedExchange(&ctx->PanelPollBusy, 0);
+    InterlockedExchange(&ctx->PanelPending, 0);
+    InterlockedExchange64(&ctx->PanelLastNotice, 0);
     ctx->PanelNextOpenTime = 0;
     if (ctx->HapticWaitQueue != NULL) {
         WdfIoQueueStart(ctx->HapticWaitQueue);
     }
-    (void)WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(UKE_PEN_POLL_INTERVAL_MS));
+    if (ctx->PanelSourceEnabled) {
+        NTSTATUS status = UkePenSubscribePanel(ctx);
+        if (!NT_SUCCESS(status)) {
+            InterlockedExchange(&ctx->DeviceReady, 0);
+            return status;
+        }
+        InterlockedExchange(&ctx->PanelPending, 1);
+    }
+    WdfWorkItemEnqueue(ctx->PollWorkItem);
     UkePenWriteTelemetry(ctx);
     return STATUS_SUCCESS;
 }
@@ -1480,6 +1591,7 @@ static NTSTATUS EvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resource
     InterlockedExchange(&ctx->DeviceReady, 0);
     UkePenPanelPollReset(&ctx->PanelPoll);
     WdfSpinLockRelease(ctx->Lock);
+    UkePenUnsubscribePanel(ctx);
     WdfTimerStop(ctx->Timer, TRUE);
     if (ctx->PollWorkItem != NULL) {
         WdfWorkItemFlush(ctx->PollWorkItem);

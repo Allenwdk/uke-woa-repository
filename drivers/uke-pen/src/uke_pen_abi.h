@@ -5,12 +5,20 @@
 
 #ifdef UKE_KERNEL_BUILD
 #include <ntddk.h>
-#else
+#elif defined(_WIN32)
 #include <windows.h>
 #include <winioctl.h>
+#else
+#include <stdint.h>
+typedef uint32_t ULONG;
+typedef int32_t LONG;
+typedef uint8_t UCHAR;
+typedef uint16_t USHORT;
+typedef int64_t LONGLONG;
+typedef uint64_t ULONGLONG;
 #endif
 
-#ifndef DEFINE_GUID
+#if (defined(UKE_KERNEL_BUILD) || defined(_WIN32)) && !defined(DEFINE_GUID)
 #include <guiddef.h>
 #endif
 

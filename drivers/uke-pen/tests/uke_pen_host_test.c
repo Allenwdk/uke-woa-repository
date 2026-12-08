@@ -621,19 +621,19 @@ static int Replay(const char *path)
         if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') {
             continue;
         }
-        if (sscanf_s(line, " %c %llu", &kind, 1U, &t) < 2) {
+        if (sscanf(line, " %c %llu", &kind, &t) < 2) {
             continue;
         }
         if (kind == 'P') {
             unsigned x = 0, y = 0, tip = 0, hover = 0;
-            if (sscanf_s(line, " P %llu %u %u %u %u", &t, &x, &y, &tip, &hover) == 5) {
+            if (sscanf(line, " P %llu %u %u %u %u", &t, &x, &y, &tip, &hover) == 5) {
                 (void)UkePenPanelSample(&st, (uke_u16)x, (uke_u16)y,
                                         (uke_u8)tip, (uke_u8)hover, t, &rep);
             }
         } else if (kind == 'B') {
             unsigned id = 0;
             char hex[128] = {0};
-            if (sscanf_s(line, " B %llu %u %120s", &t, &id, hex, (unsigned)sizeof(hex)) == 3) {
+            if (sscanf(line, " B %llu %u %120s", &t, &id, hex) == 3) {
                 uke_u8 body[32];
                 size_t n = strlen(hex) / 2;
                 size_t i;
@@ -642,7 +642,7 @@ static int Replay(const char *path)
                 }
                 for (i = 0; i < n; ++i) {
                     unsigned v = 0;
-                    if (sscanf_s(hex + i * 2, "%2x", &v) != 1) {
+                    if (sscanf(hex + i * 2, "%2x", &v) != 1) {
                         break;
                     }
                     body[i] = (uke_u8)v;
@@ -660,7 +660,7 @@ static int Replay(const char *path)
         printf("{\"t\":%llu,\"x\":%u,\"y\":%u,\"tip\":%u,\"inrange\":%u,"
                "\"pressure\":%u,\"changed\":%u,\"emitted\":%llu}\n",
                t, rep.X, rep.Y, rep.Tip, rep.InRange, rep.Pressure,
-               rep.Changed, st.ReportsEmitted);
+               rep.Changed, (unsigned long long)st.ReportsEmitted);
     }
     fclose(f);
     return 0;
@@ -1074,8 +1074,44 @@ static void TestMotionTwistAndBattery(void)
     CHECK_EQ((uke_u32)sizeof(UKE_PEN_CONFIG_INFO), 24U);
 }
 
+static void TestEventDeadlines(void)
+{
+    UKE_PEN_STATE state = {0};
+    UKE_PEN_PANEL_POLL poll = {0};
+    UKE_PEN_REPORT report;
+    const uke_u64 t = 10U * UKE_PEN_MS;
+
+    CHECK(UkePenNextDeadline(&state) == 0U);
+    CHECK(UkePenPanelPollAccept(&poll, 7U, t) != 0);
+    CHECK(UkePenPanelPollAccept(&poll, 7U, t + 1U) == 0);
+    CHECK(UkePenPanelPollAccept(&poll, 8U, t + 2U) != 0);
+    state.PanelValid = 1;
+    state.PanelLastTime = t;
+    state.SqueezeDown = 1;
+    state.SqueezePressTime = t;
+    CHECK(UkePenNextDeadline(&state) == t + UKE_PEN_PANEL_TIMEOUT + 1U);
+    (void)UkePenTick(&state, t + UKE_PEN_PANEL_TIMEOUT + 1U, &report);
+    CHECK(UkePenNextDeadline(&state) == t + UKE_PEN_SQUEEZE_TIMEOUT);
+    (void)UkePenTick(&state, t + UKE_PEN_SQUEEZE_TIMEOUT, &report);
+    CHECK(UkePenNextDeadline(&state) == 0U);
+
+    state.PanelValid = 1;
+    state.PanelHover = 1;
+    state.PanelLastTime = t;
+    state.StrokeStart = t;
+    state.OnsetPending = 1;
+    state.OnsetWaitEnabled = 1;
+    state.BleConnected = 1;
+    state.PanelX = 1000;
+    state.PanelY = 1000;
+    CHECK(UkePenNextDeadline(&state) == t + UKE_PEN_PRESSURE_START_WAIT);
+    (void)UkePenTick(&state, t + UKE_PEN_PRESSURE_START_WAIT, &report);
+    CHECK(state.OnsetPending == 0U && state.PanelLastTime == t);
+}
+
 int main(int argc, char **argv)
 {
+    TestEventDeadlines();
     if (argc == 3 && strcmp(argv[1], "--replay") == 0) {
         return Replay(argv[2]);
     }

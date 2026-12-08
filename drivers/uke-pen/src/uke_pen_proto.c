@@ -254,11 +254,6 @@ static const uke_u16 g_UkePenDurationMsList[UKE_PEN_WAVEFORM_COUNT] = {
     0U, 0U, 20U, 40U, 60U, 15U, 15U, 25U, 45U, 0U, 0U, 0U
 };
 
-static uke_u16 UkePenClampU16(uke_u16 value, uke_u16 limit)
-{
-    return (value > limit) ? limit : value;
-}
-
 static uke_i32 UkePenClampTiltCenti(uke_i32 v)
 {
     if (v > UKE_PEN_TILT_CENTI_MAX) {
@@ -1317,6 +1312,31 @@ int UkePenPanelPollAge(
     return (int)out->Changed;
 }
 
+static void UkePenConsiderDeadline(uke_u64 *deadline, uke_u64 candidate)
+{
+    if (*deadline == 0U || candidate < *deadline) {
+        *deadline = candidate;
+    }
+}
+
+uke_u64 UkePenNextDeadline(const UKE_PEN_STATE *state)
+{
+    uke_u64 deadline = 0;
+    if (state->PanelValid != 0U) {
+        UkePenConsiderDeadline(&deadline, state->PanelLastTime + UKE_PEN_PANEL_TIMEOUT + 1U);
+        if (state->OnsetPending != 0U) {
+            UkePenConsiderDeadline(&deadline, state->StrokeStart + UKE_PEN_PRESSURE_START_WAIT);
+        }
+    }
+    if (state->LiftPending != 0U) {
+        UkePenConsiderDeadline(&deadline, state->LiftTime + UKE_PEN_LIFT_CONFIRM);
+    }
+    if (state->SqueezeDown != 0U && state->SqueezePressTime != 0U) {
+        UkePenConsiderDeadline(&deadline, state->SqueezePressTime + UKE_PEN_SQUEEZE_TIMEOUT);
+    }
+    return deadline;
+}
+
 int UkePenTick(
     UKE_PEN_STATE *state,
     uke_u64 now,
@@ -1365,6 +1385,17 @@ int UkePenTick(
         now >= state->LiftTime &&
         now - state->LiftTime >= UKE_PEN_LIFT_CONFIRM) {
         state->LiftPending = 0U;
+    }
+
+    if (state->PanelValid && state->OnsetPending &&
+        now >= state->StrokeStart && now - state->StrokeStart >= UKE_PEN_PRESSURE_START_WAIT) {
+        uke_u64 lastCapture = state->PanelLastTime;
+        uke_i32 tiltX = state->PanelTiltXCenti;
+        uke_i32 tiltY = state->PanelTiltYCenti;
+        (void)UkePenHandFuseEx(state, 1U, 0U, state->PanelX, state->PanelY,
+                             state->PanelTiltX, state->PanelTiltY, tiltX, tiltY, 0U, now, out);
+        state->PanelLastTime = lastCapture;
+        return (int)out->Changed;
     }
 
     UkePenFillReport(state, now, out);

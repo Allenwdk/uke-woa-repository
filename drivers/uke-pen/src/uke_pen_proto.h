@@ -482,6 +482,8 @@ void UkePenSetBleConnected(
 );
 
 /* Time based release/lift handling.  Call at least every 10 ms. */
+uke_u64 UkePenNextDeadline(const UKE_PEN_STATE *state);
+
 int UkePenTick(
     UKE_PEN_STATE *state,
     uke_u64 now100ns,

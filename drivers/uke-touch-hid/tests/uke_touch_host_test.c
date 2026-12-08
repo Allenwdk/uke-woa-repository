@@ -210,8 +210,8 @@ int main(void)
     /* 8. Real O82 CSOT & TM firmware partition parser + ILM/DLM CRC-32 */
     {
         static const char *kFwPaths[2] = {
-            "firmware\\novatek_nt36532_o82_fw_csot.bin",
-            "firmware\\novatek_nt36532_o82_fw_tm.bin"
+            "firmware/novatek_nt36532_o82_fw_csot.bin",
+            "firmware/novatek_nt36532_o82_fw_tm.bin"
         };
         static uke_u8 fwBuf[262144];
         UKE_NVT_FW_IMAGE fw;
@@ -978,6 +978,9 @@ int main(void)
         CHECK(blCore.Reference[(15U * UKE_TOUCH_COLS) + 25U] == 10000);
     }
 
+    CHECK(UkeTouchPenCaptureNotice(1, 1) == UKE_TOUCH_PEN_NOTIFY_HAND);
+    CHECK(UkeTouchPenCaptureNotice(1, 0) == UKE_TOUCH_PEN_NOTIFY_OTHER);
+    CHECK(UkeTouchPenCaptureNotice(0, 1) == UKE_TOUCH_PEN_NOTIFY_INVALID);
     printf("UKE_TOUCH_HID_HOST_TEST=PASS (%u assertions)\n", g_UkeTouchChecks);
     return 0;
 }
