@@ -12,12 +12,6 @@ static UINT16 RdLe16(const UINT8 *p)
     return (UINT16)(lo | (hi << 8U));
 }
 
-static UINT32 RdLe32(const UINT8 *p)
-{
-    return ((UINT32)p[0]) | (((UINT32)p[1]) << 8U) |
-           (((UINT32)p[2]) << 16U) | (((UINT32)p[3]) << 24U);
-}
-
 /* =========================================================================
  * FourSemi FS19xx Preset Parser & CRC16 (IBM/ARC poly 0xA001, init 0)
  * ========================================================================= */
@@ -246,7 +240,7 @@ static INT32 BiquadDf2tQ24(
     INT64 *z1, INT64 *z2
 )
 {
-    INT64 yQ16 = BiquadDf2tQ16InOut(((INT64)x) << 16, b0, b1, b2, a1, a2, z1, z2);
+    INT64 yQ16 = BiquadDf2tQ16InOut(((INT64)x) * 65536LL, b0, b1, b2, a1, a2, z1, z2);
     return (INT32)((yQ16 + (1LL << 15)) >> 16);
 }
 
@@ -403,8 +397,8 @@ void UkeAudioStereoToQuadDspS16(
 
             /* 2. 8-stage enclosure-matched EQ kept in Q16 throughout (zero inter-stage rounding noise!) */
             {
-                INT64 lQ16 = ((INT64)lEq) << 16;
-                INT64 rQ16 = ((INT64)rEq) << 16;
+                INT64 lQ16 = ((INT64)lEq) * 65536LL;
+                INT64 rQ16 = ((INT64)rEq) * 65536LL;
                 for (s = 0U; s < UKE_AUDIO_DSP_EQ_STAGES; ++s) {
                     lQ16 = BiquadDf2tQ16InOut(lQ16, kCoefEq[s][0], kCoefEq[s][1], kCoefEq[s][2],
                                               kCoefEq[s][3], kCoefEq[s][4], &st->EqZ1[s][0], &st->EqZ2[s][0]);

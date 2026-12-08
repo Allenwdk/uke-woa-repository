@@ -665,6 +665,13 @@ UINT32 UkeArPrmClock(UINT8 *out, UINT32 cap, UINT32 port, UINT32 token, UINT32 c
 UINT32 UkeArPrmVote(UINT8 *out, UINT32 cap, UINT32 port, UINT32 token, UINT32 block, UINT32 enable);
 int    UkeArParseAnswer(const UINT8 *inBuf, UINT32 inLen, UKE_AR_ANSWER *outAns);
 
+/* Relative wait in the caller's units, zero if the absolute deadline is due. */
+static inline INT64 UkeAudioRemainingTicks(UINT64 Now, UINT64 Start, UINT64 Interval)
+{
+    UINT64 elapsed = Now - Start;
+    return elapsed >= Interval ? 0 : -(INT64)(Interval - elapsed);
+}
+
 #ifdef __cplusplus
 }
 #endif

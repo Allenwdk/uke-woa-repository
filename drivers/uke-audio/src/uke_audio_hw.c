@@ -2054,19 +2054,17 @@ static VOID UkeAudioMicSnapThread(_In_ PVOID StartContext)
         LARGE_INTEGER wait;
         ULONGLONG now;
 
-        wait.QuadPart = -1000000LL; /* 100 ms */
-        (void)KeWaitForSingleObject(&ctx->MicSnapWakeEvent, Executive, KernelMode, FALSE, &wait);
-        KeClearEvent(&ctx->MicSnapWakeEvent);
-        if (InterlockedCompareExchange(&ctx->MicSnapStopping, 0, 0) != 0) {
-            break;
-        }
         if (ctx->MicSnapEn == 0U ||
             InterlockedCompareExchange(&ctx->MicSnapArmed, 0, 0) == 0 ||
             InterlockedCompareExchange(&ctx->MicSnapP2Done, 0, 0) != 0) {
+            (void)KeWaitForSingleObject(&ctx->MicSnapWakeEvent, Executive, KernelMode, FALSE, NULL);
             continue;
         }
         now = UkeAudioNowMs();
-        if (now < ctx->MicSnapFirstDoneMs + (ULONGLONG)UKE_AUDIO_SNAP_P2_DELAY_MS) {
+        wait.QuadPart = UkeAudioRemainingTicks(now, ctx->MicSnapFirstDoneMs, UKE_AUDIO_SNAP_P2_DELAY_MS);
+        if (wait.QuadPart != 0) {
+            wait.QuadPart *= 10000LL;
+            (void)KeWaitForSingleObject(&ctx->MicSnapWakeEvent, Executive, KernelMode, FALSE, &wait);
             continue;
         }
         if (InterlockedCompareExchange(&ctx->Capture.Running, 0, 0) == 0 || !ctx->CapGraphOpen) {
@@ -2859,7 +2857,9 @@ static VOID UkeAudioCloseCaptureGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 
     /* .53 P3: full audit after GRAPH_STOP and before GRAPH_CLOSE/unmap.
      * Cancel any pending P2 first so the two snapshots cannot overlap. */
-    InterlockedExchange(&Ctx->MicSnapP2Done, 1);
+    if (InterlockedExchange(&Ctx->MicSnapP2Done, 1) == 0) {
+        KeSetEvent(&Ctx->MicSnapWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
     UkeAudioFlushMicSnapshot(Ctx, UKE_AUDIO_SNAP_PHASE_P3);
 
     len = UkeArGraphCmd(pkt, sizeof(pkt), UKE_AUDIO_GPR_PORT_CAP, ++Ctx->NextGprToken,
@@ -3169,6 +3169,7 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
     PUKE_AUDIO_HW_CTX ctx = (PUKE_AUDIO_HW_CTX)StartContext;
     UINT32 playChunk = 0U, capSubmitChunk = 0U;
     ULONGLONG playIdleSince = 0ULL;
+    BOOLEAN playIdle = FALSE;
     BOOLEAN wasPlaying = FALSE, wasCapturing = FALSE;
 
     /* Connect to uke-soc-arb & finish SMMU/I2C9/amp bringup off the PnP ROOT start thread
@@ -3208,14 +3209,16 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
     (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
     while (InterlockedCompareExchange(&ctx->Stopping, 0, 0) == 0) {
-        BOOLEAN suspended = (InterlockedCompareExchange(&ctx->PowerSuspended, 0, 0) != 0);
-        BOOLEAN wantPlay = !suspended && (InterlockedCompareExchange(&ctx->Render.Running, 0, 0) != 0);
-        BOOLEAN wantCap  = !suspended && (InterlockedCompareExchange(&ctx->Capture.Running, 0, 0) != 0);
+        BOOLEAN suspended, wantPlay, wantCap;
+        LONGLONG warmRemaining = 0;
 
         (void)KeWaitForSingleObject(&ctx->HwMutex, Executive, KernelMode, FALSE, NULL);
+        suspended = InterlockedCompareExchange(&ctx->PowerSuspended, 0, 0) != 0;
+        wantPlay = !suspended && InterlockedCompareExchange(&ctx->Render.Running, 0, 0) != 0;
+        wantCap = !suspended && InterlockedCompareExchange(&ctx->Capture.Running, 0, 0) != 0;
 
         if (wantPlay) {
-            playIdleSince = 0ULL;
+            playIdle = FALSE;
             if (!ctx->PlayGraphOpen) {
                 NTSTATUS ost = UkeAudioOpenPlaybackGraph(ctx);
                 if (!NT_SUCCESS(ost)) {
@@ -3232,12 +3235,20 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
             }
         } else if (ctx->PlayGraphOpen) {
             ULONGLONG now = KeQueryInterruptTime();
-            if (playIdleSince == 0ULL) {
+            if (!playIdle) {
                 playIdleSince = now;
+                playIdle = TRUE;
                 UkeAudioHwFlushTelemetry(ctx);
-            } else if (now - playIdleSince >= UKE_AUDIO_PLAY_IDLE_GRACE_MS * 10000ULL) {
-                UkeAudioClosePlaybackGraph(ctx);
             }
+            warmRemaining = UkeAudioRemainingTicks(now, playIdleSince,
+                                                    UKE_AUDIO_PLAY_IDLE_GRACE_MS * 10000ULL);
+            if (warmRemaining == 0) {
+                UkeAudioClosePlaybackGraph(ctx);
+                playIdle = FALSE;
+            }
+        }
+        if (!ctx->PlayGraphOpen) {
+            playIdle = FALSE;
         }
         wasPlaying = wantPlay && ctx->PlayGraphOpen;
 
@@ -3283,14 +3294,23 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
             }
         }
 
-        if (ctx->PlayGraphOpen || (wantCap && ctx->CapGraphOpen)) {
+        if ((ctx->PlayGraphOpen && (wantPlay || ctx->PlayInFlight != 0U)) ||
+            (wantCap && ctx->CapGraphOpen)) {
             /*
              * Wait once per tick on unified GLINK RX (no waitMs=1U 5 ms poll trap!):
              * handles BOTH WRITE_DONE and READ_DONE without cross-channel stalls.
              */
             UKE_AR_ANSWER ans;
             RtlZeroMemory(&ans, sizeof(ans));
-            if (NT_SUCCESS(UkeAudioRecvRawGpr(ctx, 80U, &ans))) {
+            UINT32 receiveMs = 80U;
+
+            if (warmRemaining != 0) {
+                ULONGLONG remainingMs = ((ULONGLONG)-warmRemaining + 9999ULL) / 10000ULL;
+                if (remainingMs < receiveMs) {
+                    receiveMs = (UINT32)remainingMs;
+                }
+            }
+            if (NT_SUCCESS(UkeAudioRecvRawGpr(ctx, receiveMs, &ans))) {
                 UkeAudioProcessRxAnswer(ctx, &ans);
             } else {
                 ctx->StreamReceiveTimeouts++;
@@ -3301,15 +3321,16 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
 
         (void)KeReleaseMutex(&ctx->HwMutex, FALSE);
 
-        if (ctx->PlayGraphOpen || (wantCap && ctx->CapGraphOpen)) {
-            /* Paced directly by ADSP 48 kHz GLINK completions -- zero artificial timer sleep! */
+        if ((ctx->PlayGraphOpen && (wantPlay || ctx->PlayInFlight != 0U)) ||
+            (wantCap && ctx->CapGraphOpen)) {
+            /* DSP completions pace the active path. */
         } else if (wantPlay || wantCap) {
             UkeAudioSleepMs(10U);
         } else {
             LARGE_INTEGER wait;
-            wait.QuadPart = -1000000LL; /* 100 ms idle wait */
-            (void)KeWaitForSingleObject(&ctx->WorkerWakeEvent, Executive, KernelMode, FALSE, &wait);
-            KeClearEvent(&ctx->WorkerWakeEvent);
+            wait.QuadPart = warmRemaining;
+            (void)KeWaitForSingleObject(&ctx->WorkerWakeEvent, Executive, KernelMode, FALSE,
+                                        playIdle ? &wait : NULL);
         }
     }
 
@@ -3342,10 +3363,10 @@ NTSTATUS UkeAudioHwInit(
     KeInitializeMutex(&Ctx->HwMutex, 0);
     ExInitializeFastMutex(&Ctx->AdspTargetLock);
     UkeDmaQuarantineInit(&Ctx->DmaQuarantine, UKE_DMA_QUARANTINE_DEFAULT_CAP);
-    KeInitializeEvent(&Ctx->WorkerWakeEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Ctx->WorkerWakeEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Ctx->WorkerStopEvent, NotificationEvent, FALSE);
     KeInitializeMutex(&Ctx->MicSnapMutex, 0);
-    KeInitializeEvent(&Ctx->MicSnapWakeEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Ctx->MicSnapWakeEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Ctx->MicSnapStopEvent, NotificationEvent, FALSE);
 
     Ctx->SpeakerVolumePct = 100;
@@ -3596,7 +3617,9 @@ NTSTATUS UkeAudioHwSetStreamRun(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOLEAN IsCa
         }
     } else if (IsCapture && !Run) {
         /* Cancel a P2 snapshot that has not fired yet. */
-        InterlockedExchange(&Ctx->MicSnapP2Done, 1);
+        if (InterlockedExchange(&Ctx->MicSnapP2Done, 1) == 0) {
+            KeSetEvent(&Ctx->MicSnapWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
     }
     ring->Running = Run ? 1 : 0;
     KeReleaseSpinLock(&Ctx->StateLock, irql);
