@@ -1135,97 +1135,106 @@ static BOOLEAN UkeSpiGpiParamsChanged(
            : FALSE;
 }
 
-static VOID UkeSpiGpiDrainPendingEvSnapshot(PUKE_SPI_DEV_CTX Ctx)
+static BOOLEAN UkeSpiGpiReadProducer(PUKE_SPI_DEV_CTX Ctx, uke_u32 *ProducerIndex)
 {
     uke_u32 gpii = Ctx->GsiGpii;
-    uke_u64 hwEvRpPa = (uke_u64)UkeGsiRead32(Ctx, UkeGsiEvRegOffset(gpii, UKE_GSI_EV_RP_LSB)) |
-                       (((uke_u64)UkeGsiRead32(Ctx, UkeGsiEvRegOffset(gpii, UKE_GSI_EV_RP_MSB))) << 32);
-    uke_u64 swEvRpPa = Ctx->GsiEvRingPa + ((uke_u64)Ctx->GsiEvIdx * UKE_GSI_TRE_SIZE);
-    uke_u32 guard = 0U;
+    ULONG hiOffset = UkeGsiEvRegOffset(gpii, UKE_GSI_EV_RP_MSB);
+    ULONG loOffset = UkeGsiEvRegOffset(gpii, UKE_GSI_EV_RP_LSB);
+    ULONG hi = UkeGsiRead32(Ctx, hiOffset);
+    ULONG lo = UkeGsiRead32(Ctx, loOffset);
+    ULONG hiAfter = UkeGsiRead32(Ctx, hiOffset);
 
-    while (swEvRpPa != hwEvRpPa && guard < UKE_GSI_RING_ELEMS) {
-        UKE_GSI_TRE evRaw;
-        uke_u32 consumedIdx = Ctx->GsiEvIdx;
-
-        UkeInvalidateDmaFromDevice(&Ctx->GsiEvRingBuf);
-        evRaw = Ctx->GsiEvRingVa[consumedIdx];
-        Ctx->GpiLastEvDw[0] = evRaw.Dw[0];
-        Ctx->GpiLastEvDw[1] = evRaw.Dw[1];
-        Ctx->GpiLastEvDw[2] = evRaw.Dw[2];
-        Ctx->GpiLastEvDw[3] = evRaw.Dw[3];
-        Ctx->GpiEvCount++;
-
-        Ctx->GsiEvIdx = (Ctx->GsiEvIdx + 1U) & (UKE_GSI_RING_ELEMS - 1U);
-        swEvRpPa = Ctx->GsiEvRingPa + ((uke_u64)Ctx->GsiEvIdx * UKE_GSI_TRE_SIZE);
-        UkeGsiWriteDoorbell64(
-            Ctx,
-            UkeGsiEvDoorbellOffset(gpii, 1U),
-            UkeGsiEvDoorbellOffset(gpii, 0U),
-            Ctx->GsiEvRingPa + ((uke_u64)consumedIdx * UKE_GSI_TRE_SIZE)
-        );
-        guard++;
+    if (hi != hiAfter) {
+        hi = hiAfter;
+        lo = UkeGsiRead32(Ctx, loOffset);
+        if (hi != UkeGsiRead32(Ctx, hiOffset)) {
+            return FALSE;
+        }
     }
+    return UkeGsiEventProducerIndex(Ctx->GsiEvRingPa, ((uke_u64)hi << 32) | lo, ProducerIndex) != 0;
+}
+
+static VOID UkeSpiGpiConsumeEvent(PUKE_SPI_DEV_CTX Ctx, UKE_GSI_TRE *Event)
+{
+    uke_u32 consumedIdx = Ctx->GsiEvIdx;
+    uke_u32 gpii = Ctx->GsiGpii;
+
+    UkeInvalidateDmaFromDevice(&Ctx->GsiEvRingBuf);
+    *Event = Ctx->GsiEvRingVa[consumedIdx];
+    for (ULONG word = 0; word < ARRAYSIZE(Event->Dw); ++word) {
+        Ctx->GpiLastEvDw[word] = Event->Dw[word];
+    }
+    Ctx->GpiEvCount++;
+    Ctx->GsiEvIdx = (consumedIdx + 1U) & (UKE_GSI_RING_ELEMS - 1U);
+    UkeGsiWriteDoorbell64(Ctx, UkeGsiEvDoorbellOffset(gpii, 1U), UkeGsiEvDoorbellOffset(gpii, 0U),
+                         Ctx->GsiEvRingPa + (uke_u64)consumedIdx * UKE_GSI_TRE_SIZE);
+}
+
+static NTSTATUS UkeSpiGpiDrainPendingEvSnapshot(PUKE_SPI_DEV_CTX Ctx, LONGLONG Deadline)
+{
+    uke_u32 producer;
+    if (!UkeSpiGpiReadProducer(Ctx, &producer)) {
+        return STATUS_IO_DEVICE_ERROR;
+    }
+
+    for (uke_u32 count = 0; Ctx->GsiEvIdx != producer; ++count) {
+        UKE_GSI_TRE event;
+        int action = UkeGsiEventBatchStep(Ctx->GsiEvIdx, producer, count,
+                                          (uke_u64)KeQueryPerformanceCounter(NULL).QuadPart, (uke_u64)Deadline);
+        if (action == UKE_GSI_BATCH_COMPLETE) {
+            break;
+        }
+        if (action == UKE_GSI_BATCH_TIMEOUT) {
+            return STATUS_IO_TIMEOUT;
+        }
+        UkeSpiGpiConsumeEvent(Ctx, &event);
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS UkeSpiGpiPollSegment(PUKE_SPI_DEV_CTX Ctx, BOOLEAN ExpectRx)
 {
     uke_u32 gpii = Ctx->GsiGpii;
     LARGE_INTEGER freq, t0, now;
-    LONGLONG deadlineTicks;
-    LONGLONG spinLimitTicks;
+    LONGLONG deadline;
+    LONGLONG spinLimit;
     BOOLEAN gotCh0 = FALSE;
     BOOLEAN gotCh1 = FALSE;
 
     t0 = KeQueryPerformanceCounter(&freq);
-    deadlineTicks = (freq.QuadPart > 0) ? ((LONGLONG)UKE_SPI_TIMEOUT_MS * freq.QuadPart) / 1000LL : 0LL;
-    spinLimitTicks = (freq.QuadPart > 0) ? (freq.QuadPart / 2000LL) : 0LL; /* 500 us fast poll */
+    deadline = t0.QuadPart + (freq.QuadPart * UKE_SPI_TIMEOUT_MS) / 1000LL;
+    spinLimit = t0.QuadPart + freq.QuadPart / 2000LL; /* 500 us fast poll */
 
     for (;;) {
-        uke_u64 hwEvRpPa;
-        uke_u64 swEvRpPa;
+        uke_u32 producer;
         uke_u32 typeIrq;
+        if (!UkeSpiGpiReadProducer(Ctx, &producer)) {
+            break;
+        }
 
-        hwEvRpPa = (uke_u64)UkeGsiRead32(Ctx, UkeGsiEvRegOffset(gpii, UKE_GSI_EV_RP_LSB)) |
-                   (((uke_u64)UkeGsiRead32(Ctx, UkeGsiEvRegOffset(gpii, UKE_GSI_EV_RP_MSB))) << 32);
-        swEvRpPa = Ctx->GsiEvRingPa + ((uke_u64)Ctx->GsiEvIdx * UKE_GSI_TRE_SIZE);
-
-        while (swEvRpPa != hwEvRpPa) {
+        /* Consume one producer snapshot. A moving producer cannot extend this batch. */
+        for (uke_u32 count = 0; Ctx->GsiEvIdx != producer; ++count) {
             UKE_GSI_TRE evRaw;
             UKE_GSI_EV_INFO ev;
-            uke_u32 consumedIdx = Ctx->GsiEvIdx;
-
-            UkeInvalidateDmaFromDevice(&Ctx->GsiEvRingBuf);
-            evRaw = Ctx->GsiEvRingVa[consumedIdx];
+            int action = UkeGsiEventBatchStep(Ctx->GsiEvIdx, producer, count,
+                                              (uke_u64)KeQueryPerformanceCounter(NULL).QuadPart, (uke_u64)deadline);
+            if (action == UKE_GSI_BATCH_COMPLETE) {
+                break;
+            }
+            if (action == UKE_GSI_BATCH_TIMEOUT) {
+                goto Timeout;
+            }
+            UkeSpiGpiConsumeEvent(Ctx, &evRaw);
             UkeGsiDecodeEv(&evRaw, &ev);
 
-            Ctx->GpiLastEvDw[0] = evRaw.Dw[0];
-            Ctx->GpiLastEvDw[1] = evRaw.Dw[1];
-            Ctx->GpiLastEvDw[2] = evRaw.Dw[2];
-            Ctx->GpiLastEvDw[3] = evRaw.Dw[3];
-            Ctx->GpiEvCount++;
-
-            Ctx->GsiEvIdx = (Ctx->GsiEvIdx + 1U) & (UKE_GSI_RING_ELEMS - 1U);
-            swEvRpPa = Ctx->GsiEvRingPa + ((uke_u64)Ctx->GsiEvIdx * UKE_GSI_TRE_SIZE);
-            UkeGsiWriteDoorbell64(
-                Ctx,
-                UkeGsiEvDoorbellOffset(gpii, 1U),
-                UkeGsiEvDoorbellOffset(gpii, 0U),
-                Ctx->GsiEvRingPa + ((uke_u64)consumedIdx * UKE_GSI_TRE_SIZE)
-            );
-
             if (ev.Code == UKE_GSI_EV_CODE_ERROR || ev.Code == UKE_GSI_EV_CODE_OVERFLOW) {
-                Ctx->GpiErrCount++;
-                UkeSpiGpiCaptureSnapshot(Ctx);
-                return STATUS_IO_DEVICE_ERROR;
+                goto Error;
             }
             if (ev.ChId == UKE_GSI_CH_TX) {
                 gotCh0 = TRUE;
             } else if (ev.ChId == UKE_GSI_CH_RX) {
                 gotCh1 = TRUE;
             }
-
-            hwEvRpPa = (uke_u64)UkeGsiRead32(Ctx, UkeGsiEvRegOffset(gpii, UKE_GSI_EV_RP_LSB)) |
-                       (((uke_u64)UkeGsiRead32(Ctx, UkeGsiEvRegOffset(gpii, UKE_GSI_EV_RP_MSB))) << 32);
         }
 
         if (gotCh0 && (!ExpectRx || gotCh1)) {
@@ -1237,19 +1246,14 @@ static NTSTATUS UkeSpiGpiPollSegment(PUKE_SPI_DEV_CTX Ctx, BOOLEAN ExpectRx)
         if (typeIrq == 0xFFFFFFFFU ||
             ((typeIrq & 0x4U) != 0U &&
              UkeGsiRead32(Ctx, UkeGsiCmdRegOffset(gpii, UKE_GSI_CNTXT_GSI_IRQ_STTS)) != 0U)) {
-            Ctx->GpiErrCount++;
-            UkeSpiGpiCaptureSnapshot(Ctx);
-            return STATUS_IO_DEVICE_ERROR;
+            break;
         }
 
         now = KeQueryPerformanceCounter(NULL);
-        if ((now.QuadPart - t0.QuadPart) >= deadlineTicks) {
-            Ctx->GpiTmoCount++;
-            UkeSpiGpiDrainPendingEvSnapshot(Ctx);
-            UkeSpiGpiCaptureSnapshot(Ctx);
-            return STATUS_IO_TIMEOUT;
+        if (now.QuadPart >= deadline) {
+            goto Timeout;
         }
-        if ((now.QuadPart - t0.QuadPart) >= spinLimitTicks && KeGetCurrentIrql() < DISPATCH_LEVEL) {
+        if (now.QuadPart >= spinLimit && KeGetCurrentIrql() < DISPATCH_LEVEL) {
             LARGE_INTEGER interval;
             interval.QuadPart = -10000LL; /* 1 ms yield at PASSIVE/APC */
             (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
@@ -1257,6 +1261,22 @@ static NTSTATUS UkeSpiGpiPollSegment(PUKE_SPI_DEV_CTX Ctx, BOOLEAN ExpectRx)
             KeStallExecutionProcessor(10U);
         }
     }
+
+Error:
+    Ctx->GpiErrCount++;
+    UkeSpiGpiCaptureSnapshot(Ctx);
+    return STATUS_IO_DEVICE_ERROR;
+
+Timeout:
+    Ctx->GpiTmoCount++;
+    /* Allow at most one short snapshot batch before the caller recovers the ring. */
+    now = KeQueryPerformanceCounter(NULL);
+    if (UkeSpiGpiDrainPendingEvSnapshot(Ctx, now.QuadPart + freq.QuadPart / 2000LL) ==
+        STATUS_IO_DEVICE_ERROR) {
+        goto Error;
+    }
+    UkeSpiGpiCaptureSnapshot(Ctx);
+    return STATUS_IO_TIMEOUT;
 }
 #endif
 
