@@ -21,6 +21,14 @@ typedef uint32_t uke_bt_u32;
 #define UKE_BT_RX_RING_SIZE 4096U
 #define UKE_BT_RX_WORD_BUDGET 64U
 #define UKE_BT_RX_DRAIN_MAX_BATCHES 16U
+#define UKE_BT_S_CMD_START_READ     0x08000000U
+#define UKE_BT_S_IRQ_CMD_MASK       0x3FU /* Done, overrun, illegal, failure, cancel, abort */
+#define UKE_BT_S_IRQ_FIFO_RD_ERR    (1U << 24)
+#define UKE_BT_S_IRQ_FIFO_WR_ERR    (1U << 25)
+#define UKE_BT_RX_FAULT_MASK        (UKE_S_IRQ_ERR_MASK | UKE_BT_S_IRQ_FIFO_RD_ERR | \
+                                     UKE_BT_S_IRQ_FIFO_WR_ERR | UKE_BT_S_IRQ_CMD_MASK)
+#define UKE_BT_RX_IRQ_MASK          (UKE_S_IRQ_RX_DATA_MASK | UKE_BT_RX_FAULT_MASK)
+#define UKE_SE_IRQ_EN_S_ONLY        0x00000008U
 
 static inline uke_bt_u32 UkeBtRxRingUsed(uke_bt_u32 Write, uke_bt_u32 Read)
 {
@@ -58,6 +66,53 @@ static inline uke_bt_u32 UkeBtRxDrainBatches(UKE_BT_RX_DRAIN_BATCH drainBatch, v
 #define UKE_BT_IBS_WAKE_IND         0xFDU
 #define UKE_BT_IBS_SLEEP_IND        0xFEU
 #define UKE_BT_IBS_WAKE_ACK         0xFCU
+
+typedef struct _UKE_BT_RX_IO {
+    uke_bt_u32 (*Read)(void *Context, uke_bt_u32 Register);
+    void (*Write)(void *Context, uke_bt_u32 Register, uke_bt_u32 Value);
+    void (*Stall)(void *Context);
+} UKE_BT_RX_IO;
+
+typedef struct _UKE_BT_RX_SNAPSHOT {
+    uke_bt_u32 GeniStatus;
+    uke_bt_u32 SIrqStatus;
+    uke_bt_u32 SIrqEn;
+    uke_bt_u32 FifoStatus;
+    uke_bt_u32 GeniIos;
+    uke_bt_u32 SeIrqEn;
+    uke_bt_u32 MIrqStatus;
+    uke_bt_u32 MIrqEn;
+} UKE_BT_RX_SNAPSHOT;
+
+typedef struct _UKE_BT_RX_WATCHDOG_STATE {
+    uke_bt_u32 LastIsrEntries;
+    int SawPending;
+} UKE_BT_RX_WATCHDOG_STATE;
+
+int UkeBtRxNeedsRecovery(uke_bt_u32 GeniStatus, uke_bt_u32 SIrqStatus);
+int UkeBtRxNeedsService(const UKE_BT_RX_SNAPSHOT *Snapshot, int Masked, int ArmIrq);
+int UkeBtRxWatchdogMissedIrq(UKE_BT_RX_WATCHDOG_STATE *State,
+                            const UKE_BT_RX_SNAPSHOT *Snapshot, uke_bt_u32 IsrEntries);
+void UkeBtRxMaskIrq(const UKE_BT_RX_IO *Io, void *Context);
+int UkeBtRxStageFifo(const UKE_BT_RX_IO *Io, void *Context, uke_bt_u32 Sources,
+                     uke_bt_u8 *Ring, uke_bt_u32 Read, uke_bt_u32 *Write, int ArmIrq);
+int UkeBtRxStopAndFlush(const UKE_BT_RX_IO *Io, void *Context, uke_bt_u32 *Sources);
+int UkeBtRxStartSequencer(const UKE_BT_RX_IO *Io, void *Context);
+
+typedef enum _UKE_BT_IBS_HOST_TX {
+    UkeBtIbsHostAwake,
+    UkeBtIbsHostAsleep,
+    UkeBtIbsHostWaking
+} UKE_BT_IBS_HOST_TX;
+
+typedef struct _UKE_BT_IBS_STATE {
+    UKE_BT_IBS_HOST_TX HostTx;
+    int PeerTxAwake;
+} UKE_BT_IBS_STATE;
+
+void UkeBtIbsReceive(UKE_BT_IBS_STATE *State, uke_bt_u8 Byte);
+int UkeBtIbsWakeRequired(const UKE_BT_IBS_STATE *State, int CtsBlocked);
+int UkeBtIbsFinishWake(UKE_BT_IBS_STATE *State);
 
 /* HCI events & opcodes */
 #define UKE_BT_EVT_CMD_COMPLETE     0x0EU
@@ -134,6 +189,7 @@ typedef void (*UKE_BT_H4_PKT_CB)(
 );
 
 void UkeBtH4ParserInit(UKE_BT_H4_PARSER *Parser);
+void UkeBtH4ParserResetFrame(UKE_BT_H4_PARSER *Parser);
 
 void UkeBtH4ParserFeed(
     UKE_BT_H4_PARSER *Parser,

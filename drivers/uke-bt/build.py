@@ -87,6 +87,11 @@ def verify_wdf_bind(sys_path: Path) -> dict:
 
 
 def main() -> None:
+    inf_text = (ROOT / "uke_bt.inf").read_text(encoding="utf-8")
+    driver_ver = re.search(r"^DriverVer\s*=\s*[^,]+,\s*([\d.]+)", inf_text, flags=re.MULTILINE)
+    if driver_ver is None:
+        raise SystemExit("uke_bt.inf is missing DriverVer")
+
     env_x64 = os.environ.copy()
     env_x64["PATH"] = str(VC / "bin/Hostx64/x64") + os.pathsep + env_x64["PATH"]
     env_x64["INCLUDE"] = os.pathsep.join([
@@ -190,7 +195,7 @@ def main() -> None:
 
     manifest = {
         "driver": "uke_bt",
-        "version": "1.0.0.1",
+        "version": driver_ver.group(1),
         "host_test": test_out,
         "bind": bind,
         "sys_sha256": sha(sys_out),

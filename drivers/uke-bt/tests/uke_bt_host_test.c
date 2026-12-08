@@ -149,6 +149,381 @@ static int TestRxDrainContinuations(void)
     return checks;
 }
 
+typedef struct _TEST_GENI_RX {
+    uke_bt_u32 Status;
+    uke_bt_u32 Irq;
+    uke_bt_u32 Enable;
+    uke_bt_u32 Words[UKE_BT_RX_WORD_BUDGET + 1U];
+    uke_bt_u32 Read;
+    uke_bt_u32 Depth;
+    uke_bt_u32 TailBytes;
+    uke_bt_u32 Watermark;
+    uke_bt_u32 FirstClear;
+    unsigned Clears;
+    unsigned EarlyWmClears;
+    unsigned MaskReadbacks;
+    unsigned Rearms;
+    unsigned Stalls;
+    unsigned Cancels;
+    unsigned Aborts;
+    unsigned Starts;
+    int InjectAfterEmptyRead;
+    int InjectOnUnmask;
+    int InjectOnWmClear;
+    int RelatchWmOnClear;
+    int MaskReadbackPending;
+    int NeedAbort;
+    int StuckActive;
+    int FailStart;
+} TEST_GENI_RX;
+
+static void TestInjectSleepInd(TEST_GENI_RX *Geni, int RaiseLast)
+{
+    assert(Geni->Depth < sizeof(Geni->Words) / sizeof(Geni->Words[0]));
+    Geni->Words[Geni->Depth++] = UKE_BT_IBS_SLEEP_IND;
+    Geni->TailBytes = 1U;
+    if (RaiseLast) {
+        Geni->Irq |= UKE_S_IRQ_RX_FIFO_LAST;
+    }
+}
+
+static uke_bt_u32 TestGeniRead(void *Context, uke_bt_u32 Register)
+{
+    TEST_GENI_RX *geni = Context;
+    switch (Register) {
+    case UKE_GENI_STATUS:
+        return geni->Status;
+    case UKE_GENI_S_IRQ_STATUS:
+        return geni->Irq;
+    case UKE_GENI_S_IRQ_EN:
+        if (geni->MaskReadbackPending) {
+            assert(geni->Enable == 0U);
+            geni->MaskReadbackPending = 0;
+            ++geni->MaskReadbacks;
+        }
+        return geni->Enable;
+    case UKE_GENI_RX_FIFO_STATUS: {
+        uke_bt_u32 words = geni->Depth - geni->Read;
+        if (words == 0U && geni->InjectAfterEmptyRead) {
+            geni->InjectAfterEmptyRead = 0;
+            TestInjectSleepInd(geni, 1);
+        }
+        if (words != 0U && geni->TailBytes != 0U) {
+            return words | UKE_RX_FIFO_LAST_PARTIAL | (geni->TailBytes << UKE_RX_FIFO_LAST_VALID_SHIFT);
+        }
+        return words;
+    }
+    case UKE_GENI_RX_FIFO0:
+        assert(geni->Read < geni->Depth);
+        return geni->Words[geni->Read++];
+    default:
+        assert(0 && "Unexpected RX register read");
+        return 0U;
+    }
+}
+
+static void TestGeniWrite(void *Context, uke_bt_u32 Register, uke_bt_u32 Value)
+{
+    TEST_GENI_RX *geni = Context;
+    switch (Register) {
+    case UKE_GENI_S_IRQ_CLEAR:
+        if (geni->Clears++ == 0U) {
+            geni->FirstClear = Value;
+        }
+        geni->Irq &= ~Value;
+        if ((Value & UKE_S_IRQ_RX_FIFO_WM) != 0U) {
+            if (geni->Watermark != 0U && geni->Depth - geni->Read >= geni->Watermark) {
+                ++geni->EarlyWmClears;
+            }
+            if (geni->InjectOnWmClear) {
+                geni->InjectOnWmClear = 0;
+                TestInjectSleepInd(geni, 0);
+            }
+            if (geni->RelatchWmOnClear ||
+                (geni->Watermark != 0U && geni->Depth - geni->Read >= geni->Watermark)) {
+                geni->RelatchWmOnClear = 0;
+                geni->Irq |= UKE_S_IRQ_RX_FIFO_WM;
+            }
+        }
+        break;
+    case UKE_GENI_S_IRQ_EN:
+        geni->Enable = Value;
+        if (Value == 0U) {
+            geni->MaskReadbackPending = 1;
+        } else {
+            ++geni->Rearms;
+        }
+        if (Value != 0U && geni->InjectOnUnmask) {
+            geni->InjectOnUnmask = 0;
+            TestInjectSleepInd(geni, 0);
+        }
+        break;
+    case UKE_GENI_S_CMD_CTRL:
+        if (Value == UKE_CMD_CTRL_CANCEL) {
+            ++geni->Cancels;
+            geni->Irq |= UKE_S_IRQ_CMD_CANCEL;
+            if (!geni->NeedAbort) {
+                geni->Status &= ~UKE_GENI_S_ACTIVE;
+            }
+        } else {
+            assert(Value == UKE_CMD_CTRL_ABORT);
+            ++geni->Aborts;
+            geni->Irq |= UKE_S_IRQ_CMD_ABORT;
+            if (!geni->StuckActive) {
+                geni->Status &= ~UKE_GENI_S_ACTIVE;
+            }
+        }
+        break;
+    case UKE_GENI_S_CMD0:
+        assert(Value == UKE_BT_S_CMD_START_READ && geni->Read == geni->Depth);
+        assert(geni->Enable == 0U && (geni->Status & UKE_GENI_S_ACTIVE) == 0U);
+        ++geni->Starts;
+        if (!geni->FailStart) {
+            geni->Status |= UKE_GENI_S_ACTIVE;
+        }
+        break;
+    default:
+        assert(0 && "Unexpected RX register write");
+        break;
+    }
+}
+
+static void TestGeniStall(void *Context)
+{
+    TEST_GENI_RX *geni = Context;
+    ++geni->Stalls;
+}
+
+static const UKE_BT_RX_IO g_TestGeniIo = {TestGeniRead, TestGeniWrite, TestGeniStall};
+
+static int TestGeniRxIrq(void)
+{
+    const uke_bt_u32 unmanaged = 1U << 15;
+    TEST_GENI_RX geni = {
+        .Status = UKE_GENI_S_ACTIVE,
+        .Irq = UKE_S_IRQ_RX_FIFO_LAST | unmanaged,
+        .Enable = UKE_BT_RX_IRQ_MASK,
+        .Words = {0x00010E04U},
+        .Depth = 1U,
+        .InjectAfterEmptyRead = 1,
+    };
+    uke_bt_u8 ring[UKE_BT_RX_RING_SIZE] = {0};
+    uke_bt_u32 write = 0U;
+    int checks = 0;
+
+    /* Inject a new sticky LAST immediately after the first drain samples an empty FIFO. */
+    assert(UkeBtRxStageFifo(&g_TestGeniIo, &geni, geni.Irq, ring, 0U, &write, 1)); checks++;
+    assert(geni.Clears == 1U && geni.FirstClear == UKE_S_IRQ_RX_FIFO_LAST); checks++;
+    assert(geni.Irq == (UKE_S_IRQ_RX_FIFO_LAST | unmanaged) && geni.Depth - geni.Read == 1U); checks++;
+    assert(geni.Enable == 0U && geni.MaskReadbacks == 1U); checks++;
+    assert(!UkeBtRxStageFifo(&g_TestGeniIo, &geni, geni.Irq, ring, 0U, &write, 1)); checks++;
+    assert(write == 5U && ring[4] == UKE_BT_IBS_SLEEP_IND && geni.Read == geni.Depth); checks++;
+    assert(geni.Irq == unmanaged); checks++;
+
+    /* A watchdog sees a short tail even with no status bit and an already enabled IRQ. */
+    geni.Irq = 0U;
+    TestInjectSleepInd(&geni, 0);
+    UKE_BT_RX_SNAPSHOT snapshot = {
+        .GeniStatus = geni.Status,
+        .SIrqEn = geni.Enable,
+        .FifoStatus = TestGeniRead(&geni, UKE_GENI_RX_FIFO_STATUS),
+    };
+    assert(UkeBtRxNeedsService(&snapshot, 0, 1)); checks++;
+    assert(!UkeBtRxStageFifo(&g_TestGeniIo, &geni, 0U, ring, 5U, &write, 1)); checks++;
+    assert(write == 6U && ring[5] == UKE_BT_IBS_SLEEP_IND); checks++;
+    snapshot.FifoStatus = 0U;
+    assert(!UkeBtRxNeedsService(&snapshot, 0, 1) && UkeBtRxNeedsService(&snapshot, 1, 1)); checks++;
+    snapshot.SIrqEn = 0U;
+    assert(UkeBtRxNeedsService(&snapshot, 0, 1)); checks++;
+
+    memset(&geni, 0, sizeof(geni));
+    geni.Depth = 1U;
+    geni.Enable = UKE_BT_RX_IRQ_MASK;
+    write = UKE_BT_RX_RING_SIZE - 2U; /* One byte free, four-byte FIFO word. */
+    assert(UkeBtRxStageFifo(&g_TestGeniIo, &geni, 0U, ring, 0U, &write, 1)); checks++;
+    assert(geni.Enable == 0U && geni.Read == 0U); checks++;
+    geni.InjectOnUnmask = 1;
+    assert(UkeBtRxStageFifo(&g_TestGeniIo, &geni, 0U, ring, write, &write, 1)); checks++;
+    assert(geni.Enable == 0U && geni.MaskReadbacks == 2U && geni.Read + 1U == geni.Depth); checks++;
+    assert(!UkeBtRxStageFifo(&g_TestGeniIo, &geni, 0U, ring, write, &write, 1)); checks++;
+    assert(geni.Enable == UKE_BT_RX_IRQ_MASK && write == 3U && ring[2] == UKE_BT_IBS_SLEEP_IND); checks++;
+
+    memset(&geni, 0, sizeof(geni));
+    geni.Depth = UKE_BT_RX_WORD_BUDGET + 1U;
+    geni.Enable = UKE_BT_RX_IRQ_MASK;
+    geni.Watermark = 1U;
+    geni.Irq = UKE_S_IRQ_RX_FIFO_WM;
+    write = 0U;
+    assert(UkeBtRxStageFifo(&g_TestGeniIo, &geni, geni.Irq, ring, 0U, &write, 1)); checks++;
+    assert(geni.Read == UKE_BT_RX_WORD_BUDGET && geni.Enable == 0U &&
+           geni.Irq == UKE_S_IRQ_RX_FIFO_WM && geni.Clears == 0U && geni.MaskReadbacks == 1U); checks++;
+    assert(!UkeBtRxStageFifo(&g_TestGeniIo, &geni, geni.Irq, ring, write, &write, 1)); checks++;
+    assert(geni.Read == geni.Depth && geni.Enable == UKE_BT_RX_IRQ_MASK &&
+           geni.Clears == 1U && geni.EarlyWmClears == 0U); checks++;
+    return checks;
+}
+
+static int TestLevelLatchedWatermark(void)
+{
+    TEST_GENI_RX geni = {
+        .Irq = UKE_S_IRQ_RX_FIFO_WM | UKE_S_IRQ_RX_FIFO_LAST,
+        .Enable = UKE_BT_RX_IRQ_MASK,
+        .Depth = 2U,
+        .Watermark = 1U,
+        .InjectOnWmClear = 1,
+    };
+    uke_bt_u8 ring[UKE_BT_RX_RING_SIZE] = {0};
+    uke_bt_u32 write = 0U;
+    int checks = 0;
+
+    assert(UkeBtRxStageFifo(&g_TestGeniIo, &geni, geni.Irq, ring, 0U, &write, 1)); checks++;
+    assert(geni.FirstClear == UKE_S_IRQ_RX_FIFO_LAST && geni.Clears == 2U &&
+           geni.EarlyWmClears == 0U && write == 8U); checks++;
+    assert(geni.Irq == UKE_S_IRQ_RX_FIFO_WM && geni.Read + 1U == geni.Depth &&
+           geni.Enable == 0U && geni.MaskReadbacks == 1U && geni.Rearms == 0U); checks++;
+    assert(!UkeBtRxStageFifo(&g_TestGeniIo, &geni, geni.Irq, ring, 0U, &write, 1)); checks++;
+    assert(geni.Irq == 0U && geni.Enable == UKE_BT_RX_IRQ_MASK &&
+           geni.EarlyWmClears == 0U && ring[8] == UKE_BT_IBS_SLEEP_IND); checks++;
+
+    /* A residual managed cause must mask the line even when the FIFO is empty. */
+    geni.Irq = UKE_S_IRQ_RX_FIFO_WM;
+    geni.RelatchWmOnClear = 1;
+    assert(UkeBtRxStageFifo(&g_TestGeniIo, &geni, geni.Irq, ring, write, &write, 1)); checks++;
+    assert(geni.Read == geni.Depth && geni.Irq == UKE_S_IRQ_RX_FIFO_WM &&
+           geni.Enable == 0U && geni.MaskReadbacks == 2U); checks++;
+    assert(!UkeBtRxStageFifo(&g_TestGeniIo, &geni, geni.Irq, ring, write, &write, 1)); checks++;
+    assert(geni.Irq == 0U && geni.Enable == UKE_BT_RX_IRQ_MASK && write == 9U); checks++;
+    return checks;
+}
+
+static int TestWatchdogPollFallback(void)
+{
+    TEST_GENI_RX geni = {
+        .Status = UKE_GENI_S_ACTIVE,
+        .Irq = UKE_S_IRQ_RX_FIFO_LAST,
+        .Enable = UKE_BT_RX_IRQ_MASK,
+        .Depth = 1U,
+    };
+    UKE_BT_RX_SNAPSHOT snapshot = {
+        .GeniStatus = geni.Status,
+        .SIrqStatus = geni.Irq,
+        .SIrqEn = geni.Enable,
+        .FifoStatus = 1U,
+    };
+    UKE_BT_RX_WATCHDOG_STATE watchdog = {0};
+    uke_bt_u8 ring[UKE_BT_RX_RING_SIZE] = {0};
+    uke_bt_u32 write = 0U;
+    int checks = 0;
+
+    assert(!UkeBtRxWatchdogMissedIrq(&watchdog, &snapshot, 538U)); checks++;
+    assert(!UkeBtRxWatchdogMissedIrq(&watchdog, &snapshot, 539U)); checks++;
+    snapshot.FifoStatus = 0U;
+    assert(!UkeBtRxWatchdogMissedIrq(&watchdog, &snapshot, 539U)); checks++;
+    snapshot.FifoStatus = 1U;
+    assert(!UkeBtRxWatchdogMissedIrq(&watchdog, &snapshot, 539U)); checks++;
+    snapshot.SIrqEn = 0U;
+    assert(!UkeBtRxWatchdogMissedIrq(&watchdog, &snapshot, 539U)); checks++;
+    snapshot.SIrqEn = geni.Enable;
+    assert(!UkeBtRxWatchdogMissedIrq(&watchdog, &snapshot, 539U)); checks++;
+    int pollFallback = UkeBtRxWatchdogMissedIrq(&watchdog, &snapshot, 539U);
+    assert(pollFallback); checks++;
+    UkeBtRxMaskIrq(&g_TestGeniIo, &geni);
+    assert(!UkeBtRxStageFifo(&g_TestGeniIo, &geni, geni.Irq, ring, 0U, &write, !pollFallback)); checks++;
+    assert(geni.Enable == 0U && geni.Rearms == 0U && geni.MaskReadbacks == 1U && write == 4U); checks++;
+
+    TestInjectSleepInd(&geni, 1);
+    assert(!UkeBtRxStageFifo(&g_TestGeniIo, &geni, geni.Irq, ring, write, &write, !pollFallback)); checks++;
+    assert(geni.Enable == 0U && geni.Rearms == 0U && write == 5U && ring[4] == UKE_BT_IBS_SLEEP_IND); checks++;
+    snapshot.FifoStatus = 0U;
+    snapshot.SIrqStatus = 0U;
+    snapshot.SIrqEn = 0U;
+    assert(!UkeBtRxNeedsService(&snapshot, 0, !pollFallback)); checks++;
+    return checks;
+}
+
+static int TestGeniRxRecovery(void)
+{
+    const uke_bt_u32 unmanaged = 1U << 15;
+    TEST_GENI_RX geni = {
+        .Status = UKE_GENI_M_ACTIVE,
+        .Irq = unmanaged,
+        .Depth = 1U,
+    };
+    uke_bt_u32 observed;
+    int checks = 0;
+
+    assert(!UkeBtRxNeedsRecovery(UKE_GENI_S_ACTIVE, UKE_S_IRQ_RX_FIFO_LAST)); checks++;
+    assert(UkeBtRxNeedsRecovery(geni.Status, 0U)); checks++;
+    assert(UkeBtRxNeedsRecovery(UKE_GENI_S_ACTIVE, UKE_S_IRQ_CMD_CANCEL)); checks++;
+    assert(UkeBtRxStopAndFlush(&g_TestGeniIo, &geni, &observed) && observed == 0U); checks++;
+    assert(UkeBtRxStartSequencer(&g_TestGeniIo, &geni)); checks++;
+    assert(geni.Starts == 1U && geni.Cancels == 0U && geni.Irq == unmanaged); checks++;
+    assert(geni.Status == (UKE_GENI_S_ACTIVE | UKE_GENI_M_ACTIVE)); checks++;
+
+    assert(UkeBtRxNeedsRecovery(geni.Status, UKE_BT_S_IRQ_FIFO_WR_ERR)); checks++;
+    geni.Irq |= UKE_BT_S_IRQ_FIFO_WR_ERR;
+    geni.Depth++;
+    assert(UkeBtRxStopAndFlush(&g_TestGeniIo, &geni, &observed)); checks++;
+    assert((observed & UKE_BT_S_IRQ_FIFO_WR_ERR) != 0U); checks++;
+    assert(UkeBtRxStartSequencer(&g_TestGeniIo, &geni)); checks++;
+    assert(geni.Starts == 2U && geni.Cancels == 1U && geni.Read == geni.Depth); checks++;
+    assert(geni.Irq == unmanaged && geni.Enable == 0U); checks++;
+
+    geni.NeedAbort = 1;
+    assert(UkeBtRxStopAndFlush(&g_TestGeniIo, &geni, &observed)); checks++;
+    assert(UkeBtRxStartSequencer(&g_TestGeniIo, &geni)); checks++;
+    assert(geni.Starts == 3U && geni.Stalls == 200U && geni.Aborts == 1U); checks++;
+    geni.StuckActive = 1;
+    assert(!UkeBtRxStopAndFlush(&g_TestGeniIo, &geni, &observed)); checks++;
+    assert(geni.Starts == 3U && geni.Stalls == 600U && geni.Aborts == 2U && geni.Enable == 0U); checks++;
+    geni.Status = UKE_GENI_M_ACTIVE;
+    geni.FailStart = 1;
+    assert(UkeBtRxStopAndFlush(&g_TestGeniIo, &geni, &observed)); checks++;
+    assert(!UkeBtRxStartSequencer(&g_TestGeniIo, &geni)); checks++;
+    assert(geni.Starts == 4U && geni.Stalls == 800U && geni.Enable == 0U); checks++;
+    return checks;
+}
+
+static int TestIbsDirections(void)
+{
+    UKE_BT_IBS_STATE state = {UkeBtIbsHostAwake, 1};
+    int checks = 0;
+
+    assert(!UkeBtIbsWakeRequired(&state, 0) && UkeBtIbsWakeRequired(&state, 1)); checks++;
+    UkeBtIbsReceive(&state, UKE_BT_IBS_SLEEP_IND);
+    assert(!state.PeerTxAwake && UkeBtIbsWakeRequired(&state, 0)); checks++;
+    state.HostTx = UkeBtIbsHostWaking;
+    UkeBtIbsReceive(&state, UKE_BT_IBS_WAKE_IND);
+    assert(state.PeerTxAwake && state.HostTx == UkeBtIbsHostWaking); checks++;
+    assert(!UkeBtIbsFinishWake(&state) && state.HostTx == UkeBtIbsHostAsleep); checks++;
+    UkeBtIbsReceive(&state, UKE_BT_IBS_WAKE_IND);
+    assert(state.PeerTxAwake && UkeBtIbsWakeRequired(&state, 0)); checks++;
+    UkeBtIbsReceive(&state, UKE_BT_IBS_WAKE_ACK); /* Late ACK can recover the host side. */
+    assert(state.HostTx == UkeBtIbsHostAwake && UkeBtIbsFinishWake(&state)); checks++;
+    state.HostTx = UkeBtIbsHostWaking;
+    UkeBtIbsReceive(&state, UKE_BT_IBS_SLEEP_IND);
+    assert(!state.PeerTxAwake && state.HostTx == UkeBtIbsHostWaking); checks++;
+    UkeBtIbsReceive(&state, UKE_BT_IBS_WAKE_ACK);
+    assert(!state.PeerTxAwake && UkeBtIbsFinishWake(&state)); checks++;
+    return checks;
+}
+
+static int TestH4ResetFrame(void)
+{
+    static const uke_bt_u8 broken[] = {0xAAU, UKE_BT_IBS_WAKE_IND, UKE_BT_H4_EVT, 0x0EU};
+    static const uke_bt_u8 ack[] = {UKE_BT_IBS_WAKE_ACK};
+    UKE_BT_H4_PARSER parser;
+    TEST_CAP capture = {0};
+
+    UkeBtH4ParserInit(&parser);
+    UkeBtH4ParserFeed(&parser, broken, sizeof(broken), TestPktCb, &capture);
+    assert(parser.State == UkeBtH4Hdr && parser.SyncDrops == 1U && parser.IbsIgnored == 1U);
+    UkeBtH4ParserResetFrame(&parser);
+    UkeBtH4ParserFeed(&parser, ack, sizeof(ack), TestPktCb, &capture);
+    assert(parser.SyncDrops == 1U && parser.IbsIgnored == 2U && capture.WakeAcks == 1);
+    return 2;
+}
+
 int main(void)
 {
     UKE_BT_H4_PARSER parser;
@@ -283,6 +658,12 @@ int main(void)
     assert(UkeBtRxUsesIrq(1) && !UkeBtRxUsesIrq(0));
     asserts += 5;
     asserts += TestRxDrainContinuations();
+    asserts += TestGeniRxIrq();
+    asserts += TestLevelLatchedWatermark();
+    asserts += TestWatchdogPollFallback();
+    asserts += TestGeniRxRecovery();
+    asserts += TestIbsDirections();
+    asserts += TestH4ResetFrame();
     printf("UKE_BT_HOST_TEST=PASS (%d assertions passed)\n", asserts);
     return 0;
 }

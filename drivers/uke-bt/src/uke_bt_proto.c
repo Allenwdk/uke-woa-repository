@@ -1,5 +1,182 @@
 // SPDX-License-Identifier: MIT
 #include "uke_bt_proto.h"
+#include "uke_qup_uart_hw.h"
+
+int UkeBtRxNeedsRecovery(uke_bt_u32 GeniStatus, uke_bt_u32 SIrqStatus)
+{
+    return (GeniStatus & UKE_GENI_S_ACTIVE) == 0U || (SIrqStatus & UKE_BT_RX_FAULT_MASK) != 0U;
+}
+
+int UkeBtRxNeedsService(const UKE_BT_RX_SNAPSHOT *Snapshot, int Masked, int ArmIrq)
+{
+    return Masked || (ArmIrq && Snapshot->SIrqEn != UKE_BT_RX_IRQ_MASK) ||
+           (Snapshot->SIrqStatus & UKE_BT_RX_IRQ_MASK) != 0U ||
+           UkeUartDecodeRxFifoBytes(Snapshot->FifoStatus) != 0U ||
+           (Snapshot->GeniStatus & UKE_GENI_S_ACTIVE) == 0U;
+}
+
+int UkeBtRxWatchdogMissedIrq(UKE_BT_RX_WATCHDOG_STATE *State,
+                            const UKE_BT_RX_SNAPSHOT *Snapshot, uke_bt_u32 IsrEntries)
+{
+    int pending = (Snapshot->SIrqStatus & Snapshot->SIrqEn & UKE_BT_RX_IRQ_MASK) != 0U &&
+                  (Snapshot->FifoStatus & UKE_FIFO_WC_MASK) != 0U;
+    int missed = pending && State->SawPending && State->LastIsrEntries == IsrEntries;
+    State->SawPending = pending;
+    State->LastIsrEntries = IsrEntries;
+    return missed;
+}
+
+void UkeBtRxMaskIrq(const UKE_BT_RX_IO *Io, void *Context)
+{
+    Io->Write(Context, UKE_GENI_S_IRQ_EN, 0U);
+    (void)Io->Read(Context, UKE_GENI_S_IRQ_EN);
+}
+
+int UkeBtRxStageFifo(const UKE_BT_RX_IO *Io, void *Context, uke_bt_u32 Sources,
+                     uke_bt_u8 *Ring, uke_bt_u32 Read, uke_bt_u32 *Write, int ArmIrq)
+{
+    uke_bt_u32 budget = UKE_BT_RX_WORD_BUDGET;
+    uke_bt_u32 pending;
+    uke_bt_u32 status;
+
+    /* Only acknowledge the old LAST here. A new LAST retains its own latch. */
+    if ((Sources & UKE_S_IRQ_RX_FIFO_LAST) != 0U) {
+        Io->Write(Context, UKE_GENI_S_IRQ_CLEAR, UKE_S_IRQ_RX_FIFO_LAST);
+    }
+    pending = UkeUartDecodeRxFifoBytes(Io->Read(Context, UKE_GENI_RX_FIFO_STATUS));
+    while (pending != 0U && budget != 0U) {
+        uke_bt_u8 bytes[4];
+        uke_bt_u32 count = UkeBtRxWordBytes(pending);
+        if (UKE_BT_RX_RING_SIZE - 1U - UkeBtRxRingUsed(*Write, Read) < count) {
+            break;
+        }
+        UkeUartExtractFifoWord(Io->Read(Context, UKE_GENI_RX_FIFO0), count, bytes);
+        for (uke_bt_u32 i = 0U; i < count; ++i) {
+            Ring[*Write] = bytes[i];
+            *Write = (*Write + 1U) & (UKE_BT_RX_RING_SIZE - 1U);
+        }
+        pending -= count;
+        --budget;
+        if (pending == 0U) {
+            pending = UkeUartDecodeRxFifoBytes(Io->Read(Context, UKE_GENI_RX_FIFO_STATUS));
+        }
+    }
+
+    if (pending != 0U) {
+        UkeBtRxMaskIrq(Io, Context);
+        return 1;
+    }
+    /* WM is level-latched. Retire it only after draining below its threshold. */
+    status = Io->Read(Context, UKE_GENI_S_IRQ_STATUS);
+    if (((Sources | status) & UKE_S_IRQ_RX_FIFO_WM) != 0U) {
+        if ((Io->Read(Context, UKE_GENI_RX_FIFO_STATUS) & UKE_FIFO_WC_MASK) != 0U) {
+            UkeBtRxMaskIrq(Io, Context);
+            return 1;
+        }
+        Io->Write(Context, UKE_GENI_S_IRQ_CLEAR, UKE_S_IRQ_RX_FIFO_WM);
+    }
+    status = Io->Read(Context, UKE_GENI_S_IRQ_STATUS);
+    pending = UkeUartDecodeRxFifoBytes(Io->Read(Context, UKE_GENI_RX_FIFO_STATUS));
+    if (pending != 0U || (status & UKE_BT_RX_IRQ_MASK) != 0U) {
+        UkeBtRxMaskIrq(Io, Context);
+        return 1;
+    }
+    if (!ArmIrq) {
+        if (Io->Read(Context, UKE_GENI_S_IRQ_EN) != 0U) {
+            UkeBtRxMaskIrq(Io, Context);
+        }
+        return 0;
+    }
+    if (Io->Read(Context, UKE_GENI_S_IRQ_EN) != UKE_BT_RX_IRQ_MASK) {
+        Io->Write(Context, UKE_GENI_S_IRQ_EN, UKE_BT_RX_IRQ_MASK);
+    }
+    pending = UkeUartDecodeRxFifoBytes(Io->Read(Context, UKE_GENI_RX_FIFO_STATUS));
+    status = Io->Read(Context, UKE_GENI_S_IRQ_STATUS);
+    if (pending != 0U || (status & UKE_BT_RX_IRQ_MASK) != 0U) {
+        UkeBtRxMaskIrq(Io, Context);
+        return 1;
+    }
+    return 0;
+}
+
+static int UkeBtRxWaitForActive(const UKE_BT_RX_IO *Io, void *Context, int Active)
+{
+    for (uke_bt_u32 i = 0U; i < 200U; ++i) {
+        if (((Io->Read(Context, UKE_GENI_STATUS) & UKE_GENI_S_ACTIVE) != 0U) == Active) {
+            return 1;
+        }
+        Io->Stall(Context);
+    }
+    return ((Io->Read(Context, UKE_GENI_STATUS) & UKE_GENI_S_ACTIVE) != 0U) == Active;
+}
+
+int UkeBtRxStopAndFlush(const UKE_BT_RX_IO *Io, void *Context, uke_bt_u32 *Sources)
+{
+    *Sources = 0U;
+    if ((Io->Read(Context, UKE_GENI_STATUS) & UKE_GENI_S_ACTIVE) != 0U) {
+        Io->Write(Context, UKE_GENI_S_CMD_CTRL, UKE_CMD_CTRL_CANCEL);
+        if (!UkeBtRxWaitForActive(Io, Context, 0)) {
+            Io->Write(Context, UKE_GENI_S_CMD_CTRL, UKE_CMD_CTRL_ABORT);
+            if (!UkeBtRxWaitForActive(Io, Context, 0)) {
+                return 0;
+            }
+        }
+    }
+    for (uke_bt_u32 i = 0U; i < UKE_BT_RX_WORD_BUDGET; ++i) {
+        if ((Io->Read(Context, UKE_GENI_RX_FIFO_STATUS) & UKE_FIFO_WC_MASK) == 0U) {
+            break;
+        }
+        (void)Io->Read(Context, UKE_GENI_RX_FIFO0);
+    }
+    if ((Io->Read(Context, UKE_GENI_RX_FIFO_STATUS) & UKE_FIFO_WC_MASK) != 0U) {
+        return 0;
+    }
+    /* The old command is inactive and its FIFO empty. Retire its latched causes. */
+    *Sources = Io->Read(Context, UKE_GENI_S_IRQ_STATUS) & UKE_BT_RX_IRQ_MASK;
+    if (*Sources != 0U) {
+        Io->Write(Context, UKE_GENI_S_IRQ_CLEAR, *Sources);
+    }
+    return 1;
+}
+
+int UkeBtRxStartSequencer(const UKE_BT_RX_IO *Io, void *Context)
+{
+    Io->Write(Context, UKE_GENI_S_CMD0, UKE_BT_S_CMD_START_READ);
+    return UkeBtRxWaitForActive(Io, Context, 1);
+}
+
+void UkeBtIbsReceive(UKE_BT_IBS_STATE *State, uke_bt_u8 Byte)
+{
+    switch (Byte) {
+    case UKE_BT_IBS_WAKE_IND:
+        State->PeerTxAwake = 1;
+        break;
+    case UKE_BT_IBS_SLEEP_IND:
+        State->PeerTxAwake = 0;
+        /* A sleeping peer may also have stopped listening. Require a TX handshake. */
+        if (State->HostTx != UkeBtIbsHostWaking) {
+            State->HostTx = UkeBtIbsHostAsleep;
+        }
+        break;
+    case UKE_BT_IBS_WAKE_ACK:
+        State->HostTx = UkeBtIbsHostAwake;
+        break;
+    }
+}
+
+int UkeBtIbsWakeRequired(const UKE_BT_IBS_STATE *State, int CtsBlocked)
+{
+    return State->HostTx != UkeBtIbsHostAwake || CtsBlocked;
+}
+
+int UkeBtIbsFinishWake(UKE_BT_IBS_STATE *State)
+{
+    if (State->HostTx == UkeBtIbsHostAwake) {
+        return 1;
+    }
+    State->HostTx = UkeBtIbsHostAsleep;
+    return 0;
+}
 
 static uke_bt_u16 BtLe16(const uke_bt_u8 *p)
 {
@@ -19,13 +196,18 @@ void UkeBtH4ParserInit(UKE_BT_H4_PARSER *Parser)
     if (Parser == 0) {
         return;
     }
+    UkeBtH4ParserResetFrame(Parser);
+    Parser->IbsIgnored = 0U;
+    Parser->SyncDrops = 0U;
+}
+
+void UkeBtH4ParserResetFrame(UKE_BT_H4_PARSER *Parser)
+{
     Parser->State = UkeBtH4Type;
     Parser->PktType = 0U;
     Parser->HdrNeed = 0U;
     Parser->ExpectedLen = 0U;
     Parser->Pos = 0U;
-    Parser->IbsIgnored = 0U;
-    Parser->SyncDrops = 0U;
 }
 
 void UkeBtH4ParserFeed(
