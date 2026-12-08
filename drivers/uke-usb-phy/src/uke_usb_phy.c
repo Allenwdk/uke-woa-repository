@@ -1377,6 +1377,11 @@ static VOID UkeUsbEvtIoDeviceControl(
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     size_t infoBytes = 0;
 
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 1, 1) == 0) {
+        WdfRequestComplete(Request, STATUS_DEVICE_POWERED_OFF);
+        return;
+    }
+
     /* Enforce SYSTEM / elevated Administrator access on USB PHY control IOCTLs (S2). */
     if (WdfRequestGetRequestorMode(Request) != KernelMode &&
         !SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), UserMode)) {
@@ -1396,10 +1401,14 @@ static VOID UkeUsbEvtIoDeviceControl(
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(UKE_USB_PHY_STATUS), (PVOID *)&outBuf, &outLen);
         if (NT_SUCCESS(status)) {
             WdfWaitLockAcquire(ctx->IoLock, NULL);
-            UkeUsbExecuteBringupLocked(ctx, (IoControlCode == IOCTL_UKE_USB_PHY_REAPPLY_HOST) ? TRUE : FALSE);
-            RtlCopyMemory(outBuf, &ctx->Status, sizeof(UKE_USB_PHY_STATUS));
+            if (InterlockedCompareExchange(&ctx->DeviceReady, 1, 1) == 0) {
+                status = STATUS_DEVICE_POWERED_OFF;
+            } else {
+                UkeUsbExecuteBringupLocked(ctx, (IoControlCode == IOCTL_UKE_USB_PHY_REAPPLY_HOST) ? TRUE : FALSE);
+                RtlCopyMemory(outBuf, &ctx->Status, sizeof(UKE_USB_PHY_STATUS));
+                infoBytes = sizeof(UKE_USB_PHY_STATUS);
+            }
             WdfWaitLockRelease(ctx->IoLock);
-            infoBytes = sizeof(UKE_USB_PHY_STATUS);
         }
     } else if (IoControlCode == IOCTL_UKE_USB_PHY_SET_DP_AUX) {
         PLONG inLane = NULL;
@@ -1412,7 +1421,11 @@ static VOID UkeUsbEvtIoDeviceControl(
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(LONG), (PVOID *)&inLane, NULL);
         if (NT_SUCCESS(status)) {
             WdfWaitLockAcquire(ctx->IoLock, NULL);
-            status = UkeUsbRouteWcdDpAuxLocked(ctx, *inLane, &obs407);
+            if (InterlockedCompareExchange(&ctx->DeviceReady, 1, 1) == 0) {
+                status = STATUS_DEVICE_POWERED_OFF;
+            } else {
+                status = UkeUsbRouteWcdDpAuxLocked(ctx, *inLane, &obs407);
+            }
             WdfWaitLockRelease(ctx->IoLock);
 
             if (NT_SUCCESS(status) && OutputBufferLength >= sizeof(ULONG)) {
@@ -1546,6 +1559,9 @@ static NTSTATUS UkeUsbEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     if (ctx->TypecTimer != NULL) {
         (void)WdfTimerStop(ctx->TypecTimer, TRUE);
     }
+    /* Drain hardware access admitted before DeviceReady was cleared. */
+    WdfWaitLockAcquire(ctx->IoLock, NULL);
+    WdfWaitLockRelease(ctx->IoLock);
     return STATUS_SUCCESS;
 }
 
@@ -1665,6 +1681,7 @@ static NTSTATUS UkeUsbEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchSequential);
+    queueCfg.PowerManaged = WdfFalse; /* Complete cross-driver AUX IOCTLs even after D0 exit. */
     queueCfg.EvtIoDeviceControl = UkeUsbEvtIoDeviceControl;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ExecutionLevel = WdfExecutionLevelPassive;

@@ -524,6 +524,10 @@ static NTSTATUS UkeBkltSetPercentSync(_Inout_ PUKE_BKLT_CTX Ctx, _In_ uke_u8 Per
     NTSTATUS status;
 
     WdfWaitLockAcquire(Ctx->IoLock, NULL);
+    if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
+        WdfWaitLockRelease(Ctx->IoLock);
+        return STATUS_DEVICE_POWERED_OFF;
+    }
     if (!Ctx->ProbedOnce) {
         UkeBkltProbeAllBuses(Ctx);
         Ctx->ProbedOnce = TRUE;
@@ -564,12 +568,20 @@ static NTSTATUS EvtWmiQueryBrightness(
     uke_u8 pct;
     uke_u32 levelCount = 0U;
 
-    *BufferUsed = needed;
+    *BufferUsed = 0U;
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+        return STATUS_DEVICE_POWERED_OFF;
+    }
     if (OutBufferSize < needed) {
+        *BufferUsed = needed;
         return STATUS_BUFFER_TOO_SMALL;
     }
 
     WdfWaitLockAcquire(ctx->IoLock, NULL);
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+        WdfWaitLockRelease(ctx->IoLock);
+        return STATUS_DEVICE_POWERED_OFF;
+    }
     if (!ctx->ProbedOnce) {
         UkeBkltProbeAllBuses(ctx);
         ctx->ProbedOnce = TRUE;
@@ -591,6 +603,7 @@ static NTSTATUS EvtWmiQueryBrightness(
     out->CurrentBrightness = pct;
     out->Levels = KTZ8866_SUPPORTED_LEVEL_COUNT;
     (void)Ktz8866BuildSupportedLevels(out->Level, KTZ8866_SUPPORTED_LEVEL_COUNT, &levelCount);
+    *BufferUsed = needed;
     return STATUS_SUCCESS;
 }
 
@@ -621,6 +634,9 @@ static NTSTATUS EvtWmiExecuteBrightnessMethod(
 
     UNREFERENCED_PARAMETER(OutBufferSize);
     *BufferUsed = 0U;
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+        return STATUS_DEVICE_POWERED_OFF;
+    }
 
     switch (MethodId) {
     case WmiSetBrightness:
@@ -700,6 +716,11 @@ static VOID EvtIoDeviceControl(
 
     UNREFERENCED_PARAMETER(InputBufferLength);
 
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_POWERED_OFF, 0);
+        return;
+    }
+
     switch (IoControlCode) {
     case IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS:
     {
@@ -733,6 +754,11 @@ static VOID EvtIoDeviceControl(
         }
 
         WdfWaitLockAcquire(ctx->IoLock, NULL);
+        if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+            WdfWaitLockRelease(ctx->IoLock);
+            status = STATUS_DEVICE_POWERED_OFF;
+            break;
+        }
         if (!ctx->ProbedOnce) {
             UkeBkltProbeAllBuses(ctx);
             ctx->ProbedOnce = TRUE;
@@ -1053,12 +1079,13 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
         WdfWorkItemFlush(ctx->ProbeWorkItem);
     }
 
+    /* Drain the SPB section of any request admitted before DeviceReady cleared. */
+    WdfWaitLockAcquire(ctx->IoLock, NULL);
     if (ctx->EnablePowerSave && TargetState != WdfPowerDeviceD0) {
-        WdfWaitLockAcquire(ctx->IoLock, NULL);
         UkeBkltTogglePowerReg09Locked(ctx, FALSE);
         ctx->PoweredDownInD3 = TRUE;
-        WdfWaitLockRelease(ctx->IoLock);
     }
+    WdfWaitLockRelease(ctx->IoLock);
     return STATUS_SUCCESS;
 }
 
@@ -1144,6 +1171,8 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchSequential);
+    /* A display power-down request must complete even if this device is in D3. */
+    qCfg.PowerManaged = WdfFalse;
     qCfg.EvtIoDeviceControl = EvtIoDeviceControl;
     {
         WDF_OBJECT_ATTRIBUTES qAttrs;
