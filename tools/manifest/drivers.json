@@ -566,6 +566,28 @@
       ]
     },
     {
+      "name": "uke-ppm-pep",
+      "source": "uke-ppm-pep",
+      "dest": "drivers/uke-ppm-pep",
+      "license": "MIT",
+      "status": "ACCEPTED",
+      "role": "Native Windows PPM PEP (SM7675 EPSS)",
+      "devices": [
+        "ROOT\\UKE_PPM_PEP"
+      ],
+      "verified": "v1.0.0.3: Pure WDM driver registering via PoFxRegisterPlugin (System Bus Extender) with SM7675 3-domain EPSS LUT decoding (D0 365-1901 MHz, D1 480-2611 MHz, D2 480-2803 MHz), +0x308 false thermal throttle suppression, and zero hot-path periodic registry flushes; live-verified 8/8 CPUs Event 55 Power Engine Plugin, 0 Event 54, and smooth clock/voltage scaling on Pad 7.",
+      "limits": "Binds to ROOT\\UKE_PPM_PEP with DriverUnload = NULL (no PoFxUnregisterPlugin API); provides discrete/continuous EPSS performance scaling without LPI overrides.",
+      "summary": "Native Windows Processor Power Management PEP (PoFxRegisterPlugin) for SM7675 3-cluster EPSS DVFS.",
+      "summary_zh": "SM7675 原生 Windows PPM PEP（PoFxRegisterPlugin）驱动，支持三簇 EPSS DVFS 调频。",
+      "include": [
+        "src",
+        "tests",
+        "build.py",
+        "uke_ppm_pep.inf",
+        "Install-UkePpmPep.ps1"
+      ]
+    },
+    {
       "name": "uke-touch-thp",
       "source": "uke-touch-thp",
       "dest": "gpl/uke-touch-thp",

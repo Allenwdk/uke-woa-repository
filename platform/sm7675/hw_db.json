@@ -252,6 +252,7 @@
     { "driver": "uke-pen-hidfix", "companion": true, "inf": "drivers/uke-pen/hidfix/uke_pen_hidfix.inf", "ids": ["BTHLEDEVICE\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&010022_PID&5081", "BTHLEDEVICE\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&010022_PID&4D80"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-camera", "inf": "drivers/uke-camera/uke_camera.inf", "ids": ["ACPI\\UKEC0001"], "provenance": "SILICON_VERIFIED", "production": true },
     { "driver": "uke-soc-arb", "inf": "drivers/uke-soc-arb/inf/uke_soc_arb.inf", "ids": ["ACPI\\UKEARB00", "ROOT\\UKE_SOC_ARB"], "provenance": "SILICON_VERIFIED", "production": true },
-    { "driver": "uke-qtee", "inf": "drivers/uke-qtee/inf/uke_qtee.inf", "ids": ["ACPI\\UKEQTEE0", "ROOT\\UKE_QTEE"], "provenance": "SILICON_VERIFIED", "production": true }
+    { "driver": "uke-qtee", "inf": "drivers/uke-qtee/inf/uke_qtee.inf", "ids": ["ACPI\\UKEQTEE0", "ROOT\\UKE_QTEE"], "provenance": "SILICON_VERIFIED", "production": true },
+    { "driver": "uke-ppm-pep", "inf": "drivers/uke-ppm-pep/uke_ppm_pep.inf", "ids": ["ROOT\\UKE_PPM_PEP"], "provenance": "SILICON_VERIFIED", "production": true }
   ]
 }
