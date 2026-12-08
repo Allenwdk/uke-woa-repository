@@ -28,7 +28,7 @@ FORCEINLINE VOID UkeUfsMemZero(_Out_writes_bytes_all_(Len) PVOID Dst, _In_ SIZE_
 
 FORCEINLINE VOID UkeUfsMemBarrier(VOID) {
 #ifdef _M_ARM64
-    __dmb(_ARM64_BARRIER_SY);
+    __dsb(_ARM64_BARRIER_SY);
 #else
     _ReadWriteBarrier();
 #endif
@@ -141,7 +141,7 @@ typedef struct _UKE_UFS_EXTENSION {
     UINT64              RpmbBouncePhys;
 
     /* Active SCSI slots (0..MaxScsiSlots - 1) synchronized by StorPort StartIo/ISR */
-    ULONG               ActiveSlotMask;
+    volatile ULONG      ActiveSlotMask;
     UCHAR               NextTaskTag;
     UCHAR               Reserved2[3];
     PVOID               SlotSrbs[UFS_MAX_TRD_SLOTS];

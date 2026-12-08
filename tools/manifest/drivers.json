@@ -14,7 +14,7 @@
         "ACPI\\UKE0001",
         "ACPI\\QCOM24A5"
       ],
-      "verified": "v1.0.0.4: Microsoft boot-drive & dump-mode compliant, strictly read-only UFS WLUN 0xC4 RPMB bridge ('UKERPMB0'), plus surgical GPT-metadata-only A/B slot switch & bBootLunEn miniport IOCTL ('UKEGPT00'); live-verified Slot B Windows <-> Slot A Android round-trip.",
+      "verified": "v1.0.0.5: Fixed DIRQL UkeUfsInterrupt W1C ordering (clear UFS_REG_IS + __dsb before UTRLDBR with drain loop), StorPortSynchronizeAccess slot sync, and post-decode slot release (0 Event 129/153 under concurrent 4-worker I/O + DVFS stress); preserves v1.0.0.4 boot-drive/dump-mode compliance, read-only WLUN 0xC4 RPMB ('UKERPMB0'), and surgical GPT A/B slot switch ('UKEGPT00').",
       "limits": "Boot-critical storage driver. The write window is restricted to the Windows partition; it does not write GPT, ESP, or boot partitions.",
       "summary": "SM7675 UFS host controller miniport used as the Windows boot storage path.",
       "summary_zh": "SM7675 UFS 主机控制器 miniport，Windows 启动存储路径。",
