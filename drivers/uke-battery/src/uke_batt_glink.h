@@ -196,6 +196,57 @@ extern "C" {
 #define UKE_PMIC_REQ_BYTES                  24U
 #define UKE_PMIC_NOTIFY_REQ_BYTES           28U
 
+#define UKE_PMIC_VALID_STATUS       (1U << 0)
+#define UKE_PMIC_VALID_CAPACITY     (1U << 2)
+#define UKE_PMIC_VALID_VOLTAGE      (1U << 3)
+#define UKE_PMIC_VALID_CURRENT      (1U << 4)
+#define UKE_PMIC_VALID_TEMP         (1U << 5)
+#define UKE_PMIC_VALID_DESIGN       (1U << 8)
+#define UKE_PMIC_VALID_FULL         (1U << 9)
+#define UKE_PMIC_VALID_USB_ONLINE   (1U << 12)
+#define UKE_PMIC_VALID_OCV          (1U << 17)
+#define UKE_PMIC_CORE_MASK          (UKE_PMIC_VALID_STATUS | UKE_PMIC_VALID_CAPACITY | \
+    UKE_PMIC_VALID_VOLTAGE | UKE_PMIC_VALID_CURRENT | UKE_PMIC_VALID_TEMP | \
+    UKE_PMIC_VALID_DESIGN | UKE_PMIC_VALID_FULL | UKE_PMIC_VALID_USB_ONLINE | UKE_PMIC_VALID_OCV)
+
+#define UKE_PMIC_CAPACITY_GRACE_ROUNDS 3U
+#define UKE_PMIC_CAPACITY_GRACE_MS     15000U
+#define UKE_SOC_AGE_UNKNOWN            0xFFFFFFFFU
+
+typedef enum _UKE_SOC_SOURCE {
+    UKE_SOC_NONE, UKE_SOC_GLINK_FRESH, UKE_SOC_GLINK_CACHED, UKE_SOC_SPMI_FALLBACK
+} UKE_SOC_SOURCE;
+
+typedef enum _UKE_PMIC_CAP_RESULT {
+    UKE_PMIC_CAP_MISSING, UKE_PMIC_CAP_TIMEOUT, UKE_PMIC_CAP_RECEIVED
+} UKE_PMIC_CAP_RESULT;
+
+typedef struct _UKE_PMIC_SOC_CACHE {
+    uke_u64 GlinkGen;
+    uke_u64 LastFreshCapacityMs;
+    uke_u32 HasFreshCapacity;
+    uke_u32 LastFreshRaw;
+    uke_u32 LastNonZeroSoc;
+    uke_u32 CapacityMissStreak;
+    uke_u32 CapFreshCount;
+    uke_u32 CapMissCount;
+    uke_i32 LastRawCap;
+} UKE_PMIC_SOC_CACHE;
+
+typedef enum _UKE_PMIC_RX_ROUTE {
+    UKE_PMIC_RX_UNRELATED, UKE_PMIC_RX_REPLY, UKE_PMIC_RX_BC_NOTIFY,
+    UKE_PMIC_RX_PAN, UKE_PMIC_RX_UCSI, UKE_PMIC_RX_BC_CONTROL
+} UKE_PMIC_RX_ROUTE;
+
+#define UKE_PMIC_RX_PROP_MISMATCH_BUDGET 6U
+#define UKE_PMIC_RX_NO_PROPERTY          0xFFFFFFFFU
+
+UKE_PMIC_RX_ROUTE UkePmicRouteRx(
+    const uke_u8 *buf, uke_u32 len, uke_u32 owner, uke_u32 opcode, uke_u32 property);
+uke_u32 UkePmicRxConsumesSlot(UKE_PMIC_RX_ROUTE route);
+void UkePmicAdvanceGlinkGen(UKE_PMIC_SOC_CACHE *cache);
+uke_u32 UkePmicCapacityAgeMs(const UKE_PMIC_SOC_CACHE *cache, uke_u64 nowMs);
+
 typedef struct _UKE_PMIC_BATT_DATA {
     uke_u32 ValidMask;
     uke_u32 Status;             /* 1=charging, 2=discharging, 3=not charging, 4=full */
@@ -327,6 +378,9 @@ int UkePmicParseSetRsp(
     uke_u32 expectOpcode,
     uke_u32 expectProp
 );
+UKE_SOC_SOURCE UkePmicResolveCapacity(
+    UKE_PMIC_SOC_CACHE *cache, UKE_PMIC_BATT_DATA *sample, UKE_PMIC_CAP_RESULT result,
+    uke_i32 wireValue, uke_u64 receivedMs, uke_u64 nowMs);
 void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *data, uke_u32 opcode, uke_u32 propId, uke_i32 val);
 uke_u32 UkePmicComputeOemSocPercent(uke_u32 rawCentiPct, uke_u32 voltageMv, uke_u32 lastNonZeroSoc);
 uke_u32 UkePmicComputeOemSocPercentEx(

@@ -19,17 +19,38 @@
 
 UKE_TRACE_DEFINE_PROVIDER(g_UkeBattTrace, "UkeWoA.Battery", UKE_ETW_GUID_BATTERY);
 
-#define UKE_BATT_POOL_TAG           'taBU'
-#define UKE_BATT_POLL_INTERVAL_MS   3000U
-#define UKE_BATT_STALE_100NS        30000000ULL
+#define UKE_BATT_CORE_BUDGET_MS     1200U
+#define UKE_BATT_PROP_BUDGET_MS     120U
+#define UKE_BATT_PAN_PENDING_MAX    128U
+#define UKE_BATT_EXT_BUDGET_MS      1200U
 #define UKE_BATT_REG_MAX_CHARS      191U
+
+typedef struct _UKE_BATT_SNAPSHOT {
+    UKE_BATTERY_DIAG Diag;
+    UKE_SOC_SOURCE SocSource;
+    ULONGLONG LastFreshCapacityMs;
+    ULONG FullMwh;
+    ULONG DesignMwh;
+    ULONG Cycles;
+    ULONG TempValid;
+    LONG TempCentiC;
+    LONG TimeToEmptySec;
+} UKE_BATT_SNAPSHOT;
 
 typedef struct _UKE_BATT_CTX {
     WDFDEVICE              Device;
     WDFWAITLOCK            DataLock;
     WDFTIMER               PollTimer;
     WDFWORKITEM            PollWorkItem;
-    volatile LONG          PollingActive;
+    KSPIN_LOCK             PollLock; /* enqueue and stop gate */
+    BOOLEAN                PollingActive;
+    BOOLEAN                PollWorkQueued;
+    BOOLEAN                PollWorkPending;
+    KEVENT                 StopEvent;
+    KEVENT                 AdspRemoveEvent;
+
+    /* Published under DataLock. Hardware and mutable sampling state belong to PollWorkItem. */
+    UKE_BATT_SNAPSHOT      Snapshot;
 
     UKE_SPMI_BUS_INTERFACE SpmiIf;
     BOOLEAN                HasSpmiIf;
@@ -45,11 +66,12 @@ typedef struct _UKE_BATT_CTX {
     ULONG                  LastNotifiedPower;
     ULONG                  LastNotifiedCapacity;
     BOOLEAN                NotifyActive;
+    BOOLEAN                NotifyPending;
     BATTERY_NOTIFY         NotifyState;
 
-    BOOLEAN                HasValidVbat;
-    BOOLEAN                HasValidSample;
-    ULONGLONG              LastSampleTime100ns;
+    ULONGLONG              LastBclSampleMs;
+    ULONGLONG              LastCoreStartMs;
+    ULONGLONG              LastMaintenanceMs;
     ULONG                  DiagStep;
     ULONGLONG              PollCount;
     UKE_BATT_FILTER_STATE  FilterState;
@@ -59,7 +81,19 @@ typedef struct _UKE_BATT_CTX {
     PFILE_OBJECT           AdspFileObj;
     PDEVICE_OBJECT         AdspDevObj;
     PVOID                  AdspPnpNotify;
-    volatile LONG          AdspTargetRemoved;
+    BOOLEAN                CoreRefreshPending;
+    BOOLEAN                MaintainingGlink;
+    ULONG                  NotifyRxCount;
+    ULONG                  LastGlinkRoundMs;
+    UKE_SOC_SOURCE         SocSource;
+    ULONG                  SocAgeMs;
+    UKE_PMIC_SOC_CACHE     SocCache;
+    UKE_PMIC_BATT_DATA     CoreData;
+    UKE_ADSP_GLINK_MSG      WireMessage;
+    ULONG                  PanPending[UKE_BATT_PAN_PENDING_MAX];
+    ULONG                  PanPendingHead;
+    ULONG                  PanPendingCount;
+    ULONG                  NextExtProperty;
     BOOLEAN                PmicGlinkOk;
     BOOLEAN                PmicNotifyEnabled;
     BOOLEAN                PanNotifyEnabled;
@@ -67,9 +101,9 @@ typedef struct _UKE_BATT_CTX {
     BOOLEAN                UcsiReady;
     BOOLEAN                UcsiRefreshPending;
     ULONG                  UcsiFailStep;
-    ULONG                  UcsiLastWrRc;
+    uke_u32                UcsiLastWrRc;
     ULONG                  DpAltModeNotifyCount;
-    ULONG                  UcsiBufBytes;
+    uke_u32                UcsiBufBytes;
     ULONG                  UcsiVersion;
     ULONG                  UcsiLastCci;
     ULONG                  UcsiConnStatus;
@@ -96,6 +130,7 @@ typedef struct _UKE_BATT_CTX {
     ULONG                  LastOtherOwner;
     uke_u32                LastAppliedThermalLevel;
     uke_u32                PrevUsbOnline;
+    volatile LONG          PolicyChanged;
     uke_u32                ChargeSpeedMode;
     uke_u32                ChargeLimitPct;
     uke_u32                ChargeLimitPaused;
@@ -176,8 +211,43 @@ typedef struct _UKE_BATT_PARAM_ENTRY {
     ULONG  Value;
 } UKE_BATT_PARAM_ENTRY;
 
-static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx)
+static ULONG UkeBattSnapshotCapacity(_In_ const UKE_BATT_SNAPSHOT *Snapshot);
+
+static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx, _In_ BOOLEAN Full)
 {
+    ULONG speedMode, limitPct;
+    UKE_BATT_SNAPSHOT snapshot;
+    ULONG capacity;
+    UKE_SOC_SOURCE source;
+
+    WdfWaitLockAcquire(Ctx->DataLock, NULL);
+    speedMode = Ctx->ChargeSpeedMode;
+    limitPct = Ctx->ChargeLimitPct;
+    snapshot = Ctx->Snapshot;
+    WdfWaitLockRelease(Ctx->DataLock);
+    capacity = UkeBattSnapshotCapacity(&snapshot);
+    source = capacity == BATTERY_UNKNOWN_CAPACITY ? UKE_SOC_NONE : snapshot.SocSource;
+    const UKE_BATT_PARAM_ENTRY socEntries[] = {
+        { L"SocSource",          (ULONG)source },
+        { L"SocAgeMs",           source == UKE_SOC_NONE ? UKE_SOC_AGE_UNKNOWN : Ctx->SocAgeMs },
+        { L"GlinkCapacityAgeMs", UkePmicCapacityAgeMs(&Ctx->SocCache, KeQueryInterruptTime() / 10000ULL) },
+        { L"GlinkGen",           (ULONG)Ctx->SocCache.GlinkGen },
+        { L"CapFreshCount",      Ctx->SocCache.CapFreshCount },
+        { L"CapMissCount",       Ctx->SocCache.CapMissCount },
+        { L"CapacityMissStreak", Ctx->SocCache.CapacityMissStreak },
+        { L"LastRawCap",         (ULONG)Ctx->SocCache.LastRawCap },
+        { L"LastGlinkRoundMs",   Ctx->LastGlinkRoundMs },
+        { L"NotifyRxCount",      Ctx->NotifyRxCount },
+        { L"PollCount",          Ctx->Diag.PollCount },
+        { L"SocPercent",         snapshot.Diag.SocPercent },
+        { L"PmicSocPct",         Ctx->PmicData.SocPercent },
+        { L"PmicSocCentiPct",    Ctx->PmicData.SocCentiPct },
+        { L"FullCapacityMwh",    Ctx->LearnedFullMwh != 0U ? Ctx->LearnedFullMwh : UKE_BATT_FULL_CAP_MWH },
+        { L"BatteryTag",         Ctx->BatteryTag },
+        { L"CapacityMwh",        capacity },
+        { L"PowerState",         snapshot.Diag.PowerState },
+        { L"RateMw",             (ULONG)snapshot.Diag.RateMw }
+    };
     const UKE_BATT_PARAM_ENTRY entries[] = {
         { L"DiagStep",      Ctx->DiagStep },
         { L"BclApid",       Ctx->Diag.BclApid },
@@ -192,13 +262,6 @@ static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx)
         { L"VbatMv",        Ctx->Diag.VbatMv },
         { L"IbatMa",        (ULONG)Ctx->Diag.IbatMa },
         { L"OcvMv",         Ctx->Diag.OcvMv },
-        { L"SocPercent",    Ctx->Diag.SocPercent },
-        { L"PowerState",    Ctx->Diag.PowerState },
-        { L"CapacityMwh",   Ctx->Diag.CapacityMwh },
-        { L"FullCapacityMwh", Ctx->LearnedFullMwh != 0U ? Ctx->LearnedFullMwh : UKE_BATT_FULL_CAP_MWH },
-        { L"BatteryTag",    Ctx->BatteryTag },
-        { L"RateMw",        (ULONG)Ctx->Diag.RateMw },
-        { L"PollCount",     Ctx->Diag.PollCount },
         { L"ReadErrors",    Ctx->Diag.ReadErrors },
         { L"BattcReady",    Ctx->Diag.BattcReady },
         { L"WmiRegistered", Ctx->Diag.WmiRegistered },
@@ -239,8 +302,6 @@ static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx)
         { L"UcsiPartnerSvid1",   Ctx->UcsiPartnerSvid1 },
         { L"UcsiNotifyCount",    Ctx->UcsiNotifyCount },
         { L"UcsiErrors",         Ctx->UcsiErrors },
-        { L"PmicSocPct",         Ctx->PmicData.SocPercent },
-        { L"PmicSocCentiPct",    Ctx->PmicData.SocCentiPct },
         { L"PmicSocDecimal",     Ctx->PmicData.SocDecimal },
         { L"PmicSocDecimalRate", Ctx->PmicData.SocDecimalRate },
         { L"PmicShutdownDelay",  Ctx->PmicData.ShutdownDelay },
@@ -253,8 +314,8 @@ static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx)
         { L"PmicChargeControlEn",Ctx->PmicData.ChargeControlEn },
         { L"PmicXmRealType",     Ctx->PmicData.XmRealType },
         { L"PmicExtValidMask",   Ctx->PmicData.ExtValidMask },
-        { L"ChargeSpeedMode",    Ctx->ChargeSpeedMode },
-        { L"ChargeLimitPct",     Ctx->ChargeLimitPct },
+        { L"ChargeSpeedMode",    speedMode },
+        { L"ChargeLimitPct",     limitPct },
         { L"ChargeLimitPaused",  Ctx->ChargeLimitPaused },
         { L"PmicFg1Rsoc",        Ctx->PmicData.Fg1RsocCentiPct },
         { L"PmicSohPct",         Ctx->PmicData.SohPercent },
@@ -305,10 +366,22 @@ static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx)
     RtlInitUnicodeString(&paramsSubkey, L"Parameters");
     InitializeObjectAttributes(&oaParams, &paramsSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, svcKey, NULL);
     if (NT_SUCCESS(ZwCreateKey(&paramsKey, KEY_SET_VALUE, &oaParams, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
-        for (i = 0U; i < ARRAYSIZE(entries); ++i) {
-            ULONG val = entries[i].Value;
-            RtlInitUnicodeString(&uVal, entries[i].Name);
-            (void)ZwSetValueKey(paramsKey, &uVal, 0, REG_DWORD, &val, (ULONG)sizeof(val));
+        ULONGLONG freshMs = Ctx->SocCache.LastFreshCapacityMs;
+        ULONG count = ARRAYSIZE(socEntries) + (Full ? ARRAYSIZE(entries) : 0U);
+
+        RtlInitUnicodeString(&uVal, L"LastFreshCapacityMs");
+        (void)ZwSetValueKey(paramsKey, &uVal, 0, REG_QWORD, &freshMs, (ULONG)sizeof(freshMs));
+        for (i = 0U; i < count; ++i) {
+            const UKE_BATT_PARAM_ENTRY *entry = i < ARRAYSIZE(socEntries) ?
+                &socEntries[i] : &entries[i - ARRAYSIZE(socEntries)];
+            ULONG value = entry->Value;
+            RtlInitUnicodeString(&uVal, entry->Name);
+            (void)ZwSetValueKey(paramsKey, &uVal, 0, REG_DWORD, &value, (ULONG)sizeof(value));
+        }
+        if (!Full) {
+            ZwClose(paramsKey);
+            ZwClose(svcKey);
+            return;
         }
         /* Advertise atomic v1 volatile dock publisher and keep legacy compat keys. */
         {
@@ -485,6 +558,81 @@ static NTSTATUS UkeBattReadRegBytes(
     return UkeBattReadPeriphRegBytes(Ctx, UKE_BCL_PERIPH, RegOff, OutBuf, Len);
 }
 
+static ULONGLONG UkeBattNowMs(VOID)
+{
+    return KeQueryInterruptTime() / 10000ULL;
+}
+
+static ULONG UkeBattMsRemaining(_In_ ULONGLONG DeadlineMs)
+{
+    ULONGLONG now = UkeBattNowMs();
+    return now < DeadlineMs ? (ULONG)(DeadlineMs - now) : 0U;
+}
+
+static VOID UkeBattQueuePoll(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&Ctx->PollLock, &irql);
+    if (Ctx->PollingActive) {
+        if (Ctx->PollWorkQueued) {
+            Ctx->PollWorkPending = TRUE;
+        } else {
+            Ctx->PollWorkQueued = TRUE;
+            WdfWorkItemEnqueue(Ctx->PollWorkItem);
+        }
+    }
+    KeReleaseSpinLock(&Ctx->PollLock, irql);
+}
+
+static VOID UkeBattResetGlink(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    UkePmicAdvanceGlinkGen(&Ctx->SocCache);
+    RtlZeroMemory(&Ctx->CoreData, sizeof(Ctx->CoreData));
+    RtlZeroMemory(&Ctx->PmicData, sizeof(Ctx->PmicData));
+    if (Ctx->SocSource != UKE_SOC_SPMI_FALLBACK) {
+        Ctx->SocSource = UKE_SOC_NONE;
+        Ctx->SocAgeMs = UKE_SOC_AGE_UNKNOWN;
+    }
+    Ctx->PmicGlinkOk = FALSE;
+    Ctx->CoreRefreshPending = FALSE;
+    Ctx->PmicNotifyEnabled = FALSE;
+    Ctx->PanNotifyEnabled = FALSE;
+    Ctx->PanPendingCount = 0U;
+    Ctx->PanPendingHead = 0U;
+    Ctx->UcsiInitAttempts = 0U;
+    Ctx->UcsiReady = FALSE;
+    Ctx->UcsiRefreshPending = FALSE;
+    Ctx->UcsiFailStep = 0U;
+    Ctx->UcsiLastWrRc = 0U;
+    Ctx->UcsiBufBytes = 0U;
+    Ctx->UcsiVersion = 0U;
+    Ctx->UcsiLastCci = 0U;
+    Ctx->UcsiConnStatus = 0U;
+    Ctx->UcsiRdo = 0U;
+    Ctx->UcsiCurrentCam = 0xFFU;
+    Ctx->UcsiPartnerSvid0 = 0U;
+    Ctx->UcsiPartnerMid0 = 0U;
+    Ctx->UcsiPartnerSvid1 = 0U;
+    Ctx->LastAppliedThermalLevel = 0xFFFFFFFFU;
+    Ctx->PrevUsbOnline = 0U;
+    Ctx->LastAppliedNightChg = 0U;
+    Ctx->LastAppliedChgCtrlEn = 1U;
+    Ctx->NextExtProperty = 0U;
+    InterlockedExchange(&Ctx->LastDpAltModePacked, 0L);
+}
+
+static VOID UkeBattInvalidateGlinkSnapshotLocked(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    if (Ctx->Snapshot.SocSource == UKE_SOC_GLINK_FRESH || Ctx->Snapshot.SocSource == UKE_SOC_GLINK_CACHED) {
+        Ctx->Snapshot.SocSource = UKE_SOC_NONE;
+        Ctx->Snapshot.Diag.CapacityMwh = BATTERY_UNKNOWN_CAPACITY;
+    }
+    Ctx->Snapshot.TempValid = 0U;
+    Ctx->Snapshot.Cycles = UKE_BATT_CYCLE_COUNT;
+    Ctx->Snapshot.TimeToEmptySec = 0;
+}
+
 static NTSTATUS UkeBattAdspTargetChangeCb(
     _In_ PVOID NotificationStructure,
     _In_opt_ PVOID Context
@@ -493,33 +641,22 @@ static NTSTATUS UkeBattAdspTargetChangeCb(
     PTARGET_DEVICE_REMOVAL_NOTIFICATION notif = (PTARGET_DEVICE_REMOVAL_NOTIFICATION)NotificationStructure;
     PUKE_BATT_CTX ctx = (PUKE_BATT_CTX)Context;
 
-    if (ctx == NULL || notif == NULL) {
-        return STATUS_SUCCESS;
-    }
-    if (IsEqualGUID(&notif->Event, &GUID_TARGET_DEVICE_QUERY_REMOVE) ||
-        IsEqualGUID(&notif->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE)) {
-        PVOID notifyEntry = NULL;
-        PFILE_OBJECT fileObj = NULL;
-        InterlockedExchange(&ctx->AdspTargetRemoved, 1L);
+    if (ctx != NULL && notif != NULL &&
+        (IsEqualGUID(&notif->Event, &GUID_TARGET_DEVICE_QUERY_REMOVE) ||
+         IsEqualGUID(&notif->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE))) {
+        PFILE_OBJECT fileObj;
+
         WdfWaitLockAcquire(ctx->DataLock, NULL);
-        notifyEntry = ctx->AdspPnpNotify;
-        ctx->AdspPnpNotify = NULL;
+        KeSetEvent(&ctx->AdspRemoveEvent, IO_NO_INCREMENT, FALSE);
         fileObj = ctx->AdspFileObj;
         ctx->AdspFileObj = NULL;
-        ctx->AdspDevObj = NULL;
-        ctx->PmicGlinkOk = FALSE;
-        ctx->PmicNotifyEnabled = FALSE;
-        ctx->PanNotifyEnabled = FALSE;
-        ctx->UcsiInitAttempts = 0U;
-        ctx->UcsiReady = FALSE;
-        ctx->UcsiRefreshPending = FALSE;
+        UkeBattInvalidateGlinkSnapshotLocked(ctx);
         WdfWaitLockRelease(ctx->DataLock);
-        if (notifyEntry != NULL) {
-            (void)IoUnregisterPlugPlayNotification(notifyEntry);
-        }
+        /* Release the open for query-remove. The worker still owns a device reference. */
         if (fileObj != NULL) {
             ObDereferenceObject(fileObj);
         }
+        UkeBattQueuePoll(ctx);
         UKE_TRACE_LIFECYCLE(g_UkeBattTrace, "AdspTargetRemove", STATUS_SUCCESS, 0U);
     }
     return STATUS_SUCCESS;
@@ -527,39 +664,39 @@ static NTSTATUS UkeBattAdspTargetChangeCb(
 
 static VOID UkeBattCloseAdspTarget(_Inout_ UKE_BATT_CTX *Ctx)
 {
-    PVOID notifyEntry = NULL;
-    PFILE_OBJECT fileObj = NULL;
+    PFILE_OBJECT fileObj;
 
+    if (Ctx->AdspDevObj == NULL) {
+        return;
+    }
     WdfWaitLockAcquire(Ctx->DataLock, NULL);
-    notifyEntry = Ctx->AdspPnpNotify;
-    Ctx->AdspPnpNotify = NULL;
     fileObj = Ctx->AdspFileObj;
     Ctx->AdspFileObj = NULL;
-    Ctx->AdspDevObj = NULL;
-    Ctx->PmicGlinkOk = FALSE;
-    Ctx->PmicNotifyEnabled = FALSE;
-    Ctx->PanNotifyEnabled = FALSE;
-    Ctx->UcsiInitAttempts = 0U;
-    Ctx->UcsiReady = FALSE;
-    Ctx->UcsiRefreshPending = FALSE;
+    UkeBattInvalidateGlinkSnapshotLocked(Ctx);
     WdfWaitLockRelease(Ctx->DataLock);
 
-    if (notifyEntry != NULL) {
-        (void)IoUnregisterPlugPlayNotificationEx(notifyEntry);
+    if (Ctx->AdspPnpNotify != NULL) {
+        (void)IoUnregisterPlugPlayNotificationEx(Ctx->AdspPnpNotify);
+        Ctx->AdspPnpNotify = NULL;
     }
     if (fileObj != NULL) {
         ObDereferenceObject(fileObj);
     }
+    ObDereferenceObject(Ctx->AdspDevObj);
+    Ctx->AdspDevObj = NULL;
+    UkeBattResetGlink(Ctx);
 }
 
-static BOOLEAN UkeBattEnsureAdspOpenLocked(_Inout_ UKE_BATT_CTX *Ctx)
+static BOOLEAN UkeBattEnsureAdspOpen(_Inout_ UKE_BATT_CTX *Ctx)
 {
     UNICODE_STRING sym;
-    PFILE_OBJECT fileObj = NULL;
-    PDEVICE_OBJECT devObj = NULL;
-    PVOID notifyEntry = NULL;
+    PFILE_OBJECT fileObj;
+    PDEVICE_OBJECT devObj;
     NTSTATUS st;
 
+    if (KeReadStateEvent(&Ctx->StopEvent) != 0) {
+        return FALSE;
+    }
     if (Ctx->AdspDevObj != NULL) {
         return TRUE;
     }
@@ -568,70 +705,101 @@ static BOOLEAN UkeBattEnsureAdspOpenLocked(_Inout_ UKE_BATT_CTX *Ctx)
     if (!NT_SUCCESS(st)) {
         return FALSE;
     }
+
+    ObReferenceObject(devObj);
+    ObReferenceObject(fileObj); /* Keep registration's argument live through its return. */
+    Ctx->AdspDevObj = devObj;
+    WdfWaitLockAcquire(Ctx->DataLock, NULL);
+    KeClearEvent(&Ctx->AdspRemoveEvent);
+    Ctx->AdspFileObj = fileObj;
+    WdfWaitLockRelease(Ctx->DataLock);
     st = IoRegisterPlugPlayNotification(
-        EventCategoryTargetDeviceChange,
-        0U,
-        fileObj,
+        EventCategoryTargetDeviceChange, 0U, fileObj,
         WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Ctx->Device)),
-        UkeBattAdspTargetChangeCb,
-        Ctx,
-        &notifyEntry
-    );
+        UkeBattAdspTargetChangeCb, Ctx, &Ctx->AdspPnpNotify);
+    ObDereferenceObject(fileObj);
     if (!NT_SUCCESS(st)) {
-        ObDereferenceObject(fileObj);
+        UkeBattCloseAdspTarget(Ctx);
         return FALSE;
     }
-    InterlockedExchange(&Ctx->AdspTargetRemoved, 0L);
-    Ctx->AdspFileObj = fileObj;
-    Ctx->AdspDevObj = devObj;
-    Ctx->AdspPnpNotify = notifyEntry;
-    return TRUE;
+    UkeBattResetGlink(Ctx);
+    return KeReadStateEvent(&Ctx->AdspRemoveEvent) == 0;
+}
+
+static BOOLEAN UkeBattCanUseAdsp(_In_ UKE_BATT_CTX *Ctx)
+{
+    return Ctx->AdspDevObj != NULL && KeReadStateEvent(&Ctx->StopEvent) == 0 &&
+        KeReadStateEvent(&Ctx->AdspRemoveEvent) == 0;
+}
+
+static NTSTATUS UkeBattAdspIoCompletion(_In_ PDEVICE_OBJECT Device, _In_ PIRP Irp, _In_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(Irp);
+    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
 static NTSTATUS UkeBattCallAdspIoctlBounded(
-    _In_ PDEVICE_OBJECT DevObj,
+    _Inout_ UKE_BATT_CTX *Ctx,
     _In_ ULONG IoControlCode,
-    _In_reads_bytes_opt_(InLen) PVOID InBuf,
     _In_ ULONG InLen,
-    _Out_writes_bytes_opt_(OutLen) PVOID OutBuf,
     _In_ ULONG OutLen,
     _In_ ULONG TimeoutMs
 )
 {
-    KEVENT ev;
-    IO_STATUS_BLOCK iosb;
+    KEVENT completed;
+    PVOID events[3] = { &completed, &Ctx->StopEvent, &Ctx->AdspRemoveEvent };
+    LARGE_INTEGER waitTo;
     PIRP irp;
+    ULONGLONG deadline = UkeBattNowMs() + TimeoutMs;
+    PIO_STACK_LOCATION stack;
     NTSTATUS st;
 
-    if (DevObj == NULL) {
+    if (!UkeBattCanUseAdsp(Ctx)) {
         return STATUS_DEVICE_NOT_CONNECTED;
     }
-    KeInitializeEvent(&ev, NotificationEvent, FALSE);
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    irp = IoBuildDeviceIoControlRequest(IoControlCode, DevObj, InBuf, InLen, OutBuf, OutLen, FALSE, &ev, &iosb);
+    if (TimeoutMs == 0U) {
+        return STATUS_IO_TIMEOUT;
+    }
+
+    /* All three ADSP IOCTLs use METHOD_BUFFERED. Keep an owned IRP until completion,
+       including when completion races IoCancelIrp on stop, target removal or timeout. */
+    irp = IoAllocateIrp(Ctx->AdspDevObj->StackSize, FALSE);
     if (irp == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    st = IoCallDriver(DevObj, irp);
-    if (st == STATUS_PENDING) {
-        LARGE_INTEGER waitTo;
-        waitTo.QuadPart = -((LONGLONG)TimeoutMs * 10000LL);
-        st = KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, &waitTo);
-        if (st == STATUS_TIMEOUT) {
-            (void)IoCancelIrp(irp);
-            (void)KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
-            return STATUS_IO_TIMEOUT;
+    KeInitializeEvent(&completed, NotificationEvent, FALSE);
+    irp->RequestorMode = KernelMode;
+    irp->AssociatedIrp.SystemBuffer = &Ctx->WireMessage;
+    irp->Flags = IRP_BUFFERED_IO;
+    irp->Tail.Overlay.Thread = PsGetCurrentThread();
+    stack = IoGetNextIrpStackLocation(irp);
+    stack->MajorFunction = IRP_MJ_DEVICE_CONTROL;
+    stack->Parameters.DeviceIoControl.IoControlCode = IoControlCode;
+    stack->Parameters.DeviceIoControl.InputBufferLength = InLen;
+    stack->Parameters.DeviceIoControl.OutputBufferLength = OutLen;
+    IoSetCompletionRoutine(irp, UkeBattAdspIoCompletion, &completed, TRUE, TRUE, TRUE);
+
+    (void)IoCallDriver(Ctx->AdspDevObj, irp);
+    waitTo.QuadPart = -((LONGLONG)UkeBattMsRemaining(deadline) * 10000LL);
+    st = KeWaitForMultipleObjects(ARRAYSIZE(events), events, WaitAny, Executive, KernelMode, FALSE, &waitTo, NULL);
+    if (st == STATUS_WAIT_0) {
+        st = irp->IoStatus.Status;
+        if (!UkeBattCanUseAdsp(Ctx)) {
+            st = STATUS_CANCELLED;
         }
-        st = iosb.Status;
+        if (NT_SUCCESS(st) && irp->IoStatus.Information != OutLen) {
+            st = STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+    } else {
+        (void)IoCancelIrp(irp);
+        (void)KeWaitForSingleObject(&completed, Executive, KernelMode, FALSE, NULL);
+        st = st == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_CANCELLED;
     }
+    IoFreeIrp(irp);
     return st;
 }
-
-static BOOLEAN UkeBattSendPmicGlinkRaw(
-    _Inout_ UKE_BATT_CTX *Ctx,
-    _In_reads_bytes_(Len) const uke_u8 *Payload,
-    _In_ uke_u32 Len
-);
 
 static VOID UkeBattDpAltModeReqCb(
     _In_opt_ PVOID CallbackContext,
@@ -646,7 +814,8 @@ static VOID UkeBattDpAltModeReqCb(
     }
     if ((ULONG)(ULONG_PTR)Argument1 == UKE_DP_ALTMODE_REQ_RESYNC) {
         LONG packed = InterlockedCompareExchange(&ctx->LastDpAltModePacked, 0L, 0L);
-        if (packed != 0L && ctx->DpAltModeCbObj != NULL) {
+        if (packed != 0L && ctx->DpAltModeCbObj != NULL &&
+            KeReadStateEvent(&ctx->StopEvent) == 0 && KeReadStateEvent(&ctx->AdspRemoveEvent) == 0) {
             (void)InterlockedIncrement((volatile LONG *)&ctx->DpAltModeNotifyCount);
             ExNotifyCallback(ctx->DpAltModeCbObj, (PVOID)(ULONG_PTR)(ULONG)packed, NULL);
         }
@@ -659,183 +828,170 @@ static uke_u32 UkeBattReadLe32(_In_reads_bytes_(4) const uke_u8 *p)
            (((uke_u32)p[2]) << 16U) | (((uke_u32)p[3]) << 24U);
 }
 
-static BOOLEAN UkeBattHandlePanRxLocked(
-    _Inout_ UKE_BATT_CTX *Ctx,
-    _In_reads_bytes_(Len) const uke_u8 *Data,
-    _In_ uke_u32 Len
-)
+static VOID UkeBattDispatchGlinkRx(_Inout_ UKE_BATT_CTX *Ctx, _In_ UKE_PMIC_RX_ROUTE Route)
 {
-    UKE_PMIC_PAN_EVENT pev;
-    uke_u8 ackBuf[UKE_PMIC_PAN_REQ_BYTES];
-    uke_u32 packed;
+    const uke_u8 *data = Ctx->WireMessage.Data;
+    ULONG len = Ctx->WireMessage.Length;
 
-    if (Data != NULL && Len >= 12U) {
-        uke_u32 owner = UkeBattReadLe32(Data + 0U);
-        uke_u32 type  = UkeBattReadLe32(Data + 4U);
-        uke_u32 op    = UkeBattReadLe32(Data + 8U);
-        if (owner != UKE_PMIC_GLINK_OWNER_BATTMGR) {
-            Ctx->OtherOwnerRxCount++;
-            Ctx->LastOtherOwner = owner;
-        }
-        if (owner == UKE_PMIC_GLINK_OWNER_USBC) {
-            uke_u32 cci = 0U;
-            if (UkePmicIsUcsiNotify(Data, Len, &cci) != 0) {
-                Ctx->UcsiNotifyCount++;
-                Ctx->UcsiLastCci = cci;
-                if (UKE_UCSI_CCI_CONN_CHG(cci) != 0U) {
-                    Ctx->UcsiRefreshPending = TRUE;
-                }
-                return TRUE;
+    if (len >= 12U && UkeBattReadLe32(data) != UKE_PMIC_GLINK_OWNER_BATTMGR) {
+        Ctx->OtherOwnerRxCount++;
+        Ctx->LastOtherOwner = UkeBattReadLe32(data);
+    }
+    switch (Route) {
+    case UKE_PMIC_RX_BC_NOTIFY:
+        Ctx->NotifyRxCount++;
+        Ctx->CoreRefreshPending = TRUE;
+        break;
+    case UKE_PMIC_RX_UCSI:
+    {
+        uke_u32 cci;
+        if (UkePmicIsUcsiNotify(data, len, &cci)) {
+            Ctx->UcsiNotifyCount++;
+            Ctx->UcsiLastCci = cci;
+            if (UKE_UCSI_CCI_CONN_CHG(cci) != 0U) {
+                Ctx->UcsiRefreshPending = TRUE;
             }
         }
-        if (owner == UKE_PMIC_GLINK_OWNER_PAN) {
-            Ctx->PanAnyRxCount++;
-            Ctx->PanLastLen = Len;
-            Ctx->PanLastOp  = op;
-            Ctx->PanLastW3  = (Len >= 16U) ? UkeBattReadLe32(Data + 12U) : 0U;
-            Ctx->PanLastW5  = (Len >= 24U) ? UkeBattReadLe32(Data + 20U) : 0U;
-            if (type == UKE_PMIC_GLINK_TYPE_REQ && (op & 0xFFFFU) == UKE_PMIC_PAN_OP_WRITE) {
-                Ctx->PanWriteRespCount++;
-                return TRUE;
-            }
+        break;
+    }
+    case UKE_PMIC_RX_PAN:
+    {
+        UKE_PMIC_PAN_EVENT event;
+        Ctx->PanAnyRxCount++;
+        Ctx->PanLastLen = len;
+        Ctx->PanLastOp = UkeBattReadLe32(data + 8U);
+        Ctx->PanLastW3 = len >= 16U ? UkeBattReadLe32(data + 12U) : 0U;
+        Ctx->PanLastW5 = len >= 24U ? UkeBattReadLe32(data + 20U) : 0U;
+        if (UkeBattReadLe32(data + 4U) == UKE_PMIC_GLINK_TYPE_REQ &&
+            (Ctx->PanLastOp & 0xFFFFU) == UKE_PMIC_PAN_OP_WRITE) {
+            Ctx->PanWriteRespCount++;
+        } else if (UkePmicParsePanNotify(data, len, &event)) {
+            Ctx->PanRxCount++;
+            ULONG tail = (Ctx->PanPendingHead + Ctx->PanPendingCount) % ARRAYSIZE(Ctx->PanPending);
+            Ctx->PanPending[tail] = UkePmicPackDpAltModeEvent(&event);
+            ++Ctx->PanPendingCount;
         }
+        break;
     }
-
-    if (!UkePmicParsePanNotify(Data, Len, &pev)) {
-        return FALSE;
+    default:
+        break;
     }
-    Ctx->PanRxCount++;
-    (void)UkePmicBuildPanReq(UKE_PMIC_PAN_CMD_ACK, ackBuf);
-    if (UkeBattSendPmicGlinkRaw(Ctx, ackBuf, sizeof(ackBuf))) {
-        Ctx->PanAckCount++;
-    }
-    packed = UkePmicPackDpAltModeEvent(&pev);
-    if (packed != 0U) {
-        InterlockedExchange(&Ctx->LastDpAltModePacked, (LONG)packed);
-        if (Ctx->DpAltModeCbObj != NULL) {
-            (void)InterlockedIncrement((volatile LONG *)&Ctx->DpAltModeNotifyCount);
-            ExNotifyCallback(Ctx->DpAltModeCbObj, (PVOID)(ULONG_PTR)packed, NULL);
-        }
-    }
-    return TRUE;
 }
 
-static VOID UkeBattDrainPanRxLocked(
-    _Inout_ UKE_BATT_CTX *Ctx,
-    _In_ ULONG MaxMsgs,
-    _In_ ULONG FirstTimeoutMs,
-    _In_ ULONG NextTimeoutMs
-)
+static NTSTATUS UkeBattGlinkSend(
+    _Inout_ UKE_BATT_CTX *Ctx, _In_reads_bytes_(Len) const uke_u8 *Payload,
+    _In_ ULONG Len, _In_ ULONG TimeoutMs)
 {
-    UKE_ADSP_GLINK_MSG *rxReq;
-    UKE_ADSP_GLINK_MSG *rxRsp;
+    UKE_ADSP_GLINK_MSG *msg = &Ctx->WireMessage;
+    msg->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
+    msg->TimeoutMs = TimeoutMs;
+    msg->Length = Len;
+    RtlCopyMemory(msg->Data, Payload, Len);
+    return UkeBattCallAdspIoctlBounded(Ctx, IOCTL_UKE_ADSP_GLINK_SEND, sizeof(*msg), 0U, TimeoutMs);
+}
+
+static NTSTATUS UkeBattGlinkReceive(_Inout_ UKE_BATT_CTX *Ctx, _In_ ULONG TimeoutMs)
+{
+    UKE_ADSP_GLINK_MSG *msg = &Ctx->WireMessage;
+    NTSTATUS st;
+
+    msg->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
+    msg->TimeoutMs = TimeoutMs;
+    msg->Length = 0U;
+    st = UkeBattCallAdspIoctlBounded(Ctx, IOCTL_UKE_ADSP_GLINK_RECV, sizeof(*msg), sizeof(*msg), TimeoutMs);
+    if (NT_SUCCESS(st) && msg->Length > sizeof(msg->Data)) {
+        st = STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    return st;
+}
+
+static BOOLEAN UkeBattSendPmicGlinkRaw(
+    _Inout_ UKE_BATT_CTX *Ctx, _In_reads_bytes_(Len) const uke_u8 *Payload, _In_ ULONG Len)
+{
+    return NT_SUCCESS(UkeBattGlinkSend(Ctx, Payload, Len, UKE_BATT_PROP_BUDGET_MS));
+}
+
+static VOID UkeBattPublishPanEvents(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    uke_u8 ack[UKE_PMIC_PAN_REQ_BYTES];
     ULONG i;
 
-    if (Ctx->AdspDevObj == NULL || MaxMsgs == 0U) {
-        return;
-    }
-    rxReq = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxReq), UKE_BATT_POOL_TAG);
-    rxRsp = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxRsp), UKE_BATT_POOL_TAG);
-    if (rxReq != NULL && rxRsp != NULL) {
-        for (i = 0U; i < MaxMsgs; ++i) {
-            ULONG tmo = (i == 0U) ? FirstTimeoutMs : NextTimeoutMs;
-            NTSTATUS rxSt;
-            RtlZeroMemory(rxReq, sizeof(*rxReq));
-            rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
-            rxReq->TimeoutMs    = tmo;
-            rxSt = UkeBattCallAdspIoctlBounded(
-                Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_RECV,
-                rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), tmo + 100U);
-            if (!NT_SUCCESS(rxSt)) {
-                break;
+    (void)UkePmicBuildPanReq(UKE_PMIC_PAN_CMD_ACK, ack);
+    /* Bound one ACK batch so the next core poll is not held behind the FIFO. */
+    for (i = 0U; i < 4U && Ctx->PanPendingCount != 0U && UkeBattCanUseAdsp(Ctx); ++i) {
+        ULONG packed = Ctx->PanPending[Ctx->PanPendingHead];
+        Ctx->PanPendingHead = (Ctx->PanPendingHead + 1U) % ARRAYSIZE(Ctx->PanPending);
+        --Ctx->PanPendingCount;
+        if (UkeBattSendPmicGlinkRaw(Ctx, ack, sizeof(ack))) {
+            Ctx->PanAckCount++;
+        }
+        if (packed != 0U && UkeBattCanUseAdsp(Ctx)) {
+            InterlockedExchange(&Ctx->LastDpAltModePacked, (LONG)packed);
+            if (Ctx->DpAltModeCbObj != NULL) {
+                (void)InterlockedIncrement((volatile LONG *)&Ctx->DpAltModeNotifyCount);
+                ExNotifyCallback(Ctx->DpAltModeCbObj, (PVOID)(ULONG_PTR)packed, NULL);
             }
-            (void)UkeBattHandlePanRxLocked(Ctx, rxRsp->Data, rxRsp->Length);
         }
     }
-    if (rxReq != NULL) ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
-    if (rxRsp != NULL) ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
 }
 
-static BOOLEAN UkeBattQueryPmicGlinkPropEx(
-    _Inout_ UKE_BATT_CTX *Ctx,
-    _In_ uke_u32 Opcode,
-    _In_ uke_u32 PropId,
-    _Out_ uke_i32 *OutVal,
-    _Out_opt_ BOOLEAN *OutTimedOut
-)
+static VOID UkeBattDrainGlinkRx(
+    _Inout_ UKE_BATT_CTX *Ctx, _In_ ULONG MaxMsgs, _In_ ULONG FirstTimeoutMs, _In_ ULONG NextTimeoutMs)
 {
-    UKE_ADSP_GLINK_MSG *txMsg, *rxReq, *rxRsp;
-    NTSTATUS st;
-    BOOLEAN ok = FALSE;
-    BOOLEAN timedOut = FALSE;
-    UINT32 tries;
-
-    if (OutTimedOut != NULL) {
-        *OutTimedOut = FALSE;
-    }
-    if (!UkeBattEnsureAdspOpenLocked(Ctx)) {
-        if (OutTimedOut != NULL) {
-            *OutTimedOut = TRUE;
+    ULONG i;
+    for (i = 0U; i < MaxMsgs && Ctx->PanPendingCount < ARRAYSIZE(Ctx->PanPending); ++i) {
+        if (!NT_SUCCESS(UkeBattGlinkReceive(Ctx, i == 0U ? FirstTimeoutMs : NextTimeoutMs))) {
+            break;
         }
-        return FALSE;
+        UkeBattDispatchGlinkRx(Ctx, UkePmicRouteRx(Ctx->WireMessage.Data, Ctx->WireMessage.Length, 0U, 0U, 0U));
     }
+}
 
-    txMsg = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*txMsg), UKE_BATT_POOL_TAG);
-    rxReq = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxReq), UKE_BATT_POOL_TAG);
-    rxRsp = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxRsp), UKE_BATT_POOL_TAG);
-    if (txMsg == NULL || rxReq == NULL || rxRsp == NULL) {
-        if (txMsg) ExFreePoolWithTag(txMsg, UKE_BATT_POOL_TAG);
-        if (rxReq) ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
-        if (rxRsp) ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
-        return FALSE;
-    }
+static NTSTATUS UkeBattGlinkExchange(
+    _Inout_ UKE_BATT_CTX *Ctx, _In_reads_bytes_(Len) const uke_u8 *Request, _In_ ULONG Len,
+    _In_ ULONG Owner, _In_ ULONG Opcode, _In_ ULONG Property, _In_ ULONGLONG DeadlineMs)
+{
+    ULONG slots = 0U, frames;
+    NTSTATUS st = UkeBattGlinkSend(Ctx, Request, Len, UkeBattMsRemaining(DeadlineMs));
 
-    txMsg->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
-    txMsg->TimeoutMs    = 200U;
-    txMsg->Length       = UkePmicBuildGetPropReq(Opcode, PropId, txMsg->Data);
-
-    st = UkeBattCallAdspIoctlBounded(Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_SEND,
-                                     txMsg, sizeof(*txMsg), NULL, 0U, 500U);
     if (!NT_SUCCESS(st)) {
-        timedOut = TRUE;
-    } else {
-        for (tries = 0U; tries < 6U && !ok; ++tries) {
-            RtlZeroMemory(rxReq, sizeof(*rxReq));
-            rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
-            rxReq->TimeoutMs    = 150U;
-            st = UkeBattCallAdspIoctlBounded(Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_RECV,
-                                             rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), 500U);
-            if (!NT_SUCCESS(st)) {
-                if (tries == 0U || st == STATUS_IO_TIMEOUT) {
-                    timedOut = TRUE;
-                }
-                break;
-            }
-            if (UkePmicParsePropRsp(rxRsp->Data, rxRsp->Length, Opcode, PropId, OutVal) != 0) {
-                ok = TRUE;
-            } else {
-                (void)UkeBattHandlePanRxLocked(Ctx, rxRsp->Data, rxRsp->Length);
-            }
-        }
+        return st;
     }
 
-    ExFreePoolWithTag(txMsg, UKE_BATT_POOL_TAG);
-    ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
-    ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
-    if (OutTimedOut != NULL) {
-        *OutTimedOut = timedOut;
+    for (frames = 0U; frames < UKE_BATT_PAN_PENDING_MAX &&
+         slots < UKE_PMIC_RX_PROP_MISMATCH_BUDGET && Ctx->PanPendingCount < ARRAYSIZE(Ctx->PanPending); ++frames) {
+        UKE_PMIC_RX_ROUTE route;
+        st = UkeBattGlinkReceive(Ctx, UkeBattMsRemaining(DeadlineMs));
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        route = UkePmicRouteRx(Ctx->WireMessage.Data, Ctx->WireMessage.Length, Owner, Opcode, Property);
+        if (route == UKE_PMIC_RX_REPLY) {
+            return STATUS_SUCCESS;
+        }
+        UkeBattDispatchGlinkRx(Ctx, route);
+        slots += UkePmicRxConsumesSlot(route);
     }
-    return ok;
+    return STATUS_DEVICE_PROTOCOL_ERROR;
 }
 
-static BOOLEAN UkeBattQueryPmicGlinkProp(
-    _Inout_ UKE_BATT_CTX *Ctx,
-    _In_ uke_u32 Opcode,
-    _In_ uke_u32 PropId,
-    _Out_ uke_i32 *OutVal
-)
+static NTSTATUS UkeBattQueryPmicGlinkProp(
+    _Inout_ UKE_BATT_CTX *Ctx, _In_ ULONG Opcode, _In_ ULONG PropId,
+    _Out_ uke_i32 *OutVal, _In_ ULONGLONG RoundDeadlineMs)
 {
-    return UkeBattQueryPmicGlinkPropEx(Ctx, Opcode, PropId, OutVal, NULL);
+    uke_u8 req[UKE_PMIC_REQ_BYTES];
+    ULONGLONG deadline = UkeBattNowMs() + UKE_BATT_PROP_BUDGET_MS;
+    NTSTATUS st;
+
+    if (deadline > RoundDeadlineMs) {
+        deadline = RoundDeadlineMs;
+    }
+    (void)UkePmicBuildGetPropReq(Opcode, PropId, req);
+    st = UkeBattGlinkExchange(Ctx, req, sizeof(req), UKE_PMIC_GLINK_OWNER_BATTMGR, Opcode, PropId, deadline);
+    if (NT_SUCCESS(st) && !UkePmicParsePropRsp(Ctx->WireMessage.Data, Ctx->WireMessage.Length, Opcode, PropId, OutVal)) {
+        st = STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    return st;
 }
 
 static uke_u32 UkeBattGetEffectiveFullMwh(_In_ const UKE_BATT_CTX *Ctx)
@@ -854,103 +1010,32 @@ static VOID UkeBattUpdateCapacityInfoLocked(_Inout_ UKE_BATT_CTX *Ctx)
     uke_u32 previousDesign = UkeBattGetEffectiveDesignMwh(Ctx);
     const UKE_PMIC_BATT_DATA *sample = &Ctx->PmicData;
 
-    if ((sample->ValidMask & (1U << 9)) != 0U && sample->FullMah >= 2000U && sample->FullMah <= 20000U) {
-        Ctx->LearnedFullMwh = (sample->FullMah * UKE_BATT_NOMINAL_MV + 500U) / 1000U;
+    if ((sample->ValidMask & UKE_PMIC_VALID_FULL) != 0U) {
+        Ctx->LearnedFullMwh = UkeBattLearnedCapacityMwh(Ctx->LearnedFullMwh, sample->FullMah);
     }
-    if ((sample->ValidMask & (1U << 8)) != 0U && sample->DesignMah >= 2000U && sample->DesignMah <= 20000U) {
-        Ctx->LearnedDesignMwh = (sample->DesignMah * UKE_BATT_NOMINAL_MV + 500U) / 1000U;
+    if ((sample->ValidMask & UKE_PMIC_VALID_DESIGN) != 0U) {
+        Ctx->LearnedDesignMwh = UkeBattLearnedCapacityMwh(Ctx->LearnedDesignMwh, sample->DesignMah);
     }
-    if (UkeBattGetEffectiveFullMwh(Ctx) != previousFull || UkeBattGetEffectiveDesignMwh(Ctx) != previousDesign) {
+    ULONG tag = UkeBattTagForCapacity(Ctx->BatteryTag, previousFull, previousDesign,
+        UkeBattGetEffectiveFullMwh(Ctx), UkeBattGetEffectiveDesignMwh(Ctx));
+    if (tag != Ctx->BatteryTag) {
         /* The battery class caches static capacity information under this tag. */
-        if (++Ctx->BatteryTag == BATTERY_TAG_INVALID) {
-            Ctx->BatteryTag = 1U;
-        }
+        Ctx->BatteryTag = tag;
         Ctx->NotifyActive = FALSE;
+        Ctx->NotifyPending = FALSE;
     }
 }
 
-static BOOLEAN UkeBattSendPmicGlinkRaw(
-    _Inout_ UKE_BATT_CTX *Ctx,
-    _In_reads_bytes_(Len) const uke_u8 *Payload,
-    _In_ uke_u32 Len
-)
-{
-    UKE_ADSP_GLINK_MSG *txMsg;
-    NTSTATUS st;
-    BOOLEAN ok = FALSE;
-
-    if (Ctx->AdspDevObj == NULL || Len > sizeof(txMsg->Data)) {
-        return FALSE;
-    }
-    txMsg = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*txMsg), UKE_BATT_POOL_TAG);
-    if (txMsg == NULL) {
-        return FALSE;
-    }
-    txMsg->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
-    txMsg->TimeoutMs    = 300U;
-    txMsg->Length       = Len;
-    RtlCopyMemory(txMsg->Data, Payload, Len);
-
-    st = UkeBattCallAdspIoctlBounded(Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_SEND,
-                                     txMsg, sizeof(*txMsg), NULL, 0U, 2000U);
-    ok = NT_SUCCESS(st);
-    ExFreePoolWithTag(txMsg, UKE_BATT_POOL_TAG);
-    return ok;
-}
+static VOID UkeBattServiceCore(_Inout_ UKE_BATT_CTX *Ctx);
 
 static BOOLEAN UkeBattSetPmicGlinkProp(
-    _Inout_ UKE_BATT_CTX *Ctx,
-    _In_ uke_u32 Opcode,
-    _In_ uke_u32 PropId,
-    _In_ uke_u32 Value
-)
+    _Inout_ UKE_BATT_CTX *Ctx, _In_ ULONG Opcode, _In_ ULONG PropId, _In_ ULONG Value)
 {
-    uke_u8 reqBuf[UKE_PMIC_REQ_BYTES];
-    UKE_ADSP_GLINK_MSG *rxReq, *rxRsp;
-    NTSTATUS st;
-    BOOLEAN ok = FALSE;
-    UINT32 tries;
-
-    if (Ctx->AdspDevObj == NULL) {
-        return FALSE;
-    }
-    (void)UkePmicBuildSetPropReq(Opcode, PropId, Value, reqBuf);
-    if (!UkeBattSendPmicGlinkRaw(Ctx, reqBuf, sizeof(reqBuf))) {
-        return FALSE;
-    }
-
-    rxReq = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxReq), UKE_BATT_POOL_TAG);
-    rxRsp = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxRsp), UKE_BATT_POOL_TAG);
-    if (rxReq == NULL || rxRsp == NULL) {
-        if (rxReq) ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
-        if (rxRsp) ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
-        return FALSE;
-    }
-
-    for (tries = 0U; tries < 3U && !ok; ++tries) {
-        RtlZeroMemory(rxReq, sizeof(*rxReq));
-        rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
-        rxReq->TimeoutMs    = 250U;
-        st = UkeBattCallAdspIoctlBounded(Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_RECV,
-                                         rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), 2000U);
-        if (!NT_SUCCESS(st)) break;
-        if (UkePmicParseSetRsp(rxRsp->Data, rxRsp->Length, Opcode, PropId) != 0) {
-            ok = TRUE;
-        } else {
-            (void)UkeBattHandlePanRxLocked(Ctx, rxRsp->Data, rxRsp->Length);
-        }
-    }
-
-    ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
-    ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
-    return ok;
-}
-
-static VOID UkeBattDelayMs(_In_ ULONG Ms)
-{
-    LARGE_INTEGER interval;
-    interval.QuadPart = -((LONGLONG)Ms * 10000LL);
-    (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+    uke_u8 req[UKE_PMIC_REQ_BYTES];
+    (void)UkePmicBuildSetPropReq(Opcode, PropId, Value, req);
+    return NT_SUCCESS(UkeBattGlinkExchange(Ctx, req, sizeof(req), UKE_PMIC_GLINK_OWNER_BATTMGR,
+                       Opcode, PropId, UkeBattNowMs() + 250U)) &&
+        UkePmicParseSetRsp(Ctx->WireMessage.Data, Ctx->WireMessage.Length, Opcode, PropId) != 0;
 }
 
 static uke_u16 UkeBattReadLe16(_In_reads_bytes_(2) const uke_u8 *p)
@@ -958,66 +1043,28 @@ static uke_u16 UkeBattReadLe16(_In_reads_bytes_(2) const uke_u8 *p)
     return (uke_u16)(((uke_u16)p[0]) | (((uke_u16)p[1]) << 8U));
 }
 
-static BOOLEAN UkeBattUcsiReadLocked(
-    _Inout_ UKE_BATT_CTX *Ctx,
-    _Out_ uke_u32 *OutCci,
-    _Out_writes_bytes_opt_(16) uke_u8 *OutMsgIn
-)
+static BOOLEAN UkeBattUcsiRead(
+    _Inout_ UKE_BATT_CTX *Ctx, _Out_ uke_u32 *OutCci, _Out_writes_bytes_opt_(16) uke_u8 *OutMsgIn)
 {
-    uke_u8 reqBuf[UKE_PMIC_UCSI_READ_REQ_BYTES];
-    UKE_ADSP_GLINK_MSG *rxReq;
-    UKE_ADSP_GLINK_MSG *rxRsp;
-    BOOLEAN ok = FALSE;
-    UINT32 tries;
+    uke_u8 req[UKE_PMIC_UCSI_READ_REQ_BYTES];
+    uke_u32 version;
 
     *OutCci = 0U;
-    if (Ctx->AdspDevObj == NULL) {
+    (void)UkePmicBuildUcsiReadReq(req);
+    if (!NT_SUCCESS(UkeBattGlinkExchange(Ctx, req, sizeof(req), UKE_PMIC_GLINK_OWNER_USBC,
+                    UKE_PMIC_UCSI_OP_READ, UKE_PMIC_RX_NO_PROPERTY, UkeBattNowMs() + 300U)) ||
+        !UkePmicParseUcsiReadRsp(Ctx->WireMessage.Data, Ctx->WireMessage.Length,
+                               &Ctx->UcsiBufBytes, &version, OutCci, OutMsgIn)) {
         return FALSE;
     }
-    (void)UkePmicBuildUcsiReadReq(reqBuf);
-    if (!UkeBattSendPmicGlinkRaw(Ctx, reqBuf, sizeof(reqBuf))) {
-        return FALSE;
+    if (version != 0U) {
+        Ctx->UcsiVersion = version;
     }
-
-    rxReq = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxReq), UKE_BATT_POOL_TAG);
-    rxRsp = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxRsp), UKE_BATT_POOL_TAG);
-    if (rxReq == NULL || rxRsp == NULL) {
-        if (rxReq) ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
-        if (rxRsp) ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
-        return FALSE;
-    }
-
-    for (tries = 0U; tries < 8U && !ok; ++tries) {
-        NTSTATUS st;
-        uke_u32 bufBytes = 0U, ver = 0U, cci = 0U;
-        RtlZeroMemory(rxReq, sizeof(*rxReq));
-        rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
-        rxReq->TimeoutMs    = 200U;
-        st = UkeBattCallAdspIoctlBounded(
-            Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_RECV,
-            rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), 500U);
-        if (!NT_SUCCESS(st)) {
-            break;
-        }
-        if (UkePmicParseUcsiReadRsp(rxRsp->Data, rxRsp->Length, &bufBytes, &ver, &cci, OutMsgIn) != 0) {
-            Ctx->UcsiBufBytes = bufBytes;
-            if (ver != 0U) {
-                Ctx->UcsiVersion = ver;
-            }
-            Ctx->UcsiLastCci = cci;
-            *OutCci = cci;
-            ok = TRUE;
-        } else {
-            (void)UkeBattHandlePanRxLocked(Ctx, rxRsp->Data, rxRsp->Length);
-        }
-    }
-
-    ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
-    ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
-    return ok;
+    Ctx->UcsiLastCci = *OutCci;
+    return TRUE;
 }
 
-static BOOLEAN UkeBattUcsiExecCmdLocked(
+static BOOLEAN UkeBattUcsiExecCmd(
     _Inout_ UKE_BATT_CTX *Ctx,
     _In_ uke_u64 Control,
     _In_ uke_u32 ExpectCciMask,
@@ -1027,92 +1074,56 @@ static BOOLEAN UkeBattUcsiExecCmdLocked(
     _Out_writes_bytes_opt_(16) uke_u8 *OutMsgIn
 )
 {
-    UKE_ADSP_GLINK_MSG *txMsg;
-    UKE_ADSP_GLINK_MSG *rxReq;
-    UKE_ADSP_GLINK_MSG *rxRsp;
-    uke_u32 bufBytes = (Ctx->UcsiBufBytes == UKE_PMIC_UCSI_BUF_V2)
-        ? UKE_PMIC_UCSI_BUF_V2
-        : UKE_PMIC_UCSI_BUF_V1;
-    uke_u32 msgLen;
-    BOOLEAN wrOk = FALSE;
-    UINT32 tries;
+    uke_u8 req[UKE_PMIC_UCSI_MAX_MSG_BYTES];
+    uke_u32 bufBytes = Ctx->UcsiBufBytes == UKE_PMIC_UCSI_BUF_V2 ? UKE_PMIC_UCSI_BUF_V2 : UKE_PMIC_UCSI_BUF_V1;
+    ULONG len = UkePmicBuildUcsiWriteReq(bufBytes, Control, req);
+    ULONGLONG gen = Ctx->SocCache.GlinkGen;
+    ULONGLONG deadline;
+    ULONG tries;
+    PVOID events[2] = { &Ctx->StopEvent, &Ctx->AdspRemoveEvent };
 
     *OutCci = 0U;
-    if (Ctx->AdspDevObj == NULL) {
+    if (!NT_SUCCESS(UkeBattGlinkExchange(Ctx, req, len, UKE_PMIC_GLINK_OWNER_USBC,
+                    UKE_PMIC_UCSI_OP_WRITE, UKE_PMIC_RX_NO_PROPERTY, UkeBattNowMs() + 300U)) ||
+        !UkePmicParseUcsiWriteRsp(Ctx->WireMessage.Data, Ctx->WireMessage.Length, &Ctx->UcsiLastWrRc) ||
+        Ctx->UcsiLastWrRc != 0U) {
         return FALSE;
     }
 
-    txMsg = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*txMsg), UKE_BATT_POOL_TAG);
-    rxReq = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxReq), UKE_BATT_POOL_TAG);
-    rxRsp = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxRsp), UKE_BATT_POOL_TAG);
-    if (txMsg == NULL || rxReq == NULL || rxRsp == NULL) {
-        if (txMsg) ExFreePoolWithTag(txMsg, UKE_BATT_POOL_TAG);
-        if (rxReq) ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
-        if (rxRsp) ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
-        return FALSE;
-    }
-
-    msgLen = UkePmicBuildUcsiWriteReq(bufBytes, Control, txMsg->Data);
-    txMsg->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
-    txMsg->TimeoutMs    = 300U;
-    txMsg->Length       = msgLen;
-    if (msgLen > 0U &&
-        NT_SUCCESS(UkeBattCallAdspIoctlBounded(
-            Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_SEND,
-            txMsg, sizeof(*txMsg), NULL, 0U, 2000U))) {
-        for (tries = 0U; tries < 8U && !wrOk; ++tries) {
-            NTSTATUS st;
-            uke_u32 rc = 1U;
-            RtlZeroMemory(rxReq, sizeof(*rxReq));
-            rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
-            rxReq->TimeoutMs    = 200U;
-            st = UkeBattCallAdspIoctlBounded(
-                Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_RECV,
-                rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), 500U);
-            if (!NT_SUCCESS(st)) {
-                break;
-            }
-            if (UkePmicParseUcsiWriteRsp(rxRsp->Data, rxRsp->Length, &rc) != 0) {
-                Ctx->UcsiLastWrRc = rc;
-                if (rc == 0U) {
-                    wrOk = TRUE;
-                }
-                break;
-            }
-            (void)UkeBattHandlePanRxLocked(Ctx, rxRsp->Data, rxRsp->Length);
-        }
-    }
-
-    ExFreePoolWithTag(txMsg, UKE_BATT_POOL_TAG);
-    ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
-    ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
-
-    if (!wrOk) {
-        return FALSE;
-    }
-
+    deadline = UkeBattNowMs() + (ULONGLONG)MaxPolls * PollDelayMs;
     for (tries = 0U; tries < MaxPolls; ++tries) {
         uke_u32 cci = 0U;
-        if (!UkeBattUcsiReadLocked(Ctx, &cci, OutMsgIn)) {
+        LARGE_INTEGER interval;
+
+        /* There is no in-flight UCSI reply between CCI polls. Service the battery here. */
+        UkeBattServiceCore(Ctx);
+        if (gen != Ctx->SocCache.GlinkGen || !UkeBattUcsiRead(Ctx, &cci, OutMsgIn)) {
             return FALSE;
         }
         if ((cci & UKE_UCSI_CCI_BUSY) == 0U && (cci & ExpectCciMask) != 0U) {
             *OutCci = cci;
             return TRUE;
         }
-        UkeBattDelayMs(PollDelayMs);
+        if (UkeBattMsRemaining(deadline) == 0U) {
+            break;
+        }
+        interval.QuadPart = -((LONGLONG)PollDelayMs * 10000LL);
+        if (KeWaitForMultipleObjects(ARRAYSIZE(events), events, WaitAny, Executive,
+                                     KernelMode, FALSE, &interval, NULL) != STATUS_TIMEOUT) {
+            return FALSE;
+        }
     }
     return FALSE;
 }
 
-static BOOLEAN UkeBattUcsiQueryStatusLocked(_Inout_ UKE_BATT_CTX *Ctx)
+static BOOLEAN UkeBattUcsiQueryStatus(_Inout_ UKE_BATT_CTX *Ctx)
 {
     uke_u32 cci = 0U;
     uke_u8 msgIn[16];
     uke_u32 connStatus;
 
     RtlZeroMemory(msgIn, sizeof(msgIn));
-    if (!UkeBattUcsiExecCmdLocked(
+    if (!UkeBattUcsiExecCmd(
             Ctx, UKE_UCSI_CMD_GET_CONN_STATUS,
             UKE_UCSI_CCI_CMD_COMPLETE | UKE_UCSI_CCI_ERROR, 40U, 25U, &cci, msgIn)) {
         Ctx->UcsiErrors++;
@@ -1120,7 +1131,7 @@ static BOOLEAN UkeBattUcsiQueryStatusLocked(_Inout_ UKE_BATT_CTX *Ctx)
     }
     if ((cci & UKE_UCSI_CCI_ERROR) != 0U) {
         Ctx->UcsiErrors++;
-        (void)UkeBattUcsiExecCmdLocked(Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL);
+        (void)UkeBattUcsiExecCmd(Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL);
         return FALSE;
     }
 
@@ -1128,17 +1139,17 @@ static BOOLEAN UkeBattUcsiQueryStatusLocked(_Inout_ UKE_BATT_CTX *Ctx)
     Ctx->UcsiConnStatus = connStatus;
     Ctx->UcsiRdo        = UkeBattReadLe32(msgIn + 4U);
 
-    if (!UkeBattUcsiExecCmdLocked(Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL)) {
+    if (!UkeBattUcsiExecCmd(Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL)) {
         Ctx->UcsiErrors++;
         return FALSE;
     }
     if (UKE_UCSI_CCI_CONN_CHG(cci) != 0U || (connStatus & (1U << 14U)) != 0U) {
-        (void)UkeBattUcsiExecCmdLocked(Ctx, UKE_UCSI_CMD_ACK_CHG, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL);
+        (void)UkeBattUcsiExecCmd(Ctx, UKE_UCSI_CMD_ACK_CHG, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL);
     }
 
     if ((connStatus & (1U << 19U)) != 0U) {
         RtlZeroMemory(msgIn, sizeof(msgIn));
-        if (UkeBattUcsiExecCmdLocked(
+        if (UkeBattUcsiExecCmd(
                 Ctx, UKE_UCSI_CMD_GET_CURRENT_CAM,
                 UKE_UCSI_CCI_CMD_COMPLETE | UKE_UCSI_CCI_ERROR, 40U, 25U, &cci, msgIn)) {
             if ((cci & UKE_UCSI_CCI_ERROR) == 0U && UKE_UCSI_CCI_DATA_LEN(cci) >= 1U) {
@@ -1146,11 +1157,11 @@ static BOOLEAN UkeBattUcsiQueryStatusLocked(_Inout_ UKE_BATT_CTX *Ctx)
             } else {
                 Ctx->UcsiCurrentCam = 0xFFU;
             }
-            (void)UkeBattUcsiExecCmdLocked(Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL);
+            (void)UkeBattUcsiExecCmd(Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL);
         }
 
         RtlZeroMemory(msgIn, sizeof(msgIn));
-        if (UkeBattUcsiExecCmdLocked(
+        if (UkeBattUcsiExecCmd(
                 Ctx, UKE_UCSI_CMD_GET_ALTMODES_SOP,
                 UKE_UCSI_CCI_CMD_COMPLETE | UKE_UCSI_CCI_ERROR, 40U, 25U, &cci, msgIn)) {
             if ((cci & UKE_UCSI_CCI_ERROR) == 0U) {
@@ -1163,7 +1174,7 @@ static BOOLEAN UkeBattUcsiQueryStatusLocked(_Inout_ UKE_BATT_CTX *Ctx)
                     Ctx->UcsiPartnerSvid1 = UkeBattReadLe16(msgIn + 6U);
                 }
             }
-            (void)UkeBattUcsiExecCmdLocked(Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL);
+            (void)UkeBattUcsiExecCmd(Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL);
         }
     } else {
         Ctx->UcsiCurrentCam   = 0xFFU;
@@ -1175,7 +1186,7 @@ static BOOLEAN UkeBattUcsiQueryStatusLocked(_Inout_ UKE_BATT_CTX *Ctx)
     return TRUE;
 }
 
-static VOID UkeBattInitUcsiLocked(_Inout_ UKE_BATT_CTX *Ctx)
+static VOID UkeBattInitUcsi(_Inout_ UKE_BATT_CTX *Ctx)
 {
     uke_u32 cci = 0U;
     uke_u8 msgIn[16];
@@ -1184,13 +1195,13 @@ static VOID UkeBattInitUcsiLocked(_Inout_ UKE_BATT_CTX *Ctx)
     Ctx->UcsiCurrentCam = 0xFFU;
     RtlZeroMemory(msgIn, sizeof(msgIn));
 
-    if (!UkeBattUcsiReadLocked(Ctx, &cci, msgIn)) {
+    if (!UkeBattUcsiRead(Ctx, &cci, msgIn)) {
         Ctx->UcsiFailStep = 1U;
         Ctx->UcsiErrors++;
         return;
     }
     if ((cci & UKE_UCSI_CCI_RESET_COMPLETE) != 0U) {
-        if (!UkeBattUcsiExecCmdLocked(
+        if (!UkeBattUcsiExecCmd(
                 Ctx, UKE_UCSI_CMD_CLEAR_RESET,
                 UKE_UCSI_CCI_CMD_COMPLETE | UKE_UCSI_CCI_ERROR, 40U, 25U, &cci, NULL)) {
             Ctx->UcsiFailStep = 2U;
@@ -1198,7 +1209,7 @@ static VOID UkeBattInitUcsiLocked(_Inout_ UKE_BATT_CTX *Ctx)
             return;
         }
     }
-    if (!UkeBattUcsiExecCmdLocked(
+    if (!UkeBattUcsiExecCmd(
             Ctx, UKE_UCSI_CMD_PPM_RESET,
             UKE_UCSI_CCI_RESET_COMPLETE | UKE_UCSI_CCI_ERROR, 100U, 30U, &cci, NULL) ||
         (cci & UKE_UCSI_CCI_RESET_COMPLETE) == 0U) {
@@ -1206,20 +1217,20 @@ static VOID UkeBattInitUcsiLocked(_Inout_ UKE_BATT_CTX *Ctx)
         Ctx->UcsiErrors++;
         return;
     }
-    if (!UkeBattUcsiExecCmdLocked(
+    if (!UkeBattUcsiExecCmd(
             Ctx, UKE_UCSI_CMD_ENABLE_ALL,
             UKE_UCSI_CCI_CMD_COMPLETE | UKE_UCSI_CCI_ERROR, 40U, 25U, &cci, NULL)) {
         Ctx->UcsiFailStep = 4U;
         Ctx->UcsiErrors++;
         return;
     }
-    if (!UkeBattUcsiExecCmdLocked(
+    if (!UkeBattUcsiExecCmd(
             Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL)) {
         Ctx->UcsiFailStep = 5U;
         Ctx->UcsiErrors++;
         return;
     }
-    if (!UkeBattUcsiQueryStatusLocked(Ctx)) {
+    if (!UkeBattUcsiQueryStatus(Ctx)) {
         Ctx->UcsiFailStep = 6U;
         return;
     }
@@ -1227,26 +1238,112 @@ static VOID UkeBattInitUcsiLocked(_Inout_ UKE_BATT_CTX *Ctx)
     Ctx->UcsiReady = TRUE;
 }
 
-static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
+static VOID UkeBattPollCore(_Inout_ UKE_BATT_CTX *Ctx, _Out_ UKE_PMIC_BATT_DATA *Sample)
 {
-    static const struct { uke_u32 Op; uke_u32 Prop; } kProps[] = {
+    static const struct { ULONG Op; ULONG Prop; } props[] = {
         { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_STATUS },
-        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CHARGE_TYPE },
-        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_VOLTAGE_NOW },
         { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CAPACITY },
-        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_SOH },
+        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_VOLTAGE_NOW },
         { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_VOLTAGE_OCV },
         { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CURRENT_NOW },
-        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_THERMAL_LEVEL },
-        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CHG_CTRL_LIM },
-        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_TEMP },
-        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CHARGE_COUNTER },
-        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CYCLE_COUNT },
+        { UKE_PMIC_OP_USB_GET,     UKE_PMIC_USB_PROP_ONLINE },
         { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_FULL_DESIGN },
         { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_FULL_CHARGE },
+        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_TEMP }
+    };
+    ULONGLONG start = UkeBattNowMs();
+    ULONGLONG deadline = start + UKE_BATT_CORE_BUDGET_MS;
+    ULONGLONG received = 0U;
+    UKE_PMIC_CAP_RESULT result = UKE_PMIC_CAP_MISSING;
+    uke_i32 raw = 0;
+    ULONG i;
+    const ULONG powerGroup = UKE_PMIC_VALID_VOLTAGE | UKE_PMIC_VALID_CURRENT | UKE_PMIC_VALID_USB_ONLINE;
+
+    Ctx->CoreRefreshPending = FALSE;
+    Ctx->LastCoreStartMs = start;
+    if (Ctx->AdspDevObj != NULL && KeReadStateEvent(&Ctx->AdspRemoveEvent) != 0) {
+        /* Finish this round on BCL before attempting a new open after query-remove. */
+        UkeBattCloseAdspTarget(Ctx);
+    } else if ((!Ctx->MaintainingGlink || Ctx->AdspDevObj != NULL) && UkeBattEnsureAdspOpen(Ctx)) {
+        for (i = 0U; i < ARRAYSIZE(props) && UkeBattCanUseAdsp(Ctx) &&
+             UkeBattMsRemaining(deadline) != 0U; ++i) {
+            uke_i32 value = 0;
+            NTSTATUS st = UkeBattQueryPmicGlinkProp(Ctx, props[i].Op, props[i].Prop, &value, deadline);
+            if (props[i].Op == UKE_PMIC_OP_BATTERY_GET && props[i].Prop == UKE_PMIC_BATT_PROP_CAPACITY) {
+                if (NT_SUCCESS(st)) {
+                    raw = value;
+                    received = UkeBattNowMs();
+                    result = UKE_PMIC_CAP_RECEIVED;
+                } else if (st == STATUS_IO_TIMEOUT) {
+                    result = UKE_PMIC_CAP_TIMEOUT;
+                }
+            } else if (NT_SUCCESS(st)) {
+                UkePmicApplyPropValue(Sample, props[i].Op, props[i].Prop, value);
+            }
+        }
+        /* The ADSP device may stay present while its GLINK channel goes down. */
+        if (result != UKE_PMIC_CAP_RECEIVED && (Sample->ValidMask & powerGroup) != powerGroup &&
+            NT_SUCCESS(UkeBattCallAdspIoctlBounded(Ctx, IOCTL_UKE_ADSP_GET_STATUS, 0U,
+                       sizeof(UKE_ADSP_STATUS), min(60U, UkeBattMsRemaining(deadline))))) {
+            const UKE_ADSP_STATUS *status = (const UKE_ADSP_STATUS *)&Ctx->WireMessage;
+            if ((status->ChannelUpMask & (1U << UKE_ADSP_CH_PMIC_RTR)) == 0U) {
+                UkeBattCloseAdspTarget(Ctx);
+                RtlZeroMemory(Sample, sizeof(*Sample));
+                result = UKE_PMIC_CAP_MISSING;
+            }
+        }
+    }
+    if (KeReadStateEvent(&Ctx->AdspRemoveEvent) != 0) {
+        UkeBattCloseAdspTarget(Ctx);
+        RtlZeroMemory(Sample, sizeof(*Sample));
+        result = UKE_PMIC_CAP_MISSING;
+    }
+    {
+        ULONGLONG now = UkeBattNowMs();
+        Ctx->LastGlinkRoundMs = (ULONG)(now - start);
+        Ctx->SocSource = UkePmicResolveCapacity(&Ctx->SocCache, Sample, result, raw, received, now);
+        Ctx->SocAgeMs = Ctx->SocSource == UKE_SOC_NONE ? UKE_SOC_AGE_UNKNOWN :
+            UkePmicCapacityAgeMs(&Ctx->SocCache, now);
+    }
+    Ctx->PmicGlinkOk = Ctx->SocSource == UKE_SOC_GLINK_FRESH || (Sample->ValidMask & powerGroup) == powerGroup;
+}
+
+static VOID UkeBattMergeCore(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    UKE_PMIC_BATT_DATA *data = &Ctx->PmicData;
+    const UKE_PMIC_BATT_DATA *core = &Ctx->CoreData;
+
+    data->ValidMask = (data->ValidMask & ~UKE_PMIC_CORE_MASK) | core->ValidMask;
+    data->Status = core->Status;
+    data->SocPercent = core->SocPercent;
+    data->SocCentiPct = core->SocCentiPct;
+    data->LastNonZeroSoc = core->LastNonZeroSoc;
+    data->OcvMv = core->OcvMv;
+    data->VoltageMv = core->VoltageMv;
+    data->CurrentMa = core->CurrentMa;
+    data->TempCentiC = core->TempCentiC;
+    data->TempValid = core->TempValid;
+    data->FullMah = core->FullMah;
+    data->DesignMah = core->DesignMah;
+    data->UsbOnline = core->UsbOnline;
+}
+
+static VOID UkeBattPollExtended(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    static const ULONG penProps[] = {
+        UKE_PMIC_XM_PROP_PEN_MAC_LO, UKE_PMIC_XM_PROP_PEN_MAC_HI, UKE_PMIC_XM_PROP_PEN_SOC,
+        UKE_PMIC_XM_PROP_PEN_HALL3, UKE_PMIC_XM_PROP_PEN_HALL4,
+        UKE_PMIC_XM_PROP_PEN_TX_STATE, UKE_PMIC_XM_PROP_PEN_TX_VOLTAGE, UKE_PMIC_XM_PROP_PEN_TX_CURRENT
+    };
+    static const struct { uke_u32 Op; uke_u32 Prop; } kProps[] = {
+        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CHARGE_TYPE },
+        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_SOH },
+        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_THERMAL_LEVEL },
+        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CHG_CTRL_LIM },
+        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CHARGE_COUNTER },
+        { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CYCLE_COUNT },
         { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_TIME_TO_FULL },
         { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_TIME_TO_EMPTY },
-        { UKE_PMIC_OP_USB_GET,     UKE_PMIC_USB_PROP_ONLINE },
         { UKE_PMIC_OP_USB_GET,     UKE_PMIC_USB_PROP_VOLTAGE_NOW },
         { UKE_PMIC_OP_USB_GET,     UKE_PMIC_USB_PROP_VOLTAGE_MAX },
         { UKE_PMIC_OP_USB_GET,     UKE_PMIC_USB_PROP_CURRENT_NOW },
@@ -1266,222 +1363,194 @@ static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_NIGHT_CHARGING },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_CHARGE_CONTROL_EN },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PDO2 },
-        /* Pen dock identity/presence (XM_GET 0x50, verified live in pen-pmic-attached.json) */
-        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_MAC_LO },
-        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_MAC_HI },
-        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_SOC },
-        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_HALL3 },
-        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PEN_HALL4 }
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_ADAPTER_SVID },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_ADAPTER_ID },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_CURRENT_STATE },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_INPUT_SUSPEND },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_REAL_TYPE },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_CP_MODE },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_CP_BUS_CURRENT },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_CP_SLAVE_CURRENT },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_CP_BUS_VOLTAGE }
     };
-    ULONG i, hits = 0U, consecFail = 0U;
-    UKE_PMIC_BATT_DATA sample = { 0 };
+    ULONGLONG deadline = UkeBattNowMs() + UKE_BATT_EXT_BUDGET_MS;
+    ULONGLONG gen = Ctx->SocCache.GlinkGen;
+    ULONG i;
+    uke_i32 value;
 
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return;
+    if ((Ctx->CoreData.ValidMask & UKE_PMIC_VALID_USB_ONLINE) != 0U && Ctx->CoreData.UsbOnline == 0U) {
+        Ctx->PmicData.ChargePumpValidMask = 0U;
     }
-    sample.LastNonZeroSoc = Ctx->PmicData.LastNonZeroSoc;
-    for (i = 0U; i < ARRAYSIZE(kProps); ++i) {
-        uke_i32 v = 0;
-        BOOLEAN timedOut = FALSE;
-        if (UkeBattQueryPmicGlinkPropEx(Ctx, kProps[i].Op, kProps[i].Prop, &v, &timedOut)) {
-            UkePmicApplyPropValue(&sample, kProps[i].Op, kProps[i].Prop, v);
-            hits++;
-            consecFail = 0U;
-        } else if (timedOut) {
-            consecFail++;
-            if (i == 0U || consecFail >= 2U) {
-                /* ADSP transport timed out; abort remaining props to keep DataLock bounded */
-                break;
-            }
+    Ctx->PmicData.PenValidMask = 0U;
+    Ctx->PmicData.PenTxValidMask = 0U;
+    Ctx->PmicData.PenCharging = 0U;
+    for (i = 0U; i < ARRAYSIZE(penProps) && UkeBattCanUseAdsp(Ctx) &&
+         UkeBattMsRemaining(deadline) != 0U; ++i) {
+        if (i == 5U && ((Ctx->PmicData.PenValidMask & UKE_PEN_VALID_HALL3) == 0U || Ctx->PmicData.PenHall3 != 0U)) {
+            break;
         }
-    }
-    if (sample.UsbOnline != 0U) {
-        static const ULONG usbExtProps[] = {
-            UKE_PMIC_XM_PROP_ADAPTER_SVID,
-            UKE_PMIC_XM_PROP_ADAPTER_ID,
-            UKE_PMIC_XM_PROP_CURRENT_STATE,
-            UKE_PMIC_XM_PROP_INPUT_SUSPEND,
-            UKE_PMIC_XM_PROP_REAL_TYPE
-        };
-        for (i = 0U; i < ARRAYSIZE(usbExtProps); ++i) {
-            uke_i32 value;
-            if (UkeBattQueryPmicGlinkProp(Ctx, UKE_PMIC_OP_XM_GET, usbExtProps[i], &value)) {
-                UkePmicApplyPropValue(&sample, UKE_PMIC_OP_XM_GET, usbExtProps[i], value);
-            }
+        if (NT_SUCCESS(UkeBattQueryPmicGlinkProp(Ctx, UKE_PMIC_OP_XM_GET, penProps[i], &value, deadline))) {
+            UkePmicApplyPropValue(&Ctx->PmicData, UKE_PMIC_OP_XM_GET, penProps[i], value);
+        }
+        UkeBattServiceCore(Ctx);
+        if (gen != Ctx->SocCache.GlinkGen) {
+            return;
         }
     }
-    if (sample.UsbOnline != 0U && sample.UsbRealType == UKE_USB_REAL_TYPE_PD_PPS) {
-        static const ULONG chargePumpProps[] = {
-            UKE_PMIC_XM_PROP_CP_MODE,
-            UKE_PMIC_XM_PROP_CP_BUS_CURRENT,
-            UKE_PMIC_XM_PROP_CP_SLAVE_CURRENT,
-            UKE_PMIC_XM_PROP_CP_BUS_VOLTAGE
-        };
-        for (i = 0U; i < ARRAYSIZE(chargePumpProps); ++i) {
-            uke_i32 value;
-            if (UkeBattQueryPmicGlinkProp(Ctx, UKE_PMIC_OP_XM_GET, chargePumpProps[i], &value)) {
-                UkePmicApplyPropValue(&sample, UKE_PMIC_OP_XM_GET, chargePumpProps[i], value);
-            }
-        }
-    }
-    if ((sample.PenValidMask & UKE_PEN_VALID_HALL3) != 0U && sample.PenHall3 == 0U) {
-        static const ULONG penTxProps[] = {
-            UKE_PMIC_XM_PROP_PEN_TX_STATE,
-            UKE_PMIC_XM_PROP_PEN_TX_VOLTAGE,
-            UKE_PMIC_XM_PROP_PEN_TX_CURRENT
-        };
-        for (i = 0U; i < ARRAYSIZE(penTxProps); ++i) {
-            uke_i32 value;
-            if (UkeBattQueryPmicGlinkProp(Ctx, UKE_PMIC_OP_XM_GET, penTxProps[i], &value)) {
-                UkePmicApplyPropValue(&sample, UKE_PMIC_OP_XM_GET, penTxProps[i], value);
-            }
-        }
-    }
-    sample.PenCharging = (uke_u8)UkePmicIsPenCharging(&sample);
-    if ((sample.ValidMask & (1U << 2)) == 0U && (Ctx->PmicData.ValidMask & (1U << 2)) != 0U && hits >= 2U) {
-        uke_u32 vbat = ((sample.ValidMask & (1U << 3)) != 0U) ? sample.VoltageMv : Ctx->PmicData.VoltageMv;
-        sample.SocCentiPct = Ctx->PmicData.SocCentiPct;
-        sample.SocPercent = UkePmicComputeOemSocPercentEx(sample.SocCentiPct, vbat, sample.LastNonZeroSoc, 1U);
-        sample.ValidMask |= (1U << 2);
-    }
-    Ctx->PmicData = sample;
-    Ctx->PmicGlinkOk = (hits >= 3U);
-    if (Ctx->PmicGlinkOk) {
-        uke_u32 desiredTherm;
-        uke_u32 wantPause = 0U, wantNight = 0U;
-        uke_u32 wantChgEn;
+    Ctx->PmicData.PenCharging = (uke_u8)UkePmicIsPenCharging(&Ctx->PmicData);
+    for (i = 0U; i < ARRAYSIZE(kProps) && UkeBattCanUseAdsp(Ctx) &&
+         UkeBattMsRemaining(deadline) != 0U; ++i) {
+        ULONG next = Ctx->NextExtProperty;
+        ULONG prop = kProps[next].Prop;
+        ULONG op = kProps[next].Op;
 
-        UkeBattUpdateCapacityInfoLocked(Ctx);
-        /* 1. One-shot ADSP charger_pd notification enable handshake (matches battery_chg_notify_enable) */
-        if (!Ctx->PmicNotifyEnabled) {
-            uke_u8 enBuf[UKE_PMIC_NOTIFY_REQ_BYTES];
-            (void)UkePmicBuildEnableNotifyReq(enBuf);
-            if (UkeBattSendPmicGlinkRaw(Ctx, enBuf, sizeof(enBuf))) {
-                Ctx->PmicNotifyEnabled = TRUE;
-                Ctx->LastAppliedThermalLevel = 0xFFFFFFFFU;
-                Ctx->LastAppliedNightChg = 0U;
-                Ctx->LastAppliedChgCtrlEn = 1U;
+        Ctx->NextExtProperty = (next + 1U) % ARRAYSIZE(kProps);
+        if (op == UKE_PMIC_OP_XM_GET) {
+            if ((prop == UKE_PMIC_XM_PROP_ADAPTER_SVID || prop == UKE_PMIC_XM_PROP_ADAPTER_ID ||
+                 prop == UKE_PMIC_XM_PROP_CURRENT_STATE || prop == UKE_PMIC_XM_PROP_INPUT_SUSPEND ||
+                 prop == UKE_PMIC_XM_PROP_REAL_TYPE) && Ctx->CoreData.UsbOnline == 0U) {
+                continue;
+            }
+            if ((prop == UKE_PMIC_XM_PROP_CP_MODE || prop == UKE_PMIC_XM_PROP_CP_BUS_CURRENT ||
+                 prop == UKE_PMIC_XM_PROP_CP_SLAVE_CURRENT || prop == UKE_PMIC_XM_PROP_CP_BUS_VOLTAGE) &&
+                (Ctx->CoreData.UsbOnline == 0U || Ctx->PmicData.UsbRealType != UKE_USB_REAL_TYPE_PD_PPS)) {
+                Ctx->PmicData.ChargePumpValidMask = 0U;
+                continue;
             }
         }
-
-        /* 1a. PMIC GLINK PAN Alt-Mode notification enable BEFORE UCSI PPM_RESET so reset-triggered PAN events are captured */
-        if (!Ctx->PanNotifyEnabled) {
-            uke_u8 panBuf[UKE_PMIC_PAN_REQ_BYTES];
-            (void)UkePmicBuildPanReq(UKE_PMIC_PAN_CMD_ENABLE, panBuf);
-            if (UkeBattSendPmicGlinkRaw(Ctx, panBuf, sizeof(panBuf))) {
-                Ctx->PanNotifyEnabled = TRUE;
-                UkeBattDrainPanRxLocked(Ctx, 8U, 150U, 20U);
+        if (NT_SUCCESS(UkeBattQueryPmicGlinkProp(Ctx, op, prop, &value, deadline))) {
+            UkePmicApplyPropValue(&Ctx->PmicData, op, prop, value);
+        } else if (op == UKE_PMIC_OP_BATTERY_GET) {
+            if (prop == UKE_PMIC_BATT_PROP_THERMAL_LEVEL) {
+                Ctx->PmicData.ValidMask &= ~(1U << 19);
+            } else if (prop == UKE_PMIC_BATT_PROP_TIME_TO_EMPTY) {
+                Ctx->PmicData.TimeToEmptySec = 0;
             }
         }
-
-        /* 1b. Retryable PMIC GLINK UCSI (owner 32779) PPM reset & notification enable */
-        if (!Ctx->UcsiReady && Ctx->UcsiInitAttempts < 10U) {
-            UkeBattInitUcsiLocked(Ctx);
-            if (Ctx->UcsiReady && Ctx->PanNotifyEnabled && Ctx->AdspDevObj != NULL) {
-                UkeBattDrainPanRxLocked(Ctx, 16U, 250U, 25U);
-            }
-        }
-
-        desiredTherm = UkePmicSelectThermalLevelEx(
-            Ctx->PmicData.TempCentiC, Ctx->PmicData.TempValid, Ctx->ChargeSpeedMode);
-        if (Ctx->PmicData.UsbOnline != 0U && Ctx->PmicData.TempValid != 0U &&
-            (Ctx->PmicData.ValidMask & (1U << 19)) != 0U &&
-            (Ctx->PrevUsbOnline == 0U || desiredTherm != Ctx->LastAppliedThermalLevel ||
-             Ctx->PmicData.ThermalLevel != desiredTherm)) {
-            if (UkeBattSetPmicGlinkProp(Ctx, UKE_PMIC_OP_BATTERY_SET, UKE_PMIC_BATT_PROP_THERMAL_LEVEL, desiredTherm)) {
-                Ctx->LastAppliedThermalLevel = desiredTherm;
-            }
-        }
-
-        UkePmicComputeChargeLimitAction(
-            Ctx->PmicData.UsbOnline,
-            Ctx->PmicData.SocPercent,
-            Ctx->ChargeLimitPct,
-            Ctx->ChargeLimitPaused,
-            &wantPause,
-            &wantNight
-        );
-        Ctx->ChargeLimitPaused = wantPause;
-        wantChgEn = wantPause ? 0U : 1U;
-        if (wantNight != 0U || Ctx->LastAppliedNightChg == 1U) {
-            if (wantNight != Ctx->LastAppliedNightChg) {
-                if (UkeBattSetPmicGlinkProp(Ctx, UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_NIGHT_CHARGING, wantNight)) {
-                    Ctx->LastAppliedNightChg = wantNight;
-                }
-            }
-        }
-        if (wantChgEn == 0U || Ctx->LastAppliedChgCtrlEn == 0U) {
-            if (wantChgEn != Ctx->LastAppliedChgCtrlEn) {
-                if (UkeBattSetPmicGlinkProp(Ctx, UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_CHARGE_CONTROL_EN, wantChgEn)) {
-                    Ctx->LastAppliedChgCtrlEn = wantChgEn;
-                }
-            }
-        }
-        Ctx->PrevUsbOnline = Ctx->PmicData.UsbOnline;
-
-        if ((Ctx->PmicData.ValidMask & (1U << 17)) != 0U) {
-            Ctx->Diag.OcvMv = Ctx->PmicData.OcvMv;
-        }
-        if ((Ctx->PmicData.ValidMask & (1U << 3)) != 0U) {
-            Ctx->Diag.VbatMv = Ctx->PmicData.VoltageMv;
-        }
-        if ((Ctx->PmicData.ValidMask & (1U << 4)) != 0U) {
-            Ctx->Diag.IbatMa = -Ctx->PmicData.CurrentMa; /* Diag.IbatMa uses discharge-positive */
-        }
-        /* Match HyperOS/Android battery percentage 1:1 (exact OEM truncated UI SoC + 3200 mV guard) */
-        if ((Ctx->PmicData.ValidMask & (1U << 2)) != 0U) {
-            Ctx->Diag.SocPercent = Ctx->PmicData.SocPercent;
-            /* Keep fallback filter anchored to live OEM SoC so zero jump if ADSP ever restarts */
-            Ctx->FilterState.StableSocPercent = Ctx->PmicData.SocPercent;
-        }
-        if ((Ctx->PmicData.ValidMask & (1U << 12)) != 0U) {
-            Ctx->Diag.UsbPresent = Ctx->PmicData.UsbOnline;
-        }
-        if ((Ctx->PmicData.ValidMask & (1U << 4)) != 0U) {
-            uke_u32 ps = 0U;
-            uke_i32 chgMa = Ctx->PmicData.CurrentMa; /* >0 charging, <0 discharging */
-            if (Ctx->Diag.UsbPresent != 0U) {
-                ps |= UKE_BATT_POWER_ON_LINE;
-                if (chgMa > 20 && Ctx->Diag.SocPercent < 100U) {
-                    ps |= UKE_BATT_CHARGING;
-                } else if (chgMa < -50) {
-                    /* Weak USB source where system load exceeds input current: net battery discharge */
-                    ps |= UKE_BATT_DISCHARGING;
-                    if (Ctx->Diag.SocPercent <= 5U) {
-                        ps |= UKE_BATT_CRITICAL;
-                    }
-                }
-            } else {
-                ps |= UKE_BATT_DISCHARGING;
-                if (Ctx->Diag.SocPercent <= 5U) {
-                    ps |= UKE_BATT_CRITICAL;
-                }
-            }
-            Ctx->Diag.PowerState = ps;
-            Ctx->Diag.RateMw = (uke_i32)(((uke_i64)chgMa * (uke_i64)Ctx->Diag.VbatMv) / 1000LL);
-        }
-    }
-
-    /* Drain pending unsolicited PMIC GLINK PAN/UCSI notifications on PMIC_RTR_ADSP_APPS */
-    if (Ctx->PanNotifyEnabled && Ctx->AdspDevObj != NULL) {
-        UkeBattDrainPanRxLocked(Ctx, 8U, 15U, 10U);
-    }
-    if (Ctx->UcsiReady && Ctx->UcsiRefreshPending) {
-        Ctx->UcsiRefreshPending = FALSE;
-        (void)UkeBattUcsiQueryStatusLocked(Ctx);
-        if (Ctx->PanNotifyEnabled && Ctx->AdspDevObj != NULL) {
-            UkeBattDrainPanRxLocked(Ctx, 8U, 15U, 10U);
+        UkeBattServiceCore(Ctx);
+        if (gen != Ctx->SocCache.GlinkGen) {
+            return;
         }
     }
 }
 
-static VOID UkeBattSampleLocked(_Inout_ UKE_BATT_CTX *Ctx)
+static VOID UkeBattApplyChargePolicy(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    ULONG speedMode, limitPct, paused;
+    uke_u32 desiredTherm, wantPause = 0U, wantNight = 0U, wantChgEn;
+
+    WdfWaitLockAcquire(Ctx->DataLock, NULL);
+    if (InterlockedExchange(&Ctx->PolicyChanged, 0L) != 0L) {
+        Ctx->LastAppliedThermalLevel = 0xFFFFFFFFU;
+    }
+    speedMode = Ctx->ChargeSpeedMode;
+    limitPct = Ctx->ChargeLimitPct;
+    paused = Ctx->ChargeLimitPaused;
+    WdfWaitLockRelease(Ctx->DataLock);
+
+    desiredTherm = UkePmicSelectThermalLevelEx(
+        Ctx->PmicData.TempCentiC, Ctx->PmicData.TempValid, speedMode);
+    if (Ctx->PmicData.UsbOnline != 0U && Ctx->PmicData.TempValid != 0U &&
+        (Ctx->PmicData.ValidMask & (1U << 19)) != 0U &&
+        (Ctx->PrevUsbOnline == 0U || desiredTherm != Ctx->LastAppliedThermalLevel ||
+         Ctx->PmicData.ThermalLevel != desiredTherm)) {
+        if (UkeBattSetPmicGlinkProp(Ctx, UKE_PMIC_OP_BATTERY_SET, UKE_PMIC_BATT_PROP_THERMAL_LEVEL, desiredTherm)) {
+            Ctx->LastAppliedThermalLevel = desiredTherm;
+        }
+    }
+
+    /* Missing gauge data must not release a charge limit or select a new limit state. */
+    if ((Ctx->PmicData.ValidMask & UKE_PMIC_VALID_USB_ONLINE) == 0U ||
+        (Ctx->PmicData.UsbOnline != 0U && (Ctx->PmicData.ValidMask & UKE_PMIC_VALID_CAPACITY) == 0U)) {
+        return;
+    }
+    UkePmicComputeChargeLimitAction(
+        Ctx->PmicData.UsbOnline,
+        Ctx->PmicData.SocPercent,
+        limitPct,
+        paused,
+        &wantPause,
+        &wantNight
+    );
+    WdfWaitLockAcquire(Ctx->DataLock, NULL);
+    Ctx->ChargeLimitPaused = wantPause;
+    WdfWaitLockRelease(Ctx->DataLock);
+    wantChgEn = wantPause ? 0U : 1U;
+    if (wantNight != 0U || Ctx->LastAppliedNightChg == 1U) {
+        if (wantNight != Ctx->LastAppliedNightChg) {
+            if (UkeBattSetPmicGlinkProp(Ctx, UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_NIGHT_CHARGING, wantNight)) {
+                Ctx->LastAppliedNightChg = wantNight;
+            }
+        }
+    }
+    if (wantChgEn == 0U || Ctx->LastAppliedChgCtrlEn == 0U) {
+        if (wantChgEn != Ctx->LastAppliedChgCtrlEn) {
+            if (UkeBattSetPmicGlinkProp(Ctx, UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_CHARGE_CONTROL_EN, wantChgEn)) {
+                Ctx->LastAppliedChgCtrlEn = wantChgEn;
+            }
+        }
+    }
+    Ctx->PrevUsbOnline = Ctx->PmicData.UsbOnline;
+
+}
+
+static VOID UkeBattMaintainGlink(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    ULONGLONG gen = Ctx->SocCache.GlinkGen;
+
+    if (!UkeBattCanUseAdsp(Ctx)) {
+        return;
+    }
+    if (!Ctx->PmicNotifyEnabled) {
+        uke_u8 req[UKE_PMIC_NOTIFY_REQ_BYTES];
+        (void)UkePmicBuildEnableNotifyReq(req);
+        Ctx->PmicNotifyEnabled = UkeBattSendPmicGlinkRaw(Ctx, req, sizeof(req));
+    }
+    /* Enable PAN before PPM_RESET so reset-triggered PAN events are dispatched. */
+    if (!Ctx->PanNotifyEnabled) {
+        uke_u8 req[UKE_PMIC_PAN_REQ_BYTES];
+        (void)UkePmicBuildPanReq(UKE_PMIC_PAN_CMD_ENABLE, req);
+        Ctx->PanNotifyEnabled = UkeBattSendPmicGlinkRaw(Ctx, req, sizeof(req));
+        if (Ctx->PanNotifyEnabled) {
+            UkeBattDrainGlinkRx(Ctx, 8U, 75U, 10U);
+        }
+    }
+    UkeBattServiceCore(Ctx);
+    UkeBattPollExtended(Ctx);
+    if (gen != Ctx->SocCache.GlinkGen || !UkeBattCanUseAdsp(Ctx)) {
+        return;
+    }
+    UkeBattMergeCore(Ctx);
+    UkeBattApplyChargePolicy(Ctx);
+    UkeBattServiceCore(Ctx);
+    if (gen != Ctx->SocCache.GlinkGen || !UkeBattCanUseAdsp(Ctx)) {
+        return;
+    }
+    if (!Ctx->UcsiReady && Ctx->UcsiInitAttempts < 10U) {
+        UkeBattInitUcsi(Ctx);
+        if (Ctx->UcsiReady && Ctx->PanNotifyEnabled) {
+            UkeBattDrainGlinkRx(Ctx, 16U, 250U, 25U);
+        }
+    }
+    if (gen != Ctx->SocCache.GlinkGen || !UkeBattCanUseAdsp(Ctx)) {
+        return;
+    }
+    UkeBattDrainGlinkRx(Ctx, 8U, 15U, 10U);
+    if (Ctx->UcsiReady && Ctx->UcsiRefreshPending) {
+        Ctx->UcsiRefreshPending = FALSE;
+        (void)UkeBattUcsiQueryStatus(Ctx);
+        UkeBattDrainGlinkRx(Ctx, 8U, 15U, 10U);
+    }
+}
+
+static VOID UkeBattReadBcl(_Inout_ UKE_BATT_CTX *Ctx, _In_ const UKE_PMIC_BATT_DATA *Core)
 {
     uke_u8 vbatBuf[2] = { 0U, 0U };
     uke_u8 ibatBuf[2] = { 0U, 0U };
     ULONG readLen = (Ctx->Diag.DigMajor >= 5U) ? 2U : 1U;
-    uke_u32 vbatMv = Ctx->HasValidVbat ? Ctx->Diag.VbatMv : UKE_BATT_DEFAULT_VBAT_MV;
-    uke_i32 ibatMa = Ctx->HasValidSample ? Ctx->Diag.IbatMa : 0;
+    uke_u32 vbatMv = 0U;
+    uke_i32 ibatMa = 0;
+    BOOLEAN ibatValid = FALSE;
     NTSTATUS st;
 
     st = UkeBattReadRegBytes(Ctx, UKE_BCL_REG_VBAT_ADC, vbatBuf, readLen);
@@ -1489,9 +1558,11 @@ static VOID UkeBattSampleLocked(_Inout_ UKE_BATT_CTX *Ctx)
         uke_u32 rawV = (readLen == 2U) ? ((uke_u32)vbatBuf[0] | (((uke_u32)vbatBuf[1]) << 8U)) : (uke_u32)vbatBuf[0];
         uke_u32 decodedMv = 0U;
         Ctx->Diag.RawVbat = rawV;
-        if (UkeBclDecodeVbatMv((uke_u8)Ctx->Diag.DigMajor, vbatBuf, &decodedMv) != 0 && decodedMv >= 2500U) {
+        if (UkeBclDecodeVbatMv((uke_u8)Ctx->Diag.DigMajor, vbatBuf, &decodedMv) != 0 &&
+            decodedMv >= 2500U && decodedMv <= 5500U) {
             vbatMv = decodedMv;
-            Ctx->HasValidVbat = TRUE;
+        } else {
+            Ctx->Diag.ReadErrors++;
         }
     } else {
         Ctx->Diag.ReadErrors++;
@@ -1511,6 +1582,9 @@ static VOID UkeBattSampleLocked(_Inout_ UKE_BATT_CTX *Ctx)
                 ibatBuf,
                 &decodedMa) != 0) {
             ibatMa = decodedMa;
+            ibatValid = TRUE;
+        } else {
+            Ctx->Diag.ReadErrors++;
         }
     } else {
         Ctx->Diag.ReadErrors++;
@@ -1547,40 +1621,172 @@ static VOID UkeBattSampleLocked(_Inout_ UKE_BATT_CTX *Ctx)
                 hwChgrActive = 1U;
             }
         }
-        Ctx->Diag.UsbPresent = hwUsbPresent;
-
-        Ctx->Diag.VbatMv = vbatMv;
-        Ctx->Diag.IbatMa = ibatMa;
-        UkeBattFilterUpdate(
-            &Ctx->FilterState,
-            vbatMv,
-            ibatMa,
-            hwValid,
-            hwUsbPresent,
-            hwChgrActive,
-            &Ctx->Diag.OcvMv,
-            &Ctx->Diag.SocPercent,
-            &Ctx->Diag.PowerState,
-            &Ctx->Diag.CapacityMwh,
-            &Ctx->Diag.RateMw
-        );
-    }
-
-    /* Overlay authoritative ADSP PMIC GLINK fuel-gauge/PD telemetry when available */
-    UkeBattPollPmicGlinkLocked(Ctx);
-    {
-        uke_u32 socCentiPct = Ctx->Diag.SocPercent * 100U;
-        if (Ctx->PmicGlinkOk && (Ctx->PmicData.ValidMask & (1U << 2)) != 0U &&
-            Ctx->PmicData.SocCentiPct > socCentiPct) {
-            socCentiPct = Ctx->PmicData.SocCentiPct;
+        if ((Core->ValidMask & UKE_PMIC_VALID_USB_ONLINE) != 0U) {
+            hwValid = 1U;
+            hwUsbPresent = Core->UsbOnline;
         }
-        Ctx->Diag.CapacityMwh = UkeBattCapacityMwh(UkeBattGetEffectiveFullMwh(Ctx), socCentiPct);
+        if ((Core->ValidMask & UKE_PMIC_VALID_CURRENT) != 0U) {
+            ibatMa = -Core->CurrentMa;
+            ibatValid = TRUE;
+            hwChgrActive = (Core->CurrentMa > 20);
+        }
+        if ((Core->ValidMask & UKE_PMIC_VALID_STATUS) != 0U && Core->Status == 2U &&
+            ibatMa < 0) {
+            ibatMa = 0;
+            hwChgrActive = 0U;
+        }
+
+        Ctx->Diag.UsbPresent = hwValid != 0U ? hwUsbPresent : (ibatMa < -UKE_BATT_CHG_THRESHOLD_MA);
+        Ctx->Diag.VbatMv = vbatMv != 0U ? vbatMv : BATTERY_UNKNOWN_VOLTAGE;
+        Ctx->Diag.IbatMa = ibatMa;
+        Ctx->Diag.OcvMv = 0U;
+        Ctx->Diag.SocPercent = 0U;
+        Ctx->Diag.PowerState = Ctx->Diag.UsbPresent != 0U ? UKE_BATT_POWER_ON_LINE : UKE_BATT_DISCHARGING;
+        Ctx->Diag.RateMw = BATTERY_UNKNOWN_RATE;
+        if (vbatMv != 0U && Ctx->SocSource == UKE_SOC_NONE) {
+            ULONGLONG now = UkeBattNowMs();
+            ULONGLONG elapsed = Ctx->LastBclSampleMs != 0U ? now - Ctx->LastBclSampleMs : 0U;
+            UkeBattFilterUpdateElapsed(&Ctx->FilterState, vbatMv, ibatMa,
+                hwValid, hwUsbPresent, hwChgrActive, elapsed,
+                &Ctx->Diag.OcvMv, &Ctx->Diag.SocPercent, &Ctx->Diag.PowerState, NULL, &Ctx->Diag.RateMw);
+            Ctx->LastBclSampleMs = now;
+            Ctx->SocSource = UKE_SOC_SPMI_FALLBACK;
+            Ctx->SocAgeMs = 0U;
+        } else {
+            Ctx->LastBclSampleMs = 0U;
+            if (Ctx->FilterState.Initialized != 0U) {
+                UkeBattFilterAnchor(&Ctx->FilterState, Ctx->FilterState.StableSocPercent, Ctx->FilterState.StablePowerState);
+            }
+            if (vbatMv != 0U) {
+                Ctx->Diag.OcvMv = UkeBattEstimateOcvMv(vbatMv, ibatMa);
+            }
+        }
+        if (!ibatValid) {
+            Ctx->Diag.RateMw = BATTERY_UNKNOWN_RATE;
+        } else if (vbatMv != 0U && Ctx->Diag.RateMw == BATTERY_UNKNOWN_RATE) {
+            Ctx->Diag.RateMw = (uke_i32)((-(uke_i64)ibatMa * vbatMv) / 1000LL);
+        }
+    }
+}
+
+static VOID UkeBattSampleCore(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    UKE_PMIC_BATT_DATA core = { 0 };
+
+    UkeBattPollCore(Ctx, &core);
+    if (KeReadStateEvent(&Ctx->StopEvent) != 0) {
+        return;
+    }
+    UkeBattReadBcl(Ctx, &core);
+    if ((core.ValidMask & UKE_PMIC_VALID_OCV) != 0U) {
+        Ctx->Diag.OcvMv = core.OcvMv;
+    }
+    if ((core.ValidMask & UKE_PMIC_VALID_VOLTAGE) != 0U) {
+        Ctx->Diag.VbatMv = core.VoltageMv;
+    }
+    if ((core.ValidMask & UKE_PMIC_VALID_CAPACITY) != 0U) {
+        Ctx->Diag.SocPercent = core.SocPercent;
+    }
+    if ((core.ValidMask & (UKE_PMIC_VALID_STATUS | UKE_PMIC_VALID_CURRENT | UKE_PMIC_VALID_USB_ONLINE)) != 0U) {
+        ULONG power = Ctx->Diag.UsbPresent != 0U ? UKE_BATT_POWER_ON_LINE : 0U;
+        const ULONG status = core.Status;
+        if ((core.ValidMask & UKE_PMIC_VALID_USB_ONLINE) == 0U && status == 1U) {
+            power |= UKE_BATT_POWER_ON_LINE;
+        }
+        if (power == 0U || status == 2U || core.CurrentMa < -50) {
+            power |= UKE_BATT_DISCHARGING;
+        } else if ((status == 1U || core.CurrentMa > 20) && Ctx->Diag.SocPercent < 100U) {
+            power |= UKE_BATT_CHARGING;
+        }
+        Ctx->Diag.PowerState = power;
+    }
+    if ((core.ValidMask & UKE_PMIC_VALID_CURRENT) != 0U && Ctx->Diag.VbatMv != BATTERY_UNKNOWN_VOLTAGE) {
+        Ctx->Diag.RateMw = (uke_i32)(((uke_i64)core.CurrentMa * Ctx->Diag.VbatMv) / 1000LL);
+    }
+    Ctx->Diag.PowerState &= ~UKE_BATT_CRITICAL;
+    if ((Ctx->Diag.PowerState & UKE_BATT_DISCHARGING) != 0U &&
+        Ctx->SocSource != UKE_SOC_NONE && Ctx->Diag.SocPercent <= 5U) {
+        Ctx->Diag.PowerState |= UKE_BATT_CRITICAL;
     }
 
-    Ctx->HasValidSample = TRUE;
-    Ctx->LastSampleTime100ns = KeQueryInterruptTime();
-    Ctx->PollCount += 1ULL;
-    Ctx->Diag.PollCount = (uke_u32)Ctx->PollCount;
+    WdfWaitLockAcquire(Ctx->DataLock, NULL);
+    if (KeReadStateEvent(&Ctx->StopEvent) != 0 ||
+        (Ctx->AdspDevObj != NULL && KeReadStateEvent(&Ctx->AdspRemoveEvent) != 0)) {
+        WdfWaitLockRelease(Ctx->DataLock);
+        return;
+    }
+    if ((core.ValidMask & UKE_PMIC_VALID_CAPACITY) != 0U) {
+        UkeBattFilterAnchor(&Ctx->FilterState, core.SocPercent, Ctx->Diag.PowerState);
+    }
+    Ctx->CoreData = core;
+    UkeBattMergeCore(Ctx);
+    UkeBattUpdateCapacityInfoLocked(Ctx);
+    Ctx->Snapshot.FullMwh = UkeBattGetEffectiveFullMwh(Ctx);
+    Ctx->Snapshot.DesignMwh = UkeBattGetEffectiveDesignMwh(Ctx);
+    Ctx->Diag.CapacityMwh = Ctx->SocSource == UKE_SOC_NONE ? BATTERY_UNKNOWN_CAPACITY :
+        UkeBattCapacityMwh(Ctx->Snapshot.FullMwh, Ctx->Diag.SocPercent * 100U);
+    Ctx->Diag.PollCount = (ULONG)++Ctx->PollCount;
+    Ctx->Snapshot.Diag = Ctx->Diag;
+    Ctx->Snapshot.SocSource = Ctx->SocSource;
+    if (Ctx->SocSource != UKE_SOC_NONE && Ctx->SocSource != UKE_SOC_SPMI_FALLBACK) {
+        Ctx->SocAgeMs = UkePmicCapacityAgeMs(&Ctx->SocCache, UkeBattNowMs());
+    }
+    Ctx->Snapshot.LastFreshCapacityMs = Ctx->SocCache.LastFreshCapacityMs;
+    Ctx->Snapshot.TempValid = core.TempValid;
+    Ctx->Snapshot.TempCentiC = core.TempCentiC;
+    WdfWaitLockRelease(Ctx->DataLock);
+}
+
+static ULONG UkeBattSnapshotCapacity(_In_ const UKE_BATT_SNAPSHOT *Snapshot)
+{
+    if ((Snapshot->SocSource == UKE_SOC_GLINK_FRESH || Snapshot->SocSource == UKE_SOC_GLINK_CACHED) &&
+        UkeBattNowMs() - Snapshot->LastFreshCapacityMs > UKE_PMIC_CAPACITY_GRACE_MS) {
+        return BATTERY_UNKNOWN_CAPACITY;
+    }
+    return Snapshot->Diag.CapacityMwh;
+}
+
+static VOID UkeBattNotifySnapshot(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    PVOID classData = NULL;
+    ULONG tag, power, capacity;
+
+    WdfWaitLockAcquire(Ctx->DataLock, NULL);
+    tag = Ctx->BatteryTag;
+    power = Ctx->Snapshot.Diag.PowerState;
+    capacity = UkeBattSnapshotCapacity(&Ctx->Snapshot);
+    if (KeReadStateEvent(&Ctx->StopEvent) == 0 && Ctx->ClassData != NULL &&
+        UkeBattShouldNotify(tag, power, capacity,
+            Ctx->LastNotifiedTag, Ctx->LastNotifiedPower, Ctx->LastNotifiedCapacity,
+            Ctx->NotifyActive, Ctx->NotifyPending, Ctx->NotifyState.PowerState,
+            Ctx->NotifyState.LowCapacity, Ctx->NotifyState.HighCapacity)) {
+        classData = Ctx->ClassData;
+        Ctx->NotifyPending = FALSE;
+        Ctx->LastNotifiedTag = tag;
+        Ctx->LastNotifiedPower = power;
+        Ctx->LastNotifiedCapacity = capacity;
+    }
+    WdfWaitLockRelease(Ctx->DataLock);
+    if (classData != NULL) {
+        (void)BatteryClassStatusNotify(classData);
+    }
+}
+
+static VOID UkeBattServiceCore(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    ULONGLONG age = UkeBattNowMs() - Ctx->LastCoreStartMs;
+
+    if (KeReadStateEvent(&Ctx->StopEvent) != 0) {
+        return;
+    }
+    UkeBattNotifySnapshot(Ctx);
+    if (Ctx->LastCoreStartMs == 0U || age >= UKE_BATT_POLL_INTERVAL_MS ||
+        (Ctx->CoreRefreshPending && age >= UKE_BATT_NOTIFY_MIN_MS) ||
+        (Ctx->AdspDevObj != NULL && KeReadStateEvent(&Ctx->AdspRemoveEvent) != 0)) {
+        UkeBattSampleCore(Ctx);
+    }
+    UkeBattNotifySnapshot(Ctx);
+    UkeBattPublishPanEvents(Ctx);
 }
 
 static NTSTATUS UkeBattQueryTag(_In_ PVOID Context, _Out_ PULONG BatteryTag)
@@ -1641,6 +1847,7 @@ static NTSTATUS UkeBattQueryInformation(
 
     PUKE_BATT_CTX ctx = (PUKE_BATT_CTX)Context;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    UKE_BATT_SNAPSHOT snapshot;
 
     if (ctx == NULL || ReturnedLength == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -1650,6 +1857,7 @@ static NTSTATUS UkeBattQueryInformation(
     if (!UkeBattLockForTag(ctx, BatteryTag)) {
         return STATUS_NO_SUCH_DEVICE;
     }
+    snapshot = ctx->Snapshot;
     WdfWaitLockRelease(ctx->DataLock);
 
     switch (Level) {
@@ -1670,22 +1878,12 @@ static NTSTATUS UkeBattQueryInformation(
         info.Chemistry[1] = 'I';
         info.Chemistry[2] = 'P';
         info.Chemistry[3] = 0;
-        if (!UkeBattLockForTag(ctx, BatteryTag)) {
-            return STATUS_NO_SUCH_DEVICE;
-        }
-        {
-            uke_u32 designMwh = UkeBattGetEffectiveDesignMwh(ctx);
-            uke_u32 fullMwh   = UkeBattGetEffectiveFullMwh(ctx);
-            uke_u32 cycles    = (ctx->PmicGlinkOk && (ctx->PmicData.ValidMask & (1U << 7)) != 0U)
-                                ? ctx->PmicData.Cycles : UKE_BATT_CYCLE_COUNT;
-            info.DesignedCapacity    = designMwh;
-            info.FullChargedCapacity = fullMwh;
-            info.DefaultAlert1       = (fullMwh * 5U) / 100U;
-            info.DefaultAlert2       = (fullMwh * 10U) / 100U;
-            info.CriticalBias        = 0U;
-            info.CycleCount          = cycles;
-        }
-        WdfWaitLockRelease(ctx->DataLock);
+        info.DesignedCapacity    = snapshot.DesignMwh;
+        info.FullChargedCapacity = snapshot.FullMwh;
+        info.DefaultAlert1       = (snapshot.FullMwh * 5U) / 100U;
+        info.DefaultAlert2       = (snapshot.FullMwh * 10U) / 100U;
+        info.CriticalBias        = 0U;
+        info.CycleCount          = snapshot.Cycles;
         RtlCopyMemory(Buffer, &info, sizeof(info));
         status = STATUS_SUCCESS;
         break;
@@ -1694,7 +1892,6 @@ static NTSTATUS UkeBattQueryInformation(
     case BatteryGranularityInformation:
     {
         BATTERY_REPORTING_SCALE scale;
-        uke_u32 fullMwh;
         *ReturnedLength = (ULONG)sizeof(scale);
         if (BufferLength < sizeof(scale)) {
             return STATUS_BUFFER_TOO_SMALL;
@@ -1702,13 +1899,8 @@ static NTSTATUS UkeBattQueryInformation(
         if (Buffer == NULL) {
             return STATUS_INVALID_PARAMETER;
         }
-        if (!UkeBattLockForTag(ctx, BatteryTag)) {
-            return STATUS_NO_SUCH_DEVICE;
-        }
-        fullMwh = UkeBattGetEffectiveFullMwh(ctx);
-        WdfWaitLockRelease(ctx->DataLock);
-        scale.Granularity = fullMwh / 1000U; /* 0.1% granularity matching OEM 0.01% fuel gauge */
-        scale.Capacity = fullMwh;
+        scale.Granularity = snapshot.FullMwh / 1000U;
+        scale.Capacity = snapshot.FullMwh;
         RtlCopyMemory(Buffer, &scale, sizeof(scale));
         status = STATUS_SUCCESS;
         break;
@@ -1725,21 +1917,12 @@ static NTSTATUS UkeBattQueryInformation(
             return STATUS_INVALID_PARAMETER;
         }
 
-        if (!UkeBattLockForTag(ctx, BatteryTag)) {
-            return STATUS_NO_SUCH_DEVICE;
+        ULONG capacity = UkeBattSnapshotCapacity(&snapshot);
+        if (capacity != BATTERY_UNKNOWN_CAPACITY) {
+            LONG rate = snapshot.Diag.RateMw == BATTERY_UNKNOWN_RATE ? 0 : snapshot.Diag.RateMw;
+            estSec = UkeBattEstimateRuntimeSeconds(capacity, snapshot.Diag.PowerState,
+                                                   rate, AtRate, snapshot.TimeToEmptySec);
         }
-        if ((KeQueryInterruptTime() - ctx->LastSampleTime100ns) >= UKE_BATT_STALE_100NS &&
-            InterlockedCompareExchange(&ctx->PollingActive, 1L, 1L) == 1L) {
-            UkeBattSampleLocked(ctx);
-        }
-        if (BatteryTag != ctx->BatteryTag) {
-            WdfWaitLockRelease(ctx->DataLock);
-            return STATUS_NO_SUCH_DEVICE;
-        }
-        estSec = UkeBattEstimateRuntimeSeconds(
-            ctx->Diag.CapacityMwh, ctx->Diag.PowerState, ctx->Diag.RateMw,
-            AtRate, ctx->PmicGlinkOk ? ctx->PmicData.TimeToEmptySec : 0);
-        WdfWaitLockRelease(ctx->DataLock);
 
         RtlCopyMemory(Buffer, &estSec, sizeof(estSec));
         status = STATUS_SUCCESS;
@@ -1772,14 +1955,12 @@ static NTSTATUS UkeBattQueryInformation(
         if (Buffer == NULL) {
             return STATUS_INVALID_PARAMETER;
         }
-        WdfWaitLockAcquire(ctx->DataLock, NULL);
-        if (ctx->PmicGlinkOk && ctx->PmicData.TempValid != 0U) {
-            tempTenthsK = UkePmicCentiCToTenthsKelvin(ctx->PmicData.TempCentiC);
+        if (snapshot.TempValid != 0U) {
+            tempTenthsK = UkePmicCentiCToTenthsKelvin(snapshot.TempCentiC);
             status = STATUS_SUCCESS;
         } else {
             status = STATUS_INVALID_DEVICE_REQUEST;
         }
-        WdfWaitLockRelease(ctx->DataLock);
         if (NT_SUCCESS(status)) {
             RtlCopyMemory(Buffer, &tempTenthsK, sizeof(tempTenthsK));
         }
@@ -1816,7 +1997,6 @@ static NTSTATUS UkeBattQueryStatus(
 )
 {
     PUKE_BATT_CTX ctx = (PUKE_BATT_CTX)Context;
-    ULONGLONG now;
 
     if (ctx == NULL || BatteryStatus == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -1825,18 +2005,10 @@ static NTSTATUS UkeBattQueryStatus(
         return STATUS_NO_SUCH_DEVICE;
     }
 
-    now = KeQueryInterruptTime();
-    if (!ctx->HasValidSample || (now - ctx->LastSampleTime100ns) >= UKE_BATT_STALE_100NS) {
-        UkeBattSampleLocked(ctx);
-    }
-    if (BatteryTag != ctx->BatteryTag) {
-        WdfWaitLockRelease(ctx->DataLock);
-        return STATUS_NO_SUCH_DEVICE;
-    }
-    BatteryStatus->PowerState = ctx->Diag.PowerState;
-    BatteryStatus->Capacity = ctx->Diag.CapacityMwh;
-    BatteryStatus->Voltage = ctx->Diag.VbatMv;
-    BatteryStatus->Rate = ctx->Diag.RateMw;
+    BatteryStatus->PowerState = ctx->Snapshot.Diag.PowerState;
+    BatteryStatus->Capacity = UkeBattSnapshotCapacity(&ctx->Snapshot);
+    BatteryStatus->Voltage = ctx->Snapshot.Diag.VbatMv;
+    BatteryStatus->Rate = ctx->Snapshot.Diag.RateMw;
     WdfWaitLockRelease(ctx->DataLock);
 
     return STATUS_SUCCESS;
@@ -1859,7 +2031,14 @@ static NTSTATUS UkeBattSetStatusNotify(
 
     ctx->NotifyState = *BatteryNotify;
     ctx->NotifyActive = TRUE;
+    ctx->NotifyPending = UkeBattStatusOutsideLimits(
+        ctx->Snapshot.Diag.PowerState, UkeBattSnapshotCapacity(&ctx->Snapshot), BatteryNotify->PowerState,
+        BatteryNotify->LowCapacity, BatteryNotify->HighCapacity) != 0;
+    BOOLEAN pending = ctx->NotifyPending;
     WdfWaitLockRelease(ctx->DataLock);
+    if (pending) {
+        UkeBattQueuePoll(ctx);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1871,6 +2050,7 @@ static NTSTATUS UkeBattDisableStatusNotify(_In_ PVOID Context)
     }
     WdfWaitLockAcquire(ctx->DataLock, NULL);
     ctx->NotifyActive = FALSE;
+    ctx->NotifyPending = FALSE;
     WdfWaitLockRelease(ctx->DataLock);
     return STATUS_SUCCESS;
 }
@@ -1999,8 +2179,8 @@ static VOID UkeBattEvtIoDeviceControl(
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(UKE_BATTERY_DIAG), (PVOID *)&outDiag, NULL);
         if (NT_SUCCESS(status)) {
             WdfWaitLockAcquire(ctx->DataLock, NULL);
-            UkeBattSampleLocked(ctx);
-            *outDiag = ctx->Diag;
+            *outDiag = ctx->Snapshot.Diag;
+            outDiag->CapacityMwh = UkeBattSnapshotCapacity(&ctx->Snapshot);
             WdfWaitLockRelease(ctx->DataLock);
             info = sizeof(UKE_BATTERY_DIAG);
             status = STATUS_SUCCESS;
@@ -2014,12 +2194,9 @@ static VOID UkeBattEvtIoDeviceControl(
                 WdfWaitLockAcquire(ctx->DataLock, NULL);
                 ctx->ChargeSpeedMode = inPol->ChargeSpeedMode;
                 ctx->ChargeLimitPct = inPol->ChargeLimitPct;
-                ctx->LastAppliedThermalLevel = 0xFFFFFFFFU;
+                (void)InterlockedExchange(&ctx->PolicyChanged, 1L);
                 WdfWaitLockRelease(ctx->DataLock);
-                UkeBattPublishTelemetry(ctx);
-                if (ctx->PollWorkItem != NULL) {
-                    WdfWorkItemEnqueue(ctx->PollWorkItem);
-                }
+                UkeBattQueuePoll(ctx);
                 status = STATUS_SUCCESS;
             } else {
                 status = STATUS_INVALID_PARAMETER;
@@ -2063,8 +2240,6 @@ static NTSTATUS UkeBattEvtPrepareHardware(
     ctx->Diag.Version = UKE_BATTERY_DIAG_VERSION;
     ctx->Diag.BclApid = 0xFFFFFFFFU;
     ctx->Diag.BclOwner = 0xFFU;
-    ctx->HasValidVbat = FALSE;
-    ctx->HasValidSample = FALSE;
     ctx->BatteryTag = 1U;
     ctx->LearnedFullMwh = 0U;
     ctx->LearnedDesignMwh = 0U;
@@ -2083,7 +2258,7 @@ static NTSTATUS UkeBattEvtPrepareHardware(
         NULL
     );
     if (!NT_SUCCESS(status)) {
-        UkeBattPublishTelemetry(ctx);
+        UkeBattPublishTelemetry(ctx, TRUE);
         return status;
     }
     ctx->HasSpmiIf = TRUE;
@@ -2144,9 +2319,20 @@ static NTSTATUS UkeBattEvtPrepareHardware(
         }
     }
 
-    WdfWaitLockAcquire(ctx->DataLock, NULL);
-    UkeBattSampleLocked(ctx);
     ctx->DiagStep = 2U;
+    ctx->SocSource = UKE_SOC_NONE;
+    {
+        const UKE_PMIC_BATT_DATA noGlink = { 0 };
+        UkeBattReadBcl(ctx, &noGlink);
+    }
+    ctx->Diag.CapacityMwh = ctx->SocSource == UKE_SOC_NONE ? BATTERY_UNKNOWN_CAPACITY :
+        UkeBattCapacityMwh(UKE_BATT_FULL_CAP_MWH, ctx->Diag.SocPercent * 100U);
+    WdfWaitLockAcquire(ctx->DataLock, NULL);
+    ctx->Snapshot.Diag = ctx->Diag;
+    ctx->Snapshot.SocSource = ctx->SocSource;
+    ctx->Snapshot.FullMwh = UKE_BATT_FULL_CAP_MWH;
+    ctx->Snapshot.DesignMwh = UKE_BATT_DESIGN_CAP_MWH;
+    ctx->Snapshot.Cycles = UKE_BATT_CYCLE_COUNT;
     WdfWaitLockRelease(ctx->DataLock);
 
     RtlZeroMemory(&ctx->WmiLibContext, sizeof(ctx->WmiLibContext));
@@ -2179,7 +2365,7 @@ static NTSTATUS UkeBattEvtPrepareHardware(
             ctx->Diag.WmiRegistered = 1U;
         }
     } else {
-        UkeBattPublishTelemetry(ctx);
+        UkeBattPublishTelemetry(ctx, TRUE);
         if (ctx->HasSpmiIf && ctx->SpmiIf.InterfaceHeader.InterfaceDereference != NULL) {
             ctx->SpmiIf.InterfaceHeader.InterfaceDereference(ctx->SpmiIf.InterfaceHeader.Context);
         }
@@ -2187,9 +2373,26 @@ static NTSTATUS UkeBattEvtPrepareHardware(
         return status;
     }
 
+    WdfWaitLockAcquire(ctx->DataLock, NULL);
+    ctx->Snapshot.Diag = ctx->Diag;
+    WdfWaitLockRelease(ctx->DataLock);
     ctx->DiagStep = 3U;
-    UkeBattPublishTelemetry(ctx);
+    UkeBattPublishTelemetry(ctx, TRUE);
     return STATUS_SUCCESS;
+}
+
+static VOID UkeBattStopPolling(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&Ctx->PollLock, &irql);
+    Ctx->PollingActive = FALSE;
+    Ctx->PollWorkPending = FALSE;
+    KeReleaseSpinLock(&Ctx->PollLock, irql);
+    KeSetEvent(&Ctx->StopEvent, IO_NO_INCREMENT, FALSE);
+    (VOID)WdfTimerStop(Ctx->PollTimer, TRUE);
+    WdfWorkItemFlush(Ctx->PollWorkItem);
+    UkeBattCloseAdspTarget(Ctx);
 }
 
 static NTSTATUS UkeBattEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)
@@ -2198,7 +2401,7 @@ static NTSTATUS UkeBattEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLI
     UKE_PEN_DOCK_SNAPSHOT clearedSnap;
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-    InterlockedExchange(&ctx->PollingActive, 0L);
+    UkeBattStopPolling(ctx);
     if (ctx->DpAltModeReqReg != NULL) {
         ExUnregisterCallback(ctx->DpAltModeReqReg);
         ctx->DpAltModeReqReg = NULL;
@@ -2211,12 +2414,6 @@ static NTSTATUS UkeBattEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLI
         ObDereferenceObject(ctx->DpAltModeCbObj);
         ctx->DpAltModeCbObj = NULL;
     }
-    if (ctx->PollTimer != NULL) {
-        (VOID)WdfTimerStop(ctx->PollTimer, TRUE);
-    }
-    if (ctx->PollWorkItem != NULL) {
-        WdfWorkItemFlush(ctx->PollWorkItem);
-    }
 
     if (ctx->WmiRegistered) {
         (VOID)IoWMIRegistrationControl(WdfDeviceWdmGetDeviceObject(Device), WMIREG_ACTION_DEREGISTER);
@@ -2228,6 +2425,10 @@ static NTSTATUS UkeBattEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLI
         ctx->ClassData = NULL;
         ctx->Diag.BattcReady = 0U;
     }
+    WdfWaitLockAcquire(ctx->DataLock, NULL);
+    ctx->Snapshot.Diag.WmiRegistered = 0U;
+    ctx->Snapshot.Diag.BattcReady = 0U;
+    WdfWaitLockRelease(ctx->DataLock);
     if (ctx->HasSpmiIf) {
         if (ctx->SpmiIf.InterfaceHeader.InterfaceDereference != NULL) {
             ctx->SpmiIf.InterfaceHeader.InterfaceDereference(ctx->SpmiIf.InterfaceHeader.Context);
@@ -2235,11 +2436,10 @@ static NTSTATUS UkeBattEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLI
         RtlZeroMemory(&ctx->SpmiIf, sizeof(ctx->SpmiIf));
         ctx->HasSpmiIf = FALSE;
     }
-    UkeBattCloseAdspTarget(ctx);
 
     UkePmicClearPenDockSnapshot(&clearedSnap);
     UkeBattPublishPenDockSnapshot(&clearedSnap, NULL);
-    UkeBattPublishTelemetry(ctx);
+    UkeBattPublishTelemetry(ctx, TRUE);
     UKE_TRACE_LIFECYCLE(g_UkeBattTrace, "ReleaseHardware", STATUS_SUCCESS, 0U);
     return STATUS_SUCCESS;
 }
@@ -2249,12 +2449,19 @@ static NTSTATUS UkeBattEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_S
     PUKE_BATT_CTX ctx = UkeBattGetCtx(Device);
 
     /* S9: Keep D0Entry non-blocking; trigger initial SPMI/ADSP sample asynchronously on PollWorkItem. */
+    KIRQL irql;
     ctx->DiagStep = 4U;
-    InterlockedExchange(&ctx->PollingActive, 1L);
-    if (ctx->PollWorkItem != NULL) {
-        WdfWorkItemEnqueue(ctx->PollWorkItem);
+    ctx->LastCoreStartMs = 0U;
+    ctx->LastMaintenanceMs = 0U;
+    ctx->LastBclSampleMs = 0U;
+    if (ctx->FilterState.Initialized != 0U) {
+        UkeBattFilterAnchor(&ctx->FilterState, ctx->FilterState.StableSocPercent, ctx->FilterState.StablePowerState);
     }
-    (VOID)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(UKE_BATT_POLL_INTERVAL_MS));
+    KeClearEvent(&ctx->StopEvent);
+    KeAcquireSpinLock(&ctx->PollLock, &irql);
+    ctx->PollingActive = TRUE;
+    KeReleaseSpinLock(&ctx->PollLock, irql);
+    UkeBattQueuePoll(ctx);
     UKE_TRACE_POWER(g_UkeBattTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
@@ -2264,17 +2471,10 @@ static NTSTATUS UkeBattEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     PUKE_BATT_CTX ctx = UkeBattGetCtx(Device);
     UKE_PEN_DOCK_SNAPSHOT clearedSnap;
 
-    InterlockedExchange(&ctx->PollingActive, 0L);
-    if (ctx->PollTimer != NULL) {
-        (VOID)WdfTimerStop(ctx->PollTimer, TRUE);
-    }
-    if (ctx->PollWorkItem != NULL) {
-        WdfWorkItemFlush(ctx->PollWorkItem);
-    }
-    UkeBattCloseAdspTarget(ctx);
+    UkeBattStopPolling(ctx);
     UkePmicClearPenDockSnapshot(&clearedSnap);
     UkeBattPublishPenDockSnapshot(&clearedSnap, NULL);
-    UkeBattPublishTelemetry(ctx);
+    UkeBattPublishTelemetry(ctx, TRUE);
     UKE_TRACE_POWER(g_UkeBattTrace, "D0Exit", (ULONG)TargetState, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
@@ -2282,51 +2482,63 @@ static NTSTATUS UkeBattEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
 static VOID UkeBattEvtPollTimer(_In_ WDFTIMER Timer)
 {
     PUKE_BATT_CTX ctx = UkeBattGetCtx(WdfTimerGetParentObject(Timer));
-    if (InterlockedCompareExchange(&ctx->PollingActive, 1L, 1L) != 1L) {
-        return;
-    }
-    if (ctx->PollWorkItem != NULL) {
-        WdfWorkItemEnqueue(ctx->PollWorkItem);
-    }
+    UkeBattQueuePoll(ctx);
 }
 
 static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_BATT_CTX ctx = UkeBattGetCtx(WdfWorkItemGetParentObject(WorkItem));
     UKE_PEN_DOCK_SNAPSHOT dockSnap;
-    uke_u32 newPower;
-    uke_u32 newCap;
-    BOOLEAN shouldNotify = FALSE;
-    BOOLEAN stateChanged;
     BOOLEAN fastchgChanged;
     BOOLEAN penChanged;
-    BOOLEAN panEventRx;
-    ULONG prevPanAny;
-    ULONG prevPanRx;
+    ULONG prevPanAny = ctx->PanAnyRxCount;
+    ULONG prevNotifyRx = ctx->NotifyRxCount;
+    ULONG prevFresh = ctx->SocCache.CapFreshCount;
+    ULONG prevMiss = ctx->SocCache.CapMissCount;
+    UKE_SOC_SOURCE prevSource = ctx->SocSource;
+    ULONGLONG prevPoll = ctx->PollCount;
+    ULONGLONG now;
     ULONGLONG pc;
+    KIRQL irql;
+    BOOLEAN maintained = FALSE;
+    BOOLEAN canSchedule;
 
-    if (InterlockedCompareExchange(&ctx->PollingActive, 1L, 1L) != 1L) {
-        return;
+    UkeBattServiceCore(ctx);
+    now = UkeBattNowMs();
+    if (KeReadStateEvent(&ctx->StopEvent) == 0 &&
+        (ctx->LastMaintenanceMs == 0U || now - ctx->LastMaintenanceMs >= UKE_BATT_POLL_INTERVAL_MS)) {
+        ctx->LastMaintenanceMs = now;
+        ctx->MaintainingGlink = TRUE;
+        UkeBattMaintainGlink(ctx);
+        ctx->MaintainingGlink = FALSE;
+        maintained = TRUE;
+    } else if (InterlockedCompareExchange(&ctx->PolicyChanged, 0L, 0L) != 0 &&
+               UkeBattCanUseAdsp(ctx)) {
+        UkeBattApplyChargePolicy(ctx);
     }
-
-    WdfWaitLockAcquire(ctx->DataLock, NULL);
-    if (InterlockedCompareExchange(&ctx->PollingActive, 1L, 1L) != 1L) {
-        WdfWaitLockRelease(ctx->DataLock);
-        return;
+    UkeBattServiceCore(ctx);
+    if (KeReadStateEvent(&ctx->StopEvent) != 0) {
+        goto done;
     }
-    prevPanAny = ctx->PanAnyRxCount;
-    prevPanRx = ctx->PanRxCount;
-    UkeBattSampleLocked(ctx);
-    panEventRx = (ctx->PanAnyRxCount != prevPanAny) || (ctx->PanRxCount != prevPanRx);
-    newPower = ctx->Diag.PowerState;
-    newCap = ctx->Diag.CapacityMwh;
     pc = ctx->PollCount;
+    if (maintained) {
+        WdfWaitLockAcquire(ctx->DataLock, NULL);
+        if (UkeBattCanUseAdsp(ctx)) {
+            ctx->Snapshot.Cycles = (ctx->PmicData.ValidMask & (1U << 7)) != 0U ?
+                ctx->PmicData.Cycles : UKE_BATT_CYCLE_COUNT;
+            ctx->Snapshot.TimeToEmptySec = ctx->PmicData.TimeToEmptySec;
+        }
+        WdfWaitLockRelease(ctx->DataLock);
 
-    if (ctx->PmicGlinkOk) {
-        UkePmicBuildPenDockSnapshot(&ctx->PmicData, &ctx->PenDockSequence, KeQueryInterruptTime(), &dockSnap);
-    } else {
-        UkePmicClearPenDockSnapshot(&dockSnap);
+        if (UkeBattCanUseAdsp(ctx)) {
+            UkePmicBuildPenDockSnapshot(&ctx->PmicData, &ctx->PenDockSequence, KeQueryInterruptTime(), &dockSnap);
+            UkeBattPublishPenDockSnapshot(&dockSnap, &ctx->PmicData);
+        } else {
+            UkePmicClearPenDockSnapshot(&dockSnap);
+            UkeBattPublishPenDockSnapshot(&dockSnap, NULL);
+        }
     }
+
     penChanged =
         ctx->PmicData.PenValidMask != ctx->LastPenValidMask ||
         ctx->PmicData.PenMacLo != ctx->LastPenMacLo ||
@@ -2358,7 +2570,7 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
         (ctx->PmicData.UsbOnline != 0U &&
          (ctx->PmicData.AdapterWatts > ctx->LastPubAdapterWatts + 1U ||
           ctx->LastPubAdapterWatts > ctx->PmicData.AdapterWatts + 1U));
-    if (fastchgChanged || (ctx->PmicData.UsbOnline != 0U && (pc % 2ULL) == 0ULL)) {
+    if (fastchgChanged || (ctx->PmicData.UsbOnline != 0U && pc != prevPoll && (pc % 2ULL) == 0ULL)) {
         ctx->LastPubUsbRealType = ctx->PmicData.UsbRealType;
         ctx->LastPubApdoMaxWatts = ctx->PmicData.ApdoMaxWatts;
         ctx->LastPubFastchgMode = ctx->PmicData.FastchgMode;
@@ -2370,33 +2582,29 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
         fastchgChanged = TRUE;
     }
 
-    stateChanged = newPower != ctx->LastNotifiedPower || ctx->BatteryTag != ctx->LastNotifiedTag;
-    shouldNotify = stateChanged ||
-        (ctx->NotifyActive &&
-         (newPower != ctx->NotifyState.PowerState ||
-          (newCap != ctx->LastNotifiedCapacity &&
-           (newCap <= ctx->NotifyState.LowCapacity || newCap >= ctx->NotifyState.HighCapacity))));
-    ctx->LastNotifiedTag = ctx->BatteryTag;
-    ctx->LastNotifiedPower = newPower;
-    ctx->LastNotifiedCapacity = newCap;
-    WdfWaitLockRelease(ctx->DataLock);
-
-    if (shouldNotify && ctx->ClassData != NULL) {
-        (VOID)BatteryClassStatusNotify(ctx->ClassData);
+    if (prevPanAny != ctx->PanAnyRxCount || penChanged || fastchgChanged ||
+        (pc != prevPoll && (pc <= 2ULL || (pc % 15ULL) == 0ULL))) {
+        UkeBattPublishTelemetry(ctx, TRUE);
+    } else if (pc != prevPoll || prevSource != ctx->SocSource || prevNotifyRx != ctx->NotifyRxCount ||
+               prevFresh != ctx->SocCache.CapFreshCount || prevMiss != ctx->SocCache.CapMissCount) {
+        UkeBattPublishTelemetry(ctx, FALSE);
     }
 
-    /* Refresh volatile 48B dock snapshot every 3s poll so it never hits the 10s expiry. */
-    {
-        UKE_PMIC_BATT_DATA penCopy;
-        WdfWaitLockAcquire(ctx->DataLock, NULL);
-        penCopy = ctx->PmicData;
-        WdfWaitLockRelease(ctx->DataLock);
-        UkeBattPublishPenDockSnapshot(&dockSnap, ctx->PmicGlinkOk ? &penCopy : NULL);
+done:
+    KeAcquireSpinLock(&ctx->PollLock, &irql);
+    canSchedule = ctx->PollingActive && KeReadStateEvent(&ctx->StopEvent) == 0;
+    if (canSchedule && ctx->PollWorkPending) {
+        ctx->PollWorkPending = FALSE;
+        WdfWorkItemEnqueue(WorkItem);
+    } else {
+        ctx->PollWorkQueued = FALSE;
+        if (canSchedule) {
+            ULONGLONG age = UkeBattNowMs() - ctx->LastCoreStartMs;
+            ULONG delayMs = UkeBattNextPollDelayMs(age, ctx->CoreRefreshPending);
+            (VOID)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(delayMs));
+        }
     }
-
-    if (pc <= 2ULL || (pc % 15ULL) == 0ULL || stateChanged || fastchgChanged || penChanged || panEventRx) {
-        UkeBattPublishTelemetry(ctx);
-    }
+    KeReleaseSpinLock(&ctx->PollLock, irql);
 }
 
 static NTSTATUS UkeBattEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
@@ -2464,6 +2672,11 @@ static NTSTATUS UkeBattEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_IN
     ctx = UkeBattGetCtx(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
+    KeInitializeSpinLock(&ctx->PollLock);
+    KeInitializeEvent(&ctx->StopEvent, NotificationEvent, TRUE);
+    KeInitializeEvent(&ctx->AdspRemoveEvent, NotificationEvent, FALSE);
+    ctx->SocAgeMs = UKE_SOC_AGE_UNKNOWN;
+    ctx->SocCache.LastRawCap = -1;
     ctx->DiagStep = 1U;
     ctx->BatteryTag = 1U;
     ctx->LastAppliedThermalLevel = 0xFFFFFFFFU;
@@ -2478,7 +2691,7 @@ static NTSTATUS UkeBattEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_IN
         return status;
     }
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerCfg, UkeBattEvtPollTimer, UKE_BATT_POLL_INTERVAL_MS);
+    WDF_TIMER_CONFIG_INIT(&timerCfg, UkeBattEvtPollTimer);
     timerCfg.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
@@ -2509,7 +2722,7 @@ static NTSTATUS UkeBattEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_IN
     RtlInitUnicodeString(&symLink, L"\\DosDevices\\UkeBattery");
     (VOID)WdfDeviceCreateSymbolicLink(device, &symLink);
 
-    UkeBattPublishTelemetry(ctx);
+    UkeBattPublishTelemetry(ctx, TRUE);
     return STATUS_SUCCESS;
 }
 

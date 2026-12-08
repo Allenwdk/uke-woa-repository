@@ -139,6 +139,12 @@ uke_u32 UkeBattCapacityMwh(uke_u32 fullMwh, uke_u32 socCentiPct)
     return (uke_u32)((((uke_u64)fullMwh * clampedSoc) + 9999ULL) / 10000ULL);
 }
 
+uke_u32 UkeBattNextPollDelayMs(uke_u64 ageMs, int coreRefreshPending)
+{
+    uke_u32 intervalMs = coreRefreshPending ? UKE_BATT_NOTIFY_MIN_MS : UKE_BATT_POLL_INTERVAL_MS;
+    return ageMs < intervalMs ? intervalMs - (uke_u32)ageMs : 1U;
+}
+
 uke_u32 UkeBattEstimateRuntimeSeconds(
     uke_u32 capacityMwh, uke_u32 powerState, uke_i32 rateMw, uke_i32 atRateMw, uke_i32 gaugeSeconds)
 {
@@ -222,13 +228,100 @@ static uke_u32 UkeBattChargerPowerState(
     return UKE_BATT_POWER_ON_LINE;
 }
 
-void UkeBattFilterUpdate(
+uke_u32 UkeBattLearnedCapacityMwh(uke_u32 learnedMwh, uke_u32 reportedMah)
+{
+    uke_u32 reportedMwh, difference;
+    if (reportedMah < 2000U || reportedMah > 20000U) {
+        return learnedMwh;
+    }
+    reportedMwh = (reportedMah * UKE_BATT_NOMINAL_MV + 500U) / 1000U;
+    difference = reportedMwh > learnedMwh ? reportedMwh - learnedMwh : learnedMwh - reportedMwh;
+    return difference >= (learnedMwh + 99U) / 100U ? reportedMwh : learnedMwh;
+}
+
+uke_u32 UkeBattTagForCapacity(
+    uke_u32 tag, uke_u32 oldFull, uke_u32 oldDesign, uke_u32 full, uke_u32 design)
+{
+    if (full != oldFull || design != oldDesign) {
+        if (++tag == 0U) {
+            tag = 1U;
+        }
+    }
+    return tag;
+}
+
+int UkeBattStatusOutsideLimits(
+    uke_u32 power, uke_u32 capacity, uke_u32 wantedPower, uke_u32 low, uke_u32 high)
+{
+    return power != wantedPower || (capacity != 0xFFFFFFFFU && (capacity <= low || capacity >= high));
+}
+
+int UkeBattShouldNotify(
+    uke_u32 tag, uke_u32 power, uke_u32 capacity,
+    uke_u32 lastTag, uke_u32 lastPower, uke_u32 lastCapacity,
+    int active, int pending, uke_u32 wantedPower, uke_u32 low, uke_u32 high)
+{
+    return tag != lastTag || power != lastPower ||
+        ((capacity == 0xFFFFFFFFU) != (lastCapacity == 0xFFFFFFFFU)) ||
+        (active && (pending || (capacity != lastCapacity &&
+                               UkeBattStatusOutsideLimits(power, capacity, wantedPower, low, high))));
+}
+
+void UkeBattFilterAnchor(UKE_BATT_FILTER_STATE *state, uke_u32 socPct, uke_u32 powerState)
+{
+    UKE_BATT_FILTER_STATE aligned = { 0 };
+    aligned.Initialized = 1U;
+    aligned.StableSocPercent = socPct;
+    aligned.StablePowerState = powerState;
+    *state = aligned;
+}
+
+static void UkeBattStepFallbackSoc(
+    UKE_BATT_FILTER_STATE *state, uke_u32 targetSoc, uke_u32 rawOcv, int chargingConfirmed, uke_u32 elapsedMs)
+{
+    uke_i32 gap = (uke_i32)targetSoc - (uke_i32)state->StableSocPercent;
+    uke_i32 direction = 0;
+    uke_u32 periodMs = 24000U;
+
+    if (gap < 0 && (state->StablePowerState & UKE_BATT_DISCHARGING) != 0U) {
+        direction = -1;
+        if ((gap <= -8 && UkeBattOcvToSocPercent(rawOcv) < targetSoc + 3U) ||
+            (rawOcv <= 3450U && gap <= -3)) {
+            periodMs = 6000U;
+        }
+    } else if (gap > 0 && chargingConfirmed &&
+               (state->StablePowerState & (UKE_BATT_CHARGING | UKE_BATT_DISCHARGING)) == UKE_BATT_CHARGING) {
+        direction = 1;
+        periodMs = 18000U;
+    }
+
+    if (direction != state->SocStepDirection || direction == 0) {
+        state->SocStepMs = 0U;
+    }
+    state->SocStepDirection = direction;
+    if (direction != 0) {
+        uke_u32 distance = (uke_u32)(gap * direction);
+        uke_u32 steps;
+        state->SocStepMs += elapsedMs;
+        steps = state->SocStepMs / periodMs;
+        if (steps >= distance) {
+            state->StableSocPercent = targetSoc;
+            state->SocStepMs = 0U;
+        } else {
+            state->StableSocPercent = (uke_u32)((uke_i32)state->StableSocPercent + direction * (uke_i32)steps);
+            state->SocStepMs %= periodMs;
+        }
+    }
+}
+
+void UkeBattFilterUpdateElapsed(
     UKE_BATT_FILTER_STATE *state,
     uke_u32 vbatMv,
     uke_i32 ibatMa,
     uke_u32 hwChargerValid,
     uke_u32 hwUsbPresent,
     uke_u32 hwChgrActive,
+    uke_u64 elapsedMs,
     uke_u32 *outOcvMv,
     uke_u32 *outSocPct,
     uke_u32 *outPowerState,
@@ -237,6 +330,8 @@ void UkeBattFilterUpdate(
 )
 {
     uke_u32 rawOcv = UkeBattEstimateOcvMv(vbatMv, ibatMa);
+    /* Bound the influence of an isolated sample after a long scheduling gap. */
+    uke_u32 dt = elapsedMs > 60000ULL ? 60000U : (uke_u32)elapsedMs;
     uke_u32 filtOcv;
     uke_i32 filtIbat;
     uke_u32 targetSoc;
@@ -255,10 +350,12 @@ void UkeBattFilterUpdate(
         return;
     }
 
-    if (state->Initialized == 0U) {
+    if (state->HasHistory == 0U) {
         state->FilteredOcvMv16 = rawOcv * 16U;
         state->FilteredIbatMa16 = ibatMa * 16;
-        state->StableSocPercent = UkeBattOcvToSocPercent(rawOcv);
+        if (state->Initialized == 0U) {
+            state->StableSocPercent = UkeBattOcvToSocPercent(rawOcv);
+        }
         if (hwChargerValid != 0U) {
             state->StablePowerState = UkeBattChargerPowerState(
                 hwUsbPresent, hwChgrActive != 0U || ibatMa < -50, ibatMa > 150, state->StableSocPercent);
@@ -267,22 +364,24 @@ void UkeBattFilterUpdate(
         }
         state->ConsecChgSamples = 0U;
         state->ConsecDischgSamples = 0U;
-        state->PollsSinceSocStep = 0U;
+        state->HasHistory = 1U;
         state->Initialized = 1U;
         filtOcv = rawOcv;
         filtIbat = ibatMa;
     } else {
-        /* Low-pass filter OCV (alpha=1/8) and IBAT (alpha=1/4) to reject transient load spikes. */
-        state->FilteredOcvMv16 = ((state->FilteredOcvMv16 * 7U) + (rawOcv * 16U) + 4U) / 8U;
-        state->FilteredIbatMa16 = ((state->FilteredIbatMa16 * 3) + (ibatMa * 16)) / 4;
+        /* Nominal 3s samples retain the original 1/8 OCV and 1/4 IBAT weights. */
+        state->FilteredOcvMv16 = (uke_u32)(((uke_u64)state->FilteredOcvMv16 * 21000U +
+            (uke_u64)rawOcv * 16U * dt + (21000U + dt) / 2U) / (21000U + dt));
+        state->FilteredIbatMa16 = (uke_i32)(((uke_i64)state->FilteredIbatMa16 * 9000 +
+            (uke_i64)ibatMa * 16 * dt) / (uke_i64)(9000U + dt));
         filtOcv = (state->FilteredOcvMv16 + 8U) / 16U;
         filtIbat = state->FilteredIbatMa16 / 16;
 
         if (ibatMa < -150) {
-            state->ConsecChgSamples++;
+            if (state->ConsecChgSamples < 2U) ++state->ConsecChgSamples;
             state->ConsecDischgSamples = 0U;
         } else if (ibatMa > 150) {
-            state->ConsecDischgSamples++;
+            if (state->ConsecDischgSamples < 2U) ++state->ConsecDischgSamples;
             state->ConsecChgSamples = 0U;
         } else {
             state->ConsecChgSamples = 0U;
@@ -318,34 +417,17 @@ void UkeBattFilterUpdate(
             }
         }
 
-        /* Rate-limited SOC with 3% reverse deadband to eliminate bouncing percentages. */
         targetSoc = UkeBattOcvToSocPercent(filtOcv);
-        state->PollsSinceSocStep++;
-        if ((state->StablePowerState & UKE_BATT_DISCHARGING) != 0U) {
-            if (targetSoc < state->StableSocPercent && state->PollsSinceSocStep >= 8U) {
-                state->StableSocPercent--;
-                state->PollsSinceSocStep = 0U;
-            } else if (targetSoc >= (state->StableSocPercent + 3U) && state->PollsSinceSocStep >= 10U) {
-                state->StableSocPercent++;
-                state->PollsSinceSocStep = 0U;
-            }
-            if (state->StableSocPercent <= 5U) {
-                state->StablePowerState |= UKE_BATT_CRITICAL;
-            } else {
-                state->StablePowerState &= ~UKE_BATT_CRITICAL;
-            }
-        } else {
-            if (targetSoc > state->StableSocPercent && state->PollsSinceSocStep >= 6U) {
-                state->StableSocPercent++;
-                state->PollsSinceSocStep = 0U;
-            } else if ((targetSoc + 3U) <= state->StableSocPercent && state->PollsSinceSocStep >= 10U) {
-                state->StableSocPercent--;
-                state->PollsSinceSocStep = 0U;
-            }
-            if (state->StableSocPercent >= 100U) {
-                state->StablePowerState &= ~UKE_BATT_CHARGING;
-            }
-        }
+        UkeBattStepFallbackSoc(state, targetSoc, rawOcv,
+            ibatMa < (hwChargerValid != 0U ? -50 : -150), dt);
+    }
+    if ((state->StablePowerState & UKE_BATT_DISCHARGING) != 0U && state->StableSocPercent <= 5U) {
+        state->StablePowerState |= UKE_BATT_CRITICAL;
+    } else {
+        state->StablePowerState &= ~UKE_BATT_CRITICAL;
+    }
+    if (state->StableSocPercent >= 100U) {
+        state->StablePowerState &= ~UKE_BATT_CHARGING;
     }
 
     capMwh = UkeBattCapacityMwh(UKE_BATT_FULL_CAP_MWH, state->StableSocPercent * 100U);
@@ -369,4 +451,23 @@ void UkeBattFilterUpdate(
     if (outRateMw != 0) {
         *outRateMw = rateMw;
     }
+}
+
+
+void UkeBattFilterUpdate(
+    UKE_BATT_FILTER_STATE *state,
+    uke_u32 vbatMv,
+    uke_i32 ibatMa,
+    uke_u32 hwChargerValid,
+    uke_u32 hwUsbPresent,
+    uke_u32 hwChgrActive,
+    uke_u32 *outOcvMv,
+    uke_u32 *outSocPct,
+    uke_u32 *outPowerState,
+    uke_u32 *outCapacityMwh,
+    uke_i32 *outRateMw
+)
+{
+    UkeBattFilterUpdateElapsed(state, vbatMv, ibatMa, hwChargerValid, hwUsbPresent,
+        hwChgrActive, 3000U, outOcvMv, outSocPct, outPowerState, outCapacityMwh, outRateMw);
 }
