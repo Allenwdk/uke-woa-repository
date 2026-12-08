@@ -9,6 +9,13 @@
 
 Host tests pass; PnP status 0; a Bluetooth headset enumerated. Audio latency and input stability remain open.
 
+Version 1.0.0.14 acknowledges RX LAST before draining the FIFO and acknowledges
+the level-latched watermark after the drain. A 500 ms watchdog switches to
+1 ms high-resolution polling for the rest of D0 after two consecutive samples
+with RX pending and no ISR entry. Host tests exercise both paths with simulated
+GENI registers. The service Parameters key records ISR entries and rejects,
+the active fallback state, and the register snapshot from the transition.
+
 ## Limits
 
 Requires msbtfw12 and msnv12 firmware from the user's own device; firmware is not in this repository.

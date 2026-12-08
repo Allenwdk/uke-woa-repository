@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-08T17:20:53",
+  "generated_at": "2026-12-08T21:11:49",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 409,
@@ -521,38 +521,38 @@
     },
     {
       "path": "drivers/uke-bt/README.md",
-      "size": 840,
-      "sha256": "41111afa3aa11423cf6c9ea98cad4aff6e4f19ffdd6c30cd6d7de4d84b7515d2"
+      "size": 1304,
+      "sha256": "c5fdab661c35b3bb5e518cf5bb8ae83656125949d339b860e9fd9c2cb038ee98"
     },
     {
       "path": "drivers/uke-bt/build.py",
-      "size": 7919,
-      "sha256": "ab5bcbfbb13fd42f5b799e834def588cea913cbbd5818a659cbf748ac657108e"
+      "size": 8178,
+      "sha256": "6570d029e69163e40bd93f1973ca99c37058a096b8a2bc8d7f022143696117ce"
     },
     {
       "path": "drivers/uke-bt/src/uke_bt.c",
-      "size": 84002,
-      "sha256": "24b3fda810eeae25487e68cceb5aac4279c108c9d1f637c7c6a437258ccc52fd"
+      "size": 96413,
+      "sha256": "65a23a546c3bf4167102511728ef1b20a9bbd6aa965f339db5e43e8039888cdd"
     },
     {
       "path": "drivers/uke-bt/src/uke_bt_proto.c",
-      "size": 12854,
-      "sha256": "06f756d2ae04dbe8f20408e16e03179fd0c42b6864300f30f21431bfd260fa6f"
+      "size": 19245,
+      "sha256": "720358b34e98fd5b721f15bed472021d38d2adc6daa43f2df7562f7d008ed16b"
     },
     {
       "path": "drivers/uke-bt/src/uke_bt_proto.h",
-      "size": 5550,
-      "sha256": "4fd89f05895a56e86ca75704c234eee8806d82b9a3a4d920bdce82a289e98a9f"
+      "size": 7857,
+      "sha256": "835b0d95652f6679568bbe686aeb5c0ea54c6580dbf40dcefd327295b1cd0ad6"
     },
     {
       "path": "drivers/uke-bt/tests/uke_bt_host_test.c",
-      "size": 11999,
-      "sha256": "6dc7dc46ac5e23f7d3aa9f6ea64c9fdda1c4e207aeea45d0a2061f49ed44e914"
+      "size": 27404,
+      "sha256": "d1f65a9993b6ff5920be8559fe5a2bc71b9fe5807a8a8ced15a853aa87d4e928"
     },
     {
       "path": "drivers/uke-bt/uke_bt.inf",
       "size": 1274,
-      "sha256": "63aabb2105852e34305e9a613fee636c636f30066a7a772956d1260d9fb237ee"
+      "sha256": "625f042a9a8cc42e9de7f9d83748b216eb3e041a827cd1ab1bfd00d25d16e2d0"
     },
     {
       "path": "drivers/uke-camera/README.md",
