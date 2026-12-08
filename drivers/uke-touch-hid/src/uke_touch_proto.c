@@ -665,6 +665,9 @@ static const uke_i32 g_UkeColCenters[UKE_TOUCH_COLS] = {
 #define UKE_TRK_MERGE_SPAN        2
 #define UKE_TRK_PALM_MIN_NODES    60
 #define UKE_TRK_REF_RATE          32
+#define UKE_TRK_MAX_REF_STEP      4
+#define UKE_TRK_FLAT_SPREAD_TH    180
+#define UKE_TRK_REBASE_FRAMES     8U
 #define UKE_TRK_HOLD_FRAMES       1U
 #define UKE_TRK_MAX_PEAKS         24
 #define UKE_TRK_FRAME_HZ          120
@@ -891,23 +894,72 @@ int UkeTouchTrackProcessThp(
         return 1;
     }
 
-    for (i = 0; i < (uke_i32)UKE_TOUCH_NODES; ++i) {
-        uke_i32 raw = (uke_i32)(uke_i16)ReadLe16(matPtr + ((uke_u32)i * 2U));
-        core->Delta[i] = raw - (uke_i32)core->Reference[i];
-        if (core->Delta[i] >= UKE_TRK_PEAK_TH) {
-            peakActive = 1;
-        }
-    }
+    {
+        uke_i32 rawMin = 32767;
+        uke_i32 rawMax = -32768;
+        uke_i32 minDelta = 32767;
+        uke_u32 elevatedNodes = 0U;
+        uke_u32 depressedNodes = 0U;
 
-    /* Slow reference drift tracking on quiet frames (prevents thermal/EMI baseline drift) */
-    if (!peakActive) {
         for (i = 0; i < (uke_i32)UKE_TOUCH_NODES; ++i) {
-            uke_i32 d = core->Delta[i];
-            uke_i32 step = d / UKE_TRK_REF_RATE;
-            if (step == 0) {
-                step = (d > 0) ? 1 : ((d < 0) ? -1 : 0);
+            uke_i32 raw = (uke_i32)(uke_i16)ReadLe16(matPtr + ((uke_u32)i * 2U));
+            uke_i32 d = raw - (uke_i32)core->Reference[i];
+            core->Delta[i] = d;
+            if (raw < rawMin) {
+                rawMin = raw;
             }
-            core->Reference[i] = (uke_i16)((uke_i32)core->Reference[i] + step);
+            if (raw > rawMax) {
+                rawMax = raw;
+            }
+            if (d < minDelta) {
+                minDelta = d;
+            }
+            if (d >= UKE_TRK_PEAK_TH) {
+                peakActive = 1;
+                elevatedNodes++;
+            } else if (d <= -UKE_TRK_PEAK_TH) {
+                depressedNodes++;
+            }
+        }
+
+        /*
+         * Auto-recover from global common-mode shifts or stale/poisoned baselines
+         * when >= 50% of the matrix shifts >= UKE_TRK_PEAK_TH or when a flat
+         * raw frame (spread < UKE_TRK_FLAT_SPREAD_TH) still triggers peaks.
+         */
+        if (elevatedNodes >= (UKE_TOUCH_NODES / 2U) ||
+            depressedNodes >= (UKE_TOUCH_NODES / 2U) ||
+            (peakActive != 0 && (rawMax - rawMin) < UKE_TRK_FLAT_SPREAD_TH)) {
+            core->RebaseStreak++;
+            if (core->RebaseStreak >= UKE_TRK_REBASE_FRAMES) {
+                for (i = 0; i < (uke_i32)UKE_TOUCH_NODES; ++i) {
+                    core->Reference[i] = (uke_i16)ReadLe16(matPtr + ((uke_u32)i * 2U));
+                }
+                for (s = 0U; s < UKE_TOUCH_TRACK_SLOTS; ++s) {
+                    core->Slots[s].Active = 0U;
+                }
+                core->RebaseStreak = 0U;
+                *outCount = 0U;
+                return 1;
+            }
+        } else {
+            core->RebaseStreak = 0U;
+        }
+
+        /* Slow reference drift tracking on quiet frames (prevents thermal/EMI baseline drift) */
+        if (!peakActive && minDelta > -UKE_TRK_PEAK_TH) {
+            for (i = 0; i < (uke_i32)UKE_TOUCH_NODES; ++i) {
+                uke_i32 d = core->Delta[i];
+                uke_i32 step = d / UKE_TRK_REF_RATE;
+                if (step == 0) {
+                    step = (d > 0) ? 1 : ((d < 0) ? -1 : 0);
+                } else if (step > UKE_TRK_MAX_REF_STEP) {
+                    step = UKE_TRK_MAX_REF_STEP;
+                } else if (step < -UKE_TRK_MAX_REF_STEP) {
+                    step = -UKE_TRK_MAX_REF_STEP;
+                }
+                core->Reference[i] = (uke_i16)((uke_i32)core->Reference[i] + step);
+            }
         }
     }
 

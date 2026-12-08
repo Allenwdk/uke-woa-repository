@@ -156,7 +156,7 @@ typedef struct _UKE_TOUCH_TRACK_CORE {
     uke_u8  HaveReference;
     uke_u8  InvertY;
     uke_u8  InvertX;
-    uke_u8  Reserved;
+    uke_u8  RebaseStreak;
     uke_u32 StartupCount;
     uke_i16 Startup[UKE_TOUCH_STARTUP_FRAMES][UKE_TOUCH_NODES];
     UKE_TOUCH_TRACK_SLOT Slots[UKE_TOUCH_TRACK_SLOTS];

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04T13:02:37",
+  "generated_at": "2026-12-08T16:18:37",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 394,
@@ -1531,8 +1531,8 @@
     },
     {
       "path": "drivers/uke-touch-hid/src/uke_touch_hid.c",
-      "size": 104129,
-      "sha256": "b24c70f1f2c8d1853da66bdff4820a599d4d8009dc844ad007414e34bc91204d"
+      "size": 104743,
+      "sha256": "495d957d206dcd80b48f2e717104074d38ef5de7951382616eff948f76de0a28"
     },
     {
       "path": "drivers/uke-touch-hid/src/uke_touch_pen_abi.h",
@@ -1541,23 +1541,23 @@
     },
     {
       "path": "drivers/uke-touch-hid/src/uke_touch_proto.c",
-      "size": 54907,
-      "sha256": "31e5b3026caa3541cd7588dd494d7375d0457dd87d9f61b109a6b3bea5c393e1"
+      "size": 56905,
+      "sha256": "49609e36dc8ea4530446b46c64bb28340a348058b18ff3edff17600a1f23b8e4"
     },
     {
       "path": "drivers/uke-touch-hid/src/uke_touch_proto.h",
-      "size": 12746,
-      "sha256": "1e458a10dce14f4e4a2b9d7fb464858e0a47af78c2eeb81a0ace1bd873f79b05"
+      "size": 12750,
+      "sha256": "a2c1f2b8dd91c4fbf091460c467fb1d3679623cf4e19390ec3abe540e28838d5"
     },
     {
       "path": "drivers/uke-touch-hid/tests/uke_touch_host_test.c",
-      "size": 47129,
-      "sha256": "9f802fded4e3a9200339e9121c0719367c0d93fa5666258a3b9cfeab76a1119d"
+      "size": 53385,
+      "sha256": "b40dbae18d7b6a2f349327aa9544f32d036f41c68fa0a95433c53d9fdc015968"
     },
     {
       "path": "drivers/uke-touch-hid/uke_touch_hid.inf",
       "size": 1749,
-      "sha256": "59f3ff80b92dcef1688572f93af69682526f271df445900d7968e0e6779f3677"
+      "sha256": "c2befd773b5371f6e8208f83bceaa5de0b9b63e85426a5caca71a3789e717d48"
     },
     {
       "path": "drivers/uke-tsens/README.md",
