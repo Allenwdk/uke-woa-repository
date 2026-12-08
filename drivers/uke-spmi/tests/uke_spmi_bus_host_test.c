@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "uke_spmi_hw.h"
+#include "uke_spmi_irq.h"
 
 static int g_Asserts = 0;
 
@@ -28,8 +29,6 @@ typedef struct _MOCK_BUS_HW {
     uke_u32 LastCmd;
 } MOCK_BUS_HW;
 
-static uke_u32 g_CurApid = 0U;
-
 static uke_u32 MockRead32(void *rawCtx, UKE_SPMI_REGION region, uke_u32 offset)
 {
     MOCK_BUS_HW *hw = (MOCK_BUS_HW *)rawCtx;
@@ -49,7 +48,6 @@ static uke_u32 MockRead32(void *rawCtx, UKE_SPMI_REGION region, uke_u32 offset)
     } else if (region == UkeSpmiRegionObsrvr) {
         uke_u32 reg = offset & 0x1FU;
         uke_u32 apid = (offset % UKE_SPMI_V7_OBSRVR_EE_STRIDE) / UKE_SPMI_V7_OBSRVR_APID_STRIDE;
-        g_CurApid = apid;
         if (reg == UKE_SPMI_REG_STATUS) return UKE_SPMI_STATUS_DONE;
         if (reg == UKE_SPMI_REG_RDATA0) {
             uke_u8 off = (uke_u8)((hw->LastCmd >> 4U) & 0xFFU);
@@ -130,6 +128,30 @@ int main(void)
     buf[0] = 0x01U;
     ASSERT_EQ_U32(UkeSpmiWriteBytes(&bus, 7U, 0x27U, 0x53U, buf, 1U), UKE_SPMI_ERR_NOT_OWNER);
 
+    {
+        unsigned int empty = 0;
+        unsigned int pon = 1U << (476U % 32U);
+        unsigned int gpio = 1U << (503U % 32U);
+        ASSERT_EQ_U32(UkeSpmiIrqOwnerOffset(0, 476), 56U);
+        ASSERT_EQ_U32(UkeSpmiIrqOwnerOffset(0, 503), 60U);
+        ASSERT_EQ_U32(UkeSpmiIrqOwnerOffset(3, 476), 0x3038U);
+        ASSERT_EQ_U32(UkeSpmiIrqAuthorized(0, 0, UKE_SPMI_APID_IRQ_OWNER | 0x1300U, 476, 476), 1);
+        ASSERT_EQ_U32(UkeSpmiIrqAuthorized(0, 3, UKE_SPMI_APID_IRQ_OWNER | 0x1300U, 476, 476), 0);
+        ASSERT_EQ_U32(UkeSpmiIrqAuthorized(0, 0, 0x1300U, 476, 476), 0);
+        ASSERT_EQ_U32(UkeSpmiIrqAuthorized(0, 0, 0xFFFFFFFFU, 476, 476), 0);
+        ASSERT_EQ_U32(UkeSpmiIrqAuthorized(0, 0, UKE_SPMI_APID_IRQ_OWNER, 477, 476), 0);
+        ASSERT_EQ_U32(UkeSpmiIrqPending(476, pon, 0xA0U, 0xC0U), 0x80U);
+        ASSERT_EQ_U32(UkeSpmiIrqPending(503, gpio, 0x03U, 0x01U), 0x01U);
+        ASSERT_EQ_U32(UkeSpmiIrqPending(476, pon >> 1, 0x80U, 0xC0U), 0);
+        ASSERT_EQ_U32(UkeSpmiIrqPending(476, pon, 0xFFFFFFFFU, 0xC0U), 0);
+        ASSERT_EQ_U32(UkeSpmiIrqStorm(&empty, 0), 0);
+        ASSERT_EQ_U32(UkeSpmiIrqStorm(&empty, 0), 0);
+        ASSERT_EQ_U32(UkeSpmiIrqStorm(&empty, 1), 0);
+        ASSERT_EQ_U32(empty, 0);
+        for (unsigned int entry = 1; entry <= UKE_SPMI_IRQ_STORM_LIMIT; ++entry) {
+            ASSERT_EQ_U32(UkeSpmiIrqStorm(&empty, 0), entry == UKE_SPMI_IRQ_STORM_LIMIT);
+        }
+    }
     printf("UKE_SPMI_BUS_HOST_TEST=PASS (%d assertions passed)\n", g_Asserts);
     return 0;
 }

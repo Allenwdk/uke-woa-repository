@@ -3891,10 +3891,11 @@ static void TestStage1StaWmiAndDp(void)
         memcpy(eapol, kTargetBssid, 6U);
         memcpy(eapol + 6U, kStaMac, 6U);
         eapol[12] = 0x88U; eapol[13] = 0x8EU; /* EAPOL */
+        CHECK(dp->TxOutstanding == 0U, "TX pool initially idle");
         CHECK(UkeDpTransmitEthFrame(dp, 0U, eapol, sizeof(eapol), UKE_DP_TX_ENC_NO_CIPHER,
                                     UKE_DP_TX_SEARCH_NORMAL, 0U, 0U, &txCookie) == UKE_DP_OK &&
               txCookie == UKE_DP_TX_COOKIE_BASE &&
-              dp->TxSubmittedCount == 1U &&
+              dp->TxSubmittedCount == 1U && dp->TxOutstanding == 1U &&
               dp->TxSlotInUse[0] == 1U &&
               ((dp->LastTxDescW3 >> 14U) & 0x3U) == 2U &&
               ((dp->LastTxDescW3 >> 16U) & 0xFFFFU) == 0x0401U &&
@@ -3922,7 +3923,7 @@ static void TestStage1StaWmiAndDp(void)
             wbm0->RingVa[7] = 0x0042U; /* peer_id=0x42 */
             *wbm0->WbPtrVa  = 8U;
             (void)UkeDpPollAndReplenish(dp);
-            CHECK(dp->TxCompletedCount == 1U &&
+            CHECK(dp->TxCompletedCount == 1U && dp->TxOutstanding == 0U &&
                   dp->TxCompErrCount == 0U &&
                   dp->TxCompTqmOkCount == 1U &&
                   dp->TxSlotInUse[0] == 0U &&
@@ -6388,8 +6389,24 @@ static void TestStage8DfsCsaAndAntiDisconnect(void)
     }
 }
 
+#include "../../common/include/uke/ipcc_lpass.h"
+#include "uke_wpss_poll.h"
+
 int main(void)
 {
+    {
+        const unsigned int ids[] = {0, 0x00180000U, UKE_IPCC_LPASS_GLINK_ID,
+                                     0x00180002U, UKE_IPCC_LPASS_SMP2P_ID, 0xFFFFFFFFU};
+        unsigned int pending = 0, i;
+        for (i = 0U; i < sizeof(ids) / sizeof(ids[0]) && ids[i] != 0xFFFFFFFFU; ++i) {
+            pending |= UkeIpccLpassPending(ids[i]);
+        }
+        CHECK(i == 5U, "IPCC sentinel terminates the single-owner drain");
+        CHECK(pending == (UKE_IPCC_LPASS_GLINK | UKE_IPCC_LPASS_SMP2P), "mixed doorbells coalesce LPASS only");
+        CHECK(UkeIpccLpassPending(0x00030001U) == 0U, "unknown LPASS signal stays outside subscription");
+        CHECK(UKE_IPCC_DRAIN_BUDGET == 32U, "IPCC bounded drain");
+    }
+
     UINT8 *smem = (UINT8 *)malloc(UKE_WPSS_SMEM_SPAN);
     UKE_WPSS_INFO info;
     UKE_WPSS_SMC_REPORT smcRep;
@@ -6657,6 +6674,25 @@ int main(void)
         for (i = 0U; i < 4U; ++i) { ro.Cbar[i] = 0x00030000U; }
         UkeSmmuAnalyzeSlots(&ro);
         CHECK(ro.FirstFreeCb == 2U, "P1-W4 H3: EL2 sticky CBAR fallback reclaims unused CB 2");
+    }
+
+    {
+        unsigned int empty = 0;
+        for (unsigned int i = 1U; i <= 30U; ++i) {
+            unsigned int expected = i < 4U ? 15000U : (i < 12U ? 40000U : (i < 24U ? 100000U : 200000U));
+            CHECK(UkeWpssPollDelay(&empty, 1, 0, 0, 0, 0) == expected, "connected idle tier");
+        }
+        CHECK(empty == 24U, "idle tier saturates");
+        CHECK(UkeWpssPollDelay(&empty, 1, 0, 1, 0, 0) == 15000U && empty == 0U,
+              "TX/IRQ/control event resets adaptive delay");
+        empty = 24U;
+        CHECK(UkeWpssPollDelay(&empty, 1, 0, 0, 1, 0) == 15000U && empty == 0U,
+              "pending TX or CSA cannot back off");
+        empty = 24U;
+        CHECK(UkeWpssPollDelay(&empty, 1, 1, 0, 0, 0) == 2000U && empty == 0U,
+              "data work gets prompt follow-up");
+        CHECK(UkeWpssPollDelay(&empty, 0, 0, 0, 0, 0) == 0U, "healthy disconnected parks");
+        CHECK(UkeWpssPollDelay(&empty, 0, 0, 0, 0, 1) == 100000U, "disconnected error retries");
     }
 
     free(smem);

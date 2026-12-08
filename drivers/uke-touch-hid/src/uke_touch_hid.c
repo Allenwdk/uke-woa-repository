@@ -28,6 +28,7 @@ typedef struct _UKE_TOUCH_CTX {
     WDFWORKITEM     ProbeWorkItem;
     WDFWORKITEM     TelemetryWorkItem;
     WDFTIMER        PollTimer;
+    PCALLBACK_OBJECT PenCaptureCallback;
     WDFTIMER        PenTrialTimer;
     ULONG           TrialBaselineFrames;
     BOOLEAN         TrialUsed;
@@ -1480,7 +1481,12 @@ static VOID UkeTouchPenPublishCapture(PUKE_TOUCH_CTX Ctx, const uke_u8 *Frame)
     if ((flags & UKE_PEN_FRAME_FLAG_TAIL_NONZERO) != 0U) {
         Ctx->PenTailNonZeroFrames++;
     }
+    ULONG sequence = (ULONG)Ctx->PenSequence;
     WdfSpinLockRelease(Ctx->PenLock);
+    if (Ctx->PenCaptureCallback != NULL) {
+        ULONG kind = UkeTouchPenCaptureNotice(TRUE, subtype == UKE_TOUCH_PEN_SUBTYPE_HAND);
+        ExNotifyCallback(Ctx->PenCaptureCallback, (PVOID)(ULONG_PTR)sequence, (PVOID)(ULONG_PTR)kind);
+    }
 }
 
 /* Invalidate the published record on D0Entry and ReleaseHardware. */
@@ -1500,7 +1506,12 @@ static VOID UkeTouchPenPublishInvalid(PUKE_TOUCH_CTX Ctx)
     UkeTouchUpdateHandCapture(&Ctx->LastHand, NULL, NULL, 0);
     Ctx->PenLastSubtype = 0U;
     Ctx->PenHandPresent = FALSE;
+    ULONG sequence = (ULONG)Ctx->PenSequence;
     WdfSpinLockRelease(Ctx->PenLock);
+    if (Ctx->PenCaptureCallback != NULL) {
+        ULONG kind = UkeTouchPenCaptureNotice(FALSE, FALSE);
+        ExNotifyCallback(Ctx->PenCaptureCallback, (PVOID)(ULONG_PTR)sequence, (PVOID)(ULONG_PTR)kind);
+    }
 }
 
 static VOID UkeTouchPenFillInfo(PUKE_TOUCH_CTX Ctx, UKE_PEN_INFO *OutInfo)
@@ -2580,6 +2591,10 @@ static VOID EvtDeviceCleanup(_In_ WDFOBJECT Object)
     InterlockedExchange(&ctx->DeviceReady, 0);
     InterlockedExchange(&ctx->ProbeDone, 0);
     InterlockedExchange(&ctx->TrimReady, 0);
+    if (ctx->PenCaptureCallback != NULL) {
+        ObDereferenceObject(ctx->PenCaptureCallback);
+        ctx->PenCaptureCallback = NULL;
+    }
     if (ctx->VhfHandle != NULL) {
         VhfDelete(ctx->VhfHandle, (KeGetCurrentIrql() == PASSIVE_LEVEL) ? TRUE : FALSE);
         ctx->VhfHandle = NULL;
@@ -2638,6 +2653,16 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     }
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
+    {
+        UNICODE_STRING name;
+        OBJECT_ATTRIBUTES callbackAttrs;
+        RtlInitUnicodeString(&name, UKE_TOUCH_PEN_CAPTURE_CALLBACK);
+        InitializeObjectAttributes(&callbackAttrs, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        status = ExCreateCallback(&ctx->PenCaptureCallback, &callbackAttrs, TRUE, TRUE);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
     ctx->MatchedProfileIdx = 0xFFFFFFFFU;
     ctx->IsCascade = TRUE;
     ctx->EventBufAddr = UKE_NVT_CASCADE_EVENT_BUF_ADDR;

@@ -468,6 +468,21 @@ void UkeGsiBuildDmaTre(
     uke_u8 isTx,
     UKE_GSI_TRE *outTre
 );
+/* Evaluate a single bounded batch against its immutable producer snapshot. */
+#define UKE_GSI_BATCH_COMPLETE  0
+#define UKE_GSI_BATCH_CONSUME   1
+#define UKE_GSI_BATCH_TIMEOUT  -1
+
+static inline int UkeGsiEventBatchStep(uke_u32 consumer, uke_u32 snapshot, uke_u32 count,
+                                      uke_u64 now, uke_u64 deadline)
+{
+    if (consumer == snapshot || count >= UKE_GSI_RING_ELEMS) {
+        return UKE_GSI_BATCH_COMPLETE;
+    }
+    return now >= deadline ? UKE_GSI_BATCH_TIMEOUT : UKE_GSI_BATCH_CONSUME;
+}
+
+int UkeGsiEventProducerIndex(uke_u64 ringPa, uke_u64 producerPa, uke_u32 *producerIndex);
 void UkeGsiDecodeEv(const UKE_GSI_TRE *rawEv, UKE_GSI_EV_INFO *outInfo);
 int UkeGsiIsHlosGpiiAllowed(uke_u32 gpii);
 int UkeGsiIsHlosOffsetSafe(uke_u32 offset);

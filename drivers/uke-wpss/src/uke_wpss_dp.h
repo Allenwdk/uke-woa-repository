@@ -549,6 +549,8 @@ typedef struct _UKE_DP_STATE {
     UINT8             MgmtTxSlotInUse[UKE_DP_MGMT_TX_BUF_COUNT];
 
     /* Runtime data-path TX/RX delivery & HTT Peer Map table */
+    UINT32            TxOutstanding;
+    UINT32            MgmtTxOutstanding;
     UINT32            TxSubmittedCount;
     UINT32            TxCompletedCount;
     UINT32            TxCompErrCount;

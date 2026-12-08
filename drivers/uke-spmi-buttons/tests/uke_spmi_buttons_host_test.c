@@ -4,6 +4,8 @@
 #include <string.h>
 
 #include "uke_spmi_hw.h"
+#include "uke_spmi_buttons_irq.h"
+#include "../../common/include/uke/spmi_button_irq.h"
 
 static int g_AssertCount = 0;
 
@@ -686,6 +688,24 @@ main(void)
     TestButtonsDecodeEdgesAndHid();
     TestV7SafetyAndSentinelGuards();
 
+    {
+        UKE_SPMI_BUTTON_DEBOUNCE debounce = {0};
+        unsigned int down = UkeSpmiButtonsDecode(0x80U, 1, 0U, 1);
+        ASSERT_TRUE(UkeSpmiButtonIrqUsable(1, 476, 503, 0, 0));
+        ASSERT_TRUE(!UkeSpmiButtonIrqUsable(0, 476, 503, 0, 0));
+        ASSERT_TRUE(!UkeSpmiButtonIrqUsable(1, 476, 503, 0, 3));
+        ASSERT_TRUE(!UkeSpmiButtonIrqUsable(1, 477, 503, 0, 0));
+        ASSERT_EQ_U32(down, UKE_BTN_BIT_POWER | UKE_BTN_BIT_VOL_UP);
+        ASSERT_TRUE(!UkeSpmiButtonConfirm(&debounce, 0, down, 1U));
+        ASSERT_TRUE(!UkeSpmiButtonConfirm(&debounce, 0, down, UKE_SPMI_BUTTON_DEBOUNCE_TICKS));
+        ASSERT_TRUE(!UkeSpmiButtonConfirm(&debounce, 0, 0, UKE_SPMI_BUTTON_DEBOUNCE_TICKS));
+        ASSERT_EQ_U32(debounce.Due, 0U);
+        ASSERT_TRUE(!UkeSpmiButtonConfirm(&debounce, 0, down, 200000U));
+        ASSERT_TRUE(UkeSpmiButtonConfirm(&debounce, 0, down, 320000U));
+        ASSERT_TRUE(!UkeSpmiButtonConfirm(&debounce, down, 0, 400000U));
+        ASSERT_TRUE(UkeSpmiButtonConfirm(&debounce, down, 0, 520000U));
+        ASSERT_EQ_U32(debounce.Due, 0U);
+    }
     printf("UKE_SPMI_BUTTONS_HOST_TEST=PASS (%d assertions passed)\n", g_AssertCount);
     return 0;
 }

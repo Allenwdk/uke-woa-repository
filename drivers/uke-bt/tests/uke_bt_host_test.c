@@ -9,6 +9,7 @@
 typedef struct _TEST_CAP {
     int Count;
     int IbsCount;
+    int WakeAcks;
     uke_bt_u8 Types[8];
     uke_bt_u32 Lens[8];
     uke_bt_u8 FirstByte[8];
@@ -20,6 +21,9 @@ static void TestPktCb(void *Ctx, uke_bt_u8 PktType, const uke_bt_u8 *Payload, uk
     TEST_CAP *c = (TEST_CAP *)Ctx;
     if (Payload == NULL || PayloadLen == 0U) {
         c->IbsCount++;
+        if (PktType == UKE_BT_IBS_WAKE_ACK) {
+            c->WakeAcks++;
+        }
         return;
     }
     if (c->Count < 8) {
@@ -47,6 +51,102 @@ static uke_bt_u8 *ReadFileAll(const char *Path, uke_bt_u32 *OutLen)
     fclose(f);
     *OutLen = (uke_bt_u32)sz;
     return buf;
+}
+
+typedef struct _TEST_RX_REFILL {
+    uke_bt_u8 Bytes[2];
+    uke_bt_u32 Length;
+    int KeepMasked;
+} TEST_RX_REFILL;
+
+typedef struct _TEST_RX_DRAIN {
+    UKE_BT_H4_PARSER Parser;
+    TEST_CAP Capture;
+    uke_bt_u8 Ring[UKE_BT_RX_RING_SIZE];
+    uke_bt_u32 Read;
+    uke_bt_u32 Write;
+    int Masked;
+    const TEST_RX_REFILL *Refills;
+    uke_bt_u32 RefillCount;
+    uke_bt_u32 RefillIndex;
+    uke_bt_u32 Batches;
+} TEST_RX_DRAIN;
+
+static uke_bt_u32 TestRxDrainBatch(void *Context, int *Pending)
+{
+    TEST_RX_DRAIN *ctx = (TEST_RX_DRAIN *)Context;
+    uke_bt_u32 bytes = UkeBtRxRingUsed(ctx->Write, ctx->Read);
+
+    ctx->Batches++;
+    while (ctx->Read != ctx->Write) {
+        UkeBtH4ParserFeed(&ctx->Parser, &ctx->Ring[ctx->Read], 1U, TestPktCb, &ctx->Capture);
+        ctx->Read = (ctx->Read + 1U) & (UKE_BT_RX_RING_SIZE - 1U);
+    }
+    if (ctx->Masked && ctx->RefillIndex < ctx->RefillCount) {
+        const TEST_RX_REFILL *refill = &ctx->Refills[ctx->RefillIndex++];
+        for (uke_bt_u32 i = 0U; i < refill->Length; ++i) {
+            ctx->Ring[ctx->Write] = refill->Bytes[i];
+            ctx->Write = (ctx->Write + 1U) & (UKE_BT_RX_RING_SIZE - 1U);
+        }
+        ctx->Masked = refill->KeepMasked;
+    }
+    *Pending = UkeBtRxWorkPending(ctx->Read, ctx->Write, ctx->Masked, 1);
+    return bytes;
+}
+
+static int TestRxDrainContinuations(void)
+{
+    const TEST_RX_REFILL split[] = {{{0x01U, 0x00U}, 2U, 1}, {{UKE_BT_IBS_WAKE_ACK}, 1U, 0}};
+    TEST_RX_REFILL burst[UKE_BT_RX_DRAIN_MAX_BATCHES + 1U] = {0};
+    TEST_RX_DRAIN ctx = {0};
+    int checks = 0;
+    const uke_bt_u32 budget = UKE_BT_RX_DRAIN_MAX_BATCHES;
+
+    UkeBtH4ParserInit(&ctx.Parser);
+    ctx.Read = UKE_BT_RX_RING_SIZE - 1U;
+    ctx.Write = 1U;
+    ctx.Ring[ctx.Read] = UKE_BT_H4_EVT;
+    ctx.Ring[0] = UKE_BT_EVT_CMD_COMPLETE;
+    ctx.Masked = 1;
+    ctx.Refills = split;
+    ctx.RefillCount = 2U;
+    assert(UkeBtRxDrainBatches(TestRxDrainBatch, &ctx) == 5U); checks++;
+    assert(ctx.Batches == 3U && ctx.RefillIndex == 2U); checks++;
+    assert(ctx.Capture.Count == 1 && ctx.Capture.WakeAcks == 1); checks++;
+    assert(!UkeBtRxWorkPending(ctx.Read, ctx.Write, ctx.Masked, 1)); checks++;
+
+    for (uke_bt_u32 i = 0U; i <= budget; ++i) {
+        burst[i].Bytes[0] = UKE_BT_IBS_WAKE_ACK;
+        burst[i].Length = 1U;
+        burst[i].KeepMasked = 1;
+    }
+    burst[budget - 1U].KeepMasked = 0;
+    memset(&ctx, 0, sizeof(ctx));
+    UkeBtH4ParserInit(&ctx.Parser);
+    ctx.Masked = 1;
+    ctx.Refills = burst;
+    ctx.RefillCount = budget;
+    assert(UkeBtRxDrainBatches(TestRxDrainBatch, &ctx) == budget - 1U); checks++;
+    assert(ctx.Batches == budget && !ctx.Masked && ctx.Read != ctx.Write); checks++;
+    assert(UkeBtRxWorkPending(ctx.Read, ctx.Write, ctx.Masked, 1)); checks++;
+    assert(UkeBtRxDrainBatches(TestRxDrainBatch, &ctx) == 1U && ctx.Batches == budget + 1U); checks++;
+    assert(ctx.Capture.WakeAcks == (int)budget && ctx.Read == ctx.Write); checks++;
+
+    burst[budget - 1U].Length = 0U;
+    burst[budget - 1U].KeepMasked = 1;
+    burst[budget].KeepMasked = 0;
+    memset(&ctx, 0, sizeof(ctx));
+    UkeBtH4ParserInit(&ctx.Parser);
+    ctx.Masked = 1;
+    ctx.Refills = burst;
+    ctx.RefillCount = budget + 1U;
+    assert(UkeBtRxDrainBatches(TestRxDrainBatch, &ctx) == budget - 1U); checks++;
+    assert(ctx.Batches == budget && ctx.Masked && ctx.Read == ctx.Write); checks++;
+    assert(UkeBtRxWorkPending(ctx.Read, ctx.Write, ctx.Masked, 1)); checks++;
+    assert(!UkeBtRxWorkPending(ctx.Read, ctx.Write, ctx.Masked, 0)); checks++;
+    assert(UkeBtRxDrainBatches(TestRxDrainBatch, &ctx) == 1U && ctx.Batches == budget + 2U); checks++;
+    assert(ctx.Capture.WakeAcks == (int)budget && !UkeBtRxWorkPending(ctx.Read, ctx.Write, ctx.Masked, 1)); checks++;
+    return checks;
 }
 
 int main(void)
@@ -80,6 +180,25 @@ int main(void)
         assert(parser.SyncDrops == 1U); asserts++;
         assert(cap.Types[0] == UKE_BT_H4_EVT && cap.Lens[0] == 6U && cap.FirstByte[0] == 0x0EU && cap.LastByte[0] == 0x00U); asserts++;
         assert(cap.Types[1] == UKE_BT_H4_ACL && cap.Lens[1] == 7U && cap.FirstByte[1] == 0x01U && cap.LastByte[1] == 0x33U); asserts++;
+    }
+
+    {
+        /* WM delivers the first full word. LAST delivers IBS ACK and the packet type
+         * across a software-ring wrap while the TX path still owns CMD_DONE. */
+        const uke_u32 full = UkeUartDecodeRxFifoBytes(1U);
+        const uke_u32 last = UkeUartDecodeRxFifoBytes(
+            1U | UKE_RX_FIFO_LAST_PARTIAL | (2U << UKE_RX_FIFO_LAST_VALID_SHIFT));
+        const uke_u8 eventHeader[] = { 0x0EU, 0x01U, 0x00U };
+        uke_u8 pair[4] = {0};
+        assert(full == 4U && last == 2U); asserts++;
+        UkeUartExtractFifoWord(0x000004FCU, UkeBtRxWordBytes(last), pair);
+        UkeBtH4ParserInit(&parser);
+        memset(&cap, 0, sizeof(cap));
+        UkeBtH4ParserFeed(&parser, pair, 1U, TestPktCb, &cap);
+        UkeBtH4ParserFeed(&parser, pair + 1, 1U, TestPktCb, &cap);
+        UkeBtH4ParserFeed(&parser, eventHeader, sizeof(eventHeader), TestPktCb, &cap);
+        assert(cap.IbsCount == 1 && cap.Count == 1 && cap.LastByte[0] == 0x00U); asserts++;
+        assert((UKE_M_IRQ_CMD_DONE & (UKE_S_IRQ_RX_DATA_MASK | UKE_S_IRQ_ERR_MASK)) == 0U); asserts++;
     }
 
     /* 2. Baudrate mapping & QUP1 SE2 clock planning for 115200 and 3200000 */
@@ -157,6 +276,13 @@ int main(void)
         }
     }
 
+    assert(UkeBtRxRingUsed(0U, UKE_BT_RX_RING_SIZE - 1U) == 1U);
+    assert(UkeBtRxRingUsed(UKE_BT_RX_RING_SIZE - 1U, 0U) == UKE_BT_RX_RING_SIZE - 1U);
+    assert(UkeBtRxWordBytes(1U) == 1U && UkeBtRxWordBytes(3U) == 3U);
+    assert(UkeBtRxWordBytes(8U) == 4U);
+    assert(UkeBtRxUsesIrq(1) && !UkeBtRxUsesIrq(0));
+    asserts += 5;
+    asserts += TestRxDrainContinuations();
     printf("UKE_BT_HOST_TEST=PASS (%d assertions passed)\n", asserts);
     return 0;
 }

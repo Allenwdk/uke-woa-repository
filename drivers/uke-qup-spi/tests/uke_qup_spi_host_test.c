@@ -308,6 +308,34 @@ int main(void)
         assert(UkeSmmuDecodeGeometry(128U, 0U, &numSmrg, &numCb, &pageSize, &globalSize) == 0);
     }
 
-    printf("UKE_QUP_SPI_HOST_TEST=PASS (173 assertions passed)\n");
+    {
+        uke_u32 index;
+        const uke_u64 base = 0x1FFFFFC00ULL;
+        assert(UkeGsiEventProducerIndex(base, base, &index) && index == 0U);
+        assert(UkeGsiEventProducerIndex(base, base + UKE_GSI_RING_BYTES - UKE_GSI_TRE_SIZE, &index) &&
+               index == UKE_GSI_RING_ELEMS - 1U);
+        assert(UkeGsiEventProducerIndex(base, base, &index) && index == 0U);
+        assert(!UkeGsiEventProducerIndex(base, base + 1U, &index));
+        assert(!UkeGsiEventProducerIndex(base, base - UKE_GSI_TRE_SIZE, &index));
+        assert(!UkeGsiEventProducerIndex(base, base + UKE_GSI_RING_BYTES, &index));
+    }
+
+    {
+        uke_u32 consumer = 62U;
+        const uke_u32 snapshot = 1U;
+        uke_u32 activeProducer = snapshot;
+        uke_u32 count = 0U;
+        while (UkeGsiEventBatchStep(consumer, snapshot, count, 100U + count, 110U) ==
+               UKE_GSI_BATCH_CONSUME) {
+            consumer = (consumer + 1U) % UKE_GSI_RING_ELEMS;
+            activeProducer = (activeProducer + 1U) % UKE_GSI_RING_ELEMS;
+            ++count;
+        }
+        assert(consumer == 1U && count == 3U && activeProducer != snapshot);
+        assert(UkeGsiEventBatchStep(consumer, activeProducer, 0U, 110U, 110U) == UKE_GSI_BATCH_TIMEOUT);
+        assert(UkeGsiEventBatchStep(consumer, activeProducer, UKE_GSI_RING_ELEMS, 109U, 110U) ==
+               UKE_GSI_BATCH_COMPLETE);
+    }
+    printf("UKE_QUP_SPI_HOST_TEST=PASS (182 assertions passed)\n");
     return 0;
 }

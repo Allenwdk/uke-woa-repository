@@ -18,6 +18,43 @@ typedef uint32_t uke_bt_u32;
 #define UKE_BT_H4_ACL               0x02U
 #define UKE_BT_H4_SCO               0x03U
 #define UKE_BT_H4_EVT               0x04U
+#define UKE_BT_RX_RING_SIZE 4096U
+#define UKE_BT_RX_WORD_BUDGET 64U
+#define UKE_BT_RX_DRAIN_MAX_BATCHES 16U
+
+static inline uke_bt_u32 UkeBtRxRingUsed(uke_bt_u32 Write, uke_bt_u32 Read)
+{
+    return (Write - Read) & (UKE_BT_RX_RING_SIZE - 1U);
+}
+
+static inline uke_bt_u32 UkeBtRxWordBytes(uke_bt_u32 BytesLeft)
+{
+    return BytesLeft > 4U ? 4U : BytesLeft;
+}
+
+static inline int UkeBtRxUsesIrq(int resourcePresent)
+{
+    return resourcePresent != 0;
+}
+
+static inline int UkeBtRxWorkPending(uke_bt_u32 read, uke_bt_u32 write, int masked, int live)
+{
+    return read != write || (masked && live);
+}
+
+typedef uke_bt_u32 (*UKE_BT_RX_DRAIN_BATCH)(void *context, int *pending);
+
+static inline uke_bt_u32 UkeBtRxDrainBatches(UKE_BT_RX_DRAIN_BATCH drainBatch, void *context)
+{
+    uke_bt_u32 total = 0U;
+    int pending = 1;
+
+    for (uke_bt_u32 i = 0U; i < UKE_BT_RX_DRAIN_MAX_BATCHES && pending; ++i) {
+        total += drainBatch(context, &pending);
+    }
+    return total;
+}
+
 #define UKE_BT_IBS_WAKE_IND         0xFDU
 #define UKE_BT_IBS_SLEEP_IND        0xFEU
 #define UKE_BT_IBS_WAKE_ACK         0xFCU

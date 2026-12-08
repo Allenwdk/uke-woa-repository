@@ -1275,6 +1275,12 @@ int main(void)
         CHECK(!UkeAudioCompleteSlot(&pending, base, 4096U, 7U, &answer), "Reject misaligned completion");
     }
 
+    CHECK(UkeAudioRemainingTicks(100, 100, 1000) == -1000, "warm idle starts full grace period");
+    CHECK(UkeAudioRemainingTicks(1099, 100, 1000) == -1, "wake preserves absolute deadline");
+    CHECK(UkeAudioRemainingTicks(1100, 100, 1000) == 0, "warm idle closes at deadline");
+    CHECK(UkeAudioRemainingTicks(2000, 100, 1000) == 0, "late timeout closes immediately");
+    CHECK(UkeAudioRemainingTicks(0, (UINT64)-1, 2) == -1, "clock rollover keeps elapsed time");
+
     if (gFail == 0) {
         printf("UKE_AUDIO_HOST_TEST=PASS (%d assertions passed)\n", gPass);
         return 0;

@@ -443,6 +443,16 @@ void UkeGsiBuildDmaTre(
     outTre->Dw[3] = isTx ? UKE_GSI_TRE_DW3_DMA_TX : UKE_GSI_TRE_DW3_DMA_RX;
 }
 
+int UkeGsiEventProducerIndex(uke_u64 ringPa, uke_u64 producerPa, uke_u32 *producerIndex)
+{
+    uke_u64 offset = producerPa - ringPa;
+    if (producerPa < ringPa || offset >= UKE_GSI_RING_BYTES || offset % UKE_GSI_TRE_SIZE != 0U) {
+        return 0;
+    }
+    *producerIndex = (uke_u32)(offset / UKE_GSI_TRE_SIZE);
+    return 1;
+}
+
 void UkeGsiDecodeEv(const UKE_GSI_TRE *rawEv, UKE_GSI_EV_INFO *outInfo)
 {
     if (rawEv == 0 || outInfo == 0) {
