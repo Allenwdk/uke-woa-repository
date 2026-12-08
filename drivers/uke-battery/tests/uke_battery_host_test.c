@@ -372,6 +372,102 @@ int main(void)
               "Hall3=1 detach clears cached MAC for dock rearm");
     }
 
+    /* PMIC GLINK PAN Alt-Mode protocol (owner 32780 -> A740_DP_ALTMODE_EVENT) */
+    {
+        uke_u8 req[UKE_PMIC_PAN_REQ_BYTES];
+        uke_u8 notif[UKE_PMIC_PAN_NOTIFY_BYTES];
+        UKE_PMIC_PAN_EVENT pev;
+        uke_u32 packed;
+
+        CHECK(UkePmicBuildPanReq(UKE_PMIC_PAN_CMD_ENABLE, req) == 24U, "PAN enable req 24B");
+        CHECK(req[0] == (32780U & 0xFFU) && req[8] == 0x15U && req[12] == 0x10U && req[16] == 0U, "PAN enable wire bytes");
+        CHECK(UkePmicBuildPanReq(UKE_PMIC_PAN_CMD_ACK, req) == 24U && req[12] == 0x11U, "PAN ack req bytes");
+
+        /* Normal CC1, 2-lane DP Pin D (4), HPD=1 */
+        memset(notif, 0, sizeof(notif));
+        notif[0] = (32780U & 0xFFU); notif[1] = (32780U >> 8U) & 0xFFU;
+        notif[4] = 2U; /* kNotification */
+        notif[8] = 0x16U; notif[9] = 0x00U; notif[10] = 0x01U; notif[11] = 0xFFU; /* (0xFF01<<16)|0x16 */
+        notif[12] = 0U; notif[13] = 0U; notif[14] = 3U; notif[20] = 0x44U; /* HPD=1 | pin=4 */
+        CHECK(UkePmicParsePanNotify(notif, sizeof(notif), &pev) == 1, "parse DP 2-lane normal");
+        CHECK(pev.svid == 0xFF01U && pev.rawOrient == 0U && pev.mux == 3U && pev.pin == 4U && pev.hpd == 1U && pev.irq == 0U, "PAN 2-lane fields");
+        packed = UkePmicPackDpAltModeEvent(&pev);
+        CHECK(((packed >> 24U) & 0xFFU) == 0x5AU && ((packed >> 4U) & 3U) == 1U && ((packed >> 6U) & 0xFU) == 3U &&
+              ((packed >> 10U) & 0x3FU) == 4U && ((packed >> 16U) & 1U) == 1U && ((packed >> 17U) & 1U) == 0U, "packed DP normal");
+
+        /* Reverse CC2, 4-lane DP Pin C (3), short HPD IRQ=1 */
+        notif[13] = 1U; notif[14] = 2U; notif[20] = 0xC3U; /* IRQ|HPD|pin=3 */
+        CHECK(UkePmicParsePanNotify(notif, sizeof(notif), &pev) == 1, "parse DP 4-lane reverse irq");
+        packed = UkePmicPackDpAltModeEvent(&pev);
+        CHECK(((packed >> 4U) & 3U) == 2U && ((packed >> 6U) & 0xFU) == 2U && ((packed >> 10U) & 0x3FU) == 3U &&
+              ((packed >> 16U) & 1U) == 1U && ((packed >> 17U) & 1U) == 1U, "packed DP reverse irq");
+
+        /* USB-only disconnect (non-DP SVID, orient=2, mux=1) */
+        notif[10] = 0U; notif[11] = 0U; notif[13] = 2U; notif[14] = 1U; notif[20] = 0xFFU;
+        CHECK(UkePmicParsePanNotify(notif, sizeof(notif), &pev) == 1 && pev.pin == 0U && pev.hpd == 0U, "parse USB-only clears DP fields");
+        packed = UkePmicPackDpAltModeEvent(&pev);
+        CHECK(((packed >> 4U) & 3U) == 0U && ((packed >> 6U) & 0xFU) == 1U && ((packed >> 16U) & 1U) == 0U, "packed disconnect");
+    }
+
+    /* 11. PMIC GLINK UCSI (owner 32779) builder & parser */
+    {
+        uke_u8 ucsiReadReq[UKE_PMIC_UCSI_READ_REQ_BYTES];
+        uke_u8 ucsiMsg[UKE_PMIC_UCSI_MAX_MSG_BYTES];
+        uke_u8 msgIn[16];
+        uke_u32 bufBytes = 0U, ver = 0U, cci = 0U, rc = 99U;
+
+        CHECK(UkePmicBuildUcsiReadReq(ucsiReadReq) == 12U, "UCSI read req 12B");
+        CHECK(ucsiReadReq[0] == (32779U & 0xFFU) && ucsiReadReq[1] == ((32779U >> 8U) & 0xFFU) &&
+              ucsiReadReq[4] == 1U && ucsiReadReq[8] == 0x11U, "UCSI read req wire bytes");
+
+        CHECK(UkePmicBuildUcsiWriteReq(32U, UKE_UCSI_CMD_PPM_RESET, ucsiMsg) == 0U, "UCSI reject invalid bufBytes");
+        CHECK(UkePmicBuildUcsiWriteReq(UKE_PMIC_UCSI_BUF_V1, UKE_UCSI_CMD_ENABLE_ALL, ucsiMsg) == 64U, "UCSI v1 write 64B");
+        CHECK(ucsiMsg[0] == (32779U & 0xFFU) && ucsiMsg[8] == 0x12U &&
+              ucsiMsg[20] == 0x05U && ucsiMsg[22] == 0xE7U && ucsiMsg[23] == 0xDBU, "UCSI v1 write enable_all control");
+
+        CHECK(UkePmicBuildUcsiWriteReq(UKE_PMIC_UCSI_BUF_V2, UKE_UCSI_CMD_GET_ALTMODES_SOP, ucsiMsg) == 544U, "UCSI v2 write 544B");
+        CHECK(ucsiMsg[20] == 0x0CU && ucsiMsg[22] == 0x01U && ucsiMsg[23] == 0x01U && ucsiMsg[25] == 0x01U, "UCSI v2 write altmodes control");
+
+        /* Parse 64B read response */
+        memset(ucsiMsg, 0, sizeof(ucsiMsg));
+        ucsiMsg[0] = (32779U & 0xFFU); ucsiMsg[1] = (32779U >> 8U) & 0xFFU;
+        ucsiMsg[4] = 1U; ucsiMsg[8] = 0x11U;
+        ucsiMsg[12] = 0x20U; ucsiMsg[13] = 0x01U; /* version 0x0120 */
+        ucsiMsg[16] = 0x02U; ucsiMsg[19] = 0x80U; /* CCI = 0x80000002 */
+        ucsiMsg[28] = 0xAAU; ucsiMsg[43] = 0x55U; /* msgIn[0], msgIn[15] */
+        CHECK(UkePmicParseUcsiReadRsp(ucsiMsg, 64U, &bufBytes, &ver, &cci, msgIn) == 1, "UCSI v1 read rsp ok");
+        CHECK(bufBytes == 48U && ver == 0x0120U && cci == 0x80000002U && msgIn[0] == 0xAAU && msgIn[15] == 0x55U, "UCSI v1 read rsp fields");
+
+        /* rc != 0 rejected */
+        ucsiMsg[60] = 1U;
+        CHECK(UkePmicParseUcsiReadRsp(ucsiMsg, 64U, &bufBytes, &ver, &cci, msgIn) == 0, "UCSI v1 rc!=0 rejected");
+
+        /* Parse 544B read response */
+        memset(ucsiMsg, 0, sizeof(ucsiMsg));
+        ucsiMsg[0] = (32779U & 0xFFU); ucsiMsg[1] = (32779U >> 8U) & 0xFFU;
+        ucsiMsg[4] = 1U; ucsiMsg[8] = 0x11U;
+        ucsiMsg[12] = 0x00U; ucsiMsg[13] = 0x02U; /* version 0x0200 */
+        ucsiMsg[19] = 0x20U; /* CCI = 0x20000000 (ACK_COMPLETE) */
+        ucsiMsg[28] = 0x04U;
+        CHECK(UkePmicParseUcsiReadRsp(ucsiMsg, 544U, &bufBytes, &ver, &cci, msgIn) == 1, "UCSI v2 read rsp ok");
+        CHECK(bufBytes == 528U && ver == 0x0200U && cci == 0x20000000U && msgIn[0] == 0x04U, "UCSI v2 read rsp fields");
+
+        /* Write response */
+        memset(ucsiMsg, 0, 16U);
+        ucsiMsg[0] = (32779U & 0xFFU); ucsiMsg[1] = (32779U >> 8U) & 0xFFU;
+        ucsiMsg[4] = 1U; ucsiMsg[8] = 0x12U; ucsiMsg[12] = 0U;
+        CHECK(UkePmicParseUcsiWriteRsp(ucsiMsg, 16U, &rc) == 1 && rc == 0U, "UCSI write rsp rc=0");
+        ucsiMsg[12] = 5U;
+        CHECK(UkePmicParseUcsiWriteRsp(ucsiMsg, 16U, &rc) == 1 && rc == 5U, "UCSI write rsp rc=5");
+
+        /* Notify */
+        memset(ucsiMsg, 0, 24U);
+        ucsiMsg[0] = (32779U & 0xFFU); ucsiMsg[1] = (32779U >> 8U) & 0xFFU;
+        ucsiMsg[4] = 2U; ucsiMsg[8] = 0x13U;
+        ucsiMsg[12] = 0x02U; ucsiMsg[15] = 0x80U;
+        CHECK(UkePmicIsUcsiNotify(ucsiMsg, 24U, &cci) == 1 && cci == 0x80000002U, "UCSI notify parsed");
+    }
+
     printf("UKE_BATTERY_HOST_TEST=PASS (%d assertions passed)\n", g_AssertCount);
     return 0;
 }

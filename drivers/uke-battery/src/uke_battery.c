@@ -62,6 +62,38 @@ typedef struct _UKE_BATT_CTX {
     volatile LONG          AdspTargetRemoved;
     BOOLEAN                PmicGlinkOk;
     BOOLEAN                PmicNotifyEnabled;
+    BOOLEAN                PanNotifyEnabled;
+    ULONG                  UcsiInitAttempts;
+    BOOLEAN                UcsiReady;
+    BOOLEAN                UcsiRefreshPending;
+    ULONG                  UcsiFailStep;
+    ULONG                  UcsiLastWrRc;
+    ULONG                  DpAltModeNotifyCount;
+    ULONG                  UcsiBufBytes;
+    ULONG                  UcsiVersion;
+    ULONG                  UcsiLastCci;
+    ULONG                  UcsiConnStatus;
+    ULONG                  UcsiRdo;
+    ULONG                  UcsiCurrentCam;
+    ULONG                  UcsiPartnerSvid0;
+    ULONG                  UcsiPartnerMid0;
+    ULONG                  UcsiPartnerSvid1;
+    ULONG                  UcsiNotifyCount;
+    ULONG                  UcsiErrors;
+    PCALLBACK_OBJECT       DpAltModeCbObj;
+    PCALLBACK_OBJECT       DpAltModeReqCbObj;
+    PVOID                  DpAltModeReqReg;
+    volatile LONG          LastDpAltModePacked;
+    ULONG                  PanRxCount;
+    ULONG                  PanAckCount;
+    ULONG                  PanAnyRxCount;
+    ULONG                  PanWriteRespCount;
+    ULONG                  PanLastLen;
+    ULONG                  PanLastOp;
+    ULONG                  PanLastW3;
+    ULONG                  PanLastW5;
+    ULONG                  OtherOwnerRxCount;
+    ULONG                  LastOtherOwner;
     uke_u32                LastAppliedThermalLevel;
     uke_u32                PrevUsbOnline;
     uke_u32                ChargeSpeedMode;
@@ -178,6 +210,35 @@ static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx)
         { L"PmicGlinkOk",        Ctx->PmicGlinkOk ? 1U : 0U },
         { L"PmicValidMask",      Ctx->PmicData.ValidMask },
         { L"PmicNotifyEnabled",  Ctx->PmicNotifyEnabled ? 1U : 0U },
+        { L"PanNotifyEnabled",   Ctx->PanNotifyEnabled ? 1U : 0U },
+        { L"PanRxCount",         Ctx->PanRxCount },
+        { L"PanAckCount",        Ctx->PanAckCount },
+        { L"PanWriteRespCount",  Ctx->PanWriteRespCount },
+        { L"PanAnyRxCount",      Ctx->PanAnyRxCount },
+        { L"PanLastLen",         Ctx->PanLastLen },
+        { L"PanLastOp",          Ctx->PanLastOp },
+        { L"PanLastW3",          Ctx->PanLastW3 },
+        { L"PanLastW5",          Ctx->PanLastW5 },
+        { L"OtherOwnerRxCount",  Ctx->OtherOwnerRxCount },
+        { L"LastOtherOwner",     Ctx->LastOtherOwner },
+        { L"LastDpAltModePacked",(ULONG)InterlockedCompareExchange((volatile LONG *)&Ctx->LastDpAltModePacked, 0L, 0L) },
+        { L"DpAltModeCbReady",   (Ctx->DpAltModeCbObj != NULL) ? 1U : 0U },
+        { L"DpAltModeNotifyCount", Ctx->DpAltModeNotifyCount },
+        { L"UcsiReady",          Ctx->UcsiReady ? 1U : 0U },
+        { L"UcsiInitAttempts",   Ctx->UcsiInitAttempts },
+        { L"UcsiFailStep",       Ctx->UcsiFailStep },
+        { L"UcsiLastWrRc",       Ctx->UcsiLastWrRc },
+        { L"UcsiBufBytes",       Ctx->UcsiBufBytes },
+        { L"UcsiVersion",        Ctx->UcsiVersion },
+        { L"UcsiLastCci",        Ctx->UcsiLastCci },
+        { L"UcsiConnStatus",     Ctx->UcsiConnStatus },
+        { L"UcsiRdo",            Ctx->UcsiRdo },
+        { L"UcsiCurrentCam",     Ctx->UcsiCurrentCam },
+        { L"UcsiPartnerSvid0",   Ctx->UcsiPartnerSvid0 },
+        { L"UcsiPartnerMid0",    Ctx->UcsiPartnerMid0 },
+        { L"UcsiPartnerSvid1",   Ctx->UcsiPartnerSvid1 },
+        { L"UcsiNotifyCount",    Ctx->UcsiNotifyCount },
+        { L"UcsiErrors",         Ctx->UcsiErrors },
         { L"PmicSocPct",         Ctx->PmicData.SocPercent },
         { L"PmicSocCentiPct",    Ctx->PmicData.SocCentiPct },
         { L"PmicSocDecimal",     Ctx->PmicData.SocDecimal },
@@ -447,6 +508,11 @@ static NTSTATUS UkeBattAdspTargetChangeCb(
         ctx->AdspFileObj = NULL;
         ctx->AdspDevObj = NULL;
         ctx->PmicGlinkOk = FALSE;
+        ctx->PmicNotifyEnabled = FALSE;
+        ctx->PanNotifyEnabled = FALSE;
+        ctx->UcsiInitAttempts = 0U;
+        ctx->UcsiReady = FALSE;
+        ctx->UcsiRefreshPending = FALSE;
         WdfWaitLockRelease(ctx->DataLock);
         if (notifyEntry != NULL) {
             (void)IoUnregisterPlugPlayNotification(notifyEntry);
@@ -471,6 +537,11 @@ static VOID UkeBattCloseAdspTarget(_Inout_ UKE_BATT_CTX *Ctx)
     Ctx->AdspFileObj = NULL;
     Ctx->AdspDevObj = NULL;
     Ctx->PmicGlinkOk = FALSE;
+    Ctx->PmicNotifyEnabled = FALSE;
+    Ctx->PanNotifyEnabled = FALSE;
+    Ctx->UcsiInitAttempts = 0U;
+    Ctx->UcsiReady = FALSE;
+    Ctx->UcsiRefreshPending = FALSE;
     WdfWaitLockRelease(Ctx->DataLock);
 
     if (notifyEntry != NULL) {
@@ -556,6 +627,135 @@ static NTSTATUS UkeBattCallAdspIoctlBounded(
     return st;
 }
 
+static BOOLEAN UkeBattSendPmicGlinkRaw(
+    _Inout_ UKE_BATT_CTX *Ctx,
+    _In_reads_bytes_(Len) const uke_u8 *Payload,
+    _In_ uke_u32 Len
+);
+
+static VOID UkeBattDpAltModeReqCb(
+    _In_opt_ PVOID CallbackContext,
+    _In_opt_ PVOID Argument1,
+    _In_opt_ PVOID Argument2
+)
+{
+    PUKE_BATT_CTX ctx = (PUKE_BATT_CTX)CallbackContext;
+    UNREFERENCED_PARAMETER(Argument2);
+    if (ctx == NULL) {
+        return;
+    }
+    if ((ULONG)(ULONG_PTR)Argument1 == UKE_DP_ALTMODE_REQ_RESYNC) {
+        LONG packed = InterlockedCompareExchange(&ctx->LastDpAltModePacked, 0L, 0L);
+        if (packed != 0L && ctx->DpAltModeCbObj != NULL) {
+            (void)InterlockedIncrement((volatile LONG *)&ctx->DpAltModeNotifyCount);
+            ExNotifyCallback(ctx->DpAltModeCbObj, (PVOID)(ULONG_PTR)(ULONG)packed, NULL);
+        }
+    }
+}
+
+static uke_u32 UkeBattReadLe32(_In_reads_bytes_(4) const uke_u8 *p)
+{
+    return ((uke_u32)p[0]) | (((uke_u32)p[1]) << 8U) |
+           (((uke_u32)p[2]) << 16U) | (((uke_u32)p[3]) << 24U);
+}
+
+static BOOLEAN UkeBattHandlePanRxLocked(
+    _Inout_ UKE_BATT_CTX *Ctx,
+    _In_reads_bytes_(Len) const uke_u8 *Data,
+    _In_ uke_u32 Len
+)
+{
+    UKE_PMIC_PAN_EVENT pev;
+    uke_u8 ackBuf[UKE_PMIC_PAN_REQ_BYTES];
+    uke_u32 packed;
+
+    if (Data != NULL && Len >= 12U) {
+        uke_u32 owner = UkeBattReadLe32(Data + 0U);
+        uke_u32 type  = UkeBattReadLe32(Data + 4U);
+        uke_u32 op    = UkeBattReadLe32(Data + 8U);
+        if (owner != UKE_PMIC_GLINK_OWNER_BATTMGR) {
+            Ctx->OtherOwnerRxCount++;
+            Ctx->LastOtherOwner = owner;
+        }
+        if (owner == UKE_PMIC_GLINK_OWNER_USBC) {
+            uke_u32 cci = 0U;
+            if (UkePmicIsUcsiNotify(Data, Len, &cci) != 0) {
+                Ctx->UcsiNotifyCount++;
+                Ctx->UcsiLastCci = cci;
+                if (UKE_UCSI_CCI_CONN_CHG(cci) != 0U) {
+                    Ctx->UcsiRefreshPending = TRUE;
+                }
+                return TRUE;
+            }
+        }
+        if (owner == UKE_PMIC_GLINK_OWNER_PAN) {
+            Ctx->PanAnyRxCount++;
+            Ctx->PanLastLen = Len;
+            Ctx->PanLastOp  = op;
+            Ctx->PanLastW3  = (Len >= 16U) ? UkeBattReadLe32(Data + 12U) : 0U;
+            Ctx->PanLastW5  = (Len >= 24U) ? UkeBattReadLe32(Data + 20U) : 0U;
+            if (type == UKE_PMIC_GLINK_TYPE_REQ && (op & 0xFFFFU) == UKE_PMIC_PAN_OP_WRITE) {
+                Ctx->PanWriteRespCount++;
+                return TRUE;
+            }
+        }
+    }
+
+    if (!UkePmicParsePanNotify(Data, Len, &pev)) {
+        return FALSE;
+    }
+    Ctx->PanRxCount++;
+    (void)UkePmicBuildPanReq(UKE_PMIC_PAN_CMD_ACK, ackBuf);
+    if (UkeBattSendPmicGlinkRaw(Ctx, ackBuf, sizeof(ackBuf))) {
+        Ctx->PanAckCount++;
+    }
+    packed = UkePmicPackDpAltModeEvent(&pev);
+    if (packed != 0U) {
+        InterlockedExchange(&Ctx->LastDpAltModePacked, (LONG)packed);
+        if (Ctx->DpAltModeCbObj != NULL) {
+            (void)InterlockedIncrement((volatile LONG *)&Ctx->DpAltModeNotifyCount);
+            ExNotifyCallback(Ctx->DpAltModeCbObj, (PVOID)(ULONG_PTR)packed, NULL);
+        }
+    }
+    return TRUE;
+}
+
+static VOID UkeBattDrainPanRxLocked(
+    _Inout_ UKE_BATT_CTX *Ctx,
+    _In_ ULONG MaxMsgs,
+    _In_ ULONG FirstTimeoutMs,
+    _In_ ULONG NextTimeoutMs
+)
+{
+    UKE_ADSP_GLINK_MSG *rxReq;
+    UKE_ADSP_GLINK_MSG *rxRsp;
+    ULONG i;
+
+    if (Ctx->AdspDevObj == NULL || MaxMsgs == 0U) {
+        return;
+    }
+    rxReq = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxReq), UKE_BATT_POOL_TAG);
+    rxRsp = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxRsp), UKE_BATT_POOL_TAG);
+    if (rxReq != NULL && rxRsp != NULL) {
+        for (i = 0U; i < MaxMsgs; ++i) {
+            ULONG tmo = (i == 0U) ? FirstTimeoutMs : NextTimeoutMs;
+            NTSTATUS rxSt;
+            RtlZeroMemory(rxReq, sizeof(*rxReq));
+            rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
+            rxReq->TimeoutMs    = tmo;
+            rxSt = UkeBattCallAdspIoctlBounded(
+                Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_RECV,
+                rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), tmo + 100U);
+            if (!NT_SUCCESS(rxSt)) {
+                break;
+            }
+            (void)UkeBattHandlePanRxLocked(Ctx, rxRsp->Data, rxRsp->Length);
+        }
+    }
+    if (rxReq != NULL) ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
+    if (rxRsp != NULL) ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
+}
+
 static BOOLEAN UkeBattQueryPmicGlinkPropEx(
     _Inout_ UKE_BATT_CTX *Ctx,
     _In_ uke_u32 Opcode,
@@ -613,6 +813,8 @@ static BOOLEAN UkeBattQueryPmicGlinkPropEx(
             }
             if (UkePmicParsePropRsp(rxRsp->Data, rxRsp->Length, Opcode, PropId, OutVal) != 0) {
                 ok = TRUE;
+            } else {
+                (void)UkeBattHandlePanRxLocked(Ctx, rxRsp->Data, rxRsp->Length);
             }
         }
     }
@@ -734,12 +936,295 @@ static BOOLEAN UkeBattSetPmicGlinkProp(
         if (!NT_SUCCESS(st)) break;
         if (UkePmicParseSetRsp(rxRsp->Data, rxRsp->Length, Opcode, PropId) != 0) {
             ok = TRUE;
+        } else {
+            (void)UkeBattHandlePanRxLocked(Ctx, rxRsp->Data, rxRsp->Length);
         }
     }
 
     ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
     ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
     return ok;
+}
+
+static VOID UkeBattDelayMs(_In_ ULONG Ms)
+{
+    LARGE_INTEGER interval;
+    interval.QuadPart = -((LONGLONG)Ms * 10000LL);
+    (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+}
+
+static uke_u16 UkeBattReadLe16(_In_reads_bytes_(2) const uke_u8 *p)
+{
+    return (uke_u16)(((uke_u16)p[0]) | (((uke_u16)p[1]) << 8U));
+}
+
+static BOOLEAN UkeBattUcsiReadLocked(
+    _Inout_ UKE_BATT_CTX *Ctx,
+    _Out_ uke_u32 *OutCci,
+    _Out_writes_bytes_opt_(16) uke_u8 *OutMsgIn
+)
+{
+    uke_u8 reqBuf[UKE_PMIC_UCSI_READ_REQ_BYTES];
+    UKE_ADSP_GLINK_MSG *rxReq;
+    UKE_ADSP_GLINK_MSG *rxRsp;
+    BOOLEAN ok = FALSE;
+    UINT32 tries;
+
+    *OutCci = 0U;
+    if (Ctx->AdspDevObj == NULL) {
+        return FALSE;
+    }
+    (void)UkePmicBuildUcsiReadReq(reqBuf);
+    if (!UkeBattSendPmicGlinkRaw(Ctx, reqBuf, sizeof(reqBuf))) {
+        return FALSE;
+    }
+
+    rxReq = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxReq), UKE_BATT_POOL_TAG);
+    rxRsp = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxRsp), UKE_BATT_POOL_TAG);
+    if (rxReq == NULL || rxRsp == NULL) {
+        if (rxReq) ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
+        if (rxRsp) ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
+        return FALSE;
+    }
+
+    for (tries = 0U; tries < 8U && !ok; ++tries) {
+        NTSTATUS st;
+        uke_u32 bufBytes = 0U, ver = 0U, cci = 0U;
+        RtlZeroMemory(rxReq, sizeof(*rxReq));
+        rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
+        rxReq->TimeoutMs    = 200U;
+        st = UkeBattCallAdspIoctlBounded(
+            Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_RECV,
+            rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), 500U);
+        if (!NT_SUCCESS(st)) {
+            break;
+        }
+        if (UkePmicParseUcsiReadRsp(rxRsp->Data, rxRsp->Length, &bufBytes, &ver, &cci, OutMsgIn) != 0) {
+            Ctx->UcsiBufBytes = bufBytes;
+            if (ver != 0U) {
+                Ctx->UcsiVersion = ver;
+            }
+            Ctx->UcsiLastCci = cci;
+            *OutCci = cci;
+            ok = TRUE;
+        } else {
+            (void)UkeBattHandlePanRxLocked(Ctx, rxRsp->Data, rxRsp->Length);
+        }
+    }
+
+    ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
+    ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
+    return ok;
+}
+
+static BOOLEAN UkeBattUcsiExecCmdLocked(
+    _Inout_ UKE_BATT_CTX *Ctx,
+    _In_ uke_u64 Control,
+    _In_ uke_u32 ExpectCciMask,
+    _In_ ULONG MaxPolls,
+    _In_ ULONG PollDelayMs,
+    _Out_ uke_u32 *OutCci,
+    _Out_writes_bytes_opt_(16) uke_u8 *OutMsgIn
+)
+{
+    UKE_ADSP_GLINK_MSG *txMsg;
+    UKE_ADSP_GLINK_MSG *rxReq;
+    UKE_ADSP_GLINK_MSG *rxRsp;
+    uke_u32 bufBytes = (Ctx->UcsiBufBytes == UKE_PMIC_UCSI_BUF_V2)
+        ? UKE_PMIC_UCSI_BUF_V2
+        : UKE_PMIC_UCSI_BUF_V1;
+    uke_u32 msgLen;
+    BOOLEAN wrOk = FALSE;
+    UINT32 tries;
+
+    *OutCci = 0U;
+    if (Ctx->AdspDevObj == NULL) {
+        return FALSE;
+    }
+
+    txMsg = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*txMsg), UKE_BATT_POOL_TAG);
+    rxReq = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxReq), UKE_BATT_POOL_TAG);
+    rxRsp = (UKE_ADSP_GLINK_MSG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rxRsp), UKE_BATT_POOL_TAG);
+    if (txMsg == NULL || rxReq == NULL || rxRsp == NULL) {
+        if (txMsg) ExFreePoolWithTag(txMsg, UKE_BATT_POOL_TAG);
+        if (rxReq) ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
+        if (rxRsp) ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
+        return FALSE;
+    }
+
+    msgLen = UkePmicBuildUcsiWriteReq(bufBytes, Control, txMsg->Data);
+    txMsg->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
+    txMsg->TimeoutMs    = 300U;
+    txMsg->Length       = msgLen;
+    if (msgLen > 0U &&
+        NT_SUCCESS(UkeBattCallAdspIoctlBounded(
+            Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_SEND,
+            txMsg, sizeof(*txMsg), NULL, 0U, 2000U))) {
+        for (tries = 0U; tries < 8U && !wrOk; ++tries) {
+            NTSTATUS st;
+            uke_u32 rc = 1U;
+            RtlZeroMemory(rxReq, sizeof(*rxReq));
+            rxReq->ChannelIndex = UKE_ADSP_CH_PMIC_RTR;
+            rxReq->TimeoutMs    = 200U;
+            st = UkeBattCallAdspIoctlBounded(
+                Ctx->AdspDevObj, IOCTL_UKE_ADSP_GLINK_RECV,
+                rxReq, sizeof(*rxReq), rxRsp, sizeof(*rxRsp), 500U);
+            if (!NT_SUCCESS(st)) {
+                break;
+            }
+            if (UkePmicParseUcsiWriteRsp(rxRsp->Data, rxRsp->Length, &rc) != 0) {
+                Ctx->UcsiLastWrRc = rc;
+                if (rc == 0U) {
+                    wrOk = TRUE;
+                }
+                break;
+            }
+            (void)UkeBattHandlePanRxLocked(Ctx, rxRsp->Data, rxRsp->Length);
+        }
+    }
+
+    ExFreePoolWithTag(txMsg, UKE_BATT_POOL_TAG);
+    ExFreePoolWithTag(rxReq, UKE_BATT_POOL_TAG);
+    ExFreePoolWithTag(rxRsp, UKE_BATT_POOL_TAG);
+
+    if (!wrOk) {
+        return FALSE;
+    }
+
+    for (tries = 0U; tries < MaxPolls; ++tries) {
+        uke_u32 cci = 0U;
+        if (!UkeBattUcsiReadLocked(Ctx, &cci, OutMsgIn)) {
+            return FALSE;
+        }
+        if ((cci & UKE_UCSI_CCI_BUSY) == 0U && (cci & ExpectCciMask) != 0U) {
+            *OutCci = cci;
+            return TRUE;
+        }
+        UkeBattDelayMs(PollDelayMs);
+    }
+    return FALSE;
+}
+
+static BOOLEAN UkeBattUcsiQueryStatusLocked(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    uke_u32 cci = 0U;
+    uke_u8 msgIn[16];
+    uke_u32 connStatus;
+
+    RtlZeroMemory(msgIn, sizeof(msgIn));
+    if (!UkeBattUcsiExecCmdLocked(
+            Ctx, UKE_UCSI_CMD_GET_CONN_STATUS,
+            UKE_UCSI_CCI_CMD_COMPLETE | UKE_UCSI_CCI_ERROR, 40U, 25U, &cci, msgIn)) {
+        Ctx->UcsiErrors++;
+        return FALSE;
+    }
+    if ((cci & UKE_UCSI_CCI_ERROR) != 0U) {
+        Ctx->UcsiErrors++;
+        (void)UkeBattUcsiExecCmdLocked(Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL);
+        return FALSE;
+    }
+
+    connStatus = UkeBattReadLe32(msgIn + 0U);
+    Ctx->UcsiConnStatus = connStatus;
+    Ctx->UcsiRdo        = UkeBattReadLe32(msgIn + 4U);
+
+    if (!UkeBattUcsiExecCmdLocked(Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL)) {
+        Ctx->UcsiErrors++;
+        return FALSE;
+    }
+    if (UKE_UCSI_CCI_CONN_CHG(cci) != 0U || (connStatus & (1U << 14U)) != 0U) {
+        (void)UkeBattUcsiExecCmdLocked(Ctx, UKE_UCSI_CMD_ACK_CHG, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL);
+    }
+
+    if ((connStatus & (1U << 19U)) != 0U) {
+        RtlZeroMemory(msgIn, sizeof(msgIn));
+        if (UkeBattUcsiExecCmdLocked(
+                Ctx, UKE_UCSI_CMD_GET_CURRENT_CAM,
+                UKE_UCSI_CCI_CMD_COMPLETE | UKE_UCSI_CCI_ERROR, 40U, 25U, &cci, msgIn)) {
+            if ((cci & UKE_UCSI_CCI_ERROR) == 0U && UKE_UCSI_CCI_DATA_LEN(cci) >= 1U) {
+                Ctx->UcsiCurrentCam = msgIn[0];
+            } else {
+                Ctx->UcsiCurrentCam = 0xFFU;
+            }
+            (void)UkeBattUcsiExecCmdLocked(Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL);
+        }
+
+        RtlZeroMemory(msgIn, sizeof(msgIn));
+        if (UkeBattUcsiExecCmdLocked(
+                Ctx, UKE_UCSI_CMD_GET_ALTMODES_SOP,
+                UKE_UCSI_CCI_CMD_COMPLETE | UKE_UCSI_CCI_ERROR, 40U, 25U, &cci, msgIn)) {
+            if ((cci & UKE_UCSI_CCI_ERROR) == 0U) {
+                uke_u32 dataLen = UKE_UCSI_CCI_DATA_LEN(cci);
+                if (dataLen >= 6U) {
+                    Ctx->UcsiPartnerSvid0 = UkeBattReadLe16(msgIn + 0U);
+                    Ctx->UcsiPartnerMid0  = UkeBattReadLe32(msgIn + 2U);
+                }
+                if (dataLen >= 12U) {
+                    Ctx->UcsiPartnerSvid1 = UkeBattReadLe16(msgIn + 6U);
+                }
+            }
+            (void)UkeBattUcsiExecCmdLocked(Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL);
+        }
+    } else {
+        Ctx->UcsiCurrentCam   = 0xFFU;
+        Ctx->UcsiPartnerSvid0 = 0U;
+        Ctx->UcsiPartnerMid0  = 0U;
+        Ctx->UcsiPartnerSvid1 = 0U;
+    }
+
+    return TRUE;
+}
+
+static VOID UkeBattInitUcsiLocked(_Inout_ UKE_BATT_CTX *Ctx)
+{
+    uke_u32 cci = 0U;
+    uke_u8 msgIn[16];
+
+    Ctx->UcsiInitAttempts++;
+    Ctx->UcsiCurrentCam = 0xFFU;
+    RtlZeroMemory(msgIn, sizeof(msgIn));
+
+    if (!UkeBattUcsiReadLocked(Ctx, &cci, msgIn)) {
+        Ctx->UcsiFailStep = 1U;
+        Ctx->UcsiErrors++;
+        return;
+    }
+    if ((cci & UKE_UCSI_CCI_RESET_COMPLETE) != 0U) {
+        if (!UkeBattUcsiExecCmdLocked(
+                Ctx, UKE_UCSI_CMD_CLEAR_RESET,
+                UKE_UCSI_CCI_CMD_COMPLETE | UKE_UCSI_CCI_ERROR, 40U, 25U, &cci, NULL)) {
+            Ctx->UcsiFailStep = 2U;
+            Ctx->UcsiErrors++;
+            return;
+        }
+    }
+    if (!UkeBattUcsiExecCmdLocked(
+            Ctx, UKE_UCSI_CMD_PPM_RESET,
+            UKE_UCSI_CCI_RESET_COMPLETE | UKE_UCSI_CCI_ERROR, 100U, 30U, &cci, NULL) ||
+        (cci & UKE_UCSI_CCI_RESET_COMPLETE) == 0U) {
+        Ctx->UcsiFailStep = 3U;
+        Ctx->UcsiErrors++;
+        return;
+    }
+    if (!UkeBattUcsiExecCmdLocked(
+            Ctx, UKE_UCSI_CMD_ENABLE_ALL,
+            UKE_UCSI_CCI_CMD_COMPLETE | UKE_UCSI_CCI_ERROR, 40U, 25U, &cci, NULL)) {
+        Ctx->UcsiFailStep = 4U;
+        Ctx->UcsiErrors++;
+        return;
+    }
+    if (!UkeBattUcsiExecCmdLocked(
+            Ctx, UKE_UCSI_CMD_ACK_CMD, UKE_UCSI_CCI_ACK_COMPLETE, 40U, 25U, &cci, NULL)) {
+        Ctx->UcsiFailStep = 5U;
+        Ctx->UcsiErrors++;
+        return;
+    }
+    if (!UkeBattUcsiQueryStatusLocked(Ctx)) {
+        Ctx->UcsiFailStep = 6U;
+        return;
+    }
+    Ctx->UcsiFailStep = 0U;
+    Ctx->UcsiReady = TRUE;
 }
 
 static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
@@ -879,6 +1364,24 @@ static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
             }
         }
 
+        /* 1a. PMIC GLINK PAN Alt-Mode notification enable BEFORE UCSI PPM_RESET so reset-triggered PAN events are captured */
+        if (!Ctx->PanNotifyEnabled) {
+            uke_u8 panBuf[UKE_PMIC_PAN_REQ_BYTES];
+            (void)UkePmicBuildPanReq(UKE_PMIC_PAN_CMD_ENABLE, panBuf);
+            if (UkeBattSendPmicGlinkRaw(Ctx, panBuf, sizeof(panBuf))) {
+                Ctx->PanNotifyEnabled = TRUE;
+                UkeBattDrainPanRxLocked(Ctx, 8U, 150U, 20U);
+            }
+        }
+
+        /* 1b. Retryable PMIC GLINK UCSI (owner 32779) PPM reset & notification enable */
+        if (!Ctx->UcsiReady && Ctx->UcsiInitAttempts < 10U) {
+            UkeBattInitUcsiLocked(Ctx);
+            if (Ctx->UcsiReady && Ctx->PanNotifyEnabled && Ctx->AdspDevObj != NULL) {
+                UkeBattDrainPanRxLocked(Ctx, 16U, 250U, 25U);
+            }
+        }
+
         desiredTherm = UkePmicSelectThermalLevelEx(
             Ctx->PmicData.TempCentiC, Ctx->PmicData.TempValid, Ctx->ChargeSpeedMode);
         if (Ctx->PmicData.UsbOnline != 0U && Ctx->PmicData.TempValid != 0U &&
@@ -956,6 +1459,18 @@ static VOID UkeBattPollPmicGlinkLocked(_Inout_ UKE_BATT_CTX *Ctx)
             }
             Ctx->Diag.PowerState = ps;
             Ctx->Diag.RateMw = (uke_i32)(((uke_i64)chgMa * (uke_i64)Ctx->Diag.VbatMv) / 1000LL);
+        }
+    }
+
+    /* Drain pending unsolicited PMIC GLINK PAN/UCSI notifications on PMIC_RTR_ADSP_APPS */
+    if (Ctx->PanNotifyEnabled && Ctx->AdspDevObj != NULL) {
+        UkeBattDrainPanRxLocked(Ctx, 8U, 15U, 10U);
+    }
+    if (Ctx->UcsiReady && Ctx->UcsiRefreshPending) {
+        Ctx->UcsiRefreshPending = FALSE;
+        (void)UkeBattUcsiQueryStatusLocked(Ctx);
+        if (Ctx->PanNotifyEnabled && Ctx->AdspDevObj != NULL) {
+            UkeBattDrainPanRxLocked(Ctx, 8U, 15U, 10U);
         }
     }
 }
@@ -1611,6 +2126,24 @@ static NTSTATUS UkeBattEvtPrepareHardware(
         }
     }
 
+    if (ctx->DpAltModeCbObj == NULL) {
+        UNICODE_STRING cbName;
+        OBJECT_ATTRIBUTES oa;
+        RtlInitUnicodeString(&cbName, L"\\Callback\\WinShengDpAltMode");
+        InitializeObjectAttributes(&oa, &cbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        (void)ExCreateCallback(&ctx->DpAltModeCbObj, &oa, TRUE, TRUE);
+    }
+    if (ctx->DpAltModeReqCbObj == NULL) {
+        UNICODE_STRING reqName;
+        OBJECT_ATTRIBUTES oa;
+        RtlInitUnicodeString(&reqName, L"\\Callback\\WinShengDpAltModeReq");
+        InitializeObjectAttributes(&oa, &reqName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&ctx->DpAltModeReqCbObj, &oa, TRUE, TRUE)) &&
+            ctx->DpAltModeReqCbObj != NULL) {
+            ctx->DpAltModeReqReg = ExRegisterCallback(ctx->DpAltModeReqCbObj, UkeBattDpAltModeReqCb, ctx);
+        }
+    }
+
     WdfWaitLockAcquire(ctx->DataLock, NULL);
     UkeBattSampleLocked(ctx);
     ctx->DiagStep = 2U;
@@ -1666,6 +2199,18 @@ static NTSTATUS UkeBattEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLI
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     InterlockedExchange(&ctx->PollingActive, 0L);
+    if (ctx->DpAltModeReqReg != NULL) {
+        ExUnregisterCallback(ctx->DpAltModeReqReg);
+        ctx->DpAltModeReqReg = NULL;
+    }
+    if (ctx->DpAltModeReqCbObj != NULL) {
+        ObDereferenceObject(ctx->DpAltModeReqCbObj);
+        ctx->DpAltModeReqCbObj = NULL;
+    }
+    if (ctx->DpAltModeCbObj != NULL) {
+        ObDereferenceObject(ctx->DpAltModeCbObj);
+        ctx->DpAltModeCbObj = NULL;
+    }
     if (ctx->PollTimer != NULL) {
         (VOID)WdfTimerStop(ctx->PollTimer, TRUE);
     }
@@ -1755,6 +2300,9 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
     BOOLEAN stateChanged;
     BOOLEAN fastchgChanged;
     BOOLEAN penChanged;
+    BOOLEAN panEventRx;
+    ULONG prevPanAny;
+    ULONG prevPanRx;
     ULONGLONG pc;
 
     if (InterlockedCompareExchange(&ctx->PollingActive, 1L, 1L) != 1L) {
@@ -1766,7 +2314,10 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
         WdfWaitLockRelease(ctx->DataLock);
         return;
     }
+    prevPanAny = ctx->PanAnyRxCount;
+    prevPanRx = ctx->PanRxCount;
     UkeBattSampleLocked(ctx);
+    panEventRx = (ctx->PanAnyRxCount != prevPanAny) || (ctx->PanRxCount != prevPanRx);
     newPower = ctx->Diag.PowerState;
     newCap = ctx->Diag.CapacityMwh;
     pc = ctx->PollCount;
@@ -1843,7 +2394,7 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
         UkeBattPublishPenDockSnapshot(&dockSnap, ctx->PmicGlinkOk ? &penCopy : NULL);
     }
 
-    if (pc <= 2ULL || (pc % 15ULL) == 0ULL || stateChanged || fastchgChanged || penChanged) {
+    if (pc <= 2ULL || (pc % 15ULL) == 0ULL || stateChanged || fastchgChanged || penChanged || panEventRx) {
         UkeBattPublishTelemetry(ctx);
     }
 }
