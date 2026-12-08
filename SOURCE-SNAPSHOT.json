@@ -2,7 +2,7 @@
   "generated_at": "2026-12-04T13:02:37",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
-  "file_count": 394,
+  "file_count": 396,
   "files": [
     {
       "path": ".gitattributes",
@@ -126,13 +126,18 @@
     },
     {
       "path": "docs/driver-status.md",
-      "size": 8737,
-      "sha256": "90648116497d88cee17117fd0b637e791cff872b952c4aef7215bc080f367b14"
+      "size": 8891,
+      "sha256": "dac2ac7b4c9cd6db6be68daa5606f8b3314ce17b3f763dd44b2e3a9e1031d9fa"
     },
     {
       "path": "docs/firmware.md",
       "size": 2029,
       "sha256": "56f7b4edb12ac126ef53ea41dbe33209871309eaa4562f86d4de604beaafb386"
+    },
+    {
+      "path": "docs/gpu-port-status.md",
+      "size": 3164,
+      "sha256": "941f97a7bee325fc9033f1b06a7d11700348a27e854727873b066751a198679b"
     },
     {
       "path": "docs/references.md",
@@ -156,13 +161,18 @@
     },
     {
       "path": "docs/zh-CN/driver-status.md",
-      "size": 9448,
-      "sha256": "77fc431aceb8b898f9b2f3d2b0d20fbe3e9b273156d69adcb60db1060d24d5bf"
+      "size": 9619,
+      "sha256": "c79d2391613956cee398ecbc949560b3e186d71b416c92f3e144d49429f517b4"
     },
     {
       "path": "docs/zh-CN/firmware.md",
       "size": 1806,
       "sha256": "40f44c8ffab12c8f635c9f392ab8b2ba16d1d7b767c311bf9b4be88dee5feabd"
+    },
+    {
+      "path": "docs/zh-CN/gpu-port-status.md",
+      "size": 2265,
+      "sha256": "374bbc53272aee80f23eccd1c0c9b5c930fe20075e9fd37472f34ee52e3a0301"
     },
     {
       "path": "docs/zh-CN/references.md",
