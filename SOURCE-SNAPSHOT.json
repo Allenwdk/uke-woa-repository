@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-08T16:18:37",
+  "generated_at": "2026-12-08T16:18:38",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 394,
@@ -441,8 +441,8 @@
     },
     {
       "path": "drivers/uke-backlight/src/uke_backlight.c",
-      "size": 41440,
-      "sha256": "df1fdc2b4d50d72287e20461f6e3fce57ce0a72db6759681869788122d6233d3"
+      "size": 42598,
+      "sha256": "0f94c636193af53f88dfe7599e61cd65225125d3715363083743e938a8ad26f8"
     },
     {
       "path": "drivers/uke-backlight/tests/uke_backlight_host_test.c",
@@ -452,7 +452,7 @@
     {
       "path": "drivers/uke-backlight/uke_backlight.inf",
       "size": 1494,
-      "sha256": "3c61d107fb791883e7c2bc0e0db3932f7e364f8ea71452d4b79f611387e3687b"
+      "sha256": "6f9c411d8bcd1bf77d9999a9bb504aed9ba1b7ae19a913a15e8932e62b7479fc"
     },
     {
       "path": "drivers/uke-battery/README.md",
@@ -1656,8 +1656,8 @@
     },
     {
       "path": "drivers/uke-usb-phy/src/uke_usb_phy.c",
-      "size": 66253,
-      "sha256": "e21f1c5ce4d8bc78c56d0fd094f43ec76fe8bafe5677f42e01883aab728da1c5"
+      "size": 67000,
+      "sha256": "c24da7f34b32ed6931941cb96df91d99a0eedd94e83f9b10df96a4a4c3aa0909"
     },
     {
       "path": "drivers/uke-usb-phy/src/uke_usb_phy_hw.c",
@@ -1682,7 +1682,7 @@
     {
       "path": "drivers/uke-usb-phy/uke_usb_phy.inf",
       "size": 1714,
-      "sha256": "7b1bc9e9f59b9031b17d7ecb8dd98c14c86c3c6086bd633d97e6230dcc1c7f81"
+      "sha256": "c41323da50b0cdcdc250143359f90a1d9e338ebd3bbc3f203852315cc2637b3d"
     },
     {
       "path": "drivers/uke-wpss/README.md",
