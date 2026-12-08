@@ -1562,6 +1562,53 @@ static VOID UkeTouchPenFillInfo(PUKE_TOUCH_CTX Ctx, UKE_PEN_INFO *OutInfo)
     WdfSpinLockRelease(Ctx->PenLock);
 }
 
+/* Emit explicit TipSwitch=0 lift reports for any active contacts; caller holds ReadLock. */
+static VOID UkeTouchReleaseActiveContacts(_In_ PUKE_TOUCH_CTX Ctx)
+{
+    if (Ctx == NULL || Ctx->PrevContactCount == 0U) {
+        return;
+    }
+    if (Ctx->VhfStarted && Ctx->VhfHandle != NULL) {
+        UKE_TOUCH_CONTACT releaseContacts[UKE_TOUCH_MAX_CONTACTS];
+        uke_u32 releaseCount = 0U;
+        Ctx->ScanTicks += 80U;
+        UkeTouchMergeLiftContacts(
+            Ctx->PrevContacts,
+            Ctx->PrevContactCount,
+            NULL,
+            0U,
+            releaseContacts,
+            UKE_TOUCH_MAX_CONTACTS,
+            &releaseCount
+        );
+        if (releaseCount > 0U) {
+            HID_XFER_PACKET pkt;
+            UkeTouchBuildInputReport(releaseContacts, releaseCount, Ctx->ScanTicks, Ctx->InputReport);
+            pkt.reportBuffer = Ctx->InputReport;
+            pkt.reportBufferLen = UKE_TOUCH_INPUT_REPORT_LEN;
+            pkt.reportId = UKE_TOUCH_REPORT_ID_INPUT;
+            if (NT_SUCCESS(VhfReadReportSubmit(Ctx->VhfHandle, &pkt))) {
+                Ctx->HidReportsSent++;
+            }
+        }
+    }
+    Ctx->PrevContactCount = 0U;
+    Ctx->LastContactCount = 0U;
+}
+
+/* Lift active contacts and reset tracking baseline after mode/reset transitions; caller holds ReadLock. */
+static VOID UkeTouchResetTrackingAndLift(_In_ PUKE_TOUCH_CTX Ctx)
+{
+    if (Ctx == NULL) {
+        return;
+    }
+    UkeTouchReleaseActiveContacts(Ctx);
+    if (Ctx->TrackCore != NULL) {
+        /* Pad 7 landscape: short axis (rows 0..39) is bottom-to-top -> InvertY = 1 */
+        UkeTouchTrackCoreReset(Ctx->TrackCore, 0U, 1U);
+    }
+}
+
 /* Restore the ordinary D0 probe independently of GPIO activity or the caller. */
 static VOID EvtPenTrialTimer(_In_ WDFTIMER Timer)
 {
@@ -1604,7 +1651,10 @@ static NTSTATUS UkeTouchStartPenTrial(PUKE_TOUCH_CTX Ctx, ULONG PenSwitchState)
         status = UkeTouchPenIssueInitCommands(Ctx);
         if (!InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0)) status = STATUS_CANCELLED;
         if (NT_SUCCESS(status)) status = UkeTouchStartScanning(Ctx);
-        if (NT_SUCCESS(status)) status = UkeTouchSpiSetPage(Ctx, Ctx->EventBufAddr);
+        if (NT_SUCCESS(status)) {
+            UkeTouchResetTrackingAndLift(Ctx);
+            status = UkeTouchSpiSetPage(Ctx, Ctx->EventBufAddr);
+        }
         if (!NT_SUCCESS(status)) WdfTimerStart(Ctx->PenTrialTimer, WDF_REL_TIMEOUT_IN_MS(1));
         UkeTouchRecordTelemetry(Ctx);
     }
@@ -1660,6 +1710,7 @@ static NTSTATUS UkeTouchSetPenModePersistent(
                     WdfSpinLockRelease(Ctx->PenLock);
                     status = UkeTouchStartScanning(Ctx);
                     if (NT_SUCCESS(status)) {
+                        UkeTouchResetTrackingAndLift(Ctx);
                         status = UkeTouchSpiSetPage(Ctx, Ctx->EventBufAddr);
                     }
                 }
@@ -1676,6 +1727,7 @@ static NTSTATUS UkeTouchSetPenModePersistent(
             WdfSpinLockRelease(Ctx->PenLock);
             (void)UkeTouchStartScanning(Ctx);
             (void)UkeTouchSpiSetPage(Ctx, Ctx->EventBufAddr);
+            UkeTouchResetTrackingAndLift(Ctx);
             UkeTouchPenPublishInvalid(Ctx);
         }
     }
@@ -1929,32 +1981,7 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
 
         if (palmRejectOn != FALSE &&
             UkeTouchPalmRejectActive(KeQueryInterruptTime(), palmDeadline) != 0) {
-            if (ctx->PrevContactCount > 0U) {
-                UKE_TOUCH_CONTACT releaseContacts[UKE_TOUCH_MAX_CONTACTS];
-                uke_u32 releaseCount = 0U;
-                ctx->ScanTicks += 80U;
-                UkeTouchMergeLiftContacts(
-                    ctx->PrevContacts,
-                    ctx->PrevContactCount,
-                    NULL,
-                    0U,
-                    releaseContacts,
-                    UKE_TOUCH_MAX_CONTACTS,
-                    &releaseCount
-                );
-                if (releaseCount > 0U) {
-                    HID_XFER_PACKET pkt;
-                    UkeTouchBuildInputReport(releaseContacts, releaseCount, ctx->ScanTicks, ctx->InputReport);
-                    pkt.reportBuffer = ctx->InputReport;
-                    pkt.reportBufferLen = UKE_TOUCH_INPUT_REPORT_LEN;
-                    pkt.reportId = UKE_TOUCH_REPORT_ID_INPUT;
-                    if (NT_SUCCESS(VhfReadReportSubmit(ctx->VhfHandle, &pkt))) {
-                        ctx->HidReportsSent++;
-                    }
-                }
-                ctx->PrevContactCount = 0U;
-                ctx->LastContactCount = 0U;
-            }
+            UkeTouchReleaseActiveContacts(ctx);
             InterlockedIncrement(&ctx->PenPalmSuppressedFrames);
             WdfWaitLockRelease(ctx->ReadLock);
             return;
@@ -1969,7 +1996,7 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         BOOLEAN relaxOk = strictOk ? TRUE : (UkeTouchCheckThpHeader(ctx->ThpFrameBuf, UKE_TOUCH_THP_FRAME_SIZE, &fCnt, &fType) ? TRUE : FALSE);
         BOOLEAN flushTelemetry = FALSE;
 
-        if (ctx->ThpFramesRead == 1U || relaxOk) {
+        if (ctx->ThpFramesRead == 1U || strictOk) {
             ctx->ThpHdrDw[0] = (ULONG)h[0] | ((ULONG)h[1] << 8) | ((ULONG)h[2] << 16) | ((ULONG)h[3] << 24);
             ctx->ThpHdrDw[1] = (ULONG)h[4] | ((ULONG)h[5] << 8) | ((ULONG)h[6] << 16) | ((ULONG)h[7] << 24);
             ctx->ThpHdrDw[2] = (ULONG)h[8] | ((ULONG)h[9] << 8) | ((ULONG)h[10] << 16) | ((ULONG)h[11] << 24);
@@ -1987,6 +2014,7 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
                         (void)UkeTouchPenIssueInitCommands(ctx);
                         (void)UkeTouchStartScanning(ctx);
                     }
+                    UkeTouchResetTrackingAndLift(ctx);
                     (void)UkeTouchSpiSetPage(ctx, ctx->EventBufAddr);
                 }
             }
@@ -2003,7 +2031,7 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
             ctx->ThpRelaxedOk++;
         }
 
-        if (relaxOk && ctx->PollFallbackActive && ctx->ThpFramesValid > 0U &&
+        if (strictOk && ctx->PollFallbackActive && ctx->ThpFramesValid > 0U &&
             (ULONG)fCnt == ctx->ThpLastCounter) {
             /* High-res poll fallback read the same hardware scan counter twice; skip duplicate tracking. */
             WdfWaitLockRelease(ctx->ReadLock);
@@ -2011,7 +2039,7 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
             return;
         }
 
-        if (relaxOk && ctx->TrackCore != NULL &&
+        if (strictOk && ctx->TrackCore != NULL &&
             UkeTouchTrackProcessThp(ctx->TrackCore, ctx->ThpFrameBuf, contacts, UKE_TOUCH_MAX_CONTACTS, &count)) {
             UKE_TOUCH_CONTACT emitContacts[UKE_TOUCH_MAX_CONTACTS];
             uke_u32 emitCount = 0U;
@@ -2085,10 +2113,7 @@ static VOID EvtProbeWorkItem(_In_ WDFWORKITEM WorkItem)
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
     if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 && ctx->SpbTarget != NULL) {
         RtlZeroMemory(&ctx->ThpState, sizeof(ctx->ThpState));
-        if (ctx->TrackCore != NULL) {
-            /* Pad 7 landscape: short axis (rows 0..39) is bottom-to-top -> InvertY = 1 */
-            UkeTouchTrackCoreReset(ctx->TrackCore, 0U, 1U);
-        }
+        UkeTouchResetTrackingAndLift(ctx);
         UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_LCD_ID_OPEN);
         UkeTouchReadLcdIdGpio(ctx);
         UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_LCD_ID_DONE);
