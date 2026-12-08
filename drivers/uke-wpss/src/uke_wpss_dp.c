@@ -1872,8 +1872,11 @@ static void UkeDpHandleTxCompDesc(UKE_DP_STATE *dp, const UINT32 desc[8])
         }
     }
 
-    if (slotIdx < UKE_DP_TX_BUF_COUNT) {
+    if (slotIdx < UKE_DP_TX_BUF_COUNT && dp->TxSlotInUse[slotIdx] != 0U) {
         dp->TxSlotInUse[slotIdx] = 0U;
+        if (dp->TxOutstanding != 0U) {
+            dp->TxOutstanding--;
+        }
     }
     dp->TxCompletedCount++;
     dp->LastTxCompW2        = desc[2];
@@ -2501,12 +2504,14 @@ UINT32 UkeDpInitTxPools(UKE_DP_STATE *dp)
     dp->TxBufPoolBytes     = txBytes;
     dp->TxSlotNext         = 0U;
     UkeDpZeroMem(dp->TxSlotInUse, (UINT32)sizeof(dp->TxSlotInUse));
+    dp->TxOutstanding = 0U;
 
     dp->MgmtTxBufPoolVa    = mgmtVa;
     dp->MgmtTxBufPoolIova  = mgmtIova;
     dp->MgmtTxBufPoolBytes = mgmtBytes;
     dp->MgmtTxSlotNext     = 0U;
     UkeDpZeroMem(dp->MgmtTxSlotInUse, (UINT32)sizeof(dp->MgmtTxSlotInUse));
+    dp->MgmtTxOutstanding = 0U;
 
     UkeDpDcCivac(dp, txVa, (UINT64)txBytes);
     UkeDpDcCivac(dp, mgmtVa, (UINT64)mgmtBytes);
@@ -2549,6 +2554,7 @@ UINT32 UkeDpAllocMgmtTxSlot(
             UINT8 *slotVa = dp->MgmtTxBufPoolVa + (idx * UKE_DP_MGMT_TX_BUF_SIZE);
             UINT64 slotIova = dp->MgmtTxBufPoolIova + ((UINT64)idx * (UINT64)UKE_DP_MGMT_TX_BUF_SIZE);
             dp->MgmtTxSlotInUse[idx] = 1U;
+            dp->MgmtTxOutstanding++;
             dp->MgmtTxSlotNext = (idx + 1U) % UKE_DP_MGMT_TX_BUF_COUNT;
             UkeDpCopyMem(slotVa, frame, frameLen);
             UkeDpDcCivac(dp, slotVa, (UINT64)((frameLen + 63U) & ~63U));
@@ -2568,8 +2574,11 @@ void UkeDpFreeMgmtTxSlot(UKE_DP_STATE *dp, UINT32 descId)
         return;
     }
     idx = descId - UKE_DP_MGMT_TX_DESC_ID_BASE;
-    if (idx < UKE_DP_MGMT_TX_BUF_COUNT) {
+    if (idx < UKE_DP_MGMT_TX_BUF_COUNT && dp->MgmtTxSlotInUse[idx] != 0U) {
         dp->MgmtTxSlotInUse[idx] = 0U;
+        if (dp->MgmtTxOutstanding != 0U) {
+            dp->MgmtTxOutstanding--;
+        }
     }
 }
 
@@ -2711,6 +2720,7 @@ UINT32 UkeDpTransmitEthFrame(
             dp->FirstTxLen = ethLen;
             UkeDpCopyMem(dp->FirstTxBytes, ethFrame, copyN);
         }
+        dp->TxOutstanding++;
         dp->TxSubmittedCount++;
     }
     if (outCookie != 0) {

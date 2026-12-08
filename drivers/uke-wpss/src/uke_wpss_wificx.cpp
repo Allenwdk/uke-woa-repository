@@ -18,6 +18,7 @@
 #include <TlvGeneratorParser.hpp>
 #pragma warning(pop)
 
+#include "uke_wpss_poll.h"
 #include "uke_wpss_internal.h"
 #include "uke_wpss_wifi_util.h"
 
@@ -186,6 +187,7 @@ typedef struct _UKE_WIFI_DEV_CTX {
     PDEVICE_OBJECT      PollDeviceObj;   /* ObReferenceObject(WdmDeviceObject) held while the thread runs */
     KEVENT              PollStopEvent;
     KEVENT              PollWakeEvent;
+    volatile LONG       PollActivity;
     volatile LONG       PollRunning;
     volatile LONG       Removing;
     volatile LONG       PollGeneration;
@@ -1130,8 +1132,15 @@ static VOID UkeWifiPollThreadMain(_In_ PVOID StartContext)
     waitObjs[1] = &devCtx->PollWakeEvent;
     waitObjs[2] = activeTimer;
 
+    ULONG wdogRetries = 0;
+    unsigned int empty = 0U;
     while (InterlockedCompareExchange(&devCtx->PollRunning, 0L, 0L) != 0L) {
         BOOLEAN isConnected;
+        BOOLEAN retry = FALSE;
+        BOOLEAN txOutstanding = FALSE;
+        BOOLEAN csaPending;
+        BOOLEAN controlBusy;
+        LONG activity = InterlockedExchange(&devCtx->PollActivity, 0);
         KIRQL oldIrql;
         UINT32 work = 0U;
 
@@ -1145,27 +1154,32 @@ static VOID UkeWifiPollThreadMain(_In_ PVOID StartContext)
 
         KeAcquireSpinLock(&devCtx->StateLock, &oldIrql);
         isConnected = devCtx->Connected;
+        csaPending = devCtx->CsaPending;
         KeReleaseSpinLock(&devCtx->StateLock, oldIrql);
 
-        if (InterlockedCompareExchange(&devCtx->ControlOpBusy, 0L, 0L) == 0L) {
+        controlBusy = InterlockedCompareExchange(&devCtx->ControlOpBusy, 0L, 0L) != 0L;
+        if (!controlBusy) {
             /* The watchdog latch makes IsStackReady FALSE, so check the latch
              * first: still capture the one-shot WDOG diagnostic, but never poll
              * WMI/HTT against firmware that has stopped responding. */
             if (UkeWpssWifiIsWdogFired(devCtx->Device)) {
-                if (InterlockedCompareExchange(&devCtx->WdogDumped, 1L, 0L) == 0L) {
+                if (wdogRetries < 3U && InterlockedCompareExchange(&devCtx->WdogDumped, 1L, 0L) == 0L) {
                     /* Only a dump that actually ran keeps the one-shot latch.
                      * A lock timeout/skip/allocation failure resets it so a
                      * later watchdog (or a later tick) can still capture the
                      * crash reason instead of losing it forever. */
                     if (!NT_SUCCESS(UkeWifiDumpDiag(devCtx, "WDOG_POLL", isConnected ? 1U : 0U,
                                                     (ULONG)InterlockedCompareExchange(&devCtx->ConnCount, 0L, 0L)))) {
+                        retry = ++wdogRetries < 3U;
                         InterlockedExchange(&devCtx->WdogDumped, 0L);
                         UkeWpssWifiWriteDiag(L"WifiWdogDumpRetry", 1U);
                     }
                 }
             } else {
                 /* PollOnce checks readiness and consumes WMI/DP under one lock. */
-                work = UkeWpssWifiPollOnce(devCtx->Device);
+                wdogRetries = 0;
+                work = UkeWpssWifiPollOnce(devCtx->Device, &txOutstanding);
+                retry = UkeWpssWifiNeedsPollRetry(devCtx->Device);
 
                 /* If a pending CSA countdown expired (e.g. count=1 beacon missed), trigger switch via CmdWorkItem */
                 if (isConnected && InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) == 0L) {
@@ -1190,13 +1204,13 @@ static VOID UkeWifiPollThreadMain(_In_ PVOID StartContext)
             }
         }
 
-        /* A dispatcher timeout can round to a full system tick and throttle
-         * a bounded RX drain. Use a high-resolution one-shot after work only. */
+        unsigned int delay = UkeWpssPollDelay(&empty, isConnected, work != 0U, activity != 0,
+                                               txOutstanding || controlBusy || csaPending || retry, retry);
         LARGE_INTEGER timeout;
-        timeout.QuadPart = work > 0U ? -2000LL : (isConnected ? -15000LL : -100000LL);
+        timeout.QuadPart = -(LONGLONG)delay;
         ULONG waitCount = 2U;
-        PLARGE_INTEGER waitTimeout = &timeout;
-        if (work > 0U && activeTimer != NULL) {
+        PLARGE_INTEGER waitTimeout = delay != 0U ? &timeout : NULL;
+        if (delay != 0U && delay <= UKE_WPSS_POLL_ACTIVE && activeTimer != NULL) {
             (VOID)ExSetTimer(activeTimer, timeout.QuadPart, 0LL, NULL);
             waitCount = 3U;
             waitTimeout = NULL;
@@ -1212,6 +1226,9 @@ static VOID UkeWifiPollThreadMain(_In_ PVOID StartContext)
             waitTimeout,
             NULL
         );
+        if (waitCount == 3U) {
+            (VOID)ExCancelTimer(activeTimer, NULL);
+        }
         if (waitStatus == STATUS_WAIT_0) {
             /* Stop event. STATUS_TIMEOUT (0x102) is positive/success-severity
              * but means "not signaled": every non-WAIT_0 status (timeout,
@@ -1456,8 +1473,10 @@ static BOOLEAN UkeWifiEnsureStackBooted(_In_ PUKE_WIFI_DEV_CTX DevCtx)
     }
 
     InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+    UkeWifiSignalPoll(DevCtx->Device);
     status = UkeWpssWifiBootStack(DevCtx->Device);
     InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+    UkeWifiSignalPoll(DevCtx->Device);
 
     if (NT_SUCCESS(status)) {
         ULONG macLo;
@@ -1557,10 +1576,12 @@ static VOID UkeWifiHandleTaskClose(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const UKE
     }
 
     InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+    UkeWifiSignalPoll(DevCtx->Device);
     UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_CLOSE_PRE_SHUTDOWN);
     UkeWpssWifiShutdownStack(DevCtx->Device);
     UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_CLOSE_POST_SHUTDOWN);
     InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+    UkeWifiSignalPoll(DevCtx->Device);
 
     DevCtx->StackOpened = FALSE;
     UkeWifiSendEmptyTaskComplete(
@@ -1662,6 +1683,7 @@ static VOID UkeWifiDisconnectIfConnected(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UIN
         UkeWifiDumpDiag(DevCtx, "DISC_PRE", discNum, (ULONG)ReasonCode);
         UkeWifiUpdateAdapterLinkState(DevCtx, FALSE, 0ULL);
         InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+        UkeWifiSignalPoll(DevCtx->Device);
         if (UkeWpssWifiLock(DevCtx->Device) == STATUS_SUCCESS) {
             UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
             if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
@@ -1674,6 +1696,7 @@ static VOID UkeWifiDisconnectIfConnected(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UIN
             UkeWpssWifiWriteDiag(L"WifiDiscLockTo", 1U);
         }
         InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+        UkeWifiSignalPoll(DevCtx->Device);
         UkeWifiDumpDiag(DevCtx, "DISC_POST", discNum, discRc);
     }
 }
@@ -1766,6 +1789,7 @@ static VOID UkeWifiHandleTaskScan(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const UKE_
     }
 
     InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+    UkeWifiSignalPoll(DevCtx->Device);
     if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
         wmiErr = UKE_WMI_ERR_NOT_READY;
         UkeWpssWifiWriteDiag(L"WifiScanLockTo", 1U);
@@ -1779,6 +1803,7 @@ static VOID UkeWifiHandleTaskScan(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const UKE_
         UkeWpssWifiUnlock(DevCtx->Device);
     }
     InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+    UkeWifiSignalPoll(DevCtx->Device);
 
     UkeWpssWifiWriteDiag(L"WifiLastScanErr", wmiErr);
     if (wmiErr == UKE_WMI_OK || wmiErr == UKE_WMI_ERR_SCAN_TIMEOUT) {
@@ -1966,6 +1991,7 @@ static UINT32 UkeWifiRunSaeConnect(
 
     /* 1. Prepare AP peer and STA VDEV on target channel */
     InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+    UkeWifiSignalPoll(DevCtx->Device);
     if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
         wmiErr = UKE_WMI_ERR_NOT_READY;
         UkeWpssWifiWriteDiag(L"WifiConnLockTo", 1U);
@@ -1980,6 +2006,7 @@ static UINT32 UkeWifiRunSaeConnect(
         UkeWpssWifiUnlock(DevCtx->Device);
     }
     InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+    UkeWifiSignalPoll(DevCtx->Device);
 
     if (wmiErr != UKE_WMI_OK) {
         goto done;
@@ -2085,6 +2112,7 @@ static UINT32 UkeWifiRunSaeConnect(
             wmiErr = UKE_WMI_ERR_AUTH_TIMEOUT;
             for (attempt = 0U; attempt < 2U; ++attempt) {
                 InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+                UkeWifiSignalPoll(DevCtx->Device);
                 if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
                     wmiErr = UKE_WMI_ERR_NOT_READY;
                 } else {
@@ -2101,6 +2129,7 @@ static UINT32 UkeWifiRunSaeConnect(
                     UkeWpssWifiUnlock(DevCtx->Device);
                 }
                 InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+                UkeWifiSignalPoll(DevCtx->Device);
 
                 if (wmiErr == UKE_WMI_OK || wmiErr != UKE_WMI_ERR_AUTH_TIMEOUT) {
                     break;
@@ -2140,6 +2169,7 @@ static UINT32 UkeWifiRunSaeConnect(
             wmiErr = UKE_WMI_ERR_AUTH_TIMEOUT;
             for (attempt = 0U; attempt < 2U; ++attempt) {
                 InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+                UkeWifiSignalPoll(DevCtx->Device);
                 if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
                     wmiErr = UKE_WMI_ERR_NOT_READY;
                 } else {
@@ -2156,6 +2186,7 @@ static UINT32 UkeWifiRunSaeConnect(
                     UkeWpssWifiUnlock(DevCtx->Device);
                 }
                 InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+                UkeWifiSignalPoll(DevCtx->Device);
 
                 if (wmiErr == UKE_WMI_OK || wmiErr != UKE_WMI_ERR_AUTH_TIMEOUT) {
                     break;
@@ -2214,6 +2245,7 @@ static UINT32 UkeWifiRunSaeConnect(
     }
 
     InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+    UkeWifiSignalPoll(DevCtx->Device);
     if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
         wmiErr = UKE_WMI_ERR_NOT_READY;
         UkeWpssWifiWriteDiag(L"WifiConnLockTo", 1U);
@@ -2227,12 +2259,14 @@ static UINT32 UkeWifiRunSaeConnect(
         UkeWpssWifiUnlock(DevCtx->Device);
     }
     InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+    UkeWifiSignalPoll(DevCtx->Device);
     vdevStarted = FALSE; /* UkeWmiStaAssocAndUp cleans up on error */
     goto done;
 
 fail_cleanup:
     if (vdevStarted) {
         InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+        UkeWifiSignalPoll(DevCtx->Device);
         if (UkeWpssWifiLock(DevCtx->Device) == STATUS_SUCCESS) {
             UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
             if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
@@ -2241,6 +2275,7 @@ fail_cleanup:
             UkeWpssWifiUnlock(DevCtx->Device);
         }
         InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+        UkeWifiSignalPoll(DevCtx->Device);
     }
 
 done:
@@ -2359,6 +2394,7 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
 
     if (!foundBss && UkeWpssWifiIsStackReady(DevCtx->Device)) {
         InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+        UkeWifiSignalPoll(DevCtx->Device);
         if (UkeWpssWifiLock(DevCtx->Device) == STATUS_SUCCESS) {
             UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
             if (wmi != NULL) {
@@ -2369,6 +2405,7 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
             UkeWpssWifiWriteDiag(L"WifiConnScanLockTo", 1U);
         }
         InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+        UkeWifiSignalPoll(DevCtx->Device);
 
         if (wmiErr == UKE_WMI_ERR_SCAN_QUIESCED) {
             connectCompleteStatus = NDIS_STATUS_REQUEST_ABORTED;
@@ -2543,6 +2580,7 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
         wmiErr = UkeWifiRunSaeConnect(DevCtx, Node->Header.PortId, connParams, connRes, &assocStatus);
     } else {
         InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+        UkeWifiSignalPoll(DevCtx->Device);
         if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
             wmiErr = UKE_WMI_ERR_NOT_READY;
             UkeWpssWifiWriteDiag(L"WifiConnLockTo", 1U);
@@ -2554,6 +2592,7 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
             UkeWpssWifiUnlock(DevCtx->Device);
         }
         InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+        UkeWifiSignalPoll(DevCtx->Device);
     }
 
     UkeWpssWifiWriteDiag(L"WifiLastConnErr", wmiErr);
@@ -2615,7 +2654,7 @@ static VOID UkeWifiHandleTaskConnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const U
         KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
 
         /* Wake poll thread immediately so EAPOL M1 / EAP-Identity & HTT PEER_MAP arrive with <1ms latency */
-        KeSetEvent(&DevCtx->PollWakeEvent, IO_NO_INCREMENT, FALSE);
+        UkeWifiSignalPoll(DevCtx->Device);
     } else if (assocStatus == WDI_ASSOC_STATUS_FAILURE) {
         if (wmiErr == UKE_WMI_ERR_AUTH_TIMEOUT) {
             assocStatus = WDI_ASSOC_STATUS_NO_AUTH_RESPONSE;
@@ -2809,8 +2848,10 @@ static NDIS_STATUS UkeWifiHandleSetAddCipherKeys(_In_ PUKE_WIFI_DEV_CTX DevCtx, 
     }
 
     InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+    UkeWifiSignalPoll(DevCtx->Device);
     if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
         InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+        UkeWifiSignalPoll(DevCtx->Device);
         UkeWpssWifiWriteDiag(L"WifiKeyLockTo", 1U);
         return NDIS_STATUS_FAILURE;
     }
@@ -2942,6 +2983,7 @@ static NDIS_STATUS UkeWifiHandleSetAddCipherKeys(_In_ PUKE_WIFI_DEV_CTX DevCtx, 
     }
     UkeWpssWifiUnlock(DevCtx->Device);
     InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+    UkeWifiSignalPoll(DevCtx->Device);
 
     UkeWpssWifiWriteDiag(L"WifiKeyCount", (ULONG)InterlockedIncrement(&DevCtx->KeyCount));
     UkeWpssWifiWriteDiag(L"WifiLastKeyErr", lastWmiErr);
@@ -3147,6 +3189,7 @@ static VOID UkeWifiHandleInternalCsaSwitch(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ W
     }
 
     InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+    UkeWifiSignalPoll(DevCtx->Device);
     if (UkeWpssWifiLock(DevCtx->Device) != STATUS_SUCCESS) {
         wmiErr = UKE_WMI_ERR_NOT_READY;
         UkeWpssWifiWriteDiag(L"WifiCsaLockTo", 1U);
@@ -3158,6 +3201,7 @@ static VOID UkeWifiHandleInternalCsaSwitch(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ W
         UkeWpssWifiUnlock(DevCtx->Device);
     }
     InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+    UkeWifiSignalPoll(DevCtx->Device);
 
     InterlockedExchange(&DevCtx->CsaLastFreq, (LONG)csaP.NewChanFreqMhz);
     InterlockedExchange(&DevCtx->CsaLastErr, (LONG)wmiErr);
@@ -4697,6 +4741,15 @@ extern "C" BOOLEAN UkeWifiIsPollThreadLeaked(_In_ WDFDEVICE Device)
      * must not free driver memory in either case. */
     return (InterlockedCompareExchange(&devCtx->PollLeaked, 0L, 0L) != 0L ||
             InterlockedCompareExchange(&devCtx->ReleaseFailed, 0L, 0L) != 0L) ? TRUE : FALSE;
+}
+
+extern "C" VOID UkeWifiSignalPoll(_In_ WDFDEVICE Device)
+{
+    PUKE_WIFI_DEV_CTX ctx = UkeWifiGetDevCtx(Device);
+    if (ctx != NULL && InterlockedCompareExchange(&ctx->PollRunning, 0, 0) != 0) {
+        InterlockedExchange(&ctx->PollActivity, 1);
+        KeSetEvent(&ctx->PollWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
 }
 
 extern "C" BOOLEAN UkeWpssWifiPollAbortRequested(_In_ WDFDEVICE Device)

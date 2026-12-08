@@ -170,7 +170,7 @@ static void TestSmp2pAndGlink(void)
 {
     static UINT8 smem[0x40000];
     UINT8 tcsr[16];
-    UKE_ADSP_PROTO_OPS ops = { 0, MockIpccKick, 0 };
+    UKE_ADSP_PROTO_OPS ops = { 0, MockIpccKick, 0, 0 };
     UKE_ADSP_SMP2P_CTX p2p;
     UKE_ADSP_GLINK_CTX glink;
     static UINT8 pool0[4 * 256];
@@ -438,7 +438,7 @@ static void TestP1W2Hardening(void)
 {
     static UINT8 smem[0x40000];
     UINT8 tcsr[16];
-    UKE_ADSP_PROTO_OPS ops = { 0, MockIpccKick, 0 };
+    UKE_ADSP_PROTO_OPS ops = { 0, MockIpccKick, 0, 0 };
     UKE_ADSP_GLINK_CTX glink;
     static UINT8 pool0[4 * 64];
     UINT32 rxOff = 0U, rxSz = 0U, existed = 0U;
@@ -652,7 +652,7 @@ static void TestP3W2Maturation(void)
         UINT8 tcsr[16];
         static UINT8 pool[4 * 64];
         UKE_ADSP_GLINK_CTX glink;
-        UKE_ADSP_PROTO_OPS ops = { 0, MockIpccKick, 0 };
+        UKE_ADSP_PROTO_OPS ops = { 0, MockIpccKick, 0, 0 };
         UINT32 rxOff = 0U, rxSz = 0U, existed = 0U, pos = 0U;
 
         memset(tcsr, 0, sizeof(tcsr));
@@ -744,10 +744,19 @@ static void TestP3W2Maturation(void)
     }
 }
 
+#include "../../common/include/uke/ipcc_lpass.h"
+
 int main(void)
 {
+    CHECK(UkeIpccLpassWaitMs(0, 0, 1) == 2U, "IRQ subscription keeps boot cadence");
+    CHECK(UkeIpccLpassWaitMs(1, 1, 1) == 5U, "active FastRPC keeps short cadence");
+    CHECK(UkeIpccLpassWaitMs(1, 0, 1) == 0U, "available provider parks idle worker");
+    CHECK(UkeIpccLpassWaitMs(1, 0, 0) == 50U, "provider disappearance resumes safe polling");
+
     TestRealMdtFiles();
     TestSmp2pAndGlink();
+    CHECK(gIpccKicks != 0U, "the protocol rings the mock IPCC");
+    CHECK(gChUpMask != 0U, "the mock channel callback reports a live channel");
     TestGprAndQrtrServloc();
     TestFastRpcSmq();
     TestFastRpcConcurrentListener();

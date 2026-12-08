@@ -88,6 +88,8 @@ typedef void (*PFN_UKE_WIFI_ON_LINK_LOST)(
 NTSTATUS UkeWifiOnDeviceInit(_Inout_ PWDFDEVICE_INIT DeviceInit);
 NTSTATUS UkeWifiOnDeviceCreated(_In_ WDFDEVICE Device);
 NTSTATUS UkeWifiOnPrepareHardware(_In_ WDFDEVICE Device);
+VOID UkeWifiSignalPoll(_In_ WDFDEVICE Device);
+BOOLEAN UkeWpssWifiNeedsPollRetry(_In_ WDFDEVICE Device);
 VOID UkeWifiOnD0Entry(_In_ WDFDEVICE Device);
 /* Release-side teardown, in this exact order:
  *   1. UkeWifiQuiesceCmdWorkItem()  (bounded UKE_WPSS_CMD_QUIESCE_TIMEOUT_MS)
@@ -161,7 +163,7 @@ VOID          UkeWpssWifiGetPermanentMac(_In_ WDFDEVICE Device, _Out_writes_byte
 UINT64        UkeWpssWifiGetTimeUs(_In_ WDFDEVICE Device);
 
 /* Poll WMI RX (CE2) + HTT RX (CE1) + REO RX + WBM TX completions (PASSIVE_LEVEL) */
-UINT32 UkeWpssWifiPollOnce(_In_ WDFDEVICE Device);
+UINT32 UkeWpssWifiPollOnce(_In_ WDFDEVICE Device, _Out_ BOOLEAN *TxOutstanding);
 
 /* Transmit an Ethernet II frame via TCL_DATA[0] (safe at <= DISPATCH_LEVEL!) */
 NTSTATUS UkeWpssWifiTransmitEthFrame(

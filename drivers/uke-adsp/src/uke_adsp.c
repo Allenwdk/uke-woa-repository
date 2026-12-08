@@ -6,6 +6,7 @@
 #include <wdmsec.h>
 #pragma warning(pop)
 
+#include "../../common/include/uke/ipcc_lpass.h"
 #include "uke_adsp_proto.h"
 #include "uke_adsp_fastrpc.h"
 #include "uke_adsp_recovery.h"
@@ -98,6 +99,9 @@ typedef struct _UKE_ADSP_CTX {
     KEVENT           QrtrRxEvent;
     KEVENT           StopEvent;
     KEVENT           WakeEvent;
+    volatile LONG    IpccProvider;
+    volatile LONG    IpccWakeCount;
+    volatile LONG    IpccActiveCalls;
     PKTHREAD         WorkerThread;
     volatile LONG    Stopping;
 
@@ -1147,12 +1151,46 @@ static VOID UkeAdspBootSequence(_In_ PUKE_ADSP_CTX Ctx)
     }
 }
 
+static VOID UkeAdspIpccNotify(PVOID Context, PVOID State, PVOID Signals)
+{
+    PUKE_ADSP_CTX ctx = (PUKE_ADSP_CTX)Context;
+    ULONG_PTR state = (ULONG_PTR)State;
+    BOOLEAN wake = FALSE;
+
+    if (state == UKE_IPCC_LPASS_ONLINE || state == UKE_IPCC_LPASS_OFFLINE) {
+        LONG ready = state == UKE_IPCC_LPASS_ONLINE ? 1 : 0;
+        wake = InterlockedExchange(&ctx->IpccProvider, ready) != ready;
+    } else if (state == UKE_IPCC_LPASS_ACTIVITY && (ULONG_PTR)Signals != 0) {
+        InterlockedIncrement(&ctx->IpccWakeCount);
+        wake = TRUE;
+    }
+    if (wake) {
+        KeSetEvent(&ctx->WakeEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static NTSTATUS UkeAdspOpenIpccCallback(PCWSTR Path, PCALLBACK_OBJECT *Object)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attrs;
+    RtlInitUnicodeString(&name, Path);
+    InitializeObjectAttributes(&attrs, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+    return ExCreateCallback(Object, &attrs, TRUE, TRUE);
+}
+
 static KSTART_ROUTINE UkeAdspWorkerThread;
 static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
 {
     PUKE_ADSP_CTX ctx = (PUKE_ADSP_CTX)StartContext;
     PVOID waitObjs[2];
     LARGE_INTEGER timeout;
+    PCALLBACK_OBJECT notify = NULL;
+    PCALLBACK_OBJECT requests = NULL;
+    PVOID subscription = NULL;
+    ULONGLONG nextSubscription = 0;
+    ULONG lastWakeCount = 0;
+    LONG lastOnline = -1;
+    ULONGLONG nextIpccTelemetry = 0;
 
     if (!ctx->Arb.Connected) {
         NTSTATUS arbSt = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_ADSP, "uke-adsp", 15000U);
@@ -1164,12 +1202,35 @@ static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
         }
     }
 
+    InterlockedExchange(&ctx->IpccProvider, 0);
+    if (NT_SUCCESS(UkeAdspOpenIpccCallback(UKE_IPCC_LPASS_NOTIFICATIONS, &notify)) &&
+        NT_SUCCESS(UkeAdspOpenIpccCallback(UKE_IPCC_LPASS_REQUESTS, &requests))) {
+        subscription = ExRegisterCallback(notify, UkeAdspIpccNotify, ctx);
+    }
     UkeAdspBootSequence(ctx);
 
     waitObjs[0] = &ctx->StopEvent;
     waitObjs[1] = &ctx->WakeEvent;
 
     while (InterlockedCompareExchange(&ctx->Stopping, 0, 0) == 0) {
+        ULONG waitMs;
+        ULONGLONG now = UkeAdspNowMs();
+        if (subscription != NULL && ctx->IpccProvider == 0 && now >= nextSubscription) {
+            nextSubscription = now + 50U;
+            ExNotifyCallback(requests, (PVOID)(ULONG_PTR)UKE_IPCC_LPASS_SUBSCRIBE, NULL);
+        }
+        {
+            LONG online = InterlockedCompareExchange(&ctx->IpccProvider, 0, 0);
+            ULONG wakes = (ULONG)InterlockedCompareExchange(&ctx->IpccWakeCount, 0, 0);
+            if (online != lastOnline || (wakes != lastWakeCount && now >= nextIpccTelemetry)) {
+                UkeAdspWriteRegDword(L"AdspIpccProviderOnline", (ULONG)online);
+                UkeAdspWriteRegDword(L"AdspIpccWakeCount", wakes);
+                lastOnline = online;
+                lastWakeCount = wakes;
+                nextIpccTelemetry = now + 1000U;
+            }
+        }
+        /* Initial subscription and a provider arrival both cause a full state scan. */
         if (ctx->GlinkStarted != 0U) {
             UINT32 found = 0U, slaveVal = 0U, upMask;
 
@@ -1204,11 +1265,26 @@ static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
             }
         }
 
-        /* 2 ms poll while bringing up / active, 5 ms steady-state */
-        timeout.QuadPart = (ctx->ApmSpfReady != 0U) ? -50000LL : -20000LL;
-        if (KeWaitForMultipleObjects(2U, waitObjs, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL) == STATUS_WAIT_0) {
+        waitMs = UkeIpccLpassWaitMs(ctx->ApmSpfReady != 0U, ctx->IpccActiveCalls != 0,
+                                    ctx->IpccProvider != 0);
+        timeout.QuadPart = -(LONGLONG)waitMs * 10000LL;
+        if (KeWaitForMultipleObjects(2U, waitObjs, WaitAny, Executive, KernelMode, FALSE,
+                                     waitMs != 0U ? &timeout : NULL, NULL) == STATUS_WAIT_0) {
             break;
         }
+    }
+
+    UkeAdspWriteRegDword(L"AdspIpccProviderOnline", 0U);
+    UkeAdspWriteRegDword(L"AdspIpccWakeCount", (ULONG)ctx->IpccWakeCount);
+    if (subscription != NULL) {
+        ExNotifyCallback(requests, (PVOID)(ULONG_PTR)UKE_IPCC_LPASS_UNSUBSCRIBE, NULL);
+        ExUnregisterCallback(subscription);
+    }
+    if (requests != NULL) {
+        ObDereferenceObject(requests);
+    }
+    if (notify != NULL) {
+        ObDereferenceObject(notify);
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -1701,6 +1777,9 @@ static NTSTATUS UkeAdspFastRpcDoInvoke(
     }
 
     submitted = TRUE;
+    if (!infiniteWait) {
+        InterlockedIncrement(&Ctx->IpccActiveCalls);
+    }
     InterlockedIncrement(&Ctx->FastRpcInvokes);
     KeSetEvent(&Ctx->WakeEvent, IO_NO_INCREMENT, FALSE);
     if (isListener) {
@@ -1777,6 +1856,9 @@ static NTSTATUS UkeAdspFastRpcDoInvoke(
     }
 
 done:
+    if (submitted && !infiniteWait) {
+        InterlockedDecrement(&Ctx->IpccActiveCalls);
+    }
     {
         BOOLEAN wasAbandonedNow = FALSE;
         ULONGLONG nowMs = UkeAdspNowMs();
