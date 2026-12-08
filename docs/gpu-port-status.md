@@ -46,6 +46,25 @@ The in-repo `uke-gpu` modules are unchanged by this report: they stay at
 `RESEARCHING` / `OFFLINE`, with the host-test result documented in
 [`drivers/uke-gpu/README.md`](../drivers/uke-gpu/README.md).
 
+## Reproducing it
+
+The port is buildable from the external repository. It is not a drop-in package:
+the firmware blobs and four service parameters are required, and the boot image must
+expose the `ACPI\QCOM0732\0` node.
+
+| Step | What to do |
+|---|---|
+| Build | `powershell -File scripts/build_kmd_arm64.ps1 -OutDir out -Sign -CertThumbprint <SHA1>` |
+| Firmware | Stage `gen71100_gmu.bin`, `gen71100_sqe.fw`, `gen71100_zap.mbn` under `C:\Windows\System32\drivers\adreno732\` |
+| Parameters | `DisableHw3D=0`, `HwStopAt=0`, `SmcSkipFid=0x42002801`, `SmcSkipFid2=0` |
+| ACPI | Boot image with the GPU0 node; without it the driver never loads |
+
+The firmware is Qualcomm material extracted from the device and is intentionally not
+distributed. A missing SQE image or a missing `SmcSkipFid` value produces a driver
+that builds and installs but leaves the GPU down. The full procedure, including the
+`armasm64` requirement for the SMCCC call, is documented in the external repository's
+`docs/UKE-BUILD.md`.
+
 ## External source
 
 The working port is maintained outside this repository under
