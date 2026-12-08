@@ -32,6 +32,7 @@ Windows on ARM drivers for the Xiaomi Pad 7 (`uke`, Qualcomm SM7675, Adreno 732)
 
 - **UEFI & ACPI ASL** (`BSD-2-Clause` / `BSD-2-Clause-Patent`): [MuxYang/Mu-Silicium-uke](https://github.com/MuxYang/Mu-Silicium-uke)
 - **User-mode companion tools** (control center & auto-rotation helper, `MIT`): [MuxYang/uke-woa-tools](https://github.com/MuxYang/uke-woa-tools)
+- **Adreno 732 WDDM 2.7 GPU driver companion** (`AGPL-3.0-or-later`, separate SharkyWoA-based fork, no AGPL code or firmware copied into this repository; see [docs/gpu-port-status.md](docs/gpu-port-status.md)): [MuxYang/uke-woa-adreno732](https://github.com/MuxYang/uke-woa-adreno732) (forked from [Allenwdk/Adreno740-KMD](https://github.com/Allenwdk/Adreno740-KMD/tree/feat/uke-adreno732-v2.17.1.9); packaging/UMD integration: [Allenwdk/SharkyWoA-uke](https://github.com/Allenwdk/SharkyWoA-uke/tree/feat/uke-26h2-integration))
 
 ## Driver status
 

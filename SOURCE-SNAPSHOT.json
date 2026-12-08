@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-08T17:18:55",
+  "generated_at": "2026-12-08T17:20:53",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 409,
@@ -86,13 +86,13 @@
     },
     {
       "path": "README.md",
-      "size": 13681,
-      "sha256": "7a1c3ce8b3890fd10e2e554ac229eb231e1f98af7eaaa15230193cbeb22e3257"
+      "size": 14209,
+      "sha256": "77de423b305831dd6d227b0610dff06eb85b134eb9a1337b4357714dd3f9ec67"
     },
     {
       "path": "README.zh-CN.md",
-      "size": 13679,
-      "sha256": "7da5cd443c45b3844dc8e13fde1778a93afcde9343228fa5e0f0bb2ebfa997fb"
+      "size": 14240,
+      "sha256": "b3cd024b0524ad60b17d51e1fc078d764f4a517d90b9f49ae96f3ff1a5c10088"
     },
     {
       "path": "REUSE.toml",
