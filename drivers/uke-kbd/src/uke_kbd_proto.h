@@ -64,27 +64,6 @@ typedef uint64_t uke_u64;
 #define UKE_KBD_I2C_FRAME_HDR_LEN   3U
 #define UKE_KBD_I2C_CMD_WRITE_LEN   67U
 
-#define UKE_KBD_IRQ_CONFIRM_TICKS 8U
-
-static inline int UkeKbdIrqCheckNeeded(int attached, int latched, int lineHigh, int readFailed)
-{
-    return attached && (latched || !lineHigh || readFailed);
-}
-
-#define UKE_KBD_IRQ_GUARD_STOP  0
-#define UKE_KBD_IRQ_GUARD_AGAIN 1
-#define UKE_KBD_IRQ_GUARD_READ  2
-
-static inline int UkeKbdIrqGuardStep(uke_u32 *remaining, int current, int unhealthy)
-{
-    if (*remaining == 0U || !current || !unhealthy) {
-        *remaining = 0;
-        return UKE_KBD_IRQ_GUARD_STOP;
-    }
-    return --*remaining == 0U ? UKE_KBD_IRQ_GUARD_READ : UKE_KBD_IRQ_GUARD_AGAIN;
-}
-
-
 /* Nanosic 803 ROM bootloader over I2C 0x4C (command prefix 0x5C) */
 #define UKE_KBD_BOOT_I2C_PREFIX     0x5CU
 #define UKE_KBD_BOOT_CMD_READ_ID    0x04U
