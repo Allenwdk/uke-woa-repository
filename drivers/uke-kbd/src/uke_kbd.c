@@ -117,6 +117,8 @@ typedef struct _UKE_KBD_CTX {
 
     volatile LONG   IrqPending;
     volatile LONG   IsrCount;
+    volatile LONG   InterruptEnableCount;
+    volatile LONG   InterruptDisableCount;
     volatile LONG   FwUploadAttempted;
     volatile LONG   VersionQueried;
     volatile LONG   HostInitDone;
@@ -2206,6 +2208,20 @@ Done:
     UkeKbdWorkItemExit(ctx);
 }
 
+static NTSTATUS EvtInterruptEnable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE Device)
+{
+    UNREFERENCED_PARAMETER(Interrupt);
+    InterlockedIncrement(&UkeKbdGetCtx(Device)->InterruptEnableCount);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS EvtInterruptDisable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE Device)
+{
+    UNREFERENCED_PARAMETER(Interrupt);
+    InterlockedIncrement(&UkeKbdGetCtx(Device)->InterruptDisableCount);
+    return STATUS_SUCCESS;
+}
+
 static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfInterruptGetDevice(Interrupt));
@@ -2528,6 +2544,8 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
     }
 
     UkeKbdWriteParamDword(L"IsrCount", (ULONG)InterlockedCompareExchange(&ctx->IsrCount, 0, 0));
+    UkeKbdWriteParamDword(L"InterruptEnableCount", (ULONG)InterlockedCompareExchange(&ctx->InterruptEnableCount, 0, 0));
+    UkeKbdWriteParamDword(L"InterruptDisableCount", (ULONG)InterlockedCompareExchange(&ctx->InterruptDisableCount, 0, 0));
     UkeKbdWriteParamDword(L"VhfReportCount", ctx->VhfReportCount);
     UkeKbdWriteParamDword(L"VhfKbdCount", ctx->VhfKbdCount);
     UkeKbdWriteParamDword(L"VhfNonZeroKbdCount", ctx->VhfNonZeroKbdCount);
@@ -2589,6 +2607,7 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
     UkeKbdWriteParamDword(L"ProbeKbdVerCount", (ULONG)InterlockedCompareExchange(&ctx->ProbeKbdVerCount, 0, 0));
     if (ctx->TlmmPin116 != NULL) {
         UkeKbdWriteParamDword(L"IrqPinLevel", READ_REGISTER_ULONG(&ctx->TlmmPin116[1U]) & 1U);
+        UkeKbdWriteParamDword(L"IrqPinConfig", READ_REGISTER_ULONG(&ctx->TlmmPin116[2U]));
         UkeKbdWriteParamDword(L"IrqPinLatched", READ_REGISTER_ULONG(&ctx->TlmmPin116[3U]) & 1U);
     }
     UkeKbdWriteParamDword(L"ProbeCount", (ULONG)InterlockedCompareExchange(&ctx->ProbeCount, 0, 0));
@@ -3123,6 +3142,8 @@ static NTSTATUS EvtDevicePrepareHardware(
             irqCfg.InterruptRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
             irqCfg.InterruptTranslated = desc;
             irqCfg.PassiveHandling = TRUE;
+            irqCfg.EvtInterruptEnable = EvtInterruptEnable;
+            irqCfg.EvtInterruptDisable = EvtInterruptDisable;
             /* KMDF releases this interrupt after ReleaseHardware. Bind it again on each PrepareHardware. */
             status = WdfInterruptCreate(Device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &interrupt);
             if (!NT_SUCCESS(status)) {
