@@ -75,7 +75,6 @@ static const GUID GUID_UKE_DEVICE_INTERFACE_ARRIVAL = {
 
 typedef struct _UKE_KBD_CTX {
     WDFDEVICE       Device;
-    WDFINTERRUPT    Interrupt;
     WDFWORKITEM     ReadWorkItem;
     WDFWORKITEM     LedWorkItem;
     WDFWORKITEM     DiagWorkItem;
@@ -3086,6 +3085,7 @@ static NTSTATUS EvtDevicePrepareHardware(
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(Device);
     ULONG i, count = WdfCmResourceListGetCount(ResourcesTranslated);
+    WDFINTERRUPT interrupt = NULL;
     NTSTATUS status;
 
     UkeKbdRecordStep(UKE_KBD_STEP_PREPARE_HW);
@@ -3095,6 +3095,9 @@ static NTSTATUS EvtDevicePrepareHardware(
 
     for (i = 0U; i < count; ++i) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (desc == NULL) {
+            continue;
+        }
         if (desc->Type == CmResourceTypeConnection &&
             desc->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_SERIAL &&
             desc->u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C &&
@@ -3114,20 +3117,22 @@ static NTSTATUS EvtDevicePrepareHardware(
                 ctx->GpioStatusConnId.HighPart = desc->u.Connection.IdHighPart;
                 ctx->HasGpioStatus = TRUE;
             }
-        } else if (desc->Type == CmResourceTypeInterrupt && ctx->Interrupt == NULL) {
+        } else if (desc->Type == CmResourceTypeInterrupt && interrupt == NULL) {
             WDF_INTERRUPT_CONFIG irqCfg;
             WDF_INTERRUPT_CONFIG_INIT(&irqCfg, EvtInterruptIsr, NULL);
             irqCfg.InterruptRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
             irqCfg.InterruptTranslated = desc;
             irqCfg.PassiveHandling = TRUE;
-            status = WdfInterruptCreate(Device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
+            /* KMDF releases this interrupt after ReleaseHardware. Bind it again on each PrepareHardware. */
+            status = WdfInterruptCreate(Device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &interrupt);
             if (!NT_SUCCESS(status)) {
+                UkeKbdRecordFailure(UKE_KBD_STEP_PREPARE_HW, status);
                 return status;
             }
         }
     }
 
-    if (!ctx->HasSpb) {
+    if (!ctx->HasSpb || interrupt == NULL) {
         UkeKbdRecordFailure(UKE_KBD_STEP_PREPARE_HW, STATUS_DEVICE_CONFIGURATION_ERROR);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
