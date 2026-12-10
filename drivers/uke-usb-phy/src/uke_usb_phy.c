@@ -79,6 +79,7 @@ typedef struct _UKE_USB_PHY_CTX {
     volatile ULONG    *EudEnablePage;
     volatile ULONG    *EudDetectPage;
     volatile ULONG    *XhciCapPage;
+    volatile ULONG    *GicdPage;
     UKE_SPMI_CLIENT_SESSION TypecSpmi;
     BOOLEAN            InitialGrxLogged;
     ULONG              Dwc3GrxThrCfgInitial;
@@ -95,6 +96,11 @@ typedef struct _UKE_USB_PHY_CTX {
     ULONG              TypecOrientSwitchCount;
     ULONG              TypecLastMiscSts;
     ULONG              TypecPollSkipCount;
+    ULONG              XhciIrqHealCount;
+    ULONG              XhciIrqHealClearedCount;
+    ULONG              XhciIrqLastBeforeSts;
+    ULONG              XhciIrqLastAfterSts;
+    ULONG              XhciIrqLastRouterLo;
 
     BOOLEAN            HasI2cConn;
     LARGE_INTEGER      I2cConnId;
@@ -864,14 +870,22 @@ static VOID UkeUsbEnsureDwc3PagesMapped(_Inout_ PUKE_USB_PHY_CTX Ctx)
     }
     if (Ctx->XhciCapPage == NULL) {
         pa.QuadPart = (LONGLONG)UKE_USB_DWC3_BASE;
-        Ctx->XhciCapPage = (volatile ULONG *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READONLY | PAGE_NOCACHE);
+        Ctx->XhciCapPage = (volatile ULONG *)MmMapIoSpaceEx(pa, UKE_USB_XHCI_MMIO_SPAN, PAGE_READONLY | PAGE_NOCACHE);
+    }
+    if (Ctx->GicdPage == NULL) {
+        pa.QuadPart = (LONGLONG)UKE_USB_GICD_BASE;
+        Ctx->GicdPage = (volatile ULONG *)MmMapIoSpaceEx(pa, UKE_USB_GICD_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
     }
 }
 
 static VOID UkeUsbUnmapDwc3Pages(_Inout_ PUKE_USB_PHY_CTX Ctx)
 {
+    if (Ctx->GicdPage != NULL) {
+        MmUnmapIoSpace((PVOID)Ctx->GicdPage, UKE_USB_GICD_SPAN);
+        Ctx->GicdPage = NULL;
+    }
     if (Ctx->XhciCapPage != NULL) {
-        MmUnmapIoSpace((PVOID)Ctx->XhciCapPage, 0x1000U);
+        MmUnmapIoSpace((PVOID)Ctx->XhciCapPage, UKE_USB_XHCI_MMIO_SPAN);
         Ctx->XhciCapPage = NULL;
     }
     if (Ctx->EudDetectPage != NULL) {
@@ -1148,6 +1162,11 @@ static VOID UkeUsbPublishQuirkTelemetry(_In_ const UKE_USB_PHY_CTX *Ctx)
     UkeUsbWriteParamDword(L"TypecOrientSwitchCount", Ctx->TypecOrientSwitchCount);
     UkeUsbWriteParamDword(L"TypecLastMiscSts",       Ctx->TypecLastMiscSts);
     UkeUsbWriteParamDword(L"TypecPollSkipCount",     Ctx->TypecPollSkipCount);
+    UkeUsbWriteParamDword(L"XhciIrqHealCount",       Ctx->XhciIrqHealCount);
+    UkeUsbWriteParamDword(L"XhciIrqHealClearedCount", Ctx->XhciIrqHealClearedCount);
+    UkeUsbWriteParamDword(L"XhciIrqLastBeforeSts",   Ctx->XhciIrqLastBeforeSts);
+    UkeUsbWriteParamDword(L"XhciIrqLastAfterSts",    Ctx->XhciIrqLastAfterSts);
+    UkeUsbWriteParamDword(L"XhciIrqLastRouterLo",    Ctx->XhciIrqLastRouterLo);
     UkeUsbWriteParamDword(L"DpAuxSetCount",          Ctx->DpAuxSetCount);
     UkeUsbWriteParamDword(L"DpAuxLastLane",          Ctx->DpAuxLastLane);
     UkeUsbWriteParamDword(L"DpAuxLast407",           Ctx->DpAuxLast407);
@@ -1295,6 +1314,175 @@ static VOID UkeUsbPublishUefiTelemetry(VOID)
     }
 }
 
+static VOID UkeUsbGicWaitRwp(_In_ volatile ULONG *Gicd)
+{
+    ULONG spin;
+    for (spin = 0U; spin < 10000U; ++spin) {
+        if ((READ_REGISTER_ULONG(&Gicd[UKE_USB_GICD_CTLR_OFF / 4U]) & UKE_USB_GICD_CTLR_RWP) == 0U) {
+            break;
+        }
+    }
+}
+
+static VOID UkeUsbGicHealSpi(_In_ volatile ULONG *Gicd, _In_ ULONG IntId, _In_ ULONGLONG TargetRouter)
+{
+    ULONG reg  = (IntId >> 5U) * 4U;
+    ULONG mask = 1U << (IntId & 31U);
+    ULONG grp;
+    ULONG creg;
+    ULONG csh;
+    ULONG icfg;
+    ULONG preg;
+    ULONG psh;
+    ULONG prw;
+    ULONG roff;
+
+    /* 1. Disable SPI and wait for GICD_CTLR.RWP to settle */
+    WRITE_REGISTER_ULONG(&Gicd[(UKE_USB_GICD_ICENABLER_BASE + reg) / 4U], mask);
+    UkeUsbGicWaitRwp(Gicd);
+
+    /* 2. Ensure Group 1 Non-Secure */
+    grp = READ_REGISTER_ULONG(&Gicd[(UKE_USB_GICD_IGROUPR_BASE + reg) / 4U]);
+    if ((grp & mask) == 0U) {
+        WRITE_REGISTER_ULONG(&Gicd[(UKE_USB_GICD_IGROUPR_BASE + reg) / 4U], grp | mask);
+    }
+
+    /* 3. Ensure Level-sensitive (0b00) in GICD_ICFGR */
+    creg = (IntId >> 4U) * 4U;
+    csh  = (IntId & 15U) * 2U;
+    icfg = READ_REGISTER_ULONG(&Gicd[(UKE_USB_GICD_ICFGR_BASE + creg) / 4U]);
+    if (((icfg >> csh) & 3U) != 0U) {
+        WRITE_REGISTER_ULONG(&Gicd[(UKE_USB_GICD_ICFGR_BASE + creg) / 4U], icfg & ~(3U << csh));
+    }
+
+    /* 4. Unmask priority if raised to >= 0xF0 */
+    preg = (IntId & ~3U);
+    psh  = (IntId & 3U) * 8U;
+    prw  = READ_REGISTER_ULONG(&Gicd[(UKE_USB_GICD_IPRIORITYR_BASE + preg) / 4U]);
+    if (((prw >> psh) & 0xFFU) >= 0xF0U) {
+        prw = (prw & ~(0xFFU << psh)) | (0x50U << psh);
+        WRITE_REGISTER_ULONG(&Gicd[(UKE_USB_GICD_IPRIORITYR_BASE + preg) / 4U], prw);
+    }
+
+    /* 5. Clear stale Distributor pending latch (and stuck active bit if any) */
+    WRITE_REGISTER_ULONG(&Gicd[(UKE_USB_GICD_ICPENDR_BASE + reg) / 4U], mask);
+    if ((READ_REGISTER_ULONG(&Gicd[(UKE_USB_GICD_ISACTIVER_BASE + reg) / 4U]) & mask) != 0U) {
+        WRITE_REGISTER_ULONG(&Gicd[(UKE_USB_GICD_ICACTIVER_BASE + reg) / 4U], mask);
+    }
+    UkeUsbGicWaitRwp(Gicd);
+
+    /* 6. Refresh GICD_IROUTER[IntId] to force GIC-600 Distributor->Redistributor re-sync */
+    roff = UKE_USB_GICD_IROUTER_BASE + IntId * 8U;
+    WRITE_REGISTER_ULONG(&Gicd[roff / 4U],       (ULONG)(TargetRouter & 0xFFFFFFFFULL));
+    WRITE_REGISTER_ULONG(&Gicd[(roff + 4U) / 4U], (ULONG)(TargetRouter >> 32U));
+    UkeUsbGicWaitRwp(Gicd);
+
+    /* 7. Re-enable SPI */
+    WRITE_REGISTER_ULONG(&Gicd[(UKE_USB_GICD_ISENABLER_BASE + reg) / 4U], mask);
+    (void)READ_REGISTER_ULONG(&Gicd[(UKE_USB_GICD_ISENABLER_BASE + reg) / 4U]);
+    UkeUsbBarrier();
+}
+
+/*
+ * Detect and self-heal SM7675 GIC-600 stuck-SPI 1/1/0 (EN=1, PEND=1, ACT=0) on
+ * USB xHCI GSIV 165. Requires two observations separated by 20 ms with static
+ * ERDP0 so normal in-flight ISR latency never triggers a false heal.
+ */
+static BOOLEAN UkeUsbCheckAndHealXhciIrqLocked(_Inout_ PUKE_USB_PHY_CTX Ctx)
+{
+    volatile ULONG *xhci;
+    volatile ULONG *gicd;
+    ULONG reg;
+    ULONG usbcmd1, usbsts1, en1, pend1, act1;
+    ULONG usbcmd2, usbsts2, en2, pend2, act2;
+    ULONG rtsoff;
+    ULONG erdp1 = 0U, erdp2 = 0U;
+    BOOLEAN hasErdp = FALSE;
+    ULONGLONG targetRt = 0ULL;
+    ULONG postSts;
+
+    UkeUsbEnsureDwc3PagesMapped(Ctx);
+    if (!UkeUsbIsControllerPoweredAndClocked(Ctx)) {
+        return FALSE;
+    }
+    xhci = Ctx->XhciCapPage;
+    gicd = Ctx->GicdPage;
+    if (xhci == NULL || gicd == NULL) {
+        return FALSE;
+    }
+
+    reg     = (UKE_USB_XHCI_GSIV >> 5U) * 4U;
+    usbcmd1 = READ_REGISTER_ULONG(&xhci[UKE_USB_XHCI_USBCMD_OFF / 4U]);
+    usbsts1 = READ_REGISTER_ULONG(&xhci[UKE_USB_XHCI_USBSTS_OFF / 4U]);
+    en1     = READ_REGISTER_ULONG(&gicd[(UKE_USB_GICD_ISENABLER_BASE + reg) / 4U]);
+    pend1   = READ_REGISTER_ULONG(&gicd[(UKE_USB_GICD_ISPENDR_BASE + reg) / 4U]);
+    act1    = READ_REGISTER_ULONG(&gicd[(UKE_USB_GICD_ISACTIVER_BASE + reg) / 4U]);
+
+    if (!UkeUsbIsXhciIrqWedged(usbcmd1, usbsts1, en1, pend1, act1, UKE_USB_XHCI_GSIV)) {
+        return FALSE;
+    }
+
+    rtsoff = READ_REGISTER_ULONG(&xhci[UKE_USB_XHCI_RTSOFF_OFF / 4U]) & 0xFFFFFFE0U;
+    if (rtsoff + UKE_USB_XHCI_ERDP0_REL_OFF + 8U <= UKE_USB_XHCI_MMIO_SPAN) {
+        erdp1 = READ_REGISTER_ULONG(&xhci[(rtsoff + UKE_USB_XHCI_ERDP0_REL_OFF) / 4U]);
+        hasErdp = TRUE;
+    }
+
+    UkeUsbSleepMs(20U);
+    if (InterlockedCompareExchange(&Ctx->DeviceReady, 1, 1) == 0 ||
+        !UkeUsbIsControllerPoweredAndClocked(Ctx)) {
+        return FALSE;
+    }
+
+    usbcmd2 = READ_REGISTER_ULONG(&xhci[UKE_USB_XHCI_USBCMD_OFF / 4U]);
+    usbsts2 = READ_REGISTER_ULONG(&xhci[UKE_USB_XHCI_USBSTS_OFF / 4U]);
+    en2     = READ_REGISTER_ULONG(&gicd[(UKE_USB_GICD_ISENABLER_BASE + reg) / 4U]);
+    pend2   = READ_REGISTER_ULONG(&gicd[(UKE_USB_GICD_ISPENDR_BASE + reg) / 4U]);
+    act2    = READ_REGISTER_ULONG(&gicd[(UKE_USB_GICD_ISACTIVER_BASE + reg) / 4U]);
+    if (hasErdp) {
+        erdp2 = READ_REGISTER_ULONG(&xhci[(rtsoff + UKE_USB_XHCI_ERDP0_REL_OFF) / 4U]);
+    }
+
+    if (!UkeUsbIsXhciIrqWedged(usbcmd2, usbsts2, en2, pend2, act2, UKE_USB_XHCI_GSIV) ||
+        (hasErdp && erdp2 != erdp1)) {
+        return FALSE;
+    }
+
+    /* Pass 1: Heal GIC-600 SPI 165 anchored to boot CPU 0 (MPIDR=0, IRM=0). */
+    UkeUsbGicHealSpi(gicd, UKE_USB_XHCI_GSIV, targetRt);
+    UkeUsbSleepMs(5U);
+    postSts = READ_REGISTER_ULONG(&xhci[UKE_USB_XHCI_USBSTS_OFF / 4U]);
+
+    /* Pass 2: If still wedged on CPU 0, bounce router to current live PE (or CPU 1) to kick GIC-600. */
+    if ((postSts & UKE_USB_XHCI_USBSTS_EINT) != 0U) {
+        ULONGLONG bounceRt = 0x100ULL;
+#if defined(_M_ARM64)
+        ULONGLONG mpidr = (ULONGLONG)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 0, 5));
+        ULONGLONG curAff = mpidr & 0x000000FF00FFFFFFULL;
+        if (curAff != 0ULL) {
+            bounceRt = curAff;
+        }
+#endif
+        targetRt = bounceRt;
+        UkeUsbGicHealSpi(gicd, UKE_USB_XHCI_GSIV, targetRt);
+        UkeUsbSleepMs(5U);
+        postSts = READ_REGISTER_ULONG(&xhci[UKE_USB_XHCI_USBSTS_OFF / 4U]);
+    }
+
+    Ctx->XhciIrqHealCount++;
+    if ((postSts & UKE_USB_XHCI_USBSTS_EINT) == 0U) {
+        Ctx->XhciIrqHealClearedCount++;
+    }
+    Ctx->XhciIrqLastBeforeSts = usbsts2;
+    Ctx->XhciIrqLastAfterSts  = postSts;
+    Ctx->XhciIrqLastRouterLo  = (ULONG)(targetRt & 0xFFFFFFFFULL);
+    Ctx->Status.XhciUsbCmd    = READ_REGISTER_ULONG(&xhci[UKE_USB_XHCI_USBCMD_OFF / 4U]);
+    Ctx->Status.XhciUsbSts    = postSts;
+    Ctx->Status.XhciPortSc1   = READ_REGISTER_ULONG(&xhci[UKE_USB_XHCI_PORTSC1_OFF / 4U]);
+    Ctx->Status.XhciPortSc2   = READ_REGISTER_ULONG(&xhci[UKE_USB_XHCI_PORTSC2_OFF / 4U]);
+    return TRUE;
+}
+
 static VOID UkeUsbExecuteBringupLocked(_Inout_ PUKE_USB_PHY_CTX Ctx, _In_ BOOLEAN ApplyHost)
 {
     Ctx->Status.StructSize = (unsigned int)sizeof(UKE_USB_PHY_STATUS);
@@ -1306,6 +1494,7 @@ static VOID UkeUsbExecuteBringupLocked(_Inout_ PUKE_USB_PHY_CTX Ctx, _In_ BOOLEA
         (void)UkeUsbConfigureEusb2Repeater(Ctx, TRUE);
         (void)UkeUsbConfigureWcd939x(Ctx, TRUE);
         UkeUsbRefreshPhyAndControllerTelemetry(Ctx, TRUE);
+        (void)UkeUsbCheckAndHealXhciIrqLocked(Ctx);
         (void)UkeUsbSyncTypecOrientationLocked(Ctx);
         Ctx->Status.ApplyCount++;
     } else {
@@ -1352,11 +1541,13 @@ static VOID UkeUsbGuardWorkItemCb(_In_ WDFWORKITEM WorkItem)
 
     WdfWaitLockAcquire(ctx->IoLock, NULL);
     if (InterlockedCompareExchange(&ctx->DeviceReady, 1, 1) != 0) {
+        BOOLEAN healed;
         if (pnpReapply) {
             (void)UkeUsbEnsureSmmuBypass(ctx);
         }
         fixed = UkeUsbEnforceDwc3QuirksLocked(ctx, TRUE);
-        if (fixed || pnpReapply) {
+        healed = UkeUsbCheckAndHealXhciIrqLocked(ctx);
+        if (fixed || healed || pnpReapply) {
             UkeUsbPublishRegistryTelemetry(&ctx->Status);
             UkeUsbPublishQuirkTelemetry(ctx);
         }
@@ -1430,9 +1621,11 @@ static VOID UkeUsbTypecWorkItemCb(_In_ WDFWORKITEM WorkItem)
     WdfWaitLockAcquire(ctx->IoLock, NULL);
     if (InterlockedCompareExchange(&ctx->DeviceReady, 1, 1) != 0) {
         ULONG prevMisc = ctx->TypecLastMiscSts;
+        BOOLEAN healed;
         switched = UkeUsbSyncTypecOrientationLocked(ctx);
+        healed = UkeUsbCheckAndHealXhciIrqLocked(ctx);
         UkeUsbArmTypecPoll(ctx);
-        if (switched || ctx->TypecLastMiscSts != prevMisc) {
+        if (switched || healed || ctx->TypecLastMiscSts != prevMisc) {
             UkeUsbPublishRegistryTelemetry(&ctx->Status);
             UkeUsbPublishQuirkTelemetry(ctx);
         }

@@ -229,6 +229,18 @@ static void TestDwc3HostQuirkEvaluation(void)
     CHECK(UkeUsbWcdVerifyDpAuxStatus(1, 0x48U) == 0);
     CHECK(UkeUsbWcdVerifyDpAuxStatus(-1, 0x00U) == 1);
     CHECK(UkeUsbWcdVerifyDpAuxStatus(2, 0x48U) == 0);
+
+    /* SM7675 GIC-600 stuck-SPI 1/1/0 detection for USB xHCI GSIV 165 (bit 5 of word 5) */
+    CHECK(UkeUsbIsXhciIrqWedged(0x2005U, 0x18U, 0x20U, 0x20U, 0x00U, UKE_USB_XHCI_GSIV) == 1);
+    CHECK(UkeUsbIsXhciIrqWedged(0x2005U, 0x10U, 0x20U, 0x20U, 0x00U, UKE_USB_XHCI_GSIV) == 0); /* EINT=0 */
+    CHECK(UkeUsbIsXhciIrqWedged(0x2001U, 0x18U, 0x20U, 0x20U, 0x00U, UKE_USB_XHCI_GSIV) == 0); /* INTE=0 */
+    CHECK(UkeUsbIsXhciIrqWedged(0x2004U, 0x19U, 0x20U, 0x20U, 0x00U, UKE_USB_XHCI_GSIV) == 0); /* HCH=1 */
+    CHECK(UkeUsbIsXhciIrqWedged(0x2005U, 0x18U, 0x00U, 0x20U, 0x00U, UKE_USB_XHCI_GSIV) == 0); /* EN=0 */
+    CHECK(UkeUsbIsXhciIrqWedged(0x2005U, 0x18U, 0x20U, 0x00U, 0x00U, UKE_USB_XHCI_GSIV) == 0); /* PEND=0 */
+    CHECK(UkeUsbIsXhciIrqWedged(0x2005U, 0x18U, 0x20U, 0x20U, 0x20U, UKE_USB_XHCI_GSIV) == 0); /* ACT=1 */
+    CHECK(UkeUsbIsXhciIrqWedged(0x2005U, 0x18U, 0x20U, 0x20U, 0x00U, 16U) == 0);                /* SGI/PPI */
+    CHECK(UkeUsbIsXhciIrqWedged(0xFFFFFFFFU, 0x18U, 0x20U, 0x20U, 0x00U, UKE_USB_XHCI_GSIV) == 0);
+    CHECK(UkeUsbIsXhciIrqWedged(0x2005U, 0x18U, 0xFFFFFFFFU, 0x20U, 0x00U, UKE_USB_XHCI_GSIV) == 0);
 }
 
 int main(void)
