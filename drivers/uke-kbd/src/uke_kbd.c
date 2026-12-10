@@ -3,6 +3,7 @@
 #pragma warning(disable: 4324)
 #include <ntddk.h>
 #include <wdf.h>
+#include <wdmsec.h>
 #include <reshub.h>
 #include <spb.h>
 #include <gpio.h>
@@ -75,6 +76,7 @@ static const GUID GUID_UKE_DEVICE_INTERFACE_ARRIVAL = {
 
 typedef struct _UKE_KBD_CTX {
     WDFDEVICE       Device;
+    WDFINTERRUPT    Interrupt;
     WDFWORKITEM     ReadWorkItem;
     WDFWORKITEM     LedWorkItem;
     WDFWORKITEM     DiagWorkItem;
@@ -3069,18 +3071,22 @@ static NTSTATUS EvtDevicePrepareHardware(
             }
         } else if (desc->Type == CmResourceTypeInterrupt && interrupt == NULL) {
             WDF_INTERRUPT_CONFIG irqCfg;
+            if (ctx->Interrupt != NULL) {
+                WdfObjectDelete(ctx->Interrupt);
+                ctx->Interrupt = NULL;
+            }
             WDF_INTERRUPT_CONFIG_INIT(&irqCfg, EvtInterruptIsr, NULL);
             irqCfg.InterruptRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
             irqCfg.InterruptTranslated = desc;
             irqCfg.PassiveHandling = TRUE;
             irqCfg.EvtInterruptEnable = EvtInterruptEnable;
             irqCfg.EvtInterruptDisable = EvtInterruptDisable;
-            /* KMDF releases this interrupt after ReleaseHardware. Bind it again on each PrepareHardware. */
             status = WdfInterruptCreate(Device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &interrupt);
             if (!NT_SUCCESS(status)) {
                 UkeKbdRecordFailure(UKE_KBD_STEP_PREPARE_HW, status);
                 return status;
             }
+            ctx->Interrupt = interrupt;
         }
     }
 
@@ -3233,6 +3239,10 @@ static NTSTATUS EvtDeviceReleaseHardware(
         WdfIoTargetClose(ctx->GpioStatusTarget);
         WdfObjectDelete(ctx->GpioStatusTarget);
         ctx->GpioStatusTarget = NULL;
+    }
+    if (ctx->Interrupt != NULL) {
+        WdfObjectDelete(ctx->Interrupt);
+        ctx->Interrupt = NULL;
     }
     if (ctx->TlmmPin116 != NULL) {
         MmUnmapIoSpace((PVOID)ctx->TlmmPin116, 0x1000U);
@@ -3500,6 +3510,12 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     UNREFERENCED_PARAMETER(Driver);
 
     UkeKbdRecordStep(UKE_KBD_STEP_DEVICE_ADD);
+
+    status = WdfDeviceInitAssignSDDLString(DeviceInit, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
+    if (!NT_SUCCESS(status)) {
+        UkeKbdRecordFailure(UKE_KBD_STEP_DEVICE_ADD, status);
+        return status;
+    }
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCfg);
     pnpCfg.EvtDevicePrepareHardware = EvtDevicePrepareHardware;

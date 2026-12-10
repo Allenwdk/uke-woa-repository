@@ -152,7 +152,13 @@ typedef struct _UKE_TOUCH_CTX {
     NTSTATUS        PenSwitchStatus;
     uke_u32         PenStylusAttempts;
     uke_u32         PenSwitchAttempts;
-    uke_u8          PenLastFrame[UKE_TOUCH_PEN_RAW_FRAME_SIZE];
+    /* Double-buffered seqlock slots for lock-free 5432-byte pen capture reads. */
+    struct {
+        volatile LONG Seq; /* odd = writer active, even = stable */
+        UKE_PEN_FRAME Frame;
+        uke_u8        Raw[UKE_TOUCH_PEN_RAW_FRAME_SIZE];
+    }               PenSlots[2];
+    volatile LONG   PenPublishedSlot;
     uke_u8          PenTail[UKE_TOUCH_PEN_TAIL_LEN];
 } UKE_TOUCH_CTX, *PUKE_TOUCH_CTX;
 
@@ -1445,34 +1451,59 @@ static VOID UkeTouchMaybeScheduleTelemetry(PUKE_TOUCH_CTX Ctx, BOOLEAN Force)
     }
 }
 
-/* Copy the capture and publish a valid record.  Caller must not hold PenLock. */
+/* Copy the capture and publish a valid record.  Caller holds ReadLock and must not hold PenLock. */
 static VOID UkeTouchPenPublishCapture(PUKE_TOUCH_CTX Ctx, const uke_u8 *Frame)
 {
     LARGE_INTEGER now;
     uke_u32 flags;
     uke_u8 subtype;
+    ULONG nextSlot;
+    BOOLEAN applyMode = FALSE;
+    uke_u32 switchState = 0U;
+    uke_u32 seqLocal = 0U;
+    UKE_PEN_FRAME frameRec;
 
     if (Ctx == NULL || Ctx->PenLock == NULL || Frame == NULL) {
         return;
     }
     subtype = UkeTouchFrameSubtype(Frame, UKE_TOUCH_PEN_RAW_FRAME_SIZE);
     KeQuerySystemTimePrecise(&now);
+
     WdfSpinLockAcquire(Ctx->PenLock);
-    RtlCopyMemory(Ctx->PenLastFrame, Frame, UKE_TOUCH_PEN_RAW_FRAME_SIZE);
-    (void)UkeTouchPenCopyTail(Frame, UKE_TOUCH_PEN_RAW_FRAME_SIZE, Ctx->PenTail, UKE_TOUCH_PEN_TAIL_LEN);
+    seqLocal = Ctx->PenSequence;
+    if (Ctx->PenEnable &&
+        Ctx->PenStylusStatus == STATUS_SUCCESS && Ctx->PenSwitchStatus == STATUS_SUCCESS &&
+        Ctx->PenStylusAttempts != 0U && Ctx->PenSwitchAttempts != 0U) {
+        applyMode = TRUE;
+        switchState = Ctx->PenSwitchState;
+    }
+    WdfSpinLockRelease(Ctx->PenLock);
+
+    /* Copy the 5432-byte raw frame into the inactive double-buffer slot outside PenLock. */
+    nextSlot = ((ULONG)InterlockedCompareExchange(&Ctx->PenPublishedSlot, 0, 0) ^ 1U) & 1U;
+    InterlockedIncrement(&Ctx->PenSlots[nextSlot].Seq);
+    KeMemoryBarrier();
+    RtlCopyMemory(Ctx->PenSlots[nextSlot].Raw, Frame, UKE_TOUCH_PEN_RAW_FRAME_SIZE);
     flags = UkeTouchPenPublishFrame(
-        &Ctx->PenFrame,
-        &Ctx->PenSequence,
+        &frameRec,
+        &seqLocal,
         Frame,
         UKE_TOUCH_PEN_RAW_FRAME_SIZE,
         (uke_u64)now.QuadPart
     );
-    if (Ctx->PenEnable &&
-        Ctx->PenStylusStatus == STATUS_SUCCESS && Ctx->PenSwitchStatus == STATUS_SUCCESS &&
-        Ctx->PenStylusAttempts != 0U && Ctx->PenSwitchAttempts != 0U) {
-        flags = UkeTouchPenFrameWithMode(flags, Ctx->PenSwitchState);
-        Ctx->PenFrame.Flags = flags;
+    if (applyMode) {
+        flags = UkeTouchPenFrameWithMode(flags, switchState);
+        frameRec.Flags = flags;
     }
+    Ctx->PenSlots[nextSlot].Frame = frameRec;
+    KeMemoryBarrier();
+    InterlockedIncrement(&Ctx->PenSlots[nextSlot].Seq);
+    InterlockedExchange(&Ctx->PenPublishedSlot, (LONG)nextSlot);
+
+    WdfSpinLockAcquire(Ctx->PenLock);
+    Ctx->PenFrame = frameRec;
+    Ctx->PenSequence = seqLocal;
+    (void)UkeTouchPenCopyTail(Frame, UKE_TOUCH_PEN_RAW_FRAME_SIZE, Ctx->PenTail, UKE_TOUCH_PEN_TAIL_LEN);
     Ctx->PenFramesPublished++;
     UkeTouchUpdateHandCapture(&Ctx->LastHand, &Ctx->PenFrame, Frame, KeQueryInterruptTime());
     Ctx->PenLastSpiStatus = (uke_u32)STATUS_SUCCESS;
@@ -1500,15 +1531,33 @@ static VOID UkeTouchPenPublishCapture(PUKE_TOUCH_CTX Ctx, const uke_u8 *Frame)
 static VOID UkeTouchPenPublishInvalid(PUKE_TOUCH_CTX Ctx)
 {
     LARGE_INTEGER now;
+    ULONG nextSlot;
+    uke_u32 seqLocal = 0U;
+    UKE_PEN_FRAME frameRec;
 
     if (Ctx == NULL || Ctx->PenLock == NULL) {
         return;
     }
     KeQuerySystemTimePrecise(&now);
+
     WdfSpinLockAcquire(Ctx->PenLock);
-    RtlZeroMemory(Ctx->PenLastFrame, UKE_TOUCH_PEN_RAW_FRAME_SIZE);
+    seqLocal = Ctx->PenSequence;
+    WdfSpinLockRelease(Ctx->PenLock);
+
+    nextSlot = ((ULONG)InterlockedCompareExchange(&Ctx->PenPublishedSlot, 0, 0) ^ 1U) & 1U;
+    InterlockedIncrement(&Ctx->PenSlots[nextSlot].Seq);
+    KeMemoryBarrier();
+    RtlZeroMemory(Ctx->PenSlots[nextSlot].Raw, UKE_TOUCH_PEN_RAW_FRAME_SIZE);
+    (void)UkeTouchPenPublishFrame(&frameRec, &seqLocal, NULL, 0U, (uke_u64)now.QuadPart);
+    Ctx->PenSlots[nextSlot].Frame = frameRec;
+    KeMemoryBarrier();
+    InterlockedIncrement(&Ctx->PenSlots[nextSlot].Seq);
+    InterlockedExchange(&Ctx->PenPublishedSlot, (LONG)nextSlot);
+
+    WdfSpinLockAcquire(Ctx->PenLock);
+    Ctx->PenFrame = frameRec;
+    Ctx->PenSequence = seqLocal;
     RtlZeroMemory(Ctx->PenTail, UKE_TOUCH_PEN_TAIL_LEN);
-    (void)UkeTouchPenPublishFrame(&Ctx->PenFrame, &Ctx->PenSequence, NULL, 0U, (uke_u64)now.QuadPart);
     Ctx->PenFramesInvalid++;
     UkeTouchUpdateHandCapture(&Ctx->LastHand, NULL, NULL, 0);
     Ctx->PenLastSubtype = 0U;
@@ -1922,18 +1971,35 @@ static VOID EvtIoDeviceControl(
             return;
         }
 
-        WdfSpinLockAcquire(ctx->PenLock);
-        if ((ctx->PenFrame.Flags & UKE_PEN_FRAME_FLAG_VALID) == 0U) {
-            WdfSpinLockRelease(ctx->PenLock);
-            WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
-            return;
+        NTSTATUS readSt = STATUS_DEVICE_NOT_READY;
+        ULONG attempt;
+
+        for (attempt = 0U; attempt < 4U; ++attempt) {
+            ULONG slotIdx = (ULONG)InterlockedCompareExchange(&ctx->PenPublishedSlot, 0, 0) & 1U;
+            LONG seq1 = InterlockedCompareExchange(&ctx->PenSlots[slotIdx].Seq, 0, 0);
+            if ((seq1 & 1L) != 0L) {
+                continue;
+            }
+            KeMemoryBarrier();
+            if ((ctx->PenSlots[slotIdx].Frame.Flags & UKE_PEN_FRAME_FLAG_VALID) == 0U) {
+                KeMemoryBarrier();
+                if (InterlockedCompareExchange(&ctx->PenSlots[slotIdx].Seq, 0, 0) == seq1) {
+                    readSt = STATUS_DEVICE_NOT_READY;
+                    break;
+                }
+                continue;
+            }
+            RtlCopyMemory(frameOut, &ctx->PenSlots[slotIdx].Frame, sizeof(UKE_PEN_FRAME));
+            if (responseLen >= (uke_u32)UKE_TOUCH_PEN_CAPTURE_SIZE) {
+                RtlCopyMemory(frameOut + sizeof(UKE_PEN_FRAME), ctx->PenSlots[slotIdx].Raw, UKE_TOUCH_PEN_RAW_FRAME_SIZE);
+            }
+            KeMemoryBarrier();
+            if (InterlockedCompareExchange(&ctx->PenSlots[slotIdx].Seq, 0, 0) == seq1) {
+                readSt = STATUS_SUCCESS;
+                break;
+            }
         }
-        RtlCopyMemory(frameOut, &ctx->PenFrame, sizeof(ctx->PenFrame));
-        if (responseLen >= (uke_u32)UKE_TOUCH_PEN_CAPTURE_SIZE) {
-            RtlCopyMemory(frameOut + sizeof(UKE_PEN_FRAME), ctx->PenLastFrame, UKE_TOUCH_PEN_RAW_FRAME_SIZE);
-        }
-        WdfSpinLockRelease(ctx->PenLock);
-        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, (ULONG_PTR)responseLen);
+        WdfRequestCompleteWithInformation(Request, readSt, NT_SUCCESS(readSt) ? (ULONG_PTR)responseLen : 0U);
     }
 }
 
