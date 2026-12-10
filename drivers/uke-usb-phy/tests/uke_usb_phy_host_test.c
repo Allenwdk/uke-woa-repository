@@ -163,7 +163,7 @@ static void TestDwc3HostQuirkEvaluation(void)
     /* Clean SM7675 host configuration should require zero updates. */
     UkeUsbEvalDwc3HostQuirks(
         0x00000000U,
-        0x30C11060U,
+        0x30C11005U,
         0x00000400U,
         0x08000400U,
         0x00000000U,
@@ -171,7 +171,7 @@ static void TestDwc3HostQuirkEvaluation(void)
     );
     CHECK(eval.NeedsUpdateMask == 0U);
     CHECK(eval.TargetGrxThrCfg == 0U);
-    CHECK(eval.TargetGctl == 0x30C11060U);
+    CHECK(eval.TargetGctl == 0x30C11005U);
     CHECK(eval.TargetGusb2PhyCfg == 0x00000400U);
     CHECK(eval.TargetGusb3PipeCtl == 0x08000400U);
 
@@ -190,7 +190,7 @@ static void TestDwc3HostQuirkEvaluation(void)
                                    UKE_USB_QUIRK_DRIFT_GUSB3PIPECTL |
                                    UKE_USB_QUIRK_DRIFT_QSCRATCH_MASK));
     CHECK(eval.TargetGrxThrCfg == 0U);
-    CHECK(eval.TargetGctl == 0x30C11060U);
+    CHECK(eval.TargetGctl == 0x30C11005U);
     CHECK(eval.TargetGusb2PhyCfg == 0x00000400U);
     CHECK(eval.TargetGusb3PipeCtl == 0x08000400U);
     CHECK(eval.TargetQscratchPwrMask == 0U);

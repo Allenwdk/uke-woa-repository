@@ -17,6 +17,9 @@ typedef struct _UKE_GPIO_CONTEXT {
     ULONG64          ConnectedIoMask[UKE_TLMM_TOTAL_BANKS];
     USHORT           ConnectedIoRef[UKE_TLMM_TOTAL_PINS];
     ULONG64          TrackedIntrMask[UKE_TLMM_TOTAL_BANKS];
+    ULONG64          SavedIntrMask[UKE_TLMM_TOTAL_BANKS];
+    ULONG            SavedCtl[UKE_TLMM_TOTAL_PINS];
+    ULONG            SavedIntrCfg[UKE_TLMM_TOTAL_PINS];
 } UKE_GPIO_CONTEXT, *PUKE_GPIO_CONTEXT;
 
 static BOOLEAN g_GpioClxRegistered = FALSE;
@@ -262,15 +265,60 @@ static NTSTATUS UkeGpioReleaseController(
     return STATUS_SUCCESS;
 }
 
+static VOID UkeGpioTransferInterruptContext(PUKE_GPIO_CONTEXT ctx, BOOLEAN Restore)
+{
+    for (BANK_ID bank = 0; bank < UKE_TLMM_TOTAL_BANKS; ++bank) {
+        ULONG64 mask;
+        GPIO_CLX_AcquireInterruptLock(ctx, bank);
+        mask = ctx->TrackedIntrMask[bank] & UkeGpioBankValidMask(bank);
+        if (Restore) {
+            mask &= ctx->SavedIntrMask[bank];
+        }
+        for (PIN_NUMBER pin = 0; pin < UkeGpioBankPinCount(bank); ++pin) {
+            uke_u32 ctlOffset, cfgOffset;
+            ULONG globalPin = bank * UKE_TLMM_PINS_PER_BANK + pin;
+            if ((mask & (1ULL << pin)) == 0ULL ||
+                !UkeGpioPinOffset(ctx->TileOffset, bank, pin, UKE_TLMM_REG_CTL, &ctlOffset) ||
+                !UkeGpioPinOffset(ctx->TileOffset, bank, pin, UKE_TLMM_REG_INTR_CFG, &cfgOffset)) {
+                continue;
+            }
+            if (Restore) {
+                ULONG ctl = UkeGpioReadReg(ctx, ctlOffset);
+                ULONG cfg = UkeGpioReadReg(ctx, cfgOffset);
+                ULONG newCtl = UkeGpioRestoreCtlValue(ctl, ctx->SavedCtl[globalPin]);
+                ULONG newCfg = UkeGpioRestoreIntrCfgValue(cfg, ctx->SavedIntrCfg[globalPin]);
+                if (ctl != newCtl) {
+                    UkeGpioWriteReg(ctx, ctlOffset, newCtl);
+                }
+                if (cfg != newCfg) {
+                    UkeGpioWriteReg(ctx, cfgOffset, newCfg);
+                    (void)UkeGpioReadReg(ctx, cfgOffset);
+                }
+                /* INTR_STATUS may contain the edge that brought the CPU back. */
+            } else {
+                ctx->SavedCtl[globalPin] = UkeGpioReadReg(ctx, ctlOffset);
+                ctx->SavedIntrCfg[globalPin] = UkeGpioReadReg(ctx, cfgOffset);
+            }
+        }
+        ctx->SavedIntrMask[bank] = Restore ? 0ULL : mask;
+        GPIO_CLX_ReleaseInterruptLock(ctx, bank);
+    }
+}
+
 static NTSTATUS UkeGpioStartController(
     _In_ PVOID Context,
     _In_ BOOLEAN RestoreContext,
     _In_ WDF_POWER_DEVICE_STATE PreviousPowerState
 )
 {
-    UNREFERENCED_PARAMETER(Context);
-    UNREFERENCED_PARAMETER(RestoreContext);
+    PUKE_GPIO_CONTEXT ctx = (PUKE_GPIO_CONTEXT)Context;
     UNREFERENCED_PARAMETER(PreviousPowerState);
+
+    if (RestoreContext && ctx->MmioBase != NULL) {
+        UkeGpioTransferInterruptContext(ctx, TRUE);
+    } else {
+        RtlZeroMemory(ctx->SavedIntrMask, sizeof(ctx->SavedIntrMask));
+    }
     UkeGpioWritePassiveDiag(L"DiagStep", 7U);
     return STATUS_SUCCESS;
 }
@@ -281,9 +329,14 @@ static NTSTATUS UkeGpioStopController(
     _In_ WDF_POWER_DEVICE_STATE TargetState
 )
 {
-    UNREFERENCED_PARAMETER(Context);
-    UNREFERENCED_PARAMETER(SaveContext);
+    PUKE_GPIO_CONTEXT ctx = (PUKE_GPIO_CONTEXT)Context;
     UNREFERENCED_PARAMETER(TargetState);
+
+    if (SaveContext && ctx->MmioBase != NULL) {
+        UkeGpioTransferInterruptContext(ctx, FALSE);
+    } else {
+        RtlZeroMemory(ctx->SavedIntrMask, sizeof(ctx->SavedIntrMask));
+    }
     return STATUS_SUCCESS;
 }
 

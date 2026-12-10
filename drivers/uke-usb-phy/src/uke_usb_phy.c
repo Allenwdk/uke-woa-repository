@@ -13,6 +13,7 @@
 
 #include "uke_usb_phy_hw.h"
 #include "uke_usb_phy_ioctl.h"
+#include "../../uke-adsp/src/uke_adsp_idle.h"
 #include "../../common/tier3_km/uke_km_arb_client.h"
 #include "../../common/tier3_km/uke_km_spmi_client.h"
 
@@ -26,12 +27,19 @@ static const GUID GUID_UKE_USB_HOST_CONTROLLER = {
     0x3ABF6F2DU, 0x71C4U, 0x462AU, { 0x8AU, 0x92U, 0x1EU, 0x68U, 0x61U, 0xE6U, 0xAFU, 0x27U }
 };
 
+static const GUID kConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u, {0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u}
+};
+
 #define UKE_USB_PHY_POOL_TAG        'puKU'
 #define UKE_USB_PHY_REG_MAX_CHARS   191U
 #define UKE_USB_PHY_SPB_TIMEOUT_MS  1500U
 #define UKE_USB_PHY_GPIO_TIMEOUT_MS 1000U
 #define UKE_USB_DWC3_GUARD_PERIOD_MS 2000U
 #define UKE_USB_TYPEC_POLL_MS       1000U
+
+
+#define UKE_USB_TYPEC_DISPLAY_OFF_MS 5000U
 
 enum {
     UKE_USB_STEP_DRIVER_ENTRY    = 1,
@@ -52,6 +60,10 @@ typedef struct _UKE_USB_PHY_CTX {
     WDFWORKITEM        TypecWorkItem;
     WDFTIMER           GuardTimer;
     WDFTIMER           TypecTimer;
+    PVOID              DisplayRegistration;
+    PCALLBACK_OBJECT   PmicNotification;
+    PVOID              PmicNotificationRegistration;
+    BOOLEAN            DisplayOff;
     PVOID              UsbHostNotifyHandle;
     volatile LONG      DeviceReady;
     volatile LONG      PendingPnpReapply;
@@ -1300,6 +1312,46 @@ static VOID UkeUsbGuardTimerCb(_In_ WDFTIMER Timer)
     }
 }
 
+static VOID UkeUsbArmTypecPoll(PUKE_USB_PHY_CTX Ctx)
+{
+    ULONG delay = Ctx->DisplayOff ? UKE_USB_TYPEC_DISPLAY_OFF_MS : UKE_USB_TYPEC_POLL_MS;
+    (void)WdfTimerStart(Ctx->TypecTimer, WDF_REL_TIMEOUT_IN_MS(delay));
+}
+
+static NTSTATUS UkeUsbDisplayChanged(LPCGUID Guid, PVOID Value, ULONG Length, PVOID Context)
+{
+    PUKE_USB_PHY_CTX ctx = Context;
+    BOOLEAN off;
+
+    UNREFERENCED_PARAMETER(Guid);
+    if (Value == NULL || Length < sizeof(ULONG)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    off = (*(const ULONG *)Value == 0U);
+    WdfWaitLockAcquire(ctx->IoLock, NULL);
+    if (ctx->DisplayOff != off) {
+        ctx->DisplayOff = off;
+        if (ctx->DeviceReady) {
+            if (off) {
+                UkeUsbArmTypecPoll(ctx);
+            } else {
+                WdfWorkItemEnqueue(ctx->TypecWorkItem);
+            }
+        }
+    }
+    WdfWaitLockRelease(ctx->IoLock);
+    return STATUS_SUCCESS;
+}
+
+static VOID UkeUsbPmicNotification(PVOID Context, PVOID Owner, PVOID Cci)
+{
+    PUKE_USB_PHY_CTX ctx = Context;
+    if ((ULONG_PTR)Owner == UKE_ADSP_PMIC_UCSI_OWNER &&
+        UkeAdspUcsiConnectorChanged((ULONG)(ULONG_PTR)Cci) && ctx->DeviceReady) {
+        WdfWorkItemEnqueue(ctx->TypecWorkItem);
+    }
+}
+
 static EVT_WDF_WORKITEM UkeUsbTypecWorkItemCb;
 static VOID UkeUsbTypecWorkItemCb(_In_ WDFWORKITEM WorkItem)
 {
@@ -1315,6 +1367,7 @@ static VOID UkeUsbTypecWorkItemCb(_In_ WDFWORKITEM WorkItem)
     if (InterlockedCompareExchange(&ctx->DeviceReady, 1, 1) != 0) {
         ULONG prevMisc = ctx->TypecLastMiscSts;
         switched = UkeUsbSyncTypecOrientationLocked(ctx);
+        UkeUsbArmTypecPoll(ctx);
         if (switched || ctx->TypecLastMiscSts != prevMisc) {
             UkeUsbPublishRegistryTelemetry(&ctx->Status);
             UkeUsbPublishQuirkTelemetry(ctx);
@@ -1496,7 +1549,21 @@ static NTSTATUS UkeUsbEvtReleaseHardware(
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    if (ctx->DisplayRegistration != NULL) {
+        (void)PoUnregisterPowerSettingCallback(ctx->DisplayRegistration);
+        ctx->DisplayRegistration = NULL;
+    }
+    if (ctx->PmicNotificationRegistration != NULL) {
+        ExUnregisterCallback(ctx->PmicNotificationRegistration);
+        ctx->PmicNotificationRegistration = NULL;
+    }
+    if (ctx->PmicNotification != NULL) {
+        ObDereferenceObject(ctx->PmicNotification);
+        ctx->PmicNotification = NULL;
+    }
+    WdfWaitLockAcquire(ctx->IoLock, NULL);
     InterlockedExchange(&ctx->DeviceReady, 0);
+    WdfWaitLockRelease(ctx->IoLock);
     if (ctx->UsbHostNotifyHandle != NULL) {
         (void)IoUnregisterPlugPlayNotificationEx(ctx->UsbHostNotifyHandle);
         ctx->UsbHostNotifyHandle = NULL;
@@ -1531,17 +1598,32 @@ static NTSTATUS UkeUsbEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
 {
     PUKE_USB_PHY_CTX ctx = UkeUsbPhyGetCtx(Device);
 
-    UNREFERENCED_PARAMETER(PreviousState);
+    if (ctx->PmicNotification == NULL) {
+        UNICODE_STRING name;
+        OBJECT_ATTRIBUTES attrs;
+
+        RtlInitUnicodeString(&name, UKE_ADSP_PMIC_NOTIFICATION_CALLBACK);
+        InitializeObjectAttributes(&attrs, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&ctx->PmicNotification, &attrs, TRUE, TRUE))) {
+            ctx->PmicNotificationRegistration = ExRegisterCallback(ctx->PmicNotification,
+                UkeUsbPmicNotification, ctx);
+        }
+    }
+    if (ctx->DisplayRegistration == NULL) {
+        (void)PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
+            &kConsoleDisplayState, UkeUsbDisplayChanged, ctx, &ctx->DisplayRegistration);
+    }
+    WdfWaitLockAcquire(ctx->IoLock, NULL);
+    ctx->WcdPageValid = FALSE;
     InterlockedExchange(&ctx->DeviceReady, 1);
+    WdfWaitLockRelease(ctx->IoLock);
     if (ctx->BringupWorkItem != NULL && PreviousState != WdfPowerDeviceD3Final) {
         WdfWorkItemEnqueue(ctx->BringupWorkItem);
     }
     if (ctx->GuardTimer != NULL) {
         (void)WdfTimerStart(ctx->GuardTimer, WDF_REL_TIMEOUT_IN_MS(UKE_USB_DWC3_GUARD_PERIOD_MS));
     }
-    if (ctx->TypecTimer != NULL) {
-        (void)WdfTimerStart(ctx->TypecTimer, WDF_REL_TIMEOUT_IN_MS(UKE_USB_TYPEC_POLL_MS));
-    }
+    WdfWorkItemEnqueue(ctx->TypecWorkItem);
     UkeUsbWriteParamDword(L"DiagStep", UKE_USB_STEP_D0_ENTRY_OK);
     return STATUS_SUCCESS;
 }
@@ -1552,16 +1634,18 @@ static NTSTATUS UkeUsbEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     PUKE_USB_PHY_CTX ctx = UkeUsbPhyGetCtx(Device);
 
     UNREFERENCED_PARAMETER(TargetState);
+    WdfWaitLockAcquire(ctx->IoLock, NULL);
     InterlockedExchange(&ctx->DeviceReady, 0);
+    WdfWaitLockRelease(ctx->IoLock);
     if (ctx->GuardTimer != NULL) {
         (void)WdfTimerStop(ctx->GuardTimer, TRUE);
     }
     if (ctx->TypecTimer != NULL) {
         (void)WdfTimerStop(ctx->TypecTimer, TRUE);
     }
-    /* Drain hardware access admitted before DeviceReady was cleared. */
-    WdfWaitLockAcquire(ctx->IoLock, NULL);
-    WdfWaitLockRelease(ctx->IoLock);
+    WdfWorkItemFlush(ctx->BringupWorkItem);
+    WdfWorkItemFlush(ctx->TypecWorkItem);
+    WdfWorkItemFlush(ctx->GuardWorkItem);
     return STATUS_SUCCESS;
 }
 
@@ -1586,9 +1670,6 @@ static NTSTATUS UkeUsbEvtSelfManagedIoInit(_In_ WDFDEVICE Device)
     }
     if (ctx->GuardTimer != NULL) {
         (void)WdfTimerStart(ctx->GuardTimer, WDF_REL_TIMEOUT_IN_MS(UKE_USB_DWC3_GUARD_PERIOD_MS));
-    }
-    if (ctx->TypecTimer != NULL) {
-        (void)WdfTimerStart(ctx->TypecTimer, WDF_REL_TIMEOUT_IN_MS(UKE_USB_TYPEC_POLL_MS));
     }
     UkeUsbWriteParamDword(L"DiagStep", UKE_USB_STEP_SELF_MANAGED_OK);
     return STATUS_SUCCESS;
@@ -1671,7 +1752,7 @@ static NTSTATUS UkeUsbEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
         return status;
     }
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerCfg, UkeUsbTypecTimerCb, UKE_USB_TYPEC_POLL_MS);
+    WDF_TIMER_CONFIG_INIT(&timerCfg, UkeUsbTypecTimerCb);
     timerCfg.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;

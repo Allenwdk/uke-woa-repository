@@ -47,20 +47,35 @@ static BOOLEAN UkeUfsAllocatePool(
     _In_ PPORT_CONFIGURATION_INFORMATION ConfigInfo
 ) {
     ULONG poolBytes = Ext->PoolBytes;
-    PVOID raw = StorPortGetUncachedExtension(Ext, ConfigInfo, poolBytes);
+    ULONG cap = UkeUfsRegRead(Ext, UFS_REG_CAP);
+    PVOID raw;
     STOR_PHYSICAL_ADDRESS phys;
-    ULONG physLen = 0;
+    ULONG physLen = 0u;
     ULONG_PTR rawVirt;
     ULONG_PTR alignDelta;
-    if (raw == NULL) {
-        return FALSE;
+
+    if (Ext->DumpMode != 0u && ConfigInfo->DumpRegion.VirtualBase != NULL &&
+        ConfigInfo->DumpRegion.Length >= poolBytes) {
+        raw = ConfigInfo->DumpRegion.VirtualBase;
+        phys = ConfigInfo->DumpRegion.PhysicalBase;
+        physLen = ConfigInfo->DumpRegion.Length;
+    } else {
+        raw = StorPortGetUncachedExtension(Ext, ConfigInfo, poolBytes);
+        if (raw == NULL) {
+            return FALSE;
+        }
+        phys = StorPortGetPhysicalAddress(Ext, NULL, raw, &physLen);
     }
-    phys = StorPortGetPhysicalAddress(Ext, NULL, raw, &physLen);
-    if (phys.QuadPart == 0 || physLen < poolBytes) {
+    if (phys.QuadPart == 0 || physLen < poolBytes ||
+        !UkeUfsDmaRangeValid((uint64_t)phys.QuadPart, poolBytes, cap)) {
         return FALSE;
     }
     rawVirt = (ULONG_PTR)raw;
-    alignDelta = ((rawVirt + 4095u) & ~(ULONG_PTR)4095u) - rawVirt;
+    /* Align the DMA address. The CPU only needs DWORD alignment for these buffers. */
+    alignDelta = (ULONG_PTR)((0ull - (uint64_t)phys.QuadPart) & 4095ull);
+    if (((rawVirt + alignDelta) & 3u) != 0u) {
+        return FALSE;
+    }
     Ext->RawUncachedBase = raw;
     Ext->PoolVirt = (PUCHAR)(rawVirt + alignDelta);
     Ext->PoolPhys.QuadPart = phys.QuadPart + (LONGLONG)alignDelta;
@@ -75,10 +90,24 @@ static BOOLEAN UkeUfsAllocatePool(
         Ext->RpmbBounceVirt = Ext->PoolVirt + rpmbOff;
         Ext->RpmbBouncePhys = (UINT64)Ext->PoolPhys.QuadPart + (UINT64)rpmbOff;
     } else {
-        Ext->RpmbBounceVirt = NULL;
-        Ext->RpmbBouncePhys = 0ull;
+        Ext->DumpBounceVirt = (PUCHAR)Ext->Ucds + UFS_UCD_SLOT_STRIDE_BYTES;
+        Ext->DumpBouncePhys = Ext->UcdsPhysBase + UFS_UCD_SLOT_STRIDE_BYTES;
     }
     return TRUE;
+}
+
+static PUKE_UFS_SRB_EXT UkeUfsRequestContext(_In_ PUKE_UFS_EXTENSION Ext, _In_ PVOID Srb) {
+    return Ext->DumpMode != 0u ? &Ext->DumpSrb : (PUKE_UFS_SRB_EXT)SrbGetMiniportContext(Srb);
+}
+
+static PVOID UkeUfsRequestBuffer(_In_ PUKE_UFS_EXTENSION Ext, _In_ PVOID Srb) {
+    PVOID buffer = NULL;
+    if (StorPortGetSystemAddress(Ext, (PSCSI_REQUEST_BLOCK)Srb, &buffer) == STOR_STATUS_SUCCESS &&
+        buffer != NULL) {
+        return buffer;
+    }
+    /* Dump port's SRB points to its mapped transfer buffer (all buffers mapped). */
+    return Ext->DumpMode != 0u ? SrbGetDataBuffer(Srb) : NULL;
 }
 
 static VOID UkeUfsCompleteWithSense(
@@ -120,41 +149,34 @@ static VOID UkeUfsCompleteSlot(
         return;
     }
 
-    srbExt = (PUKE_UFS_SRB_EXT)SrbGetMiniportContext(srb);
+    srbExt = UkeUfsRequestContext(Ext, srb);
     UkeUfsDecodeResponse(&Ext->Utrl[Slot], &Ext->Ucds[Slot], &res);
-    if (res.Ocs != UFS_TRD_OCS_SUCCESS) {
-        if (srbExt != NULL) {
-            srbExt->Active = FALSE;
-        }
-        SrbSetSrbStatus(srb, SRB_STATUS_INTERNAL_ERROR);
-        UkeUfsMemBarrier();
-        Ext->SlotSrbs[Slot] = NULL;
-        Ext->ActiveSlotMask &= ~(1u << Slot);
-        StorPortNotification(RequestComplete, Ext, srb);
-        return;
+    if (res.Ocs != UFS_TRD_OCS_SUCCESS || res.UpiuTransType != UFS_UPIU_TX_RESPONSE ||
+        res.ResidualCount > SrbGetDataTransferLength(srb)) {
+        SrbSetScsiStatus(srb, 0u);
+        srbStatus = SRB_STATUS_INTERNAL_ERROR;
+        goto Complete;
     }
 
-    if (srbExt != NULL && srbExt->UsedBounce && res.ScsiStatus == 0u) {
-        ULONG srbFlags = SrbGetSrbFlags(srb);
-        PVOID dataBuf = NULL;
-        if ((srbFlags & SRB_FLAGS_DATA_IN) != 0u && srbExt->BounceBytes > 0u) {
-            if (StorPortGetSystemAddress(Ext, (PSCSI_REQUEST_BLOCK)srb, &dataBuf) == STOR_STATUS_SUCCESS &&
-                dataBuf != NULL) {
-                StorPortCopyMemory(dataBuf, Ext->Ucds[Slot].TailPad, srbExt->BounceBytes);
-            }
-        }
+    if (res.ResidualCount != 0u) {
+        SrbSetDataTransferLength(srb, SrbGetDataTransferLength(srb) - res.ResidualCount);
     }
 
-    if (res.ScsiStatus == 0u && srbExt != NULL) {
-        BOOLEAN markWp = (Ext->Config.ReadOnlyMode != 0u) ||
-            (Ext->Config.WriteAllowEndLba > Ext->Config.WriteAllowStartLba &&
-             srbExt->Lun != (UCHAR)Ext->Config.WriteAllowLun);
-        if (markWp && (srbExt->CdbOpcode == 0x1Au || srbExt->CdbOpcode == 0x5Au)) {
-            PVOID dataBuf = NULL;
-            ULONG xferLen = SrbGetDataTransferLength(srb);
-            if (StorPortGetSystemAddress(Ext, (PSCSI_REQUEST_BLOCK)srb, &dataBuf) != STOR_STATUS_SUCCESS) {
-                dataBuf = SrbGetDataBuffer(srb);
+    if (res.ScsiStatus == SCSISTAT_GOOD && res.UpiuResponse == 0u && srbExt != NULL) {
+        ULONG xferLen = SrbGetDataTransferLength(srb);
+        PVOID dataBuf = srbExt->MappedBuffer;
+        if (srbExt->UsedBounce && (SrbGetSrbFlags(srb) & SRB_FLAGS_DATA_IN) != 0u) {
+            if (dataBuf == NULL) {
+                srbStatus = SRB_STATUS_INTERNAL_ERROR;
+                goto Complete;
             }
+            if (xferLen != 0u) {
+                StorPortCopyMemory(dataBuf, Ext->DumpMode != 0u ? Ext->DumpBounceVirt :
+                                   Ext->Ucds[Slot].TailPad, xferLen);
+            }
+        }
+        if (!UkeUfsCanWriteLun(Ext, srbExt->Lun) &&
+            (srbExt->CdbOpcode == 0x1Au || srbExt->CdbOpcode == 0x5Au)) {
             if (dataBuf != NULL) {
                 if (srbExt->CdbOpcode == 0x1Au && xferLen >= 4u) {
                     ((UCHAR*)dataBuf)[2] |= 0x80u; /* MODE SENSE(6) WP */
@@ -165,16 +187,11 @@ static VOID UkeUfsCompleteSlot(
         }
     }
 
-    if (res.ResidualCount > 0u) {
-        ULONG reqLen = SrbGetDataTransferLength(srb);
-        if (res.ResidualCount <= reqLen) {
-            SrbSetDataTransferLength(srb, reqLen - res.ResidualCount);
-        }
-    }
-
     SrbSetScsiStatus(srb, res.ScsiStatus);
     if (res.UpiuResponse == 0u && res.ScsiStatus == 0u) {
-        srbStatus = SRB_STATUS_SUCCESS;
+        srbStatus = (res.ResidualCount != 0u &&
+                     (Ext->DumpMode != 0u || (SrbGetSrbFlags(srb) & SRB_FLAGS_DATA_OUT) != 0u))
+                        ? SRB_STATUS_DATA_OVERRUN : SRB_STATUS_SUCCESS;
     } else if (res.ScsiStatus == SCSISTAT_CHECK_CONDITION) {
         UCHAR* senseBuf = (UCHAR*)SrbGetSenseInfoBuffer(srb);
         UCHAR senseMax = SrbGetSenseInfoBufferLength(srb);
@@ -188,6 +205,7 @@ static VOID UkeUfsCompleteSlot(
         srbStatus = SRB_STATUS_BUSY;
     }
 
+Complete:
     SrbSetSrbStatus(srb, srbStatus);
     if (srbExt != NULL) {
         srbExt->Active = FALSE;
@@ -215,15 +233,116 @@ static BOOLEAN UkeUfsSubmitSlotSynced(_In_ PVOID HwDeviceExtension, _In_ PVOID C
     return TRUE;
 }
 
+static BOOLEAN UkeUfsPollDumpSlot(_In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG Slot, _In_ ULONG TimeoutUs) {
+    ULONG bit = 1u << Slot;
+
+    if ((UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & bit) == 0u &&
+        (UkeUfsRegRead(Ext, UFS_REG_IS) & UFS_IS_FATAL_ERRORS) == 0u) {
+        UkeUfsRegWrite(Ext, UFS_REG_IS, UFS_IE_RUNTIME_MASK);
+        UkeUfsMemBarrier();
+        UkeUfsRegWrite(Ext, UFS_REG_UTRLDBR, bit);
+        if (UkeUfsWaitDoorbell(Ext, bit, TimeoutUs) &&
+            (UkeUfsRegRead(Ext, UFS_REG_IS) & UFS_IS_FATAL_ERRORS) == 0u) {
+            UkeUfsRegWrite(Ext, UFS_REG_IS, UFS_IE_RUNTIME_MASK);
+            return TRUE;
+        }
+    }
+    /* A timeout or fatal controller error must prevent descriptor reuse. */
+    Ext->AdapterReady = FALSE;
+    UkeUfsRegWrite(Ext, UFS_REG_UTRLCLR, ~bit);
+    (VOID)UkeUfsStopController(Ext);
+    return FALSE;
+}
+
 static VOID UkeUfsSubmitSlot(_In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG Slot, _In_ PVOID Srb) {
     UKE_UFS_SUBMIT_CTX ctx;
+    ULONG bit = 1u << Slot;
     ctx.Slot = Slot;
     ctx.Srb = Srb;
-    if (Ext->DumpMode != 0u) {
-        (VOID)UkeUfsSubmitSlotSynced(Ext, &ctx);
-    } else {
-        (VOID)StorPortSynchronizeAccess(Ext, UkeUfsSubmitSlotSynced, &ctx);
+    if (Ext->DumpMode == 0u) {
+        if (!StorPortSynchronizeAccess(Ext, UkeUfsSubmitSlotSynced, &ctx)) {
+            PUKE_UFS_SRB_EXT srbExt = UkeUfsRequestContext(Ext, Srb);
+            if (srbExt != NULL) {
+                srbExt->Active = FALSE;
+            }
+            SrbSetSrbStatus(Srb, SRB_STATUS_ERROR);
+            StorPortNotification(RequestComplete, Ext, Srb);
+        }
+        return;
     }
+
+    /* Dump port cannot rely on a delivered interrupt. Consume slot 0 before returning. */
+    if (UkeUfsPollDumpSlot(Ext, Slot,
+                           Ext->DumpSrb.CdbOpcode == 0x35u || Ext->DumpSrb.CdbOpcode == 0x91u ?
+                           UFS_DUMP_FLUSH_TIMEOUT_MS * 1000u : UFS_DUMP_IO_TIMEOUT_US)) {
+        Ext->SlotSrbs[Slot] = Srb;
+        Ext->ActiveSlotMask |= bit;
+        UkeUfsCompleteSlot(Ext, Slot);
+    } else {
+        Ext->DumpSrb.Active = FALSE;
+        SrbSetDataTransferLength(Srb, 0u);
+        SrbSetScsiStatus(Srb, 0u);
+        SrbSetSrbStatus(Srb, SRB_STATUS_ERROR);
+        StorPortNotification(RequestComplete, Ext, Srb);
+    }
+}
+
+static BOOLEAN UkeUfsSubmitDumpBounce(
+    _In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG Slot, _In_ PVOID Srb,
+    _In_reads_(CdbLen) const UCHAR* Cdb, _In_ UCHAR CdbLen, _In_ ULONG Direction
+) {
+    UCHAR lun = SrbGetLun(Srb);
+    ULONG total = SrbGetDataTransferLength(Srb);
+    ULONG offset = 0u;
+    UCHAR chunkCdb[16];
+    PUCHAR buffer = NULL;
+    UCHAR status = SRB_STATUS_INVALID_REQUEST;
+    UCHAR scsiStatus = 0u;
+    UKE_UFS_UCD_SLOT* ucd = &Ext->Ucds[Slot];
+    UKE_UFSHCI_UTRD* utrd = &Ext->Utrl[Slot];
+    uint64_t ucdPhys = Ext->UcdsPhysBase + (uint64_t)Slot * UFS_UCD_SLOT_STRIDE_BYTES;
+
+    if (lun == UFS_UKE_WINDOWS_LUN && Ext->WriteGeometryValid) {
+        buffer = UkeUfsRequestBuffer(Ext, Srb);
+    }
+    /* StartIo has already checked the complete write range and the CDB byte count. */
+    while (buffer != NULL && offset < total) {
+        UKE_UFS_DECODED_RESULT res;
+        ULONG bytes = UkeUfsBuildDumpRwChunk(Cdb, CdbLen, total, offset, Direction, chunkCdb);
+        if (bytes == 0u) {
+            break;
+        }
+        if (Direction == UFS_TRD_DD_WRITE) {
+            StorPortCopyMemory(Ext->DumpBounceVirt, buffer + offset, bytes);
+        }
+        UkeUfsEncodeCommand(ucd, (uint8_t)Slot, lun, Direction, bytes, chunkCdb, CdbLen);
+        UkeUfsEncodeUtrd(utrd, ucdPhys, Direction, UFS_UCD_RESP_OFFSET_BYTES, UFS_UCD_RESP_MAX_BYTES,
+                         UFS_UCD_PRDT_OFFSET_BYTES,
+                         UkeUfsAppendPrdtSegment(ucd->Prdt, 1u, 0u, Ext->DumpBouncePhys, bytes));
+        status = SRB_STATUS_ERROR;
+        if (!UkeUfsPollDumpSlot(Ext, Slot, UFS_DUMP_IO_TIMEOUT_US)) {
+            break;
+        }
+        UkeUfsDecodeResponse(utrd, ucd, &res);
+        if (res.Ocs != UFS_TRD_OCS_SUCCESS || res.UpiuTransType != UFS_UPIU_TX_RESPONSE) {
+            break;
+        }
+        scsiStatus = res.ScsiStatus;
+        if (res.UpiuResponse != 0u || scsiStatus != SCSISTAT_GOOD || res.ResidualCount != 0u) {
+            break;
+        }
+        if (Direction == UFS_TRD_DD_READ) {
+            StorPortCopyMemory(buffer + offset, Ext->DumpBounceVirt, bytes);
+        }
+        offset += bytes;
+    }
+
+    Ext->DumpSrb.Active = FALSE;
+    SrbSetDataTransferLength(Srb, offset);
+    SrbSetScsiStatus(Srb, scsiStatus);
+    SrbSetSrbStatus(Srb, offset == total ? SRB_STATUS_SUCCESS : status);
+    StorPortNotification(RequestComplete, Ext, Srb);
+    return TRUE;
 }
 
 typedef struct _UKE_UFS_CLEAR_SLOT_CTX {
@@ -236,9 +355,12 @@ static BOOLEAN UkeUfsClearSlotSynced(_In_ PVOID HwDeviceExtension, _In_ PVOID Co
     PUKE_UFS_EXTENSION ext = (PUKE_UFS_EXTENSION)HwDeviceExtension;
     PUKE_UFS_CLEAR_SLOT_CTX ctx = (PUKE_UFS_CLEAR_SLOT_CTX)Context;
     ULONG slot = ctx->Slot;
-    ctx->CapturedSrb = ext->SlotSrbs[slot];
-    if (slot < UFS_MAX_TRD_SLOTS) {
+    if (slot < ext->MaxScsiSlots) {
         UkeUfsRegWrite(ext, UFS_REG_UTRLCLR, ~(1u << slot));
+        if (!UkeUfsWaitDoorbell(ext, 1u << slot, 1000u)) {
+            return FALSE;
+        }
+        ctx->CapturedSrb = ext->SlotSrbs[slot];
         ext->SlotSrbs[slot] = NULL;
         ext->ActiveSlotMask &= ~(1u << slot);
     }
@@ -256,8 +378,9 @@ static BOOLEAN UkeUfsClearAllSlotsSynced(_In_ PVOID HwDeviceExtension, _In_ PVOI
     PUKE_UFS_CLEAR_ALL_CTX ctx = (PUKE_UFS_CLEAR_ALL_CTX)Context;
     ULONG slot;
     ctx->Count = 0u;
-    UkeUfsRegWrite(ext, UFS_REG_IE, 0u);
-    UkeUfsRegWrite(ext, UFS_REG_UTRLCLR, 0u);
+    if (!UkeUfsStopController(ext)) {
+        return FALSE;
+    }
     for (slot = 0u; slot < ext->MaxScsiSlots; ++slot) {
         if (ext->SlotSrbs[slot] != NULL) {
             ctx->CapturedSrbs[ctx->Count++] = ext->SlotSrbs[slot];
@@ -271,7 +394,8 @@ static BOOLEAN UkeUfsClearAllSlotsSynced(_In_ PVOID HwDeviceExtension, _In_ PVOI
 static ULONG UkeUfsAllocSlot(_In_ PUKE_UFS_EXTENSION Ext) {
     ULONG slot;
     for (slot = 0u; slot < Ext->MaxScsiSlots; ++slot) {
-        if ((Ext->ActiveSlotMask & (1u << slot)) == 0u && Ext->SlotSrbs[slot] == NULL) {
+        if ((Ext->ActiveSlotMask & (1u << slot)) == 0u && Ext->SlotSrbs[slot] == NULL &&
+            (UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & (1u << slot)) == 0u) {
             return slot;
         }
     }
@@ -289,6 +413,7 @@ ULONG UkeUfsFindAdapter(
 ) {
     PUKE_UFS_EXTENSION ext = (PUKE_UFS_EXTENSION)DeviceExtension;
     UCHAR argDumpMode;
+    BOOLEAN dumpConfigValid = FALSE;
     UNREFERENCED_PARAMETER(HwContext);
     UNREFERENCED_PARAMETER(BusInformation);
     *Again = FALSE;
@@ -299,11 +424,14 @@ ULONG UkeUfsFindAdapter(
      * Detect crash-dump / hibernation / mark-memory / resume mode via BOTH
      * ConfigInfo->DumpMode and HwStorFindAdapter ArgumentString ("dump=1", "hiber=1", etc.).
      */
-    argDumpMode = UkeUfsParseDumpArgumentString((const char*)ArgumentString);
     if (ConfigInfo->DumpMode != 0u) {
         ext->DumpMode = ConfigInfo->DumpMode;
     } else {
+        argDumpMode = UkeUfsParseDumpArgumentString((const char*)ArgumentString);
         ext->DumpMode = argDumpMode;
+        if (ext->DumpMode == 0u && ConfigInfo->MiniportDumpData != NULL) {
+            ext->DumpMode = DUMP_MODE_CRASH;
+        }
     }
 
     if (ext->DumpMode != 0u) {
@@ -314,14 +442,10 @@ ULONG UkeUfsFindAdapter(
         ext->MaxTransferLength = UFS_DUMP_MAX_XFER_BYTES;
 
         UkeUfsInitDefaultConfig(ext, TRUE);
-        if (ConfigInfo->MiniportDumpData != NULL) {
-            const UKE_UFS_DUMP_PRIVATE_DATA* priv = (const UKE_UFS_DUMP_PRIVATE_DATA*)ConfigInfo->MiniportDumpData;
-            if (priv->Magic == UKE_UFS_DUMP_DATA_MAGIC &&
-                priv->Version == UKE_UFS_DUMP_DATA_VERSION &&
-                priv->Size == sizeof(UKE_UFS_DUMP_PRIVATE_DATA)) {
-                ext->Config = priv->Config;
-                UkeUfsSanitizeConfig(ext);
-            }
+        dumpConfigValid = UkeUfsCopyDumpConfig(
+            (const UKE_UFS_DUMP_PRIVATE_DATA*)ConfigInfo->MiniportDumpData, &ext->Config) != 0;
+        if (dumpConfigValid) {
+            UkeUfsSanitizeConfig(ext);
         }
     } else {
         ext->MaxScsiSlots = UFS_MAX_SCSI_SLOTS;
@@ -357,14 +481,26 @@ ULONG UkeUfsFindAdapter(
     ConfigInfo->WmiDataProvider = FALSE;
     ConfigInfo->MultipleRequestPerLu = (ext->DumpMode == 0u) ? TRUE : FALSE;
     ConfigInfo->TaggedQueuing = (ext->DumpMode == 0u) ? TRUE : FALSE;
-    ConfigInfo->MapBuffers = STOR_MAP_NON_READ_WRITE_BUFFERS;
-    ConfigInfo->Dma64BitAddresses = SCSI_DMA64_MINIPORT_FULL64BIT_SUPPORTED;
+    ConfigInfo->MapBuffers = ext->DumpMode != 0u ? STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE :
+                                                  STOR_MAP_NON_READ_WRITE_BUFFERS;
+    if ((UkeUfsRegRead(ext, UFS_REG_CAP) & UFS_CAP_64AS) != 0u) {
+        ConfigInfo->Dma64BitAddresses = SCSI_DMA64_MINIPORT_FULL64BIT_SUPPORTED;
+    }
     ConfigInfo->SynchronizationModel = StorSynchronizeHalfDuplex;
 
+    ConfigInfo->RequestedDumpBufferSize = UFS_DUMP_UNCACHED_POOL_BYTES;
     if (!UkeUfsAllocatePool(ext, ConfigInfo)) {
         StorPortFreeDeviceBase(ext, ext->MmioBase);
         ext->MmioBase = NULL;
         return SP_RETURN_ERROR;
+    }
+
+    if (ext->DumpMode == DUMP_MODE_MARK_MEMORY || ext->DumpMode == DUMP_MODE_HIBER) {
+        /* Storport owns these mappings. Mark the ranges touched by the dump miniport. */
+        (VOID)StorPortMarkDumpMemory(ext, ext->RawUncachedBase, ext->PoolBytes, 0u);
+        if (dumpConfigValid) {
+            (VOID)StorPortMarkDumpMemory(ext, ConfigInfo->MiniportDumpData, sizeof(ext->DumpData), 0u);
+        }
     }
 
     return SP_RETURN_FOUND;
@@ -377,7 +513,14 @@ BOOLEAN UkeUfsHwInitialize(PVOID DeviceExtension) {
      * Microsoft boot-drive restriction: in dump/hiber mode the boot device MUST be
      * completely accessible before HwStorInitialize returns (do not defer to PassiveInit).
      */
+    if (ext->DumpMode == DUMP_MODE_MARK_MEMORY) {
+        /* This pass only tells the dump stack which mappings it must retain. */
+        return TRUE;
+    }
     if (ext->DumpMode != 0u) {
+        if (ext->DumpMode == DUMP_MODE_HIBER && ext->Config.ReadOnlyMode != 0u) {
+            return FALSE;
+        }
         ext->AdapterReady = UkeUfsInitController(ext, FALSE);
         return ext->AdapterReady;
     }
@@ -403,6 +546,52 @@ BOOLEAN UkeUfsBuildIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
     return TRUE;
 }
 
+static STOR_SYNCHRONIZED_ACCESS UkeUfsPowerTransitionSynced;
+static BOOLEAN UkeUfsPowerTransitionSynced(_In_ PVOID DeviceExtension, _In_ PVOID Context) {
+    SCSI_ADAPTER_CONTROL_TYPE control = *(const SCSI_ADAPTER_CONTROL_TYPE*)Context;
+    return UkeUfsAdapterControl(DeviceExtension, control, NULL) == ScsiAdapterControlSuccess;
+}
+
+static UCHAR UkeUfsHandlePowerSrb(_In_ PUKE_UFS_EXTENSION Ext, _In_ PSCSI_REQUEST_BLOCK Srb) {
+    UCHAR powerFlags;
+    STOR_DEVICE_POWER_STATE state;
+    SCSI_ADAPTER_CONTROL_TYPE control;
+
+    if (Ext->DumpMode != 0u) {
+        return SRB_STATUS_SUCCESS;
+    }
+    if (Srb->Function == SRB_FUNCTION_STORAGE_REQUEST_BLOCK) {
+        const SRBEX_DATA_POWER* power =
+            (const SRBEX_DATA_POWER*)SrbGetSrbExDataByType((PSTORAGE_REQUEST_BLOCK)Srb, SrbExDataTypePower);
+        if (power == NULL || power->Length < SRBEX_DATA_POWER_LENGTH) {
+            return SRB_STATUS_INVALID_REQUEST;
+        }
+        powerFlags = power->SrbPowerFlags;
+        state = power->DevicePowerState;
+    } else {
+        const SCSI_POWER_REQUEST_BLOCK* power = (const SCSI_POWER_REQUEST_BLOCK*)Srb;
+        powerFlags = power->SrbPowerFlags;
+        state = power->DevicePowerState;
+    }
+
+    /* Unit power requests leave the shared host and the other LUNs running. */
+    if ((powerFlags & SRB_POWER_FLAGS_ADAPTER_REQUEST) == 0u) {
+        return SRB_STATUS_SUCCESS;
+    }
+    if (state == StorPowerDeviceD0) {
+        if (Ext->AdapterReady) {
+            return SRB_STATUS_SUCCESS;
+        }
+        control = ScsiRestartAdapter;
+    } else if (state == StorPowerDeviceD3) {
+        control = ScsiStopAdapter;
+    } else {
+        return SRB_STATUS_INVALID_REQUEST;
+    }
+    return StorPortSynchronizeAccess(Ext, UkeUfsPowerTransitionSynced, &control) ?
+           SRB_STATUS_SUCCESS : SRB_STATUS_ERROR;
+}
+
 _Use_decl_annotations_
 BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
     PUKE_UFS_EXTENSION ext = (PUKE_UFS_EXTENSION)DeviceExtension;
@@ -425,11 +614,21 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
     if (func == SRB_FUNCTION_DUMP_POINTERS) {
         PMINIPORT_DUMP_POINTERS dp = (PMINIPORT_DUMP_POINTERS)SrbGetDataBuffer(req);
         ULONG dpLen = SrbGetDataTransferLength(req);
-        if (dp != NULL && dpLen >= sizeof(MINIPORT_DUMP_POINTERS)) {
+        if (ext->DumpMode == 0u && dp != NULL && dpLen >= sizeof(*dp)) {
+            /* Storport supplies DriverName, AdapterObject and resource mappings.
+             * Version 1 is the MINIPORT_DUMP_POINTERS layout in the 26100 WDK. */
             dp->Version = DUMP_MINIPORT_VERSION_1;
+            dp->Size = sizeof(*dp);
             dp->MappedRegisterBase = ext->MmioBase;
             dp->MiniportPrivateDumpData = &ext->DumpData;
             dp->CommonBufferSize = UFS_DUMP_UNCACHED_POOL_BYTES;
+            dp->MaximumTransferLength = UFS_DUMP_MAX_XFER_BYTES;
+            dp->NumberOfPhysicalBreaks = UFS_DUMP_MAX_PRDT_BREAKS;
+            dp->AlignmentMask = 3u;
+            dp->NumberOfBuses = 1u;
+            dp->MaximumNumberOfTargets = 1u;
+            dp->Master = TRUE;
+            dp->MapBuffers = TRUE;
             SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
         } else {
             SrbSetSrbStatus(req, SRB_STATUS_INVALID_REQUEST);
@@ -442,24 +641,26 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
         StorPortNotification(RequestComplete, ext, req);
         return TRUE;
     }
+    /* ScsiAdapterPower is only delivered after PoFx opt-in. Handle legacy
+     * and SRBEX power requests in addition to Storport's Stop/Restart. */
     if (func == SRB_FUNCTION_PNP || func == SRB_FUNCTION_POWER) {
-        SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
+        SrbSetSrbStatus(req, func == SRB_FUNCTION_POWER ? UkeUfsHandlePowerSrb(ext, Srb) : SRB_STATUS_SUCCESS);
         StorPortNotification(RequestComplete, ext, req);
         return TRUE;
     }
     if (func == SRB_FUNCTION_FLUSH || func == SRB_FUNCTION_SHUTDOWN) {
-        UCHAR flushLun = (lun < 8u) ? lun : 0u;
-        BOOLEAN skipFlush = (!ext->AdapterReady) ||
-            (ext->Config.ReadOnlyMode != 0u) ||
-            (ext->Config.WriteAllowEndLba > ext->Config.WriteAllowStartLba &&
-             flushLun != (UCHAR)ext->Config.WriteAllowLun);
-        if (skipFlush) {
-            SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
+        UCHAR flushLun = lun;
+        if (!ext->AdapterReady || !UkeUfsCanWriteLun(ext, flushLun)) {
+            SrbSetSrbStatus(req, ext->AdapterReady ? SRB_STATUS_SUCCESS : SRB_STATUS_NO_DEVICE);
             StorPortNotification(RequestComplete, ext, req);
             return TRUE;
         }
         if (ext->DumpMode != 0u) {
             BOOLEAN ok = UkeUfsSyncCacheLun(ext, flushLun);
+            if (!ok) {
+                ext->AdapterReady = FALSE;
+                (VOID)UkeUfsStopController(ext);
+            }
             SrbSetSrbStatus(req, ok ? SRB_STATUS_SUCCESS : SRB_STATUS_ERROR);
             StorPortNotification(RequestComplete, ext, req);
             return TRUE;
@@ -477,14 +678,14 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
             syncCdb[0] = 0x35u;
             ucd = &ext->Ucds[slot];
             ucdPhys = ext->UcdsPhysBase + (uint64_t)slot * UFS_UCD_SLOT_STRIDE_BYTES;
-            srbExt = (PUKE_UFS_SRB_EXT)SrbGetMiniportContext(req);
+            srbExt = UkeUfsRequestContext(ext, req);
             if (srbExt != NULL) {
                 srbExt->Slot = (UCHAR)slot;
                 srbExt->Active = TRUE;
                 srbExt->UsedBounce = FALSE;
                 srbExt->CdbOpcode = 0x35u;
                 srbExt->Lun = flushLun;
-                srbExt->BounceBytes = 0u;
+                srbExt->MappedBuffer = NULL;
             }
             UkeUfsEncodeCommand(ucd, (uint8_t)slot, flushLun, UFS_TRD_DD_NONE, 0u, syncCdb, sizeof(syncCdb));
             UkeUfsEncodeUtrd(
@@ -502,7 +703,7 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
     }
     if (func == SRB_FUNCTION_ABORT_COMMAND) {
         if (ext->DumpMode != 0u) {
-            SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
+            SrbSetSrbStatus(req, SRB_STATUS_ABORT_FAILED);
             StorPortNotification(RequestComplete, ext, req);
             return TRUE;
         }
@@ -522,7 +723,9 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
                     UKE_UFS_CLEAR_SLOT_CTX clrCtx;
                     clrCtx.Slot = foundSlot;
                     clrCtx.CapturedSrb = NULL;
-                    (VOID)StorPortSynchronizeAccess(ext, UkeUfsClearSlotSynced, &clrCtx);
+                    if (!StorPortSynchronizeAccess(ext, UkeUfsClearSlotSynced, &clrCtx)) {
+                        (VOID)UkeUfsResetBus(ext, pathId);
+                    }
                     if (clrCtx.CapturedSrb != NULL) {
                         PUKE_UFS_SRB_EXT capExt = (PUKE_UFS_SRB_EXT)SrbGetMiniportContext(clrCtx.CapturedSrb);
                         if (capExt != NULL) {
@@ -551,7 +754,10 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
                         UKE_UFS_CLEAR_SLOT_CTX clrCtx;
                         clrCtx.Slot = s;
                         clrCtx.CapturedSrb = NULL;
-                        (VOID)StorPortSynchronizeAccess(ext, UkeUfsClearSlotSynced, &clrCtx);
+                        if (!StorPortSynchronizeAccess(ext, UkeUfsClearSlotSynced, &clrCtx)) {
+                            (VOID)UkeUfsResetBus(ext, pathId);
+                            break;
+                        }
                         if (clrCtx.CapturedSrb != NULL) {
                             PUKE_UFS_SRB_EXT capExt = (PUKE_UFS_SRB_EXT)SrbGetMiniportContext(clrCtx.CapturedSrb);
                             if (capExt != NULL) {
@@ -571,15 +777,12 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
         return TRUE;
     }
     if (func == SRB_FUNCTION_RESET_BUS || func == SRB_FUNCTION_RESET_DEVICE) {
-        /* Microsoft boot-drive restriction: disregard bus reset requests in dump mode. */
-        if (ext->DumpMode == 0u) {
-            UkeUfsResetBus(ext, pathId);
-        }
-        SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
+        BOOLEAN ok = UkeUfsResetBus(ext, pathId);
+        SrbSetSrbStatus(req, ok ? SRB_STATUS_SUCCESS : SRB_STATUS_ERROR);
         StorPortNotification(RequestComplete, ext, req);
         return TRUE;
     }
-    if (func == SRB_FUNCTION_IO_CONTROL) {
+    if (func == SRB_FUNCTION_IO_CONTROL && ext->DumpMode == 0u) {
         PVOID dataBuf = NULL;
         ULONG bufLen = SrbGetDataTransferLength(req);
         PSRB_IO_CONTROL sic;
@@ -591,7 +794,7 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
         }
         if (dataBuf != NULL && bufLen >= sizeof(SRB_IO_CONTROL)) {
             sic = (PSRB_IO_CONTROL)dataBuf;
-            if (sic->HeaderLength >= sizeof(SRB_IO_CONTROL) &&
+            if (sic->HeaderLength >= sizeof(SRB_IO_CONTROL) && sic->HeaderLength <= bufLen &&
                 sic->Signature[0] == 'U' && sic->Signature[1] == 'K' &&
                 sic->Signature[2] == 'E' && sic->Signature[3] == 'R' &&
                 sic->Signature[4] == 'P' && sic->Signature[5] == 'M' &&
@@ -614,7 +817,7 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
                     sic->ReturnCode = UKE_UFS_RPMB_ERR_INVALID;
                     srbSt = SRB_STATUS_SUCCESS;
                 }
-            } else if (sic->HeaderLength >= sizeof(SRB_IO_CONTROL) &&
+            } else if (sic->HeaderLength >= sizeof(SRB_IO_CONTROL) && sic->HeaderLength <= bufLen &&
                        sic->Signature[0] == 'U' && sic->Signature[1] == 'K' &&
                        sic->Signature[2] == 'E' && sic->Signature[3] == 'G' &&
                        sic->Signature[4] == 'P' && sic->Signature[5] == 'T' &&
@@ -658,54 +861,51 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
 
     cdb = (const UCHAR*)SrbGetCdb(req);
     cdbLen = SrbGetCdbLength(req);
-    if (cdb == NULL || cdbLen == 0u) {
+    if (cdb == NULL || cdbLen == 0u || cdbLen > 16u) {
         SrbSetSrbStatus(req, SRB_STATUS_INVALID_REQUEST);
         StorPortNotification(RequestComplete, ext, req);
         return TRUE;
     }
 
-    if (UkeUfsIsWriteCommand(cdb[0])) {
-        if (cdb[0] == 0x35u || cdb[0] == 0x91u) {
-            if (ext->Config.ReadOnlyMode != 0u ||
-                (ext->Config.WriteAllowEndLba > ext->Config.WriteAllowStartLba &&
-                 lun != (UCHAR)ext->Config.WriteAllowLun)) {
-                SrbSetScsiStatus(req, SCSISTAT_GOOD);
-                SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
-                StorPortNotification(RequestComplete, ext, req);
-                return TRUE;
-            }
-        } else if (cdb[0] == 0x42u) {
-            PVOID unmapBuf = NULL;
-            ULONG unmapLen = SrbGetDataTransferLength(req);
-            if (StorPortGetSystemAddress(ext, (PSCSI_REQUEST_BLOCK)req, &unmapBuf) != STOR_STATUS_SUCCESS) {
-                unmapBuf = NULL;
-            }
-            if (!UkeUfsIsUnmapPayloadAllowed(
-                    (uint8_t)ext->Config.ReadOnlyMode,
-                    lun,
-                    cdb,
-                    cdbLen,
-                    (const uint8_t*)unmapBuf,
-                    unmapLen,
-                    (uint8_t)ext->Config.WriteAllowLun,
-                    (uint64_t)ext->Config.WriteAllowStartLba,
-                    (uint64_t)ext->Config.WriteAllowEndLba)) {
-                UkeUfsCompleteWithSense(ext, req, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION,
-                                        SCSI_SENSE_DATA_PROTECT, 0x27u, 0x00u);
-                return TRUE;
-            }
-        } else if (!UkeUfsIsWriteAllowed(
-                (uint8_t)ext->Config.ReadOnlyMode,
-                lun,
-                cdb,
-                cdbLen,
-                (uint8_t)ext->Config.WriteAllowLun,
-                (uint64_t)ext->Config.WriteAllowStartLba,
-                (uint64_t)ext->Config.WriteAllowEndLba)) {
-            UkeUfsCompleteWithSense(ext, req, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION,
-                                    SCSI_SENSE_DATA_PROTECT, 0x27u, 0x00u);
+    srbFlags = SrbGetSrbFlags(req);
+    xferLen = SrbGetDataTransferLength(req);
+    if (xferLen > 0u) {
+        ULONG direction = srbFlags & (SRB_FLAGS_DATA_OUT | SRB_FLAGS_DATA_IN);
+        if (direction == SRB_FLAGS_DATA_OUT) {
+            dd = UFS_TRD_DD_WRITE;
+        } else if (direction == SRB_FLAGS_DATA_IN) {
+            dd = UFS_TRD_DD_READ;
+        }
+    }
+
+    if (xferLen > ext->MaxTransferLength || (xferLen != 0u && dd == UFS_TRD_DD_NONE)) {
+        SrbSetSrbStatus(req, SRB_STATUS_INVALID_REQUEST);
+        StorPortNotification(RequestComplete, ext, req);
+        return TRUE;
+    }
+
+    if (cdb[0] == 0x35u || cdb[0] == 0x91u) {
+        if (cdbLen != (cdb[0] == 0x35u ? 10u : 16u) || xferLen != 0u) {
+            SrbSetSrbStatus(req, SRB_STATUS_INVALID_REQUEST);
+            StorPortNotification(RequestComplete, ext, req);
             return TRUE;
         }
+        if (!UkeUfsCanWriteLun(ext, lun)) {
+            SrbSetScsiStatus(req, SCSISTAT_GOOD);
+            SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
+            StorPortNotification(RequestComplete, ext, req);
+            return TRUE;
+        }
+    } else if (cdb[0] != 0x42u &&
+               (!UkeUfsIsWriteAllowed((uint8_t)ext->Config.ReadOnlyMode, lun, cdb, cdbLen,
+                                     (uint8_t)ext->Config.WriteAllowLun, ext->Config.WriteAllowStartLba,
+                                     ext->Config.WriteAllowEndLba) ||
+                (UkeUfsIsWriteCommand(cdb[0]) ?
+                    (!UkeUfsCanWriteLun(ext, lun) || !UkeUfsValidateWriteTransfer(cdb, cdbLen, xferLen, dd)) :
+                    dd == UFS_TRD_DD_WRITE))) {
+        UkeUfsCompleteWithSense(ext, req, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION,
+                                SCSI_SENSE_DATA_PROTECT, 0x27u, 0x00u);
+        return TRUE;
     }
 
     slot = UkeUfsAllocSlot(ext);
@@ -715,78 +915,87 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
         return TRUE;
     }
 
-    srbFlags = SrbGetSrbFlags(req);
-    xferLen = SrbGetDataTransferLength(req);
-    if (xferLen > ext->MaxTransferLength) {
-        SrbSetSrbStatus(req, SRB_STATUS_INVALID_REQUEST);
-        StorPortNotification(RequestComplete, ext, req);
-        return TRUE;
-    }
-
-    if (xferLen > 0u) {
-        if ((srbFlags & SRB_FLAGS_DATA_OUT) != 0u) {
-            dd = UFS_TRD_DD_WRITE;
-        } else if ((srbFlags & SRB_FLAGS_DATA_IN) != 0u) {
-            dd = UFS_TRD_DD_READ;
-        }
-    }
-
     ucd = &ext->Ucds[slot];
     ucdPhys = ext->UcdsPhysBase + (uint64_t)slot * UFS_UCD_SLOT_STRIDE_BYTES;
-    srbExt = (PUKE_UFS_SRB_EXT)SrbGetMiniportContext(req);
+    srbExt = UkeUfsRequestContext(ext, req);
     if (srbExt != NULL) {
         srbExt->Slot = (UCHAR)slot;
         srbExt->Active = TRUE;
         srbExt->UsedBounce = FALSE;
         srbExt->CdbOpcode = cdb[0];
         srbExt->Lun = lun;
-        srbExt->BounceBytes = 0u;
+        srbExt->MappedBuffer = (cdb[0] == 0x1Au || cdb[0] == 0x5Au) ?
+                               UkeUfsRequestBuffer(ext, req) : NULL;
     }
 
     UkeUfsEncodeCommand(ucd, (uint8_t)slot, lun, dd, xferLen, cdb, cdbLen);
+    if (ext->DumpMode != 0u && (cdb[0] == 0x35u || cdb[0] == 0x91u)) {
+        ((UKE_UFSHCI_COMMAND_UPIU*)ucd->ReqBytes)->Cdb[1] &= 0xFDu; /* IMMED */
+    }
 
-    if (dd != UFS_TRD_DD_NONE && xferLen > 0u) {
-        PSTOR_SCATTER_GATHER_LIST sgl = StorPortGetScatterGatherList(ext, (PSCSI_REQUEST_BLOCK)req);
-        uint16_t maxPrdt = (ext->DumpMode != 0u) ? (uint16_t)UFS_DUMP_MAX_PRDT_ENTRIES : (uint16_t)UFS_MAX_PRDT_ENTRIES;
-        BOOLEAN unaligned = FALSE;
-        ULONG k;
+    if (xferLen != 0u || cdb[0] == 0x42u) {
+        ULONG cap = ext->Telemetry.Cap;
+        uint16_t maxPrdt = ext->DumpMode != 0u ? UFS_DUMP_MAX_PRDT_ENTRIES : UFS_MAX_PRDT_ENTRIES;
+        ULONG bounceCapacity = ext->DumpMode != 0u ? UFS_DUMP_BOUNCE_BYTES : (ULONG)sizeof(ucd->TailPad);
+        PUCHAR bounce = ext->DumpMode != 0u ? ext->DumpBounceVirt : ucd->TailPad;
+        uint64_t bouncePhys = ext->DumpMode != 0u ? ext->DumpBouncePhys :
+                              ucdPhys + offsetof(UKE_UFS_UCD_SLOT, TailPad);
+        PVOID buffer = NULL;
 
-        if (sgl != NULL && sgl->NumberOfElements > 0u && sgl->NumberOfElements <= maxPrdt) {
-            for (k = 0u; k < sgl->NumberOfElements; ++k) {
-                uint64_t pa = (uint64_t)sgl->List[k].PhysicalAddress.QuadPart;
-                uint32_t segLen = sgl->List[k].Length;
-                if ((pa & 3ull) != 0ull || (segLen & 3u) != 0u) {
-                    unaligned = TRUE;
-                    prdtCount = 0u;
-                    break;
+        /* Validate UNMAP on the exact immutable bytes that will reach the device. */
+        if (cdb[0] == 0x42u) {
+            buffer = UkeUfsRequestBuffer(ext, req);
+            if (!UkeUfsCanWriteLun(ext, lun) || dd != UFS_TRD_DD_WRITE ||
+                buffer == NULL || xferLen > bounceCapacity ||
+                xferLen < 8u) {
+                goto WriteProtected;
+            }
+            StorPortCopyMemory(bounce, buffer, xferLen);
+            if (!UkeUfsIsUnmapPayloadAllowed((uint8_t)ext->Config.ReadOnlyMode, lun, cdb, cdbLen,
+                                            bounce, xferLen, (uint8_t)ext->Config.WriteAllowLun,
+                                            ext->Config.WriteAllowStartLba, ext->Config.WriteAllowEndLba)) {
+                goto WriteProtected;
+            }
+            prdtCount = UkeUfsAppendPrdtSegment(ucd->Prdt, maxPrdt, 0u, bouncePhys, xferLen);
+        } else {
+            PSTOR_SCATTER_GATHER_LIST sgl = StorPortGetScatterGatherList(ext, (PSCSI_REQUEST_BLOCK)req);
+            if (sgl != NULL && sgl->NumberOfElements <= maxPrdt) {
+                ULONG remaining = xferLen;
+                ULONG k;
+                for (k = 0u; k < sgl->NumberOfElements; ++k) {
+                    uint64_t pa = (uint64_t)sgl->List[k].PhysicalAddress.QuadPart;
+                    ULONG len = sgl->List[k].Length;
+                    if (len > remaining || !UkeUfsDmaRangeValid(pa, len, cap)) {
+                        prdtCount = 0u;
+                        break;
+                    }
+                    prdtCount = UkeUfsAppendPrdtSegment(ucd->Prdt, maxPrdt, prdtCount, pa, len);
+                    if (prdtCount == 0u) {
+                        break;
+                    }
+                    remaining -= len;
                 }
-                prdtCount = UkeUfsAppendPrdtSegment(ucd->Prdt, maxPrdt, prdtCount, pa, segLen);
-                if (prdtCount == 0u) {
-                    unaligned = TRUE;
-                    break;
+                if (remaining != 0u) {
+                    prdtCount = 0u;
                 }
             }
-        } else {
-            unaligned = TRUE;
-        }
 
-        if (unaligned) {
-            PVOID dataBuf = NULL;
-            if (xferLen <= sizeof(ucd->TailPad) &&
-                StorPortGetSystemAddress(ext, (PSCSI_REQUEST_BLOCK)req, &dataBuf) == STOR_STATUS_SUCCESS &&
-                dataBuf != NULL) {
-                UkeUfsMemZero(ucd->TailPad, sizeof(ucd->TailPad));
-                if (dd == UFS_TRD_DD_WRITE) {
-                    StorPortCopyMemory(ucd->TailPad, dataBuf, xferLen);
+            if (prdtCount == 0u && srbExt != NULL) {
+                ULONG dmaBytes = (xferLen + 3u) & ~3u;
+                if (ext->DumpMode != 0u && dmaBytes > bounceCapacity) {
+                    return UkeUfsSubmitDumpBounce(ext, slot, req, cdb, cdbLen, dd);
                 }
-                prdtCount = UkeUfsAppendPrdtSegment(
-                    ucd->Prdt, maxPrdt, 0u,
-                    ucdPhys + offsetof(UKE_UFS_UCD_SLOT, TailPad),
-                    xferLen
-                );
-                if (srbExt != NULL && prdtCount > 0u) {
-                    srbExt->UsedBounce = TRUE;
-                    srbExt->BounceBytes = xferLen;
+                if (dmaBytes <= bounceCapacity) {
+                    buffer = UkeUfsRequestBuffer(ext, req);
+                    if (buffer != NULL) {
+                        UkeUfsMemZero(bounce, dmaBytes);
+                        if (dd == UFS_TRD_DD_WRITE) {
+                            StorPortCopyMemory(bounce, buffer, xferLen);
+                        }
+                        prdtCount = UkeUfsAppendPrdtSegment(ucd->Prdt, maxPrdt, 0u, bouncePhys, dmaBytes);
+                        srbExt->UsedBounce = prdtCount != 0u;
+                        srbExt->MappedBuffer = buffer;
+                    }
                 }
             }
         }
@@ -813,6 +1022,14 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
 
     UkeUfsSubmitSlot(ext, slot, req);
     return TRUE;
+
+WriteProtected:
+    if (srbExt != NULL) {
+        srbExt->Active = FALSE;
+    }
+    UkeUfsCompleteWithSense(ext, req, SRB_STATUS_ERROR, SCSISTAT_CHECK_CONDITION,
+                            SCSI_SENSE_DATA_PROTECT, 0x27u, 0x00u);
+    return TRUE;
 }
 
 _Use_decl_annotations_
@@ -823,6 +1040,9 @@ BOOLEAN UkeUfsInterrupt(PVOID DeviceExtension) {
     ULONG pass;
     ULONG slot;
 
+    if (ext->DumpMode != 0u || ext->ControllerStopped || ext->InReset) {
+        return FALSE;
+    }
     for (pass = 0u; pass < 8u; ++pass) {
         ULONG isVal = UkeUfsRegRead(ext, UFS_REG_IS);
         ULONG runtimeIs = isVal & UFS_IE_RUNTIME_MASK;
@@ -857,20 +1077,7 @@ BOOLEAN UkeUfsInterrupt(PVOID DeviceExtension) {
     }
 
     if (fatalMask != 0u) {
-        if (ext->DumpMode != 0u) {
-            /* In dump mode, complete any stuck active slot with error instead of triggering bus reset. */
-            for (slot = 0u; slot < ext->MaxScsiSlots; ++slot) {
-                PVOID srb = ext->SlotSrbs[slot];
-                if (srb != NULL) {
-                    ext->SlotSrbs[slot] = NULL;
-                    ext->ActiveSlotMask &= ~(1u << slot);
-                    SrbSetSrbStatus(srb, SRB_STATUS_ERROR);
-                    StorPortNotification(RequestComplete, ext, srb);
-                }
-            }
-        } else {
-            StorPortNotification(ResetDetected, ext, 0);
-        }
+        StorPortNotification(ResetDetected, ext, 0);
     }
     return handled;
 }
@@ -884,12 +1091,16 @@ BOOLEAN UkeUfsResetBus(PVOID DeviceExtension, ULONG PathId) {
 
     /* Microsoft boot-drive restriction: disregard bus reset requests in dump/hiber mode. */
     if (ext->DumpMode != 0u) {
-        return TRUE;
+        return ext->AdapterReady;
     }
 
     ext->InReset = TRUE;
+    ext->AdapterReady = FALSE;
     UkeUfsMemZero(&clrCtx, sizeof(clrCtx));
-    (VOID)StorPortSynchronizeAccess(ext, UkeUfsClearAllSlotsSynced, &clrCtx);
+    if (!StorPortSynchronizeAccess(ext, UkeUfsClearAllSlotsSynced, &clrCtx)) {
+        ext->InReset = FALSE;
+        return FALSE;
+    }
     for (i = 0u; i < clrCtx.Count; ++i) {
         PVOID srb = clrCtx.CapturedSrbs[i];
         if (srb != NULL) {
@@ -927,40 +1138,53 @@ SCSI_ADAPTER_CONTROL_STATUS UkeUfsAdapterControl(
         return ScsiAdapterControlSuccess;
 
     case ScsiStopAdapter:
-        /* Keep MmioBase mapped across ScsiStopAdapter so ScsiRestartAdapter succeeds on S3/S4 resume. */
-        if (ext->MmioBase != NULL) {
-            ULONG waitLoops;
-            ULONG s;
+        if (ext->DumpMode == DUMP_MODE_MARK_MEMORY || ext->MmioBase == NULL || ext->ControllerStopped) {
+            return ScsiAdapterControlSuccess;
+        }
+        {
+            BOOLEAN wasReady = ext->AdapterReady;
+            BOOLEAN drained;
+            ULONG slot;
+
+            ext->AdapterReady = FALSE;
             UkeUfsRegWrite(ext, UFS_REG_IE, 0u);
-            for (waitLoops = 0u; waitLoops < 500u; ++waitLoops) {
-                if (UkeUfsRegRead(ext, UFS_REG_UTRLDBR) == 0u &&
-                    UkeUfsRegRead(ext, UFS_REG_UTMRLDBR) == 0u) {
-                    break;
+            drained = UkeUfsWaitDoorbell(ext, UINT32_MAX, 50000u) &&
+                      UkeUfsRegRead(ext, UFS_REG_UTMRLDBR) == 0u &&
+                      (UkeUfsRegRead(ext, UFS_REG_IS) & UFS_IS_FATAL_ERRORS) == 0u;
+            if (drained) {
+                for (slot = 0u; slot < ext->MaxScsiSlots; ++slot) {
+                    if (ext->SlotSrbs[slot] != NULL) {
+                        UkeUfsCompleteSlot(ext, slot);
+                    }
                 }
-                StorPortStallExecution(100u);
+                if (wasReady && UkeUfsCanWriteLun(ext, UFS_UKE_WINDOWS_LUN)) {
+                    /* Leave AHIT enabled until the final command wakes the link. */
+                    drained = UkeUfsSyncCacheLun(ext, UFS_UKE_WINDOWS_LUN);
+                }
             }
-            if (UkeUfsRegRead(ext, UFS_REG_UTRLDBR) != 0u) {
-                UkeUfsRegWrite(ext, UFS_REG_UTRLCLR, 0u);
+            if (!UkeUfsStopController(ext)) {
+                return ScsiAdapterControlUnsuccessful;
             }
-            if (UkeUfsRegRead(ext, UFS_REG_UTMRLDBR) != 0u) {
-                UkeUfsRegWrite(ext, UFS_REG_UTMRLCLR, 0u);
-            }
-            UkeUfsRegWrite(ext, UFS_REG_UTRLRSR, 0u);
-            UkeUfsRegWrite(ext, UFS_REG_UTMRLRSR, 0u);
-            for (s = 0u; s < ext->MaxScsiSlots; ++s) {
-                PVOID srb = ext->SlotSrbs[s];
+            for (slot = 0u; slot < ext->MaxScsiSlots; ++slot) {
+                PVOID srb = ext->SlotSrbs[slot];
                 if (srb != NULL) {
-                    ext->SlotSrbs[s] = NULL;
-                    ext->ActiveSlotMask &= ~(1u << s);
+                    PUKE_UFS_SRB_EXT srbExt = UkeUfsRequestContext(ext, srb);
+                    if (srbExt != NULL) {
+                        srbExt->Active = FALSE;
+                    }
+                    ext->SlotSrbs[slot] = NULL;
+                    ext->ActiveSlotMask &= ~(1u << slot);
                     SrbSetSrbStatus(srb, SRB_STATUS_BUS_RESET);
                     StorPortNotification(RequestComplete, ext, srb);
                 }
             }
+            return drained ? ScsiAdapterControlSuccess : ScsiAdapterControlUnsuccessful;
         }
-        ext->AdapterReady = FALSE;
-        return ScsiAdapterControlSuccess;
 
     case ScsiRestartAdapter:
+        if (ext->DumpMode == DUMP_MODE_MARK_MEMORY || ext->AdapterReady) {
+            return ScsiAdapterControlSuccess;
+        }
         /* ScsiRestartAdapter runs at DIRQL: NEVER pass AtPassive=TRUE. */
         ext->AdapterReady = (ext->MmioBase != NULL) ? UkeUfsInitController(ext, FALSE) : FALSE;
         return ext->AdapterReady ? ScsiAdapterControlSuccess : ScsiAdapterControlUnsuccessful;
@@ -997,6 +1221,7 @@ ULONG DriverEntry(_In_ PVOID DriverObject, _In_ PVOID RegistryPath) {
     init.AutoRequestSense = TRUE;
     init.MultipleRequestPerLu = TRUE;
     init.FeatureSupport = STOR_FEATURE_ADAPTER_NOT_REQUIRE_IO_PORT |
+                          STOR_FEATURE_DUMP_POINTERS |
                           STOR_FEATURE_DUMP_RESUME_CAPABLE |
                           STOR_FEATURE_DUMP_16_BYTE_ALIGNMENT;
     init.SrbTypeFlags = SRB_TYPE_FLAG_SCSI_REQUEST_BLOCK |

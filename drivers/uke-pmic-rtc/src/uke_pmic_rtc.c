@@ -172,6 +172,44 @@ static NTSTATUS UkeRtcRefreshLocked(_Inout_ UKE_RTC_CTX *Ctx, _In_ BOOLEAN IsIni
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS UkeRtcReadAlarmStatusLocked(
+    _In_ const UKE_RTC_CTX *Ctx,
+    _Out_ UKE_PMIC_RTC_ALARM_STATUS *Alarm)
+{
+    ULONG apid;
+    UINT8 owner;
+    UINT8 irqStatus;
+    UINT8 irqEnable;
+    NTSTATUS status;
+
+    if (!Ctx->HasSpmiIf || Ctx->SpmiIf.ReadBytes == NULL || Ctx->SpmiIf.FindApid == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    status = Ctx->SpmiIf.FindApid(Ctx->SpmiIf.InterfaceHeader.Context,
+        UKE_RTC_SID, UKE_RTC_ALARM_PERIPH, &apid, &owner);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = Ctx->SpmiIf.ReadBytes(Ctx->SpmiIf.InterfaceHeader.Context,
+        UKE_RTC_SID, UKE_RTC_ALARM_PERIPH, UKE_RTC_ALARM_IRQ_RT_STS, &irqStatus, 1U);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = Ctx->SpmiIf.ReadBytes(Ctx->SpmiIf.InterfaceHeader.Context,
+        UKE_RTC_SID, UKE_RTC_ALARM_PERIPH, UKE_RTC_ALARM_IRQ_EN_SET, &irqEnable, 1U);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    Alarm->Version = UKE_PMIC_RTC_ALARM_STATUS_VERSION;
+    Alarm->AlarmApid = apid;
+    Alarm->AlarmOwner = owner;
+    Alarm->IrqAsserted = (irqStatus & UKE_RTC_ALARM_IRQ_BIT) != 0U;
+    Alarm->IrqEnabled = (irqEnable & UKE_RTC_ALARM_IRQ_BIT) != 0U;
+    return STATUS_SUCCESS;
+}
+
 static VOID UkeRtcEvtIoDeviceControl(
     _In_ WDFQUEUE Queue,
     _In_ WDFREQUEST Request,
@@ -199,6 +237,17 @@ static VOID UkeRtcEvtIoDeviceControl(
             UkeRtcPublishTelemetry(ctx);
             if (NT_SUCCESS(status)) {
                 info = sizeof(UKE_PMIC_RTC_STATUS);
+            }
+        }
+    } else if (IoControlCode == IOCTL_UKE_RTC_GET_ALARM_STATUS) {
+        UKE_PMIC_RTC_ALARM_STATUS *alarm;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*alarm), (PVOID *)&alarm, NULL);
+        if (NT_SUCCESS(status)) {
+            WdfWaitLockAcquire(ctx->DataLock, NULL);
+            status = UkeRtcReadAlarmStatusLocked(ctx, alarm);
+            WdfWaitLockRelease(ctx->DataLock);
+            if (NT_SUCCESS(status)) {
+                info = sizeof(*alarm);
             }
         }
     }

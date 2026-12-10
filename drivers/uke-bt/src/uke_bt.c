@@ -22,7 +22,6 @@ static const GUID GUID_UKE_ARB_CLIENT_BT = {
 #define UKE_BT_REG_MAX_CHARS     200U
 #define UKE_BT_MAX_ACL_SIZE      1028U
 #define UKE_BT_MAX_QUEUED_PKTS   256L
-#define UKE_BT_RX_WATCHDOG_MS    500U
 
 #define UKE_BT_GPIO_SW_CTRL      80U
 #define UKE_BT_GPIO_BT_EN        156U
@@ -2095,6 +2094,16 @@ static NTSTATUS UkeBtCreateBthMiniPdo(_In_ PUKE_BT_CTX Ctx)
     return STATUS_SUCCESS;
 }
 
+static VOID UkeBtArmRxWatchdog(_In_ PUKE_BT_CTX Ctx, _In_ ULONG DelayMs)
+{
+    /* Same lock as D0ExitPreInterruptsDisabled: no rearm after DeviceReady clears. */
+    WdfSpinLockAcquire(Ctx->DiagLock);
+    if (UkeBtReady(Ctx)) {
+        (void)WdfTimerStart(Ctx->RxWatchdog, WDF_REL_TIMEOUT_IN_MS(DelayMs));
+    }
+    WdfSpinLockRelease(Ctx->DiagLock);
+}
+
 static VOID EvtRxWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_BT_CTX ctx = UkeBtGetCtx(WdfWorkItemGetParentObject(WorkItem));
@@ -2107,7 +2116,15 @@ static VOID EvtRxWorkItem(_In_ WDFWORKITEM WorkItem)
     if (UkeBtReady(ctx)) {
         BOOLEAN watchdog = (BOOLEAN)(InterlockedExchange(&ctx->RxWatchdogDue, 0) != 0);
         if (ctx->RxInterrupt != NULL) {
-            (void)UkeBtDrainRuntimeIrq(ctx, watchdog);
+            ULONG received = UkeBtDrainRuntimeIrq(ctx, watchdog);
+            if (watchdog) {
+                BOOLEAN healthy = ctx->RxIrqLive != 0 && ctx->RxPollFallback == 0 &&
+                                  ctx->RxRecoveryPending == 0 && !ctx->RxWatchdogState.SawPending;
+                BOOLEAN activity = received != 0U || UkeBtIrqRxPending(ctx) ||
+                                   ctx->H4Parser.State != UkeBtH4Type ||
+                                   ctx->EventListCount != 0 || ctx->AclListCount != 0;
+                UkeBtArmRxWatchdog(ctx, UkeBtRxWatchdogDelay(&ctx->Ibs, healthy, activity));
+            }
         } else {
             (void)UkeBtUartDrainRx(ctx);
         }
@@ -2311,20 +2328,33 @@ static NTSTATUS EvtDevicePrepareHardware(
 
 
 
-    /* Bring up WCN6750 BT hardware & firmware before enumerating MS_BTHX_BTHMINI child PDO */
-    {
-        NTSTATUS initSt = UkeBtInitializeRadio(ctx);
-        if (NT_SUCCESS(initSt)) {
-            InterlockedExchange(&ctx->RadioReady, 1);
-            (void)UkeBtCreateBthMiniPdo(ctx);
-        }
-    }
     return STATUS_SUCCESS;
+}
+
+static uke_bt_s32 UkeBtTryRadioStart(void *Context)
+{
+    return (uke_bt_s32)UkeBtInitializeRadio((PUKE_BT_CTX)Context);
+}
+
+static void UkeBtResetRadio(void *Context)
+{
+    PUKE_BT_CTX ctx = (PUKE_BT_CTX)Context;
+    InterlockedExchange(&ctx->RadioReady, 0);
+    if (ctx->SeBase != NULL) {
+        UkeBtUartStopCmds(ctx);
+    }
+    UkeBtTlmmWritePin(UKE_BT_GPIO_BT_EN, (1U << 9), TRUE, 0U);
+    UkeBtH4ParserResetFrame(&ctx->H4Parser);
+    ctx->Ibs.HostTx = UkeBtIbsHostAsleep;
+    ctx->Ibs.PeerTxAwake = FALSE;
+    ctx->SyncWaitActive = FALSE;
+    ctx->SyncGotEvt = FALSE;
 }
 
 static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_BT_CTX ctx = UkeBtGetCtx(Device);
+    NTSTATUS status;
     UNREFERENCED_PARAMETER(PreviousState);
 
     if (ctx->HrRxTimer == NULL) {
@@ -2333,6 +2363,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
+    InterlockedExchange(&ctx->RxIrqLive, 0);
     InterlockedExchange(&ctx->RxWrite, 0);
     InterlockedExchange(&ctx->RxRead, 0);
     InterlockedExchange(&ctx->RxIrqMasked, 0);
@@ -2343,12 +2374,19 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     ctx->RxRecoveryRetryAt = 0;
     ctx->RxFaultRecorded = FALSE;
     RtlZeroMemory(&ctx->RxWatchdogState, sizeof(ctx->RxWatchdogState));
-    if (ctx->RadioReady == 0 && NT_SUCCESS(UkeBtInitializeRadio(ctx))) {
-        InterlockedExchange(&ctx->RadioReady, 1);
-        if (ctx->ChildPdo == NULL) {
-            (void)UkeBtCreateBthMiniPdo(ctx);
+    status = (NTSTATUS)UkeBtStartRadio(ctx, UkeBtTryRadioStart, UkeBtResetRadio);
+    if (NT_SUCCESS(status) && ctx->ChildPdo == NULL) {
+        status = UkeBtCreateBthMiniPdo(ctx);
+        if (!NT_SUCCESS(status)) {
+            UkeBtResetRadio(ctx);
         }
     }
+    if (!NT_SUCCESS(status)) {
+        ctx->LastError = (ULONG)status;
+        UkeBtWriteParamDword(L"BtLastError", ctx->LastError);
+        return status;
+    }
+    InterlockedExchange(&ctx->RadioReady, 1);
     return STATUS_SUCCESS;
 }
 
@@ -2365,9 +2403,7 @@ static NTSTATUS EvtDeviceD0EntryPostInterruptsEnabled(
     if (ctx->ReadDataQueue != NULL)  WdfIoQueueStart(ctx->ReadDataQueue);
     if (ctx->RxInterrupt != NULL) {
         WdfWorkItemEnqueue(ctx->RxWorkItem);
-        if (UkeBtReady(ctx)) {
-            (void)WdfTimerStart(ctx->RxWatchdog, WDF_REL_TIMEOUT_IN_MS(UKE_BT_RX_WATCHDOG_MS));
-        }
+        UkeBtArmRxWatchdog(ctx, UKE_BT_RX_WATCHDOG_MS);
     }
     if (!UkeBtRxUsesIrq(ctx->RxInterrupt != NULL) && UkeBtReady(ctx)) {
         UkeBtStartFallbackTimer(ctx);
@@ -2417,8 +2453,6 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     if (ctx->RxInterrupt != NULL) {
         KeFlushQueuedDpcs();
     }
-    if (ctx->ReadEventQueue != NULL) WdfIoQueuePurge(ctx->ReadEventQueue, NULL, NULL);
-    if (ctx->ReadDataQueue != NULL)  WdfIoQueuePurge(ctx->ReadDataQueue, NULL, NULL);
     if (ctx->DiagTimer != NULL) {
         WdfTimerStop(ctx->DiagTimer, TRUE);
     }
@@ -2431,6 +2465,9 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     if (ctx->DiagWorkItem != NULL) {
         WdfWorkItemFlush(ctx->DiagWorkItem);
     }
+    if (ctx->ReadEventQueue != NULL) WdfIoQueuePurgeSynchronously(ctx->ReadEventQueue);
+    if (ctx->ReadDataQueue != NULL)  WdfIoQueuePurgeSynchronously(ctx->ReadDataQueue);
+    UkeBtFreeQueuedPackets(ctx);
     if (ctx->SeBase != NULL) {
         /* Only send pre-shutdown if CTS is clear; never block D0Exit waiting on sleeping controller */
         if ((UkeSeRead32(ctx, UKE_GENI_IOS) & UKE_GENI_IOS_CTS_N) == 0U) {
@@ -2439,10 +2476,9 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
             (void)UkeBtUartWriteSync(ctx, wire, wlen);
             UkeBtSleepMs(10U);
         }
-        UkeBtUartStopCmds(ctx);
     }
-    /* Power down BT_EN (GPIO 156) without touching shared Wi-Fi VRM rails */
-    UkeBtTlmmWritePin(UKE_BT_GPIO_BT_EN, (1U << 9), TRUE, 0U);
+    /* Power down BT_EN without dropping shared Wi-Fi rails. */
+    UkeBtResetRadio(ctx);
     return STATUS_SUCCESS;
 }
 
@@ -2570,7 +2606,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     st = WdfTimerCreate(&tCfg, &attrs, &ctx->DiagTimer);
     if (!NT_SUCCESS(st)) return st;
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&tCfg, EvtRxWatchdog, UKE_BT_RX_WATCHDOG_MS);
+    WDF_TIMER_CONFIG_INIT(&tCfg, EvtRxWatchdog);
     tCfg.AutomaticSerialization = FALSE;
     st = WdfTimerCreate(&tCfg, &attrs, &ctx->RxWatchdog);
     if (!NT_SUCCESS(st)) return st;

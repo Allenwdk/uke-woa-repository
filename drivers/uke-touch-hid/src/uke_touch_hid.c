@@ -21,6 +21,10 @@
 #define UKE_TOUCH_POLL_FALLBACK_MS 4U
 #define UKE_TOUCH_TELEMETRY_INTERVAL_100NS 50000000ULL /* 5 s */
 
+static const GUID kConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u, {0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u}
+};
+
 typedef struct _UKE_TOUCH_CTX {
     WDFDEVICE       Device;
     WDFINTERRUPT    Interrupt;
@@ -34,6 +38,8 @@ typedef struct _UKE_TOUCH_CTX {
     BOOLEAN         TrialUsed;
     WDFWAITLOCK     ReadLock;
     WDFSPINLOCK     PollLock;
+    PVOID           DisplayRegistration;
+    volatile LONG   DisplayPaused;
     BOOLEAN         PollStopping;
     volatile ULONG *TlmmPin54;
     LONG            LastPollIsrCount;
@@ -1659,7 +1665,7 @@ static NTSTATUS UkeTouchStartPenTrial(PUKE_TOUCH_CTX Ctx, ULONG PenSwitchState)
     WdfWaitLockAcquire(Ctx->ReadLock, NULL);
     if (Ctx->TrialUsed) {
         status = STATUS_DEVICE_BUSY;
-    } else if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) &&
+    } else if (!Ctx->DisplayPaused && InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) &&
                InterlockedCompareExchange(&Ctx->ProbeDone, 0, 0) &&
                InterlockedCompareExchange(&Ctx->TrimReady, 0, 0) &&
                Ctx->FwScanning && Ctx->TrialBaselineFrames >= 2U &&
@@ -1944,7 +1950,7 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
 
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
     if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0 ||
-        ctx->SpbTarget == NULL ||
+        ctx->DisplayPaused || ctx->SpbTarget == NULL ||
         !ctx->VhfStarted) {
         WdfWaitLockRelease(ctx->ReadLock);
         return;
@@ -2148,7 +2154,7 @@ static VOID EvtProbeWorkItem(_In_ WDFWORKITEM WorkItem)
 
     UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_ENTER);
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
-    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 && ctx->SpbTarget != NULL) {
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 && !ctx->DisplayPaused && ctx->SpbTarget != NULL) {
         RtlZeroMemory(&ctx->ThpState, sizeof(ctx->ThpState));
         UkeTouchResetTrackingAndLift(ctx);
         UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_LCD_ID_OPEN);
@@ -2182,7 +2188,7 @@ static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID
     }
 
     InterlockedIncrement(&ctx->IsrCount);
-    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+    if (ctx->DisplayPaused || InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
         return TRUE;
     }
     if (InterlockedCompareExchange(&ctx->ProbeDone, 0, 0) == 0) {
@@ -2211,7 +2217,7 @@ static VOID EvtPollTimer(_In_ WDFTIMER Timer)
     }
 
     WdfSpinLockAcquire(ctx->PollLock);
-    if (ctx->PollStopping || InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+    if (ctx->DisplayPaused || ctx->PollStopping || InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
         WdfSpinLockRelease(ctx->PollLock);
         return;
     }
@@ -2295,6 +2301,54 @@ static VOID EvtVhfNoOpSuccess(
     UNREFERENCED_PARAMETER(VhfOperationContext);
     UNREFERENCED_PARAMETER(HidTransferPacket);
     (void)VhfAsyncOperationComplete(VhfOperationHandle, STATUS_SUCCESS);
+}
+
+static NTSTATUS UkeTouchDisplayChanged(LPCGUID Guid, PVOID Value, ULONG Length, PVOID Context)
+{
+    PUKE_TOUCH_CTX ctx = Context;
+    LONG paused;
+
+    UNREFERENCED_PARAMETER(Guid);
+    if (Value == NULL || Length < sizeof(ULONG)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    paused = (*(const ULONG *)Value == 0U);
+
+    WdfWaitLockAcquire(ctx->ReadLock, NULL);
+    if (ctx->DisplayPaused != paused) {
+        WdfSpinLockAcquire(ctx->PollLock);
+        InterlockedExchange(&ctx->DisplayPaused, paused);
+        if (!ctx->PollStopping && ctx->PollTimer != NULL) {
+            if (paused) {
+                (void)WdfTimerStop(ctx->PollTimer, FALSE);
+            } else {
+                ctx->StuckIrqTicks = 0U;
+                ctx->PollFallbackActive = FALSE;
+                ctx->LastPollIsrCount = ctx->IsrCount;
+                (void)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(UKE_TOUCH_POLL_IDLE_MS));
+            }
+        }
+        WdfSpinLockRelease(ctx->PollLock);
+
+        if (ctx->DeviceReady) {
+            UkeTouchResetTrackingAndLift(ctx);
+            RtlZeroMemory(&ctx->ThpState, sizeof(ctx->ThpState));
+            WdfSpinLockAcquire(ctx->PenLock);
+            ctx->PenPalmRejectUntil100ns = 0ULL;
+            ctx->PenPalmSuppressing = FALSE;
+            WdfSpinLockRelease(ctx->PenLock);
+            UkeTouchPenPublishInvalid(ctx);
+            if (!paused) {
+                if (ctx->ProbeDone) {
+                    WdfWorkItemEnqueue(ctx->ReadWorkItem);
+                } else {
+                    WdfWorkItemEnqueue(ctx->ProbeWorkItem);
+                }
+            }
+        }
+    }
+    WdfWaitLockRelease(ctx->ReadLock);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS EvtDevicePrepareHardware(
@@ -2440,6 +2494,10 @@ static NTSTATUS EvtDevicePrepareHardware(
         (void)WdfTimerCreate(&tCfg, &tAttrs, &ctx->PollTimer);
     }
 
+    if (ctx->DisplayRegistration == NULL) {
+        (void)PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
+            &kConsoleDisplayState, UkeTouchDisplayChanged, ctx, &ctx->DisplayRegistration);
+    }
     UkeTouchRecordPrepStep(UKE_TOUCH_PREP_OK);
     UkeTouchRecordStep(UKE_TOUCH_STEP_PREPARE_HW_OK);
     return STATUS_SUCCESS;
@@ -2453,6 +2511,10 @@ static NTSTATUS EvtDeviceReleaseHardware(
     PUKE_TOUCH_CTX ctx = UkeTouchGetCtx(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    if (ctx->DisplayRegistration != NULL) {
+        (void)PoUnregisterPowerSettingCallback(ctx->DisplayRegistration);
+        ctx->DisplayRegistration = NULL;
+    }
     InterlockedExchange(&ctx->DeviceReady, 0);
     InterlockedExchange(&ctx->ProbeDone, 0);
     InterlockedExchange(&ctx->TrimReady, 0);
@@ -2552,7 +2614,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         ctx->StuckIrqTicks = 0U;
         ctx->PollFallbackActive = FALSE;
         ctx->LastPollIsrCount = InterlockedCompareExchange(&ctx->IsrCount, 0, 0);
-        if (ctx->PollTimer != NULL) {
+        if (!ctx->DisplayPaused && ctx->PollTimer != NULL) {
             (void)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(UKE_TOUCH_POLL_IDLE_MS));
         }
         WdfSpinLockRelease(ctx->PollLock);
