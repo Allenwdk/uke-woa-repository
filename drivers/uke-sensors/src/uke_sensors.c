@@ -1420,7 +1420,13 @@ static int FrpcStatPath(void *UserCtx, const char *Path, UKE_FRPC_STAT *OutStat)
     OutStat->IsDir = ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) ? 1U : 0U;
     OutStat->Mode  = OutStat->IsDir ? 0040755U : 0100644U;
     OutStat->Size  = ((uint64_t)fad.nFileSizeHigh << 32U) | (uint64_t)fad.nFileSizeLow;
-    OutStat->MtimeSec = 1700000000LL;
+    {
+        uint64_t ft100ns = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32U) |
+                           (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+        const uint64_t epochDiffSec = 11644473600ULL;
+        uint64_t sec = ft100ns / 10000000ULL;
+        OutStat->MtimeSec = (sec > epochDiffSec) ? (int64_t)(sec - epochDiffSec) : 1700000000LL;
+    }
     return 0;
 }
 
@@ -1865,7 +1871,15 @@ static NTSTATUS EvtSensorGetDataInterval(_In_ SENSOROBJECT Sensor, _Out_ PULONG 
 static NTSTATUS EvtSensorSetDataInterval(_In_ SENSOROBJECT Sensor, _In_ ULONG DataRateMs)
 {
     PUKE_SENSOR_CTX s = UkeGetSensorCtx(Sensor);
-    s->IntervalMs = (DataRateMs < 20U) ? 20U : DataRateMs;
+    ULONG clamped = (DataRateMs < 20U) ? 20U : DataRateMs;
+    if (s->IntervalMs != clamped) {
+        s->IntervalMs = clamped;
+        if (s->StreamActive && s->Dev != NULL && s->Dev->WakeEvent != NULL) {
+            /* Force SSC worker to re-send stream request at the new interval. */
+            s->StreamActive = FALSE;
+            SetEvent(s->Dev->WakeEvent);
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2113,6 +2127,20 @@ static NTSTATUS EvtDeviceD0Exit(
     PUKE_DEV_CTX dev = UkeGetDevCtx(Device);
     UNREFERENCED_PARAMETER(TargetState);
 
+    /* Send SSC disable requests for active streams before tearing down worker threads. */
+    if (dev->AdspHandle != INVALID_HANDLE_VALUE && dev->AdspHandle != NULL && dev->SscFound) {
+        for (UINT32 k = 0U; k < UKE_SENSOR_COUNT; ++k) {
+            PUKE_SENSOR_CTX s = dev->Sensors[k];
+            if (s != NULL && s->StreamActive && s->SuidFound) {
+                uint8_t pb[64];
+                uint32_t pbLen = UkeSscEncodeDisableReq(s->Suid, pb, sizeof(pb));
+                if (pbLen > 0U) {
+                    (void)SendSscPbRequest(dev, pb, pbLen);
+                }
+                s->StreamActive = FALSE;
+            }
+        }
+    }
     StopWorkerThreads(dev);
     return STATUS_SUCCESS;
 }

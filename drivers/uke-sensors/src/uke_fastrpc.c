@@ -307,7 +307,7 @@ static uint32_t HandleAppsStd(
     uint32_t *OutWireLen
 )
 {
-    static uint8_t chunkBuf[UKE_FRPC_MAX_READ_CHUNK];
+    uint8_t *chunkBuf = Srv->ReadChunkBuf;
     UKE_FRPC_IOBUF out[2];
 
     switch (Method) {
@@ -408,7 +408,7 @@ static uint32_t HandleAppsStd(
         WrLe32(primOut + 0U, (uint32_t)got);
         WrLe32(primOut + 4U, ((uint32_t)got < allocSize) ? 1U : 0U);
         out[0].Ptr = primOut;  out[0].Len = 8U;
-        out[1].Ptr = chunkBuf; out[1].Len = allocSize;
+        out[1].Ptr = chunkBuf; out[1].Len = (uint32_t)got;
         *OutWireLen = UkeFrpcEncodeOutbufs((OutBufs >= 2U) ? 2U : 1U, out, OutWire, OutWireCap);
         return UKE_FRPC_AEE_SUCCESS;
     }

@@ -452,6 +452,13 @@ static BOOLEAN UkeAdspLatchFatalLocked(_Inout_ PUKE_ADSP_CTX Ctx, _In_ UINT32 Sl
     UkeAdspRecoveryOnGlinkDisconnect(&Ctx->Recovery, 0U);
     KeReleaseSpinLock(&Ctx->RingLock, irql);
     KeSetEvent(&Ctx->FatalEvent, IO_NO_INCREMENT, FALSE);
+    for (i = 0U; i < UKE_ADSP_MAX_CHANNELS; ++i) {
+        KeSetEvent(&Ctx->GlinkRxEvent[i], IO_NO_INCREMENT, FALSE);
+    }
+    for (i = 0U; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
+        KeSetEvent(&Ctx->FastRpcDone[i], IO_NO_INCREMENT, FALSE);
+    }
+    KeSetEvent(&Ctx->QrtrRxEvent, IO_NO_INCREMENT, FALSE);
     return TRUE;
 }
 
@@ -2671,10 +2678,6 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
         }
         ctx->QrtrRingHead  = 0U;
         ctx->QrtrRingCount = 0U;
-        ctx->Recovery.DspEpoch++;
-        if (ctx->Recovery.DspEpoch == 0U) {
-            ctx->Recovery.DspEpoch = 1U;
-        }
         KeReleaseSpinLock(&ctx->RingLock, oldIrql);
     }
     UKE_TRACE_POWER(g_UkeAdspTrace, "D0Exit", (ULONG)TargetState, STATUS_SUCCESS);

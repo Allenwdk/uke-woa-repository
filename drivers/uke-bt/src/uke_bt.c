@@ -1513,8 +1513,18 @@ static NTSTATUS UkeBtInitializeRadio(_In_ PUKE_BT_CTX Ctx)
     (void)UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U, evt, sizeof(evt), &evtLen);
 
     {
-        static const uke_bt_u8 kBdAddr[6] = { 0x02U, 0x67U, 0x50U, 0x76U, 0x75U, 0x01U };
-        wlen = UkeBtBuildWriteBdAddrCmd(kBdAddr, wire, sizeof(wire));
+        /* Derive a locally-administered BD_ADDR unique per boot/device rather than a
+         * single hardcoded address shared across all Pad 7 units. */
+        LARGE_INTEGER pc = KeQueryPerformanceCounter(NULL);
+        ULONG seed = (ULONG)(pc.LowPart ^ pc.HighPart ^ (ULONG)(ULONG_PTR)Ctx);
+        uke_bt_u8 bdAddr[6];
+        bdAddr[0] = 0x02U; /* locally administered unicast */
+        bdAddr[1] = 0x67U;
+        bdAddr[2] = 0x50U;
+        bdAddr[3] = (uke_bt_u8)((seed >> 16U) & 0xFFU);
+        bdAddr[4] = (uke_bt_u8)((seed >> 8U) & 0xFFU);
+        bdAddr[5] = (uke_bt_u8)((seed & 0xFFU) | 0x01U);
+        wlen = UkeBtBuildWriteBdAddrCmd(bdAddr, wire, sizeof(wire));
         (void)UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U, evt, sizeof(evt), &evtLen);
     }
 
@@ -2275,25 +2285,8 @@ static NTSTATUS EvtDevicePrepareHardware(
 {
     PUKE_BT_CTX ctx = UkeBtGetCtx(Device);
     PHYSICAL_ADDRESS pa;
-
-    ctx->RxInterrupt = NULL;
-    for (ULONG i = 0; i < WdfCmResourceListGetCount(ResourcesTranslated); ++i) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR translated = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (translated != NULL && translated->Type == CmResourceTypeInterrupt) {
-            WDF_INTERRUPT_CONFIG cfg;
-            NTSTATUS status;
-            WDF_INTERRUPT_CONFIG_INIT(&cfg, UkeBtEvtRxIsr, UkeBtEvtRxDpc);
-            cfg.InterruptRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
-            cfg.InterruptTranslated = translated;
-            cfg.EvtInterruptEnable = UkeBtEvtRxEnable;
-            cfg.EvtInterruptDisable = UkeBtEvtRxDisable;
-            status = WdfInterruptCreate(Device, &cfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->RxInterrupt);
-            if (!NT_SUCCESS(status)) {
-                return status;
-            }
-            break;
-        }
-    }
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     if (!UkeUartLookupConfig(UKE_UART_BT_BASE_PHYS, &ctx->HwCfg) ||
         !UkeUartGetWrapClockSpec(UKE_UART_BT_BASE_PHYS, &ctx->WrapSpec)) {
@@ -2552,6 +2545,16 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
+    {
+        WDF_INTERRUPT_CONFIG irqCfg;
+        WDF_INTERRUPT_CONFIG_INIT(&irqCfg, UkeBtEvtRxIsr, UkeBtEvtRxDpc);
+        irqCfg.EvtInterruptEnable  = UkeBtEvtRxEnable;
+        irqCfg.EvtInterruptDisable = UkeBtEvtRxDisable;
+        st = WdfInterruptCreate(device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->RxInterrupt);
+        if (!NT_SUCCESS(st)) {
+            ctx->RxInterrupt = NULL;
+        }
+    }
     st = WdfSpinLockCreate(&attrs, &ctx->RxLock);
     if (!NT_SUCCESS(st)) return st;
     st = WdfSpinLockCreate(&attrs, &ctx->DiagLock);
