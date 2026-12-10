@@ -305,13 +305,32 @@ static NTSTATUS UkePpmEnsureAllowPepPerfStates(VOID)
     return status;
 }
 
+static NTSTATUS UkePpmOpenDiagKey(_Out_ PHANDLE DiagKey)
+{
+    HANDLE paramsKey = NULL;
+    OBJECT_ATTRIBUTES oaDiag;
+    UNICODE_STRING diagSubkey;
+    NTSTATUS status;
+
+    *DiagKey = NULL;
+    status = UkePpmOpenParamsKey(&paramsKey);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    RtlInitUnicodeString(&diagSubkey, L"Diag");
+    InitializeObjectAttributes(&oaDiag, &diagSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, paramsKey, NULL);
+    status = ZwCreateKey(DiagKey, KEY_READ | KEY_WRITE, &oaDiag, 0U, NULL, REG_OPTION_VOLATILE, NULL);
+    ZwClose(paramsKey);
+    return status;
+}
+
 static VOID UkePpmFlushInitTelemetry(VOID)
 {
     HANDLE paramsKey = NULL;
     ULONG d;
     static const PCWSTR kDomPrefix[UKE_EPSS_DOMAIN_COUNT] = { L"D0", L"D1", L"D2" };
 
-    if (!NT_SUCCESS(UkePpmOpenParamsKey(&paramsKey))) {
+    if (!NT_SUCCESS(UkePpmOpenDiagKey(&paramsKey))) {
         return;
     }
 
@@ -382,7 +401,7 @@ static VOID UkePpmFlushRuntimeTelemetry(VOID)
     ULONG d;
     static const PCWSTR kDomPrefix[UKE_EPSS_DOMAIN_COUNT] = { L"D0", L"D1", L"D2" };
 
-    if (!NT_SUCCESS(UkePpmOpenParamsKey(&paramsKey))) {
+    if (!NT_SUCCESS(UkePpmOpenDiagKey(&paramsKey))) {
         return;
     }
 
@@ -683,6 +702,40 @@ static BOOLEAN UkePpmMatchDeviceId(_In_opt_ PCUNICODE_STRING DeviceId, _Out_ PUL
     return FALSE;
 }
 
+static VOID UkePpmAtomicUpdateMin(_Inout_ ULONG *Target, _In_ ULONG Val)
+{
+    LONG cur;
+    if (Val == 0U) {
+        return;
+    }
+    for (;;) {
+        cur = InterlockedCompareExchange((volatile LONG *)Target, 0L, 0L);
+        if ((ULONG)cur <= Val) {
+            return;
+        }
+        if (InterlockedCompareExchange((volatile LONG *)Target, (LONG)Val, cur) == cur) {
+            return;
+        }
+    }
+}
+
+static VOID UkePpmAtomicUpdateMax(_Inout_ ULONG *Target, _In_ ULONG Val)
+{
+    LONG cur;
+    if (Val == 0U) {
+        return;
+    }
+    for (;;) {
+        cur = InterlockedCompareExchange((volatile LONG *)Target, 0L, 0L);
+        if ((ULONG)cur >= Val) {
+            return;
+        }
+        if (InterlockedCompareExchange((volatile LONG *)Target, (LONG)Val, cur) == cur) {
+            return;
+        }
+    }
+}
+
 static VOID UkePpmApplyTargetIndex(
     _Inout_ UKE_PPM_DOMAIN *Dom,
     _In_ ULONG EpssIdx,
@@ -691,51 +744,31 @@ static VOID UkePpmApplyTargetIndex(
     _In_ ULONG MaxVal,
     _In_ ULONG DesVal)
 {
-    KIRQL oldIrql = PASSIVE_LEVEL;
-    BOOLEAN lockAcquired = FALSE;
-
-    if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
-        KeAcquireSpinLock(&Dom->Lock, &oldIrql);
-        lockAcquired = TRUE;
-    }
-
-    Dom->LastDesiredMin = MinVal;
-    Dom->LastDesiredMax = MaxVal;
-    Dom->LastDesiredPerf = DesVal;
-    Dom->LastTargetEpssIdx = EpssIdx;
-    Dom->LastTargetFreqMhz = TargetFreqMhz;
-    if (TargetFreqMhz > 0U) {
-        if (TargetFreqMhz < Dom->MinTargetFreqMhz) {
-            Dom->MinTargetFreqMhz = TargetFreqMhz;
-        }
-        if (TargetFreqMhz > Dom->MaxTargetFreqMhz) {
-            Dom->MaxTargetFreqMhz = TargetFreqMhz;
-        }
-    }
+    InterlockedExchange((volatile LONG *)&Dom->LastDesiredMin, (LONG)MinVal);
+    InterlockedExchange((volatile LONG *)&Dom->LastDesiredMax, (LONG)MaxVal);
+    InterlockedExchange((volatile LONG *)&Dom->LastDesiredPerf, (LONG)DesVal);
+    InterlockedExchange((volatile LONG *)&Dom->LastTargetEpssIdx, (LONG)EpssIdx);
+    InterlockedExchange((volatile LONG *)&Dom->LastTargetFreqMhz, (LONG)TargetFreqMhz);
+    UkePpmAtomicUpdateMin(&Dom->MinTargetFreqMhz, TargetFreqMhz);
+    UkePpmAtomicUpdateMax(&Dom->MaxTargetFreqMhz, TargetFreqMhz);
 
     if (Dom->HardwareWriteAllowed &&
         Dom->MmioValid &&
         Dom->MmioBase != NULL &&
         Dom->Hw.Source == UKE_EPSS_LUT_SOURCE_HW &&
         EpssIdx <= Dom->Hw.MaxValidLutIndex) {
+        ULONG readbackReg;
+        ULONG readbackFreq;
         UkePpmWriteReg32(Dom, UKE_EPSS_REG_PERF_STATE, EpssIdx & 0x3FU);
-        Dom->LastReadbackPerfReg = UkePpmReadReg32(Dom, UKE_EPSS_REG_PERF_STATE);
-        Dom->LastReadbackFreqMhz = UkeEpssFreqForRawPerfReg(&Dom->Hw, Dom->LastReadbackPerfReg);
-        if (Dom->LastReadbackFreqMhz > 0U) {
-            if (Dom->LastReadbackFreqMhz < Dom->MinHwFreqMhz) {
-                Dom->MinHwFreqMhz = Dom->LastReadbackFreqMhz;
-            }
-            if (Dom->LastReadbackFreqMhz > Dom->MaxHwFreqMhz) {
-                Dom->MaxHwFreqMhz = Dom->LastReadbackFreqMhz;
-            }
-        }
+        readbackReg = UkePpmReadReg32(Dom, UKE_EPSS_REG_PERF_STATE);
+        readbackFreq = UkeEpssFreqForRawPerfReg(&Dom->Hw, readbackReg);
+        InterlockedExchange((volatile LONG *)&Dom->LastReadbackPerfReg, (LONG)readbackReg);
+        InterlockedExchange((volatile LONG *)&Dom->LastReadbackFreqMhz, (LONG)readbackFreq);
+        UkePpmAtomicUpdateMin(&Dom->MinHwFreqMhz, readbackFreq);
+        UkePpmAtomicUpdateMax(&Dom->MaxHwFreqMhz, readbackFreq);
         InterlockedIncrement(&Dom->WriteCount);
     } else {
         InterlockedIncrement(&Dom->ReadOnlySkipCount);
-    }
-
-    if (lockAcquired) {
-        KeReleaseSpinLock(&Dom->Lock, oldIrql);
     }
 }
 
@@ -791,6 +824,8 @@ static BOOLEAN UkePepAcceptDeviceNotification(
             g_UkePpm.Cpus[cpuIdx].Prepared = TRUE;
             InterlockedOr(&g_UkePpm.PreparedCpuMask, (LONG)(1U << cpuIdx));
             req->DeviceAccepted = TRUE;
+        } else if (UkePpmDeviceFromId(req->DeviceId) != NULL) {
+            req->DeviceAccepted = TRUE;
         } else {
             InterlockedIncrement(&g_UkePpm.RejectedDeviceCount);
             req->DeviceAccepted = FALSE;
@@ -806,6 +841,8 @@ static BOOLEAN UkePepAcceptDeviceNotification(
             InterlockedAnd(&g_UkePpm.PreparedCpuMask, (LONG)~(1U << cpuIdx));
             g_UkePpm.Cpus[cpuIdx].Prepared = FALSE;
             req->DeviceAccepted = TRUE;
+        } else if (UkePpmDeviceFromId(req->DeviceId) != NULL) {
+            req->DeviceAccepted = TRUE;
         } else {
             req->DeviceAccepted = FALSE;
         }
@@ -815,12 +852,19 @@ static BOOLEAN UkePepAcceptDeviceNotification(
     case PEP_DPM_REGISTER_DEVICE: {
         PPEP_REGISTER_DEVICE_V2 req = (PPEP_REGISTER_DEVICE_V2)Data;
         ULONG cpuIdx = MAXULONG;
+        UKE_PPM_TRACKED_DEVICE *tracked;
         if (req->KernelHandle != NULL && UkePpmMatchDeviceId(req->DeviceId, &cpuIdx)) {
             InterlockedExchangePointer(&g_UkePpm.Cpus[cpuIdx].KernelHandle, req->KernelHandle);
             g_UkePpm.Cpus[cpuIdx].Registered = TRUE;
             req->DeviceHandle = (PEPHANDLE)&g_UkePpm.Cpus[cpuIdx];
             req->DeviceAccepted = PepDeviceAccepted;
             InterlockedOr(&g_UkePpm.RegisteredCpuMask, (LONG)(1U << cpuIdx));
+        } else if (req->KernelHandle != NULL && (tracked = UkePpmDeviceFromId(req->DeviceId)) != NULL) {
+            InterlockedExchange(&tracked->PowerState, PowerDeviceD0);
+            InterlockedExchange(&tracked->State, UkePpmDeviceActive);
+            req->DeviceHandle = (PEPHANDLE)tracked;
+            req->DeviceAccepted = PepDeviceAccepted;
+            UkePpmScheduleTelemetryFlush();
         } else {
             InterlockedIncrement(&g_UkePpm.RejectedDeviceCount);
             req->DeviceHandle = NULL;
@@ -963,7 +1007,11 @@ static BOOLEAN UkePpmCopyIdleName(PCWSTR Name, PUSHORT Size, PWSTR Buffer)
 static ULONGLONG UkePpmReadCntvct(VOID)
 {
 #if defined(_M_ARM64)
-    return _ReadStatusReg(ARM64_CNTVCT);
+    ULONGLONG v;
+    __isb(_ARM64_BARRIER_SY);
+    v = _ReadStatusReg(ARM64_CNTVCT);
+    __isb(_ARM64_BARRIER_SY);
+    return v;
 #else
     return 0ULL;
 #endif

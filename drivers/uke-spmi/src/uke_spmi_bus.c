@@ -73,6 +73,8 @@ typedef struct _UKE_SPMI_BUS_CTX {
     ULONG                WriteErrors;
     PUCHAR               ActiveChnlVa;
     ULONG                ActiveChnlApid;
+    PUCHAR               CachedChnlVa;
+    ULONG                CachedChnlApid;
 } UKE_SPMI_BUS_CTX, *PUKE_SPMI_BUS_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_SPMI_BUS_CTX, UkeSpmiBusGetCtx);
@@ -136,11 +138,19 @@ static VOID UkeSpmiBusPublishTelemetry(_In_ const UKE_SPMI_BUS_CTX *Ctx)
     }
     RtlInitUnicodeString(&paramsSubkey, L"Parameters");
     InitializeObjectAttributes(&oaParams, &paramsSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, svcKey, NULL);
-    if (NT_SUCCESS(ZwCreateKey(&paramsKey, KEY_SET_VALUE, &oaParams, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
-        for (i = 0U; i < ARRAYSIZE(entries); ++i) {
-            ULONG val = entries[i].Value;
-            RtlInitUnicodeString(&uVal, entries[i].Name);
-            (void)ZwSetValueKey(paramsKey, &uVal, 0, REG_DWORD, &val, (ULONG)sizeof(val));
+    if (NT_SUCCESS(ZwCreateKey(&paramsKey, KEY_CREATE_SUB_KEY | KEY_SET_VALUE, &oaParams, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
+        HANDLE diagKey = NULL;
+        UNICODE_STRING diagSubkey;
+        OBJECT_ATTRIBUTES oaDiag;
+        RtlInitUnicodeString(&diagSubkey, L"Diag");
+        InitializeObjectAttributes(&oaDiag, &diagSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, paramsKey, NULL);
+        if (NT_SUCCESS(ZwCreateKey(&diagKey, KEY_SET_VALUE, &oaDiag, 0, NULL, REG_OPTION_VOLATILE, NULL))) {
+            for (i = 0U; i < ARRAYSIZE(entries); ++i) {
+                ULONG val = entries[i].Value;
+                RtlInitUnicodeString(&uVal, entries[i].Name);
+                (void)ZwSetValueKey(diagKey, &uVal, 0, REG_DWORD, &val, (ULONG)sizeof(val));
+            }
+            ZwClose(diagKey);
         }
         ZwClose(paramsKey);
     }
@@ -329,24 +339,31 @@ static NTSTATUS UkeSpmiBusIfWriteBytes(
         return STATUS_ACCESS_DENIED;
     }
 
-    /* On-demand 4 KiB single-APID channel map under BusLock (never map full 4 MiB Chnls) */
-    chPa.QuadPart = (LONGLONG)(UKE_SPMI_PHYS_CHNLS + ((ULONGLONG)apid * UKE_SPMI_V7_CHNLS_STRIDE));
-    chVa = (PUCHAR)MmMapIoSpaceEx(chPa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
-    if (chVa == NULL) {
-        ctx->WriteErrors++;
-        WdfWaitLockRelease(ctx->BusLock);
-        ExReleaseRundownProtection(&ctx->InterfaceRundown);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    /* Reuse cached 4 KiB single-APID channel map under BusLock to avoid per-write TLB shootdowns */
+    if (ctx->CachedChnlVa == NULL || ctx->CachedChnlApid != apid) {
+        if (ctx->CachedChnlVa != NULL) {
+            MmUnmapIoSpace(ctx->CachedChnlVa, 0x1000U);
+            ctx->CachedChnlVa = NULL;
+        }
+        chPa.QuadPart = (LONGLONG)(UKE_SPMI_PHYS_CHNLS + ((ULONGLONG)apid * UKE_SPMI_V7_CHNLS_STRIDE));
+        chVa = (PUCHAR)MmMapIoSpaceEx(chPa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
+        if (chVa == NULL) {
+            ctx->WriteErrors++;
+            WdfWaitLockRelease(ctx->BusLock);
+            ExReleaseRundownProtection(&ctx->InterfaceRundown);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        ctx->CachedChnlVa = chVa;
+        ctx->CachedChnlApid = apid;
     }
 
-    ctx->ActiveChnlVa = chVa;
+    ctx->ActiveChnlVa = ctx->CachedChnlVa;
     ctx->ActiveChnlApid = apid;
     ctx->Bus.ChnlsSpanBytes = (apid + 1U) * UKE_SPMI_V7_CHNLS_STRIDE;
     spmiSt = UkeSpmiWriteBytesApid(&ctx->Bus, apid, RegOff, InBuf, (uke_u32)Len);
     ctx->Bus.ChnlsSpanBytes = 0U;
     ctx->ActiveChnlVa = NULL;
     ctx->ActiveChnlApid = 0U;
-    MmUnmapIoSpace(chVa, 0x1000U);
 
     status = UkeSpmiMapStatus(spmiSt);
     ctx->TotalWrites += 1ULL;
@@ -666,6 +683,10 @@ static VOID UkeSpmiEvtIrqWorker(WDFWORKITEM WorkItem)
 {
     PUKE_SPMI_BUS_CTX ctx = UkeSpmiBusGetCtx(WdfWorkItemGetParentObject(WorkItem));
     ULONG pending;
+    PFN_UKE_SPMI_IRQ_NOTIFY notifyFn = NULL;
+    PVOID notifyClient = NULL;
+    ULONG notifyMask = 0U;
+    BOOLEAN publishTelemetry = FALSE;
 
     WdfWaitLockAcquire(ctx->BusLock, NULL);
     pending = (ULONG)InterlockedExchange(&ctx->IrqPending, 0);
@@ -683,21 +704,32 @@ static VOID UkeSpmiEvtIrqWorker(WDFWORKITEM WorkItem)
         if (ctx->IrqStormFallback == 0 && pending != 0U) {
             (void)WdfInterruptSynchronize(ctx->Interrupt, UkeSpmiIrqSetGates,
                                           (PVOID)(ULONG_PTR)(pending & 3U));
-            ctx->IrqNotify(ctx->IrqClient, pending);
+            notifyFn = ctx->IrqNotify;
+            notifyClient = ctx->IrqClient;
+            notifyMask = pending;
         }
     }
     if (ctx->IrqStormFallback != 0) {
         if (ctx->IrqNotify != NULL) {
-            ctx->IrqNotify(ctx->IrqClient, UKE_SPMI_BUTTON_IRQ_LOST);
+            notifyFn = ctx->IrqNotify;
+            notifyClient = ctx->IrqClient;
+            notifyMask = UKE_SPMI_BUTTON_IRQ_LOST;
             UkeSpmiIrqDetachLocked(ctx, FALSE);
         }
         if (ctx->IrqConnected != 0) {
             WdfInterruptReportInactive(ctx->Interrupt);
             WdfInterruptDisable(ctx->Interrupt);
         }
-        UkeSpmiBusPublishTelemetry(ctx);
+        publishTelemetry = TRUE;
     }
     WdfWaitLockRelease(ctx->BusLock);
+
+    if (notifyFn != NULL && notifyMask != 0U) {
+        notifyFn(notifyClient, notifyMask);
+    }
+    if (publishTelemetry) {
+        UkeSpmiBusPublishTelemetry(ctx);
+    }
 }
 
 static NTSTATUS UkeSpmiEvtInterruptEnable(WDFINTERRUPT Interrupt, WDFDEVICE Device)
@@ -795,9 +827,16 @@ static NTSTATUS UkeSpmiD0EntryPostInterrupts(WDFDEVICE Device, WDF_POWER_DEVICE_
             }
         }
         if (restoreFailed) {
+            PFN_UKE_SPMI_IRQ_NOTIFY lostFn = ctx->IrqNotify;
+            PVOID lostClient = ctx->IrqClient;
             ++ctx->IrqRestoreErrorCount;
-            ctx->IrqNotify(ctx->IrqClient, UKE_SPMI_BUTTON_IRQ_LOST);
             UkeSpmiIrqDetachLocked(ctx, FALSE);
+            WdfWaitLockRelease(ctx->BusLock);
+            if (lostFn != NULL) {
+                lostFn(lostClient, UKE_SPMI_BUTTON_IRQ_LOST);
+            }
+            UkeSpmiBusPublishTelemetry(ctx);
+            return STATUS_SUCCESS;
         }
     }
     WdfWaitLockRelease(ctx->BusLock);
@@ -832,6 +871,11 @@ static BOOLEAN UkeSpmiBusClassifyResource(
 static VOID UkeSpmiBusUnmapAll(_Inout_ PUKE_SPMI_BUS_CTX Ctx)
 {
     ULONG i;
+    if (Ctx->CachedChnlVa != NULL) {
+        MmUnmapIoSpace(Ctx->CachedChnlVa, 0x1000U);
+        Ctx->CachedChnlVa = NULL;
+        Ctx->CachedChnlApid = 0U;
+    }
     for (i = 0U; i < ARRAYSIZE(Ctx->Regions); ++i) {
         if (Ctx->Regions[i].Va != NULL) {
             MmUnmapIoSpace(Ctx->Regions[i].Va, Ctx->Regions[i].SpanBytes);
@@ -1085,7 +1129,7 @@ static NTSTATUS EvtDevicePrepareHardware(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
-    if (intrPa.QuadPart != 0 && irqRaw != NULL && ctx->HwApidCount == UKE_SPMI_UEFI_MAX_APIDS &&
+    if (intrPa.QuadPart != 0 && irqRaw != NULL && ctx->HwApidCount > UKE_SPMI_BUTTON_GPIO_APID &&
         validChannelSpan &&
         ctx->Regions[UkeSpmiRegionChnls].PhysAddr.QuadPart == UKE_SPMI_PHYS_CHNLS) {
         ctx->IrqOwnerVa = (PUCHAR)MmMapIoSpaceEx(intrPa, UKE_SPMI_SPAN_INTR, PAGE_READONLY | PAGE_NOCACHE);

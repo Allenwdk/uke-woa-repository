@@ -311,9 +311,10 @@ TestScanAndFindOwnerPreference(void)
     ASSERT_EQ_U32(UkeSpmiReadCoreId(&bus), 0x70010000U);
     ASSERT_EQ_U32(UkeSpmiScanApids(&bus), UKE_SPMI_OK);
 
+    /* SM7675 hardware quirk: return the first valid APID match (not a later shadow entry). */
     ASSERT_EQ_U32(UkeSpmiFindApid(&bus, 0U, 0x13U, &apid, &owner), UKE_SPMI_OK);
-    ASSERT_EQ_U32(apid, 105U);
-    ASSERT_EQ_U32(owner, 0U);
+    ASSERT_EQ_U32(apid, 42U);
+    ASSERT_EQ_U32(owner, 2U);
 
     ASSERT_EQ_U32(UkeSpmiFindApid(&bus, 1U, 0x8DU, &apid, &owner), UKE_SPMI_OK);
     ASSERT_EQ_U32(apid, 312U);

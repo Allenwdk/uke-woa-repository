@@ -107,11 +107,19 @@ static VOID UkeTsensWriteParamList(
 
     RtlInitUnicodeString(&paramsSubkey, L"Parameters");
     InitializeObjectAttributes(&oaParams, &paramsSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, svcKey, NULL);
-    if (NT_SUCCESS(ZwCreateKey(&paramsKey, KEY_SET_VALUE, &oaParams, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
-        for (i = 0U; i < Count; ++i) {
-            ULONG val = Entries[i].Value;
-            RtlInitUnicodeString(&uValName, Entries[i].Name);
-            (void)ZwSetValueKey(paramsKey, &uValName, 0, REG_DWORD, &val, (ULONG)sizeof(val));
+    if (NT_SUCCESS(ZwCreateKey(&paramsKey, KEY_CREATE_SUB_KEY | KEY_SET_VALUE, &oaParams, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
+        HANDLE diagKey = NULL;
+        UNICODE_STRING diagSubkey;
+        OBJECT_ATTRIBUTES oaDiag;
+        RtlInitUnicodeString(&diagSubkey, L"Diag");
+        InitializeObjectAttributes(&oaDiag, &diagSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, paramsKey, NULL);
+        if (NT_SUCCESS(ZwCreateKey(&diagKey, KEY_SET_VALUE, &oaDiag, 0, NULL, REG_OPTION_VOLATILE, NULL))) {
+            for (i = 0U; i < Count; ++i) {
+                ULONG val = Entries[i].Value;
+                RtlInitUnicodeString(&uValName, Entries[i].Name);
+                (void)ZwSetValueKey(diagKey, &uValName, 0, REG_DWORD, &val, (ULONG)sizeof(val));
+            }
+            ZwClose(diagKey);
         }
         ZwClose(paramsKey);
     }
@@ -231,7 +239,12 @@ static VOID EvtIoDeviceControl(
 
         WdfWaitLockAcquire(ctx->DataLock, NULL);
         UkeTsensSampleAllLocked(ctx);
-        maxMilliC = (ctx->Snapshot.ValidCount > 0U) ? ctx->Snapshot.MaxTempMilliC : 25000;
+        if (ctx->Snapshot.ValidCount == 0U) {
+            WdfWaitLockRelease(ctx->DataLock);
+            status = STATUS_DEVICE_DATA_ERROR;
+            break;
+        }
+        maxMilliC = ctx->Snapshot.MaxTempMilliC;
         WdfWaitLockRelease(ctx->DataLock);
 
         *outTemp = UkeTsensMilliCToDeciKelvin(maxMilliC);

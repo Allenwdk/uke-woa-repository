@@ -86,11 +86,19 @@ static VOID UkeRtcPublishTelemetry(_In_ const UKE_RTC_CTX *Ctx)
     }
     RtlInitUnicodeString(&paramsSubkey, L"Parameters");
     InitializeObjectAttributes(&oaParams, &paramsSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, svcKey, NULL);
-    if (NT_SUCCESS(ZwCreateKey(&paramsKey, KEY_SET_VALUE, &oaParams, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
-        for (i = 0U; i < ARRAYSIZE(entries); ++i) {
-            ULONG val = entries[i].Value;
-            RtlInitUnicodeString(&uVal, entries[i].Name);
-            (void)ZwSetValueKey(paramsKey, &uVal, 0, REG_DWORD, &val, (ULONG)sizeof(val));
+    if (NT_SUCCESS(ZwCreateKey(&paramsKey, KEY_CREATE_SUB_KEY | KEY_SET_VALUE, &oaParams, 0, NULL, REG_OPTION_NON_VOLATILE, NULL))) {
+        HANDLE diagKey = NULL;
+        UNICODE_STRING diagSubkey;
+        OBJECT_ATTRIBUTES oaDiag;
+        RtlInitUnicodeString(&diagSubkey, L"Diag");
+        InitializeObjectAttributes(&oaDiag, &diagSubkey, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, paramsKey, NULL);
+        if (NT_SUCCESS(ZwCreateKey(&diagKey, KEY_SET_VALUE, &oaDiag, 0, NULL, REG_OPTION_VOLATILE, NULL))) {
+            for (i = 0U; i < ARRAYSIZE(entries); ++i) {
+                ULONG val = entries[i].Value;
+                RtlInitUnicodeString(&uVal, entries[i].Name);
+                (void)ZwSetValueKey(diagKey, &uVal, 0, REG_DWORD, &val, (ULONG)sizeof(val));
+            }
+            ZwClose(diagKey);
         }
         ZwClose(paramsKey);
     }
