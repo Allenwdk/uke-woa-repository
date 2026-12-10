@@ -1848,6 +1848,8 @@ static NTSTATUS UkeSpiSeDmaRunSegment(
     return status;
 }
 
+static VOID UkeSpiSeDmaDeinit(PUKE_SPI_DEV_CTX Ctx);
+
 static NTSTATUS UkeSpiSeDmaInit(PUKE_SPI_DEV_CTX Ctx)
 {
     NTSTATUS status;

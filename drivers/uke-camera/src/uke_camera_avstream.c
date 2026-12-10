@@ -614,7 +614,7 @@ static VOID UkeCamPinFreeBuffers(PUKE_CAM_PIN_CTX pinCtx)
     pinCtx->RowScratchBytes = 0U;
     dmaBytes = pinCtx->DmaBytes;
     usedContig = pinCtx->UsedContigDma;
-    unquiesced = pinCtx->Session.DmaUnquiesced;
+    unquiesced = (pinCtx->Session.DmaUnquiesced != 0U) ? TRUE : FALSE;
     pinCtx->DmaAllocated = FALSE;
     pinCtx->UsedContigDma = FALSE;
     ExReleaseFastMutex(&pinCtx->FrameLock);
@@ -1771,6 +1771,8 @@ static NTSTATUS UkeCamDeviceAdd(PKSDEVICE Device)
     Device->Context = devExt;
     return STATUS_SUCCESS;
 }
+
+static VOID UkeCamDeviceStop(PKSDEVICE Device, PIRP Irp);
 
 static NTSTATUS UkeCamDeviceStart(
     PKSDEVICE Device,

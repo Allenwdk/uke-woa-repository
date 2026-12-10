@@ -738,25 +738,28 @@ static BOOLEAN UkeUfsSubmitInternalRuntime(
 ) {
     ULONG bit = 1u << Slot;
     ULONG elapsedUs = 0u;
-    BOOLEAN ok;
+    BOOLEAN ok = FALSE;
+    STOR_LOCK_HANDLE lockHandle;
 
-    if ((InterlockedOr((volatile LONG *)&Ext->ActiveSlotMask, (LONG)bit) & (LONG)bit) != 0) {
+    StorPortAcquireSpinLock(Ext, InterruptLock, NULL, &lockHandle);
+    if ((Ext->ActiveSlotMask & bit) != 0u || (UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & bit) != 0u) {
+        StorPortReleaseSpinLock(Ext, &lockHandle);
         return FALSE;
     }
-
+    Ext->ActiveSlotMask |= bit;
     /* Do not touch UFS_REG_IS at runtime so concurrent SCSI slots 0..30 keep their UTRCS IRQ.
      * Clear the UTRD interrupt bit (Dw0 bit 24) because this internal slot is polled. */
     Ext->Utrl[Slot].Dw0 &= ~(1u << 24);
-    if ((UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & bit) != 0u) {
-        InterlockedAnd((volatile LONG *)&Ext->ActiveSlotMask, ~(LONG)bit);
-        return FALSE;
-    }
     UkeUfsMemBarrier();
     UkeUfsRegWrite(Ext, UFS_REG_UTRLDBR, bit);
+    StorPortReleaseSpinLock(Ext, &lockHandle);
+
     while ((UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & bit) != 0u) {
         if (elapsedUs >= TimeoutUs) {
+            StorPortAcquireSpinLock(Ext, InterruptLock, NULL, &lockHandle);
             UkeUfsRegWrite(Ext, UFS_REG_UTRLCLR, ~bit);
-            InterlockedAnd((volatile LONG *)&Ext->ActiveSlotMask, ~(LONG)bit);
+            Ext->ActiveSlotMask &= ~bit;
+            StorPortReleaseSpinLock(Ext, &lockHandle);
             return FALSE;
         }
         StorPortStallExecution(25u);
@@ -764,7 +767,9 @@ static BOOLEAN UkeUfsSubmitInternalRuntime(
     }
     UkeUfsMemBarrier();
     ok = ((Ext->Utrl[Slot].Dw2 & 0xFFu) == UFS_TRD_OCS_SUCCESS);
-    InterlockedAnd((volatile LONG *)&Ext->ActiveSlotMask, ~(LONG)bit);
+    StorPortAcquireSpinLock(Ext, InterruptLock, NULL, &lockHandle);
+    Ext->ActiveSlotMask &= ~bit;
+    StorPortReleaseSpinLock(Ext, &lockHandle);
     return ok;
 }
 

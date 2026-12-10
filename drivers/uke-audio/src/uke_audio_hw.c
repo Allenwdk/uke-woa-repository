@@ -2692,6 +2692,8 @@ static VOID UkeAudioInitMicCodec(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
  * AudioReach Microphone Capture Graph Lifecycle
  * ========================================================================= */
 
+static VOID UkeAudioCloseCaptureGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx);
+
 static NTSTATUS UkeAudioOpenCaptureGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 {
     static const struct {
