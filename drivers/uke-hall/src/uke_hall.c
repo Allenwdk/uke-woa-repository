@@ -1342,11 +1342,21 @@ static NTSTATUS EvtDeviceSelfManagedIoInit(_In_ WDFDEVICE Device)
     return STATUS_SUCCESS;
 }
 
+static VOID EvtDeviceSelfManagedIoCleanup(_In_ WDFDEVICE Device)
+{
+    PUKE_HALL_CTX ctx = UkeHallGetCtx(Device);
+    if (ctx->VhfHandle != NULL) {
+        VhfDelete(ctx->VhfHandle, TRUE);
+        ctx->VhfHandle = NULL;
+        ctx->VhfStarted = FALSE;
+    }
+}
+
 static VOID EvtDeviceCleanup(_In_ WDFOBJECT Object)
 {
     PUKE_HALL_CTX ctx = UkeHallGetCtx((WDFDEVICE)Object);
     if (ctx->VhfHandle != NULL) {
-        VhfDelete(ctx->VhfHandle, TRUE);
+        VhfDelete(ctx->VhfHandle, (KeGetCurrentIrql() == PASSIVE_LEVEL) ? TRUE : FALSE);
         ctx->VhfHandle = NULL;
         ctx->VhfStarted = FALSE;
     }
@@ -1372,6 +1382,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     pnpCfg.EvtDeviceD0Entry = EvtDeviceD0Entry;
     pnpCfg.EvtDeviceD0Exit = EvtDeviceD0Exit;
     pnpCfg.EvtDeviceSelfManagedIoInit = EvtDeviceSelfManagedIoInit;
+    pnpCfg.EvtDeviceSelfManagedIoCleanup = EvtDeviceSelfManagedIoCleanup;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCfg);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttrs, UKE_HALL_CTX);
@@ -1418,6 +1429,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     {
         WDF_IO_QUEUE_CONFIG ioQCfg;
         WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&ioQCfg, WdfIoQueueDispatchParallel);
+        ioQCfg.PowerManaged = WdfFalse;
         ioQCfg.EvtIoDeviceControl = EvtHallIoDeviceControl;
         status = WdfIoQueueCreate(device, &ioQCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
         if (!NT_SUCCESS(status)) {
@@ -1429,6 +1441,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     {
         WDF_IO_QUEUE_CONFIG lidQCfg;
         WDF_IO_QUEUE_CONFIG_INIT(&lidQCfg, WdfIoQueueDispatchManual);
+        lidQCfg.PowerManaged = WdfFalse;
         status = WdfIoQueueCreate(device, &lidQCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->LidEventQueue);
         if (!NT_SUCCESS(status)) {
             UkeHallRecordFailure(UKE_HALL_STEP_DEVICE_ADD, status);

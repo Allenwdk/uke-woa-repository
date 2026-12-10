@@ -435,19 +435,6 @@ static NTSTATUS UkeBkltApplyLevelLocked(_Inout_ PUKE_BKLT_CTX Ctx, _In_ uke_u16 
         }
         anyTarget = TRUE;
 
-        if (wantOn && (!Ctx->BlEnabled || (Ctx->SavedReg08[i] & KTZ8866_BL_EN_MASK) == 0U)) {
-            uke_u8 enVal = 0U;
-            Ktz8866ComputeEnableReg08(Ctx->SavedReg08[i], 1, &enVal);
-            st = UkeBkltWriteReg(target, KTZ8866_REG_BL_EN, enVal);
-            if (!NT_SUCCESS(st)) {
-                if (NT_SUCCESS(firstErr)) {
-                    firstErr = st;
-                }
-                continue;
-            }
-            Ctx->SavedReg08[i] = enVal;
-        }
-
         st = UkeBkltWriteReg(target, KTZ8866_REG_BL_LSB, reg04);
         if (!NT_SUCCESS(st)) {
             if (NT_SUCCESS(firstErr)) {
@@ -463,7 +450,18 @@ static NTSTATUS UkeBkltApplyLevelLocked(_Inout_ PUKE_BKLT_CTX Ctx, _In_ uke_u16 
             continue;
         }
 
-        if (!wantOn) {
+        if (wantOn && (!Ctx->BlEnabled || (Ctx->SavedReg08[i] & KTZ8866_BL_EN_MASK) == 0U)) {
+            uke_u8 enVal = 0U;
+            Ktz8866ComputeEnableReg08(Ctx->SavedReg08[i], 1, &enVal);
+            st = UkeBkltWriteReg(target, KTZ8866_REG_BL_EN, enVal);
+            if (!NT_SUCCESS(st)) {
+                if (NT_SUCCESS(firstErr)) {
+                    firstErr = st;
+                }
+                continue;
+            }
+            Ctx->SavedReg08[i] = enVal;
+        } else if (!wantOn) {
             uke_u8 offVal = 0U;
             Ktz8866ComputeEnableReg08(Ctx->SavedReg08[i], 0, &offVal);
             st = UkeBkltWriteReg(target, KTZ8866_REG_BL_EN, offVal);
@@ -906,7 +904,13 @@ static VOID EvtPowerWorkItem(_In_ WDFWORKITEM WorkItem)
         onCnt = ctx->DisplayOnCount;
         didApply = TRUE;
     }
+    BOOLEAN stillDirty = (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
+                          (ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0) != ctx->DisplayState);
     WdfWaitLockRelease(ctx->IoLock);
+
+    if (stillDirty && ctx->PowerWorkItem != NULL) {
+        WdfWorkItemEnqueue(ctx->PowerWorkItem);
+    }
 
     if (didApply) {
         UkeBkltWriteParamDword(L"BkltDisplayState", appliedState);
@@ -1048,7 +1052,6 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     BOOLEAN needProbe = FALSE;
     BOOLEAN needPowerSync = FALSE;
 
-    UNREFERENCED_PARAMETER(PreviousState);
     UkeBkltRecordStep(UKE_BKLT_STEP_D0_ENTRY);
 
     WdfWaitLockAcquire(ctx->IoLock, NULL);
@@ -1056,12 +1059,13 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     if (NT_SUCCESS(status)) {
         needProbe = (!ctx->ProbedOnce);
         if (ctx->BiasDisabledMask != 0U) {
-            ULONG pendingState = (ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0);
             status = UkeBkltTogglePowerReg09Locked(ctx, TRUE);
-            if (NT_SUCCESS(status)) {
-                (void)UkeBkltApplyLevelLocked(ctx,
-                    Ktz8866ComputeDisplayTargetLevel(ctx->UserRawLevel, pendingState));
-            }
+        }
+        if (NT_SUCCESS(status) && ctx->ProbedOnce && PreviousState != WdfPowerDeviceD0) {
+            ULONG pendingState = (ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0);
+            ctx->BlEnabled = FALSE;
+            (void)UkeBkltApplyLevelLocked(ctx,
+                Ktz8866ComputeDisplayTargetLevel(ctx->UserRawLevel, pendingState));
         }
         needPowerSync = ((ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0) != ctx->DisplayState);
     }

@@ -1865,7 +1865,8 @@ static VOID EvtIoDeviceControl(
                 WdfSpinLockAcquire(ctx->PenLock);
                 ctx->PenPalmRejectUntil100ns = deadline;
                 WdfSpinLockRelease(ctx->PenLock);
-                if (ctx->PenPalmRejectEnabled &&
+                if (req->PenInRange != 0U &&
+                    ctx->PenPalmRejectEnabled &&
                     InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
                     UkeTouchEnterPenSuppression(ctx);
                 }
@@ -2560,13 +2561,11 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     PUKE_TOUCH_CTX ctx = UkeTouchGetCtx(Device);
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(PreviousState);
-
     UkeTouchRecordStep(UKE_TOUCH_STEP_D0_ENTRY);
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
     ctx->TrialUsed = FALSE;
     ctx->TrialBaselineFrames = 0;
-    {
+    if (PreviousState == WdfPowerDeviceD3Final) {
         ULONG regPenEn = UkeTouchReadDeviceDword(Device, L"PenEnable", 0U);
         ULONG regPenSw = UkeTouchReadDeviceDword(Device, L"PenSwitchState", UKE_TOUCH_PEN_SWITCH_P81C);
         ULONG regPalm = UkeTouchReadDeviceDword(Device, L"PenPalmReject", 1U);
@@ -2575,6 +2574,13 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         ctx->PenSwitchState = (regPenSw == UKE_TOUCH_PEN_SWITCH_M80P)
             ? UKE_TOUCH_PEN_SWITCH_M80P : UKE_TOUCH_PEN_SWITCH_P81C;
         ctx->PenPalmRejectEnabled = (regPalm != 0U) ? TRUE : FALSE;
+        ctx->PenModeApplied = FALSE;
+        ctx->PenModeAppliedState = 0U;
+        ctx->PenPalmRejectUntil100ns = 0ULL;
+        ctx->PenPalmSuppressing = FALSE;
+        WdfSpinLockRelease(ctx->PenLock);
+    } else {
+        WdfSpinLockAcquire(ctx->PenLock);
         ctx->PenModeApplied = FALSE;
         ctx->PenModeAppliedState = 0U;
         ctx->PenPalmRejectUntil100ns = 0ULL;
@@ -2636,8 +2642,10 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     InterlockedExchange(&ctx->TrimReady, 0);
     InterlockedExchange(&ctx->MissedIrqDuringProbe, 0);
     /* The capture queue remains power-independent. A trial that passed its
-     * readiness check must finish under ReadLock before targets/timers drain. */
+     * readiness check must finish under ReadLock before targets/timers drain.
+     * Lift any active touch contacts so none remain stuck across suspend. */
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
+    UkeTouchReleaseActiveContacts(ctx);
     WdfWaitLockRelease(ctx->ReadLock);
     if (ctx->PollLock != NULL) {
         WdfSpinLockAcquire(ctx->PollLock);

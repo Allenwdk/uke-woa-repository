@@ -641,7 +641,10 @@ static VOID UkePenPanelPollBody(PUKE_PEN_CTX ctx)
     RtlZeroMemory(&sample, sizeof(sample));
 
     if (ctx->HandParseEnabled != FALSE) {
-        UKE_PEN_HAND_CONFIG handConfig = ctx->HandConfig;
+        UKE_PEN_HAND_CONFIG handConfig;
+        WdfSpinLockAcquire(ctx->Lock);
+        handConfig = ctx->HandConfig;
+        WdfSpinLockRelease(ctx->Lock);
         /* Android-verified 0x1D hand-frame path. Only subtype 0x1D reaches
          * UkePenHandFuse; touch (0x03) and posture (0x11) are skipped. */
         RtlZeroMemory(&hand, sizeof(hand));
@@ -1215,6 +1218,14 @@ static VOID EvtIoWaitHaptic(PUKE_PEN_CTX ctx, WDFREQUEST Request, size_t OutputB
     status = WdfRequestForwardToIoQueue(Request, ctx->HapticWaitQueue);
     if (!NT_SUCCESS(status)) {
         WdfRequestComplete(Request, status);
+    } else if (ctx->HapticWorkItem != NULL) {
+        BOOLEAN hasPending = FALSE;
+        WdfSpinLockAcquire(ctx->Lock);
+        hasPending = (!ctx->Stopping && ctx->State.HapticCount != 0U) ? TRUE : FALSE;
+        WdfSpinLockRelease(ctx->Lock);
+        if (hasPending) {
+            WdfWorkItemEnqueue(ctx->HapticWorkItem);
+        }
     }
 }
 

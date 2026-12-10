@@ -3375,12 +3375,23 @@ static NTSTATUS EvtDeviceSelfManagedIoRestart(_In_ WDFDEVICE Device)
     return STATUS_SUCCESS;
 }
 
+static VOID EvtDeviceSelfManagedIoCleanup(_In_ WDFDEVICE Device)
+{
+    PUKE_KBD_CTX ctx = UkeKbdGetCtx(Device);
+    InterlockedExchange(&ctx->DeviceReady, 0);
+    if (ctx->VhfHandle != NULL) {
+        VhfDelete(ctx->VhfHandle, TRUE);
+        ctx->VhfHandle = NULL;
+        ctx->VhfStarted = FALSE;
+    }
+}
+
 static VOID EvtDeviceCleanup(_In_ WDFOBJECT Object)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx((WDFDEVICE)Object);
     InterlockedExchange(&ctx->DeviceReady, 0);
     if (ctx->VhfHandle != NULL) {
-        VhfDelete(ctx->VhfHandle, TRUE);
+        VhfDelete(ctx->VhfHandle, (KeGetCurrentIrql() == PASSIVE_LEVEL) ? TRUE : FALSE);
         ctx->VhfHandle = NULL;
         ctx->VhfStarted = FALSE;
     }
@@ -3497,6 +3508,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     pnpCfg.EvtDeviceD0Exit = EvtDeviceD0Exit;
     pnpCfg.EvtDeviceSelfManagedIoInit = EvtDeviceSelfManagedIoInit;
     pnpCfg.EvtDeviceSelfManagedIoRestart = EvtDeviceSelfManagedIoRestart;
+    pnpCfg.EvtDeviceSelfManagedIoCleanup = EvtDeviceSelfManagedIoCleanup;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCfg);
 
     {
