@@ -243,7 +243,7 @@ static VOID UkePenWriteTelemetry(PUKE_PEN_CTX ctx)
     RtlInitUnicodeString(&name, L"PenLastBodyCode");
     (void)WdfRegistryAssignULong(key, &name, state.LastBodyCode);
     RtlInitUnicodeString(&name, L"PenSqueezeModeEffective");
-    (void)WdfRegistryAssignULong(key, &name, state.SqueezeMode);
+    (void)WdfRegistryAssignULong(key, &name, 0U); /* Barrel Switch */
     RtlInitUnicodeString(&name, L"PenDoubleTapModeEffective");
     (void)WdfRegistryAssignULong(key, &name, state.DoubleTapMode);
     RtlInitUnicodeString(&name, L"PenTouchModeStatus");
@@ -1157,17 +1157,15 @@ static VOID EvtIoGetStatus(PUKE_PEN_CTX ctx, WDFREQUEST Request, size_t OutputBu
 
 static VOID EvtIoReset(PUKE_PEN_CTX ctx, WDFREQUEST Request)
 {
-    uke_u8 doubleTap, slide, haptics, twist, squeeze, model;
+    uke_u8 doubleTap, slide, haptics, twist, model;
     WdfSpinLockAcquire(ctx->Lock);
     doubleTap = ctx->State.DoubleTapMode;
     slide = ctx->State.SlideMode;
     haptics = ctx->State.HapticsEnabled;
     twist = ctx->State.TwistMode;
-    squeeze = ctx->State.SqueezeMode;
     model = ctx->State.BleModel;
     UkePenReset(&ctx->State);
     UkePenSetConfig(&ctx->State, doubleTap, slide, haptics, twist);
-    UkePenSetSqueezeMode(&ctx->State, squeeze);
     ctx->State.BleModel = model;
     InterlockedExchange(&ctx->TouchActiveDesired, 0);
     WdfSpinLockRelease(ctx->Lock);
@@ -1297,9 +1295,6 @@ static VOID EvtIoSetConfig(PUKE_PEN_CTX ctx, WDFREQUEST Request, size_t InputBuf
                     (cfg->ConfigFlags & UKE_PEN_CONFIG_KEEP_DOUBLE_TAP) != 0U
                     ? ctx->State.DoubleTapMode : cfg->DoubleTapMode, cfg->SlideMode,
                     cfg->HapticsEnabled, cfg->TwistMode);
-    if ((cfg->ConfigFlags & UKE_PEN_CONFIG_SET_SQUEEZE_MODE) != 0U) {
-        UkePenSetSqueezeMode(&ctx->State, cfg->SqueezeMode);
-    }
     UkePenBuildReport(&ctx->State, (uke_u64)now, &report);
     UkePenEmitLocked(ctx, &report);
     WdfSpinLockRelease(ctx->Lock);
@@ -1508,14 +1503,12 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
                        (UkePenReadRegistryUlong(ctx, L"PenOnsetWait", 1U) != 0U) ? 1U : 0U);
     UkePenSetConfig(&ctx->State,
                     (uke_u8)UkePenReadRegistryUlong(ctx, L"PenDoubleTapMode",
-                                                    UKE_PEN_DOUBLE_TAP_SHORTCUT),
+                                                    UKE_PEN_DOUBLE_TAP_SECONDARY),
                     (uke_u8)UkePenReadRegistryUlong(ctx, L"PenSlideMode",
                                                     UKE_PEN_SLIDE_RADIAL),
                     (uke_u8)UkePenReadRegistryUlong(ctx, L"PenHapticsEnabled", 1U),
                     (uke_u8)UkePenReadRegistryUlong(ctx, L"PenTwistMode",
                                                     UKE_PEN_TWIST_DEFAULT));
-    UkePenSetSqueezeMode(&ctx->State,
-                        (uke_u8)UkePenReadRegistryUlong(ctx, L"PenSqueezeMode", UKE_PEN_SQUEEZE_SHORTCUT));
     ctx->TouchPenModeStatus = STATUS_DEVICE_NOT_READY;
     ctx->TouchActiveStatus = STATUS_DEVICE_NOT_READY;
 
@@ -1607,7 +1600,7 @@ static NTSTATUS EvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetS
     WdfSpinLockAcquire(ctx->Lock);
     ctx->Stopping = TRUE;
     ctx->HandWasPresent = FALSE;
-    UkePenCancelSqueeze(&ctx->State);
+    UkePenReleaseSideButtons(&ctx->State);
     ctx->State.LastBodyCode = 0U;
     InterlockedExchange(&ctx->TouchActiveDesired, 0);
     InterlockedExchange(&ctx->DeviceReady, 0);
