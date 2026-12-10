@@ -3511,6 +3511,15 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
 
     UkeKbdRecordStep(UKE_KBD_STEP_DEVICE_ADD);
 
+    {
+        DECLARE_CONST_UNICODE_STRING(devName, L"\\Device\\UkeKbd");
+        status = WdfDeviceInitAssignName(DeviceInit, &devName);
+        if (!NT_SUCCESS(status)) {
+            UkeKbdRecordFailure(UKE_KBD_STEP_DEVICE_ADD, status);
+            return status;
+        }
+    }
+
     status = WdfDeviceInitAssignSDDLString(DeviceInit, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
     if (!NT_SUCCESS(status)) {
         UkeKbdRecordFailure(UKE_KBD_STEP_DEVICE_ADD, status);

@@ -1036,8 +1036,8 @@
     },
     {
       "path": "drivers/uke-kbd/src/uke_kbd.c",
-      "bytes": 142962,
-      "sha256": "e8cec94b845f1719374300ecfc53028be398fdb47fc84677cd8e2a3c00b3880b"
+      "bytes": 143245,
+      "sha256": "1901e3dde6a8defab4f7c249b3702a68874e50a22621cd362a73a28c6b1be6b6"
     },
     {
       "path": "drivers/uke-kbd/src/uke_kbd_proto.c",
