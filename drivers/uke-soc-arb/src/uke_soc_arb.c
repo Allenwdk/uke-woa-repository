@@ -116,7 +116,7 @@ static void KmWrite32(void *base, uke_u32 off, uke_u32 val)
 static void KmDelayUs(void *ctx, uke_u32 us)
 {
     UNREFERENCED_PARAMETER(ctx);
-    if (us >= 50U && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+    if (us >= 2000U && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         LARGE_INTEGER delay;
         delay.QuadPart = -((LONGLONG)us * 10LL);
         KeDelayExecutionThread(KernelMode, FALSE, &delay);

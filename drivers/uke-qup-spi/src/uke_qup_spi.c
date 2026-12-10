@@ -1744,7 +1744,6 @@ static NTSTATUS UkeSpiSeDmaRunSegment(
     deadlineTicks = (freq.QuadPart > 0) ? ((LONGLONG)UKE_SPI_TIMEOUT_MS * freq.QuadPart) / 1000LL : 0LL;
 
     {
-        uke_u32 pollIter = 0U;
         for (;;) {
             uke_u32 ts = hasTx ? UkeRead32(Ctx, UKE_SE_DMA_TX_IRQ_STAT) : 0U;
             uke_u32 rs = hasRx ? UkeRead32(Ctx, UKE_SE_DMA_RX_IRQ_STAT) : 0U;
@@ -1793,14 +1792,10 @@ static NTSTATUS UkeSpiSeDmaRunSegment(
                 status = STATUS_IO_TIMEOUT;
                 break;
             }
-            pollIter++;
-            if (pollIter > 200U && KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                LARGE_INTEGER delay;
-                delay.QuadPart = -1000LL; /* 100 us yield on long DMA transfers */
-                (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
-            } else {
-                KeStallExecutionProcessor(1U);
-            }
+            /* Avoid KeDelayExecutionThread for sub-ms SPI DMA waits: Windows rounds
+             * relative sleeps up to the system timer tick (~15.6 ms), which drops
+             * 144 Hz touch frames during fast swipes. */
+            KeStallExecutionProcessor(1U);
         }
     }
 

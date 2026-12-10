@@ -1513,18 +1513,10 @@ static NTSTATUS UkeBtInitializeRadio(_In_ PUKE_BT_CTX Ctx)
     (void)UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U, evt, sizeof(evt), &evtLen);
 
     {
-        /* Derive a locally-administered BD_ADDR unique per boot/device rather than a
-         * single hardcoded address shared across all Pad 7 units. */
-        LARGE_INTEGER pc = KeQueryPerformanceCounter(NULL);
-        ULONG seed = (ULONG)(pc.LowPart ^ pc.HighPart ^ (ULONG)(ULONG_PTR)Ctx);
-        uke_bt_u8 bdAddr[6];
-        bdAddr[0] = 0x02U; /* locally administered unicast */
-        bdAddr[1] = 0x67U;
-        bdAddr[2] = 0x50U;
-        bdAddr[3] = (uke_bt_u8)((seed >> 16U) & 0xFFU);
-        bdAddr[4] = (uke_bt_u8)((seed >> 8U) & 0xFFU);
-        bdAddr[5] = (uke_bt_u8)((seed & 0xFFU) | 0x01U);
-        wlen = UkeBtBuildWriteBdAddrCmd(bdAddr, wire, sizeof(wire));
+        /* Keep a stable locally-administered unicast BD_ADDR across boots so Windows
+         * BTHPORT pairing keys remain valid and the MSB stays unicast after byte swap. */
+        static const uke_bt_u8 kBdAddr[6] = { 0x02U, 0x67U, 0x50U, 0x76U, 0x75U, 0x01U };
+        wlen = UkeBtBuildWriteBdAddrCmd(kBdAddr, wire, sizeof(wire));
         (void)UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U, evt, sizeof(evt), &evtLen);
     }
 
