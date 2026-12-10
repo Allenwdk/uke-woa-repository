@@ -1325,12 +1325,20 @@ static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
     BOOLEAN eventSeen = FALSE;
     ULONG lastPollMs = 0U;
 
-    if (!ctx->Arb.Connected) {
-        NTSTATUS arbSt = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_ADSP, "uke-adsp", 15000U);
-        if (!NT_SUCCESS(arbSt)) {
-            ctx->LastError = (UINT32)arbSt;
-            UkeAdspFlushTelemetry(ctx);
-            PsTerminateSystemThread(arbSt);
+    while (!ctx->Arb.Connected) {
+        NTSTATUS arbSt = UkeArbClientConnect(&ctx->Arb, &GUID_UKE_ARB_CLIENT_ADSP, "uke-adsp");
+        if (NT_SUCCESS(arbSt)) {
+            break;
+        }
+        ctx->LastError = (UINT32)arbSt;
+        UkeAdspFlushTelemetry(ctx);
+        if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0) {
+            PsTerminateSystemThread(STATUS_CANCELLED);
+            return;
+        }
+        timeout.QuadPart = -500LL * 10000LL; /* 500 ms */
+        if (KeWaitForSingleObject(&ctx->StopEvent, Executive, KernelMode, FALSE, &timeout) == STATUS_WAIT_0) {
+            PsTerminateSystemThread(STATUS_CANCELLED);
             return;
         }
     }

@@ -404,11 +404,14 @@ static uint32_t HandleAppsStd(
         if (got < 0) {
             return UKE_FRPC_AEE_EFAILED;
         }
+        if ((uint32_t)got < allocSize) {
+            memset(chunkBuf + (uint32_t)got, 0, allocSize - (uint32_t)got);
+        }
         Srv->ReadBytes += (uint32_t)got;
         WrLe32(primOut + 0U, (uint32_t)got);
         WrLe32(primOut + 4U, ((uint32_t)got < allocSize) ? 1U : 0U);
         out[0].Ptr = primOut;  out[0].Len = 8U;
-        out[1].Ptr = chunkBuf; out[1].Len = (uint32_t)got;
+        out[1].Ptr = chunkBuf; out[1].Len = allocSize;
         *OutWireLen = UkeFrpcEncodeOutbufs((OutBufs >= 2U) ? 2U : 1U, out, OutWire, OutWireCap);
         return UKE_FRPC_AEE_SUCCESS;
     }
