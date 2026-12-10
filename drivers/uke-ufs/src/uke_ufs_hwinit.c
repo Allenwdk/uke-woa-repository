@@ -738,9 +738,17 @@ static BOOLEAN UkeUfsSubmitInternalRuntime(
 ) {
     ULONG bit = 1u << Slot;
     ULONG elapsedUs = 0u;
+    BOOLEAN ok;
 
-    /* Do not touch UFS_REG_IS at runtime so concurrent SCSI slots 0..30 keep their UTRCS IRQ. */
+    if ((InterlockedOr((volatile LONG *)&Ext->ActiveSlotMask, (LONG)bit) & (LONG)bit) != 0) {
+        return FALSE;
+    }
+
+    /* Do not touch UFS_REG_IS at runtime so concurrent SCSI slots 0..30 keep their UTRCS IRQ.
+     * Clear the UTRD interrupt bit (Dw0 bit 24) because this internal slot is polled. */
+    Ext->Utrl[Slot].Dw0 &= ~(1u << 24);
     if ((UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & bit) != 0u) {
+        InterlockedAnd((volatile LONG *)&Ext->ActiveSlotMask, ~(LONG)bit);
         return FALSE;
     }
     UkeUfsMemBarrier();
@@ -748,13 +756,16 @@ static BOOLEAN UkeUfsSubmitInternalRuntime(
     while ((UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & bit) != 0u) {
         if (elapsedUs >= TimeoutUs) {
             UkeUfsRegWrite(Ext, UFS_REG_UTRLCLR, ~bit);
+            InterlockedAnd((volatile LONG *)&Ext->ActiveSlotMask, ~(LONG)bit);
             return FALSE;
         }
         StorPortStallExecution(25u);
         elapsedUs += 25u;
     }
     UkeUfsMemBarrier();
-    return ((Ext->Utrl[Slot].Dw2 & 0xFFu) == UFS_TRD_OCS_SUCCESS);
+    ok = ((Ext->Utrl[Slot].Dw2 & 0xFFu) == UFS_TRD_OCS_SUCCESS);
+    InterlockedAnd((volatile LONG *)&Ext->ActiveSlotMask, ~(LONG)bit);
+    return ok;
 }
 
 static BOOLEAN UkeUfsReadDescriptorRuntime(
@@ -870,10 +881,10 @@ static VOID UkeUfsRpmbClearUnitAttention(_In_ PUKE_UFS_EXTENSION Ext) {
     uint8_t senseCdb[6];
     UkeUfsMemZero(senseCdb, sizeof(senseCdb));
     senseCdb[0] = 0x03u; /* REQUEST SENSE */
-    senseCdb[4] = 18u;
+    senseCdb[4] = 20u;   /* 4-byte aligned PRDT length per UFSHCI spec */
     if (Ext->RpmbBounceVirt != NULL) {
         UkeUfsMemZero(Ext->RpmbBounceVirt, 32u);
-        (VOID)UkeUfsRpmbScsiCmd(Ext, senseCdb, sizeof(senseCdb), UFS_TRD_DD_READ, 18u, NULL, NULL);
+        (VOID)UkeUfsRpmbScsiCmd(Ext, senseCdb, sizeof(senseCdb), UFS_TRD_DD_READ, 20u, NULL, NULL);
     }
 }
 
@@ -1057,9 +1068,10 @@ ULONG UkeUfsGptWriteLbas(
     cdb[7] = (uint8_t)((Hdr->BlockCount >> 8) & 0xFFu);
     cdb[8] = (uint8_t)(Hdr->BlockCount & 0xFFu);
 
-    if (!UkeUfsIsWriteAllowed((uint8_t)Ext->Config.ReadOnlyMode, (uint8_t)Hdr->Lun,
-                              cdb, (uint8_t)sizeof(cdb), (uint8_t)Ext->Config.WriteAllowLun,
-                              Ext->Config.WriteAllowStartLba, Ext->Config.WriteAllowEndLba)) {
+    /* GPT metadata range and LUN 0 write-enable checks above govern this path;
+     * ReadOnlyMode must still be 0 (enforced by UkeUfsCanWriteLun). Do not apply
+     * the Windows data-partition LBA window check here because GPT lives at LBA 0..33 / tail. */
+    if (Ext->Config.ReadOnlyMode != 0u) {
         return UKE_UFS_GPT_ERR_DENIED;
     }
 
