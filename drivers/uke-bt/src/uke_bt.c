@@ -664,7 +664,7 @@ static NTSTATUS UkeBtUartWriteSync(_In_ PUKE_BT_CTX Ctx, _In_reads_(Len) const u
             }
             break;
         }
-        if (spins < 20U || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        if (spins < 200U || KeGetCurrentIrql() != PASSIVE_LEVEL) {
             KeStallExecutionProcessor(10U);
             spins++;
         } else {
@@ -695,7 +695,7 @@ static NTSTATUS UkeBtUartWriteSync(_In_ PUKE_BT_CTX Ctx, _In_reads_(Len) const u
                 UkeBtAbortTxCmd(Ctx);
                 return STATUS_IO_TIMEOUT;
             }
-            if (spins < 20U || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+            if (spins < 200U || KeGetCurrentIrql() != PASSIVE_LEVEL) {
                 KeStallExecutionProcessor(10U);
                 spins++;
             } else {
@@ -713,7 +713,7 @@ static NTSTATUS UkeBtUartWriteSync(_In_ PUKE_BT_CTX Ctx, _In_reads_(Len) const u
             UkeBtAbortTxCmd(Ctx);
             return STATUS_IO_TIMEOUT;
         }
-        if (spins < 20U || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        if (spins < 200U || KeGetCurrentIrql() != PASSIVE_LEVEL) {
             KeStallExecutionProcessor(10U);
             spins++;
         } else {
@@ -1170,16 +1170,24 @@ static NTSTATUS UkeBtSendCmdWaitEvt(
     }
 
     deadline = KeQueryInterruptTime() + ((ULONGLONG)TimeoutMs * 10000ULL);
-    while (!Ctx->SyncGotEvt) {
-        (void)UkeBtUartDrainRx(Ctx);
-        if (Ctx->SyncGotEvt) {
-            break;
+    {
+        ULONG spins = 0U;
+        while (!Ctx->SyncGotEvt) {
+            (void)UkeBtUartDrainRx(Ctx);
+            if (Ctx->SyncGotEvt) {
+                break;
+            }
+            if (KeQueryInterruptTime() >= deadline) {
+                Ctx->SyncWaitActive = FALSE;
+                return STATUS_IO_TIMEOUT;
+            }
+            if (spins < 200U || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+                KeStallExecutionProcessor(10U);
+                spins++;
+            } else {
+                UkeBtSleepMs(1U);
+            }
         }
-        if (KeQueryInterruptTime() >= deadline) {
-            Ctx->SyncWaitActive = FALSE;
-            return STATUS_IO_TIMEOUT;
-        }
-        UkeBtSleepMs(1U);
     }
 
     if (OutEvt != NULL && OutEvtCap >= Ctx->SyncEvtLen) {
