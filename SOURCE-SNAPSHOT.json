@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-10T18:43:00",
+  "generated_at": "2026-12-10T18:44:10",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 415,
@@ -632,7 +632,7 @@
     {
       "path": "drivers/uke-camera/uke_camera.inf",
       "size": 3787,
-      "sha256": "ba6f105d34191d7b6e58ff93ddbdb51f2e49f5e1425518a8ed39b101c74503cc"
+      "sha256": "b7d2d45083be3d43c9d263abe23076460568c5b8d057c30e43159fcd9c5dd8cb"
     },
     {
       "path": "drivers/uke-gpio/README.md",
