@@ -776,6 +776,21 @@ static DWORD WINAPI SscWorkerThread(_In_ LPVOID Param)
         }
     }
 
+    /* Best-effort SSC disable for any active streams while we exclusively own AdspHandle. */
+    if (dev->AdspHandle != INVALID_HANDLE_VALUE && dev->AdspHandle != NULL && dev->SscFound) {
+        for (UINT32 k = 0U; k < UKE_SENSOR_COUNT; ++k) {
+            PUKE_SENSOR_CTX s = dev->Sensors[k];
+            if (s != NULL && s->StreamActive && s->SuidFound) {
+                uint8_t pb[64];
+                uint32_t pbLen = UkeSscEncodeDisableReq(s->Suid, pb, sizeof(pb));
+                if (pbLen > 0U) {
+                    (void)SendSscPbRequest(dev, pb, pbLen);
+                }
+                s->StreamActive = FALSE;
+            }
+        }
+    }
+
     HeapFree(GetProcessHeap(), 0, rxReq);
     HeapFree(GetProcessHeap(), 0, rxRsp);
     return 0;
@@ -2127,20 +2142,9 @@ static NTSTATUS EvtDeviceD0Exit(
     PUKE_DEV_CTX dev = UkeGetDevCtx(Device);
     UNREFERENCED_PARAMETER(TargetState);
 
-    /* Send SSC disable requests for active streams before tearing down worker threads. */
-    if (dev->AdspHandle != INVALID_HANDLE_VALUE && dev->AdspHandle != NULL && dev->SscFound) {
-        for (UINT32 k = 0U; k < UKE_SENSOR_COUNT; ++k) {
-            PUKE_SENSOR_CTX s = dev->Sensors[k];
-            if (s != NULL && s->StreamActive && s->SuidFound) {
-                uint8_t pb[64];
-                uint32_t pbLen = UkeSscEncodeDisableReq(s->Suid, pb, sizeof(pb));
-                if (pbLen > 0U) {
-                    (void)SendSscPbRequest(dev, pb, pbLen);
-                }
-                s->StreamActive = FALSE;
-            }
-        }
-    }
+    /* Never issue synchronous IOCTLs on dev->AdspHandle here while SscWorkerThread
+     * is blocked in ReceiveQrtr on the same synchronous handle (FileObject->Lock deadlock).
+     * SscWorkerThread sends best-effort SSC disable requests as it exits. */
     StopWorkerThreads(dev);
     return STATUS_SUCCESS;
 }

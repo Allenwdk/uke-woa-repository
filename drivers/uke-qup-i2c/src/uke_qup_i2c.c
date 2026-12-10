@@ -1375,7 +1375,7 @@ static VOID UkeI2cProcessTransferList(
 )
 {
     PUKE_I2C_DEV_CTX ctx = UkeI2cGetDevCtx(Controller);
-    if (ctx == NULL || InterlockedCompareExchange(&ctx->InD0, 0, 0) == 0) {
+    if (ctx == NULL || !ctx->EngineUsable || InterlockedCompareExchange(&ctx->InD0, 0, 0) == 0) {
         SpbRequestComplete(Request, STATUS_DEVICE_NOT_READY);
         return;
     }
@@ -1730,7 +1730,7 @@ static NTSTATUS EvtDevicePrepareHardware(
                 UkeI2cWriteParamDword(L"I2c3PrepDmaIfEn", dmaIfEnRo);
             }
             ctx->EngineUsable = FALSE;
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
+            return STATUS_SUCCESS;
         }
 
         /* Safe after all 5 wrap+SE clock domains unhalted & engine verified HLOS non-GSI I2C. */

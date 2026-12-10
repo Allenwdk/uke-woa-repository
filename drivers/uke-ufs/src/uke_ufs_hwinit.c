@@ -739,11 +739,10 @@ static BOOLEAN UkeUfsSubmitInternalRuntime(
     ULONG bit = 1u << Slot;
     ULONG elapsedUs = 0u;
     BOOLEAN ok = FALSE;
-    STOR_LOCK_HANDLE lockHandle;
 
-    StorPortAcquireSpinLock(Ext, InterruptLock, NULL, &lockHandle);
+    /* StorSynchronizeHalfDuplex already serializes HwStartIo with HwInterrupt under
+     * StorPort's InterruptLock; acquiring InterruptLock here recursively deadlocks. */
     if ((Ext->ActiveSlotMask & bit) != 0u || (UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & bit) != 0u) {
-        StorPortReleaseSpinLock(Ext, &lockHandle);
         return FALSE;
     }
     Ext->ActiveSlotMask |= bit;
@@ -752,14 +751,11 @@ static BOOLEAN UkeUfsSubmitInternalRuntime(
     Ext->Utrl[Slot].Dw0 &= ~(1u << 24);
     UkeUfsMemBarrier();
     UkeUfsRegWrite(Ext, UFS_REG_UTRLDBR, bit);
-    StorPortReleaseSpinLock(Ext, &lockHandle);
 
     while ((UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & bit) != 0u) {
         if (elapsedUs >= TimeoutUs) {
-            StorPortAcquireSpinLock(Ext, InterruptLock, NULL, &lockHandle);
             UkeUfsRegWrite(Ext, UFS_REG_UTRLCLR, ~bit);
             Ext->ActiveSlotMask &= ~bit;
-            StorPortReleaseSpinLock(Ext, &lockHandle);
             return FALSE;
         }
         StorPortStallExecution(25u);
@@ -767,9 +763,7 @@ static BOOLEAN UkeUfsSubmitInternalRuntime(
     }
     UkeUfsMemBarrier();
     ok = ((Ext->Utrl[Slot].Dw2 & 0xFFu) == UFS_TRD_OCS_SUCCESS);
-    StorPortAcquireSpinLock(Ext, InterruptLock, NULL, &lockHandle);
     Ext->ActiveSlotMask &= ~bit;
-    StorPortReleaseSpinLock(Ext, &lockHandle);
     return ok;
 }
 
