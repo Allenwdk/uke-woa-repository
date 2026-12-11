@@ -618,15 +618,15 @@ int UkeBtPatchNvmBuffer(
     return 1;
 }
 
-uke_bt_s32 UkeBtStartRadio(void *Context, UKE_BT_RADIO_INIT Init, UKE_BT_RADIO_RESET Reset)
+uke_bt_s32 UkeBtStartRadio(void *Context, UKE_BT_RADIO_INIT Init, UKE_BT_RADIO_RESET Reset, uke_bt_s32 CancelStatus)
 {
     uke_bt_s32 status = Init(Context);
-    if (status >= 0) {
+    if (status >= 0 || status == CancelStatus) {
         return status;
     }
     Reset(Context);
     status = Init(Context);
-    if (status < 0) {
+    if (status < 0 && status != CancelStatus) {
         Reset(Context);
     }
     return status;

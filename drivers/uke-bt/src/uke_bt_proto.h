@@ -118,7 +118,7 @@ typedef struct _UKE_BT_IBS_STATE {
 typedef uke_bt_s32 (*UKE_BT_RADIO_INIT)(void *Context);
 typedef void (*UKE_BT_RADIO_RESET)(void *Context);
 
-uke_bt_s32 UkeBtStartRadio(void *Context, UKE_BT_RADIO_INIT Init, UKE_BT_RADIO_RESET Reset);
+uke_bt_s32 UkeBtStartRadio(void *Context, UKE_BT_RADIO_INIT Init, UKE_BT_RADIO_RESET Reset, uke_bt_s32 CancelStatus);
 uke_bt_u32 UkeBtRxWatchdogDelay(const UKE_BT_IBS_STATE *Ibs, int IrqHealthy, int Activity);
 
 void UkeBtIbsReceive(UKE_BT_IBS_STATE *State, uke_bt_u8 Byte);

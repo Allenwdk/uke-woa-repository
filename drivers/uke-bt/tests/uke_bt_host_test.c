@@ -549,17 +549,24 @@ static int TestD0Recovery(void)
 {
     RESUME_FAKE recover = {{-1, 0}, 0U, 0U, 1};
     RESUME_FAKE fail = {{-1, -2}, 0U, 0U, 0};
+    const uke_bt_s32 cancelled = -3;
+    RESUME_FAKE cancel = {{-3, 0}, 0U, 0U, 0};
+    RESUME_FAKE cancelRetry = {{-1, -3}, 0U, 0U, 0};
     RESUME_FAKE first = {{0, -1}, 0U, 0U, 0};
     UKE_BT_IBS_STATE ibs = {UkeBtIbsHostAsleep, 0};
 
     ResetForResume(&recover); /* D0Exit */
     assert(recover.Powered == 0 && recover.Resets == 1U);
-    assert(UkeBtStartRadio(&recover, TryResume, ResetForResume) == 0);
+    assert(UkeBtStartRadio(&recover, TryResume, ResetForResume, cancelled) == 0);
     assert(recover.Starts == 2U && recover.Resets == 2U && recover.Powered == 1);
-    assert(UkeBtStartRadio(&fail, TryResume, ResetForResume) == -2);
+    assert(UkeBtStartRadio(&fail, TryResume, ResetForResume, cancelled) == -2);
     assert(fail.Starts == 2U && fail.Resets == 2U && fail.Powered == 0);
-    assert(UkeBtStartRadio(&first, TryResume, ResetForResume) == 0);
+    assert(UkeBtStartRadio(&first, TryResume, ResetForResume, cancelled) == 0);
     assert(first.Starts == 1U && first.Resets == 0U);
+    assert(UkeBtStartRadio(&cancel, TryResume, ResetForResume, cancelled) == cancelled);
+    assert(cancel.Starts == 1U && cancel.Resets == 0U);
+    assert(UkeBtStartRadio(&cancelRetry, TryResume, ResetForResume, cancelled) == cancelled);
+    assert(cancelRetry.Starts == 2U && cancelRetry.Resets == 1U);
     assert(UkeBtRxWatchdogDelay(&ibs, 1, 0) == 1500U);
     assert(UkeBtRxWatchdogDelay(&ibs, 0, 0) == 500U);
     assert(UkeBtRxWatchdogDelay(&ibs, 1, 1) == 500U);
