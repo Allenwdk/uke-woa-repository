@@ -133,8 +133,13 @@ typedef struct _UKE_PEN_CONFIG_INFO {
     UCHAR SlideMode;
     UCHAR HapticsEnabled;
     UCHAR TwistMode;
-    ULONG Reserved[3];
+    ULONG ConfigFlags;
+    UCHAR Reserved[8]; /* Former squeeze shortcut mode occupied the first byte. */
 } UKE_PEN_CONFIG_INFO, *PUKE_PEN_CONFIG_INFO;
+
+/* Zero flags retain the original v2 configuration request semantics. */
+/* Flag 0x00000001 was the squeeze shortcut override and is ignored. */
+#define UKE_PEN_CONFIG_KEEP_DOUBLE_TAP   0x00000002U
 
 /* v1 bridge queried status with a 240-byte buffer.  Accept it and truncate
  * the v2 status rather than failing the old binary's --selftest. */

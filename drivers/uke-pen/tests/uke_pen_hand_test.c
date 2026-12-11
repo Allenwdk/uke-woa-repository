@@ -378,6 +378,38 @@ static void TestCentiDegreeAndPanelCalibration(void)
     CHECK(r.tilt_x_centi != 0 || r.tilt_y_centi != 0);
 }
 
+static void TestSideButtonAfterPanelLeavesRange(void)
+{
+    UKE_PEN_HAND_CONFIG cfg = UkePenHandDefaultConfig();
+    UKE_PEN_HAND_RESULT hand;
+    UKE_PEN_STATE pen;
+    UKE_PEN_REPORT report;
+    const uke_u8 doubleTap = 0x58U, release = 0U;
+
+    cfg.model = UKE_PEN_MODEL_P81C;
+    MakeHandFrame(1U, UKE_PEN_HAND_MARKER_HOVER);
+    PutTip(20U, 5U, 900, 3U, 30U, 900);
+    CHECK_EQ(UkePenHandParseEx(g_frame, sizeof g_frame, &cfg, 0U, &hand), 1);
+    CHECK_EQ(hand.valid, 1U);
+    CHECK_EQ(hand.hover, 1U);
+    UkePenReset(&pen);
+    pen.BleModel = UKE_PEN_MODEL_P81C;
+    (void)UkePenHandFuse(&pen, hand.valid, hand.hover, hand.x, hand.y,
+                         hand.tilt_x, hand.tilt_y, 10U * UKE_PEN_MS, &report);
+    CHECK_EQ(report.InRange, 1U);
+    (void)UkePenTick(&pen, 100U * UKE_PEN_MS, &report);
+    CHECK_EQ(report.InRange, 0U);
+    CHECK_EQ(UkePenBleAccept(&pen, 2U, &doubleTap, 1U, 110U * UKE_PEN_MS), 1);
+    UkePenBuildReport(&pen, 110U * UKE_PEN_MS, &report);
+    CHECK_EQ(report.SecondaryBarrel, 0U);
+    CHECK_EQ(pen.AuxCount, 0U);
+    CHECK_EQ(UkePenBleAccept(&pen, 2U, &release, 1U, 120U * UKE_PEN_MS), 1);
+    (void)UkePenHandFuse(&pen, hand.valid, hand.hover, hand.x, hand.y,
+                         hand.tilt_x, hand.tilt_y, 130U * UKE_PEN_MS, &report);
+    CHECK_EQ(report.InRange, 1U);
+    CHECK_EQ(report.SecondaryBarrel, 0U);
+}
+
 int main(void)
 {
     TestConstants();
@@ -387,6 +419,7 @@ int main(void)
     TestPresenceHysteresis();
     TestTiltLutAndRotation();
     TestCentiDegreeAndPanelCalibration();
+    TestSideButtonAfterPanelLeavesRange();
 
     printf("UKE_PEN_HAND_TEST checks=%u failures=%u\n", g_checks, g_failures);
     if (g_failures == 0U) {
