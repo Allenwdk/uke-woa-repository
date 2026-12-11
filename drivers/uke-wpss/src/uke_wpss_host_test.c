@@ -3629,6 +3629,7 @@ typedef struct _MOCK_STAGE1_ENV {
     UINT32         VdevStartSeen;
     UINT32         VdevUpSeen;
     UINT32         VdevDownSeen;
+    UINT32        DropStopResponse;
     UINT32         VdevStopSeen;
     UINT32         PeerCreateSeen;
     UINT32         PeerDeleteSeen;
@@ -3809,7 +3810,9 @@ static void MockS1ProcessCe3(MOCK_STAGE1_ENV *env)
                   "WMI_VDEV_STOP_CMDID 12 B exact TLV");
             WriteLe32(stopped, 0U, UKE_WMITLV_SET_HDR(0x0026U, 4U));
             WriteLe32(stopped, 4U, 0U);
-            MockS1InjectWmiEvt(env, UKE_WMI_VDEV_STOPPED_EVENTID, stopped, sizeof(stopped));
+            if (!env->DropStopResponse) {
+                MockS1InjectWmiEvt(env, UKE_WMI_VDEV_STOPPED_EVENTID, stopped, sizeof(stopped));
+            }
         } else if (cmdId == UKE_WMI_PEER_ASSOC_CMDID) {
             UINT32 nLeg = ReadLe32(body, 72U);
             UINT32 nHt  = ReadLe32(body, 76U);
@@ -4794,6 +4797,16 @@ static void TestStage1StaWmiAndDp(void)
             cp.IsMfp = 0U;
         }
 
+        /* A STOPPED from a previous operation cannot authorize peer deletion. */
+        {
+            UINT32 deletes = env.PeerDeleteSeen;
+            env.DropStopResponse = 1U;
+            wmi->VdevStoppedReceived = 1U;
+            rc = UkeWmiDisconnectSta(wmi, 0U, kTargetBssid, 3U);
+            MockS1ProcessCe3(&env);
+            CHECK(rc == UKE_WMI_ERR_VDEV_STOP_TIMEOUT && env.PeerDeleteSeen == deletes,
+                  "disconnect propagates a missing STOPPED before peer delete");
+        }
         /* Invalid arg checks */
         CHECK(UkeWmiSendInstallKey(wmi, NULL) == UKE_WMI_ERR_INVALID_ARG &&
               UkeDpTransmitEthFrame(dp, 0U, NULL, 0U, 7U, 0U, 0U, 0U, NULL) == UKE_DP_ERR_INVALID_ARG &&

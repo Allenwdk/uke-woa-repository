@@ -217,6 +217,7 @@ typedef struct _UKE_WIFI_DEV_CTX {
     ULONG               QueueDepth;
     UKE_WIFI_CMD_NODE   *ActiveCmd;
     volatile LONG       Suspending;
+    volatile LONG       TeardownActive;
     volatile LONG       AdapterGeneration;
     LONG                LostAdapterGeneration;
     BOOLEAN             PortCreated;
@@ -331,7 +332,7 @@ static VOID UkeWifiInitTlvCtx(_In_ const UKE_WIFI_DEV_CTX *DevCtx, _Out_ TLV_CON
         : WDI_VERSION_LATEST;
 }
 
-static VOID UkeWifiSendRawIndication(
+static NDIS_STATUS UkeWifiSendRawIndication(
     _In_ WDFDEVICE Device,
     _In_ UINT16 IndicationId,
     _In_ WDI_PORT_ID PortId,
@@ -347,7 +348,7 @@ static VOID UkeWifiSendRawIndication(
     NTSTATUS ntStatus;
 
     if (GeneratedBufWithReservedHdr == NULL || TotalBufLen < sizeof(WDI_MESSAGE_HEADER)) {
-        return;
+        return NDIS_STATUS_INVALID_DATA;
     }
 
     hdr = (WDI_MESSAGE_HEADER *)GeneratedBufWithReservedHdr;
@@ -360,7 +361,7 @@ static VOID UkeWifiSendRawIndication(
 
     ntStatus = WdfMemoryCreate(WDF_NO_OBJECT_ATTRIBUTES, NonPagedPoolNx, UKE_WIFI_POOL_TAG, TotalBufLen, &mem, &memBuf);
     if (!NT_SUCCESS(ntStatus) || mem == NULL || memBuf == NULL) {
-        return;
+        return NDIS_STATUS_RESOURCES;
     }
 
     RtlCopyMemory(memBuf, GeneratedBufWithReservedHdr, TotalBufLen);
@@ -368,6 +369,8 @@ static VOID UkeWifiSendRawIndication(
      * WDFMEMORY here races the framework's asynchronous consumer and was the
      * crash after scan completion. Ownership transfers with the call. */
     WifiDeviceReceiveIndication(Device, IndicationId, mem);
+    UkeWpssRecord(Device, UkeLogIndicate, IndicationId, TransactionId);
+    return NDIS_STATUS_SUCCESS;
 }
 
 static VOID UkeWifiSendEmptyTaskComplete(
@@ -465,7 +468,7 @@ static VOID UkeWifiUpdateAdapterLinkState(
     WdfObjectDereference(adapter);
 }
 
-static VOID UkeWifiIndicateDisassociation(
+static NDIS_STATUS UkeWifiIndicateDisassociation(
     _In_ PUKE_WIFI_DEV_CTX DevCtx,
     _In_ WDI_PORT_ID PortId,
     _In_reads_bytes_(6) const UINT8 Bssid[6],
@@ -478,7 +481,7 @@ static VOID UkeWifiIndicateDisassociation(
     UINT8 *genBuf = NULL;
 
     if (DevCtx == NULL || DevCtx->Device == NULL || Bssid == NULL) {
-        return;
+        return NDIS_STATUS_INVALID_DATA;
     }
 
     UkeWifiInitTlvCtx(DevCtx, &tlvCtx);
@@ -492,7 +495,7 @@ static VOID UkeWifiIndicateDisassociation(
             &tlvCtx,
             &genLen,
             &genBuf) == NDIS_STATUS_SUCCESS && genBuf != NULL) {
-        UkeWifiSendRawIndication(
+        NDIS_STATUS status = UkeWifiSendRawIndication(
             DevCtx->Device,
             WDI_INDICATION_DISASSOCIATION,
             PortId,
@@ -502,7 +505,9 @@ static VOID UkeWifiIndicateDisassociation(
             genLen
         );
         FreeGenerated(genBuf);
+        return status;
     }
+    return NDIS_STATUS_FAILURE;
 }
 
 static VOID UkeWifiClearConnectionState(
@@ -541,7 +546,6 @@ static VOID UkeWifiClearConnectionState(
     DevCtx->CsaTargetFreqMhz = 0U;
     DevCtx->CsaTargetCenter1Mhz = 0U;
     DevCtx->CsaCount = 0U;
-    DevCtx->PrivacyExemptionCount = 0U;
     KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
 
     if (DevCtx->RxRing != NULL) {
@@ -1577,9 +1581,6 @@ static NTSTATUS UkeWifiBootStack(_In_ PUKE_WIFI_DEV_CTX DevCtx, ULONG Attempt)
     UkeWifiSignalPoll(DevCtx->Device);
 
     if (NT_SUCCESS(status)) {
-        ULONG macLo;
-        ULONG macHi;
-
         /*
          * The boot may have completed while a close/release/F2B shutdown was
          * starting. A successful UkeWpssWifiBootStack is not enough: if the
@@ -1596,14 +1597,6 @@ static NTSTATUS UkeWifiBootStack(_In_ PUKE_WIFI_DEV_CTX DevCtx, ULONG Attempt)
         }
 
         UkeWpssWifiGetPermanentMac(DevCtx->Device, DevCtx->PermanentMac);
-        macLo = ((ULONG)DevCtx->PermanentMac[0]) |
-                ((ULONG)DevCtx->PermanentMac[1] << 8U) |
-                ((ULONG)DevCtx->PermanentMac[2] << 16U) |
-                ((ULONG)DevCtx->PermanentMac[3] << 24U);
-        macHi = ((ULONG)DevCtx->PermanentMac[4]) |
-                ((ULONG)DevCtx->PermanentMac[5] << 8U);
-        UkeWpssWifiWriteDiag(L"WifiWmiMacLo", macLo);
-        UkeWpssWifiWriteDiag(L"WifiWmiMacHi", macHi);
         NETADAPTER adapter = UkeWifiReferenceAdapter(DevCtx);
         if (adapter != NULL) {
             NET_ADAPTER_LINK_LAYER_ADDRESS macAddr;
@@ -1628,7 +1621,7 @@ static NTSTATUS UkeWifiBootStack(_In_ PUKE_WIFI_DEV_CTX DevCtx, ULONG Attempt)
             UkeWpssWifiWriteDiag(L"WifiD0LinkLossPublished", DevCtx->LostLinkOnSuspend.Connected ? 2U : 1U);
         }
         UkeWifiIndicateRadioStatus(DevCtx);
-        UkeWifiDumpDiag(DevCtx, "BOOT_OK", macLo, macHi);
+        UkeWifiDumpDiag(DevCtx, "BOOT_OK", Attempt, DevCtx->AdapterGeneration);
         return STATUS_SUCCESS;
     }
 
@@ -1797,56 +1790,45 @@ static VOID UkeWifiHandleTaskDeletePort(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ cons
     );
 }
 
-static VOID UkeWifiDisconnectIfConnected(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UINT16 ReasonCode)
+/* The StateLock winner owns both the peer teardown and the sole notification.
+ * Keep per-port settings across a peer transition. The WDI disassociation
+ * indication must precede DISCONNECT_COMPLETE even for host-initiated loss. */
+static NDIS_STATUS UkeWifiDisconnectIfConnected(
+    PUKE_WIFI_DEV_CTX DevCtx,
+    UINT16 ReasonCode,
+    WDI_ASSOC_STATUS Reason = WDI_ASSOC_STATUS_DISASSOCIATED_BY_HOST)
 {
-    BOOLEAN wasConnected;
-    UINT8 bssid[6];
-    KIRQL oldIrql;
-
-    KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
-    wasConnected = DevCtx->Connected;
-    RtlCopyMemory(bssid, DevCtx->ConnectedBssid, 6U);
-    DevCtx->Connected = FALSE;
-    DevCtx->PtkInstalled = 0U;
-    DevCtx->GtkInstalled = 0U;
-    DevCtx->IgtkInstalled = 0U;
-    DevCtx->ConnectedMissedScans = 0U;
-    DevCtx->CsaPending = FALSE;
-    DevCtx->CsaWorkQueued = FALSE;
-    DevCtx->CsaTargetFreqMhz = 0U;
-    DevCtx->CsaCount = 0U;
-    DevCtx->InstalledHwEncType = UKE_DP_TX_ENC_NO_CIPHER;
-    KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
-
-    if (wasConnected) {
-        ULONG discNum = (ULONG)InterlockedIncrement(&DevCtx->DisconnectCount);
-        UINT32 discRc = UKE_WMI_OK;
-        UkeWifiDumpDiag(DevCtx, "DISC_PRE", discNum, (ULONG)ReasonCode);
-        UkeWifiUpdateAdapterLinkState(DevCtx, FALSE, 0ULL);
-        InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
-        UkeWifiSignalPoll(DevCtx->Device);
-        if (UkeWpssWifiLock(DevCtx->Device) == STATUS_SUCCESS) {
-            UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
-            if (wmi != NULL && wmi->WmiReadyReceived != 0U) {
-                discRc = UkeWmiDisconnectSta(wmi, 0U, bssid, ReasonCode);
-            }
-            UkeWpssWifiUnlock(DevCtx->Device);
-        } else {
-            /* Timed out on a wedged control lock: never block the WDI work item. */
-            discRc = UKE_WMI_ERR_NOT_READY;
-            UkeWpssWifiWriteDiag(L"WifiDiscLockTo", 1U);
-        }
-        InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
-        UkeWifiSignalPoll(DevCtx->Device);
-        UkeWifiDumpDiag(DevCtx, "DISC_POST", discNum, discRc);
+    UKE_WIFI_LOST_LINK lost;
+    UkeWifiClearConnectionState(DevCtx, &lost);
+    if (!lost.Connected) {
+        return NDIS_STATUS_SUCCESS;
     }
+
+    InterlockedIncrement(&DevCtx->DisconnectCount);
+    InterlockedExchange(&DevCtx->ControlOpBusy, 1L);
+    UkeWifiSignalPoll(DevCtx->Device);
+    UINT32 rc = UKE_WMI_ERR_NOT_READY;
+    if (UkeWpssWifiLock(DevCtx->Device) == STATUS_SUCCESS) {
+        UKE_WMI_CTX *wmi = UkeWpssWifiGetWmiCtx(DevCtx->Device);
+        rc = UkeWmiDisconnectSta(wmi, 0U, lost.Bssid, ReasonCode);
+        UkeWpssWifiUnlock(DevCtx->Device);
+    }
+    InterlockedExchange(&DevCtx->ControlOpBusy, 0L);
+    UkeWifiSignalPoll(DevCtx->Device);
+    UkeWpssRecord(DevCtx->Device, UkeLogDisconnect, (ULONG)Reason, rc);
+    if (DevCtx->Releasing || DevCtx->D0Suspended) {
+        return NDIS_STATUS_REQUEST_ABORTED;
+    }
+    UkeWifiUpdateAdapterLinkState(DevCtx, FALSE, 0ULL);
+    NDIS_STATUS status = UkeWifiIndicateDisassociation(DevCtx, lost.PortId, lost.Bssid, Reason);
+    return rc == UKE_WMI_OK ? status : NDIS_STATUS_FAILURE;
 }
 
 static VOID UkeWifiHandleTaskDot11Reset(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const UKE_WIFI_CMD_NODE *Node)
 {
     KIRQL oldIrql;
 
-    UkeWifiDisconnectIfConnected(DevCtx, 3U); /* DEAUTH_LEAVING */
+    NDIS_STATUS result = UkeWifiDisconnectIfConnected(DevCtx, 3U); /* DEAUTH_LEAVING */
 
     if (DevCtx->RxRing != NULL) {
         KeAcquireSpinLock(&DevCtx->RxRingLock, &oldIrql);
@@ -1859,7 +1841,7 @@ static VOID UkeWifiHandleTaskDot11Reset(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ cons
         WDI_INDICATION_DOT11_RESET_COMPLETE,
         Node->Header.PortId,
         Node->Header.TransactionId,
-        NDIS_STATUS_SUCCESS
+        result
     );
 }
 
@@ -2053,37 +2035,11 @@ static VOID UkeWifiHandleTaskScan(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const UKE_
         }
 
         if (triggerOutOfRange) {
-            TLV_CONTEXT tlvCtx;
-            WDI_INDICATION_DISASSOCIATION_PARAMETERS disParams;
-            ULONG genLen = 0U;
-            UINT8 *genBuf = NULL;
-
-            UkeWifiDisconnectIfConnected(DevCtx, 3U);
+            UkeWifiDisconnectIfConnected(DevCtx, 3U, WDI_ASSOC_STATUS_UNREACHABLE);
             if (DevCtx->BssCache != NULL) {
                 KeAcquireSpinLock(&DevCtx->BssLock, &oldIrql);
                 (VOID)UkeWifiBssCachePruneStale(DevCtx->BssCache, nowUs, 0ULL, 1U, 1U, NULL);
                 KeReleaseSpinLock(&DevCtx->BssLock, oldIrql);
-            }
-            UkeWifiInitTlvCtx(DevCtx, &tlvCtx);
-            RtlZeroMemory(&disParams, sizeof(disParams));
-            RtlCopyMemory(disParams.DisconnectIndicationParameters.MacAddress.Address, connBssid, 6U);
-            disParams.DisconnectIndicationParameters.DisassociationWABIReason = WDI_ASSOC_STATUS_UNREACHABLE;
-            if (GenerateWdiIndicationDisassociationFromIhv(
-                    &disParams,
-                    (ULONG)sizeof(WDI_MESSAGE_HEADER),
-                    &tlvCtx,
-                    &genLen,
-                    &genBuf) == NDIS_STATUS_SUCCESS && genBuf != NULL) {
-                UkeWifiSendRawIndication(
-                    DevCtx->Device,
-                    WDI_INDICATION_DISASSOCIATION,
-                    Node->Header.PortId,
-                    0U,
-                    NDIS_STATUS_SUCCESS,
-                    genBuf,
-                    genLen
-                );
-                FreeGenerated(genBuf);
             }
         }
 
@@ -2973,14 +2929,14 @@ static VOID UkeWifiHandleTaskDisconnect(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ cons
         }
     }
 
-    UkeWifiDisconnectIfConnected(DevCtx, reasonCode);
+    NDIS_STATUS result = UkeWifiDisconnectIfConnected(DevCtx, reasonCode);
 
     UkeWifiSendEmptyTaskComplete(
         DevCtx->Device,
         WDI_INDICATION_DISCONNECT_COMPLETE,
         Node->Header.PortId,
         Node->Header.TransactionId,
-        NDIS_STATUS_SUCCESS
+        result
     );
 }
 
@@ -3411,12 +3367,21 @@ static VOID UkeWifiHandleInternalCsaSwitch(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ W
     }
 }
 
+/* WiFiCx can submit teardown tasks after self-managed I/O has suspended.
+ * D0Exit, not self-managed suspend, closes this lane and drains every task. */
+static BOOLEAN UkeWifiIsTeardown(UINT16 id)
+{
+    return id == WDI_TASK_DISCONNECT || id == WDI_TASK_DOT11_RESET ||
+           id == WDI_TASK_DELETE_PORT || id == WDI_TASK_CLOSE;
+}
+
 static VOID UkeWifiRetireCmd(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UKE_WIFI_CMD_NODE *Node)
 {
     KIRQL irql;
     KeAcquireSpinLock(&DevCtx->CmdListLock, &irql);
     if (DevCtx->ActiveCmd == Node) {
         DevCtx->ActiveCmd = NULL;
+        InterlockedExchange(&DevCtx->TeardownActive, 0L);
         InterlockedExchange(&DevCtx->ConnectAbortRequested, 0L);
         UkeWpssRecord(DevCtx->Device, UkeLogFinish, Node->MessageId, Node->Header.TransactionId);
     }
@@ -3470,6 +3435,7 @@ static VOID UkeWifiEvtCmdWorkItem(_In_ WDFWORKITEM WorkItem)
             continue;
         }
         devCtx->ActiveCmd = node;
+        InterlockedExchange(&devCtx->TeardownActive, UkeWifiIsTeardown(node->MessageId));
         UkeWpssRecord(device, UkeLogTake, node->MessageId, node->Header.TransactionId);
         KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
 
@@ -3649,47 +3615,9 @@ static VOID UkeWifiEvtCmdWorkItem(_In_ WDFWORKITEM WorkItem)
                     NDIS_STATUS_NOT_SUPPORTED
                 );
                 break;
-            case UKE_WIFI_INTERNAL_AP_DEAUTH: {
-                UINT8 bssid[6];
-                BOOLEAN wasConn;
-                KIRQL sIrql;
-
-                KeAcquireSpinLock(&devCtx->StateLock, &sIrql);
-                wasConn = devCtx->Connected;
-                RtlCopyMemory(bssid, devCtx->ConnectedBssid, 6U);
-                KeReleaseSpinLock(&devCtx->StateLock, sIrql);
-
-                if (wasConn) {
-                    TLV_CONTEXT tlvCtx;
-                    WDI_INDICATION_DISASSOCIATION_PARAMETERS disParams;
-                    ULONG genLen = 0U;
-                    UINT8 *genBuf = NULL;
-
-                    UkeWifiDisconnectIfConnected(devCtx, 3U);
-                    UkeWifiInitTlvCtx(devCtx, &tlvCtx);
-                    RtlCopyMemory(disParams.DisconnectIndicationParameters.MacAddress.Address, bssid, 6U);
-                    disParams.DisconnectIndicationParameters.DisassociationWABIReason = WDI_ASSOC_STATUS_UNREACHABLE;
-
-                    if (GenerateWdiIndicationDisassociationFromIhv(
-                            &disParams,
-                            (ULONG)sizeof(WDI_MESSAGE_HEADER),
-                            &tlvCtx,
-                            &genLen,
-                            &genBuf) == NDIS_STATUS_SUCCESS && genBuf != NULL) {
-                        UkeWifiSendRawIndication(
-                            devCtx->Device,
-                            WDI_INDICATION_DISASSOCIATION,
-                            node->Header.PortId,
-                            0U,
-                            NDIS_STATUS_SUCCESS,
-                            genBuf,
-                            genLen
-                        );
-                        FreeGenerated(genBuf);
-                    }
-                }
+            case UKE_WIFI_INTERNAL_AP_DEAUTH:
+                UkeWifiDisconnectIfConnected(devCtx, 3U, WDI_ASSOC_STATUS_UNREACHABLE);
                 break;
-            }
             default:
                 break;
             }
@@ -3792,6 +3720,7 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
     KIRQL oldIrql;
 
     InterlockedIncrement(&devCtx->CmdCount);
+    UkeWpssRecord(Device, UkeLogReceive, msgId, outLen);
 
     if (buf == NULL || inLen < sizeof(WDI_MESSAGE_HEADER)) {
         WifiRequestComplete(SendRequest, STATUS_INVALID_PARAMETER, 0U);
@@ -3825,7 +3754,7 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
         WifiRequestComplete(SendRequest, STATUS_SUCCESS, (UINT)sizeof(*hdr));
         return;
     }
-    if (devCtx->D0Suspended || (devCtx->Suspending && msgId != WDI_TASK_CLOSE)) {
+    if (devCtx->D0Suspended || (devCtx->Suspending && !UkeWifiIsTeardown(msgId))) {
         WifiRequestComplete(SendRequest, STATUS_DEVICE_NOT_READY, 0U);
         return;
     }
@@ -3922,7 +3851,7 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
 
     node->PendingRequest = SendRequest;
     KeAcquireSpinLock(&devCtx->CmdListLock, &oldIrql);
-    if (devCtx->ShutdownQuiesce || (devCtx->Suspending && msgId != WDI_TASK_CLOSE) ||
+    if (devCtx->ShutdownQuiesce || (devCtx->Suspending && !UkeWifiIsTeardown(msgId)) ||
         InterlockedCompareExchange(&devCtx->D0Suspended, 0L, 0L) != 0L ||
         InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) != 0L) {
         KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
@@ -4685,7 +4614,7 @@ static NTSTATUS UkeWifiRegisterCapabilities(_In_ WDFDEVICE Device)
  * Cleanup & Lifecycle Hooks Exported to uke_wpss.c
  * ========================================================================= */
 
-static VOID UkeWifiDrainPendingCmds(_In_ PUKE_WIFI_DEV_CTX DevCtx, BOOLEAN KeepClose = FALSE)
+static VOID UkeWifiDrainPendingCmds(_In_ PUKE_WIFI_DEV_CTX DevCtx, BOOLEAN KeepTeardown = FALSE)
 {
     LIST_ENTRY cancelled;
     KIRQL irql;
@@ -4696,7 +4625,7 @@ static VOID UkeWifiDrainPendingCmds(_In_ PUKE_WIFI_DEV_CTX DevCtx, BOOLEAN KeepC
     for (PLIST_ENTRY link = DevCtx->CmdListHead.Flink; link != &DevCtx->CmdListHead;) {
         UKE_WIFI_CMD_NODE *item = CONTAINING_RECORD(link, UKE_WIFI_CMD_NODE, Link);
         link = link->Flink;
-        if (KeepClose && item->MessageId == WDI_TASK_CLOSE) {
+        if (KeepTeardown && UkeWifiIsTeardown(item->MessageId)) {
             item->Generation = DevCtx->Generation;
             continue;
         }
@@ -5132,7 +5061,8 @@ extern "C" BOOLEAN UkeWifiCommandsQuiescing(_In_ WDFDEVICE Device)
 {
     PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx(Device);
     return devCtx != NULL &&
-           (InterlockedCompareExchange(&devCtx->Suspending, 0L, 0L) != 0L ||
+           ((InterlockedCompareExchange(&devCtx->Suspending, 0L, 0L) != 0L &&
+             InterlockedCompareExchange(&devCtx->TeardownActive, 0L, 0L) == 0L) ||
             InterlockedCompareExchange(&devCtx->ConnectAbortRequested, 0L, 0L) != 0L ||
             InterlockedCompareExchange(&devCtx->CloseQueued, 0L, 0L) != 0L ||
             InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) != 0L ||

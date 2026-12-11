@@ -4416,8 +4416,7 @@ static NTSTATUS UkeWpssEvtD0Entry(
     KeReleaseSpinLock(&ctx->LifeLock, irql);
     UkeWpssRecord(Device, UkeLogEnter, (ULONG)PreviousState, 0U);
 
-    /* Clear suspend/release gates; actual WPSS stack rebuild on resume runs in
-     * EvtD0EntryPostInterruptsEnabled once IPCC/WDOG/CE interrupts are enabled. */
+    /* Retained adapters wait for SelfManagedIoRestart before scheduling boot. */
     UkeWifiOnD0Entry(Device);
 
     /* Best-effort telemetry snapshot (short 2 s bound; never stall or fail D0Entry
@@ -4450,8 +4449,7 @@ static NTSTATUS UkeWpssEvtD0PostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DE
     UkeWpssUpdateLpassLocked(ctx, FALSE);
     WdfWaitLockRelease(ctx->LpassLock);
 
-    /* Rebuild WPSS stack (PIL/SMMU/QMI/WMI/DP) and restart PollThread when
-     * resuming from D0Exit; no-op on initial boot before EvtCreateAdapter. */
+    /* Validate the preceding drain before allowing framework queues to resume. */
     wifiSt = UkeWifiOnD0EntryPostInterruptsEnabled(Device);
     if (!NT_SUCCESS(wifiSt)) {
         UKE_TRACE_POWER(g_UkeWpssTrace, "D0PostIrqResumeFail", (ULONG)PreviousState, wifiSt);
@@ -5079,7 +5077,7 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
 
     {
         const UKE_WPSS_DIAG_DWORD fresh[] = {
-            { L"WifiDriverVer", 0x02002500U },
+            { L"WifiDriverVer", 0x02002501U },
             { L"WifiInstanceLo", (ULONG)ctx->Instance },
             { L"WifiInstanceHi", (ULONG)(ctx->Instance >> 32U) },
             { L"WifiD0Number", ctx->Life.D0 },

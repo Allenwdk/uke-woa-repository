@@ -4935,6 +4935,9 @@ UINT32 UkeWmiDisconnectSta(
         return UKE_WMI_ERR_WDOG_FIRED;
     }
 
+    if (UkeWmiScanQuiescing(ctx)) {
+        return UKE_WMI_ERR_SCAN_QUIESCED;
+    }
     ctx->ConnectCaptureActive = 0U;
     UkeWmiEnsureValidMac(ctx);
 
@@ -4952,17 +4955,27 @@ UINT32 UkeWmiDisconnectSta(
     ctx->ConnectedChanFreqMhz = 0U;
 
     /* Stock wma_delete_peer_on_vdev_stop order: VDEV_STOP -> wait STOPPED -> PEER_DELETE -> wait PEER_DELETE_RESP (0x6003) -> VDEV_DOWN */
+    if (UkeWmiScanQuiescing(ctx)) {
+        return UKE_WMI_ERR_SCAN_QUIESCED;
+    }
     rc = UkeWmiSendVdevStop(ctx, vdevId);
     if (rc != UKE_WMI_OK) {
         return rc;
     }
-    (void)UkeWmiWaitVdevStopped(ctx, 1500U);
+    rc = UkeWmiWaitVdevStopped(ctx, 1500U);
+    if (rc != UKE_WMI_OK) {
+        return rc;
+    }
     ctx->PeerDeleteRespReceived = 0U;
     rc = UkeWmiSendPeerDelete(ctx, vdevId, bssid);
     if (rc != UKE_WMI_OK) {
         return rc;
     }
-    (void)UkeWmiWaitForFlag(ctx, &ctx->PeerDeleteRespReceived, 150U, UKE_WMI_OK);
+    /* PEER_DELETE_RESP is optional on this target. Cancellation is not. */
+    rc = UkeWmiWaitForFlag(ctx, &ctx->PeerDeleteRespReceived, 150U, UKE_WMI_OK);
+    if (rc != UKE_WMI_OK) {
+        return rc;
+    }
     UkeWmiDrainForMs(ctx, 20U);
-    return UkeWmiSendVdevDown(ctx, vdevId);
+    return UkeWmiScanQuiescing(ctx) ? UKE_WMI_ERR_SCAN_QUIESCED : UkeWmiSendVdevDown(ctx, vdevId);
 }

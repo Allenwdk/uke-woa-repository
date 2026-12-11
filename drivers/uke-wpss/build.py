@@ -497,6 +497,18 @@ def check_command_completion_on_suspend() -> None:
     drain = extract_c_function(cx, r"static\s+VOID\s+UkeWifiDrainPendingCmds\s*\(")
     if "WifiRequestComplete(node->PendingRequest, STATUS_CANCELLED" not in drain:
         raise RuntimeError("Suspending must complete queued WDI requests with cancellation")
+    teardown = extract_c_function(cx, r"static\s+BOOLEAN\s+UkeWifiIsTeardown\s*\(")
+    for task in ("DISCONNECT", "DOT11_RESET", "DELETE_PORT", "CLOSE"):
+        if f"WDI_TASK_{task}" not in teardown:
+            raise RuntimeError(f"Suspend must keep the WDI teardown path for {task}")
+    if "UkeWifiIsTeardown(item->MessageId)" not in drain or "UkeWifiIsTeardown(msgId)" not in queue:
+        raise RuntimeError("Admission and suspend drain must share WDI teardown policy")
+    disc = extract_c_function(cx, r"static\s+NDIS_STATUS\s+UkeWifiDisconnectIfConnected\s*\(")
+    if not disc.index("UkeWifiClearConnectionState") < disc.index("UkeWmiDisconnectSta") < disc.index("UkeWifiIndicateDisassociation"):
+        raise RuntimeError("Clear peer state and finish teardown before notifying WiFiCx")
+    task = extract_c_function(cx, r"static\s+VOID\s+UkeWifiHandleTaskDisconnect\s*\(")
+    if task.index("UkeWifiDisconnectIfConnected") > task.index("WDI_INDICATION_DISCONNECT_COMPLETE"):
+        raise RuntimeError("Disassociation must precede DISCONNECT_COMPLETE")
 
 def check_baseline_bss_semantics() -> None:
     cx = (ROOT / "src/uke_wpss_wificx.cpp").read_text(encoding="utf-8")
