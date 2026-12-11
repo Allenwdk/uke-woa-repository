@@ -29,6 +29,12 @@
 #define UKE_WPSS_DIAG_STEP_CLOSE_ENTER          0x110U
 #define UKE_WPSS_DIAG_STEP_CLOSE_PRE_SHUTDOWN   0x111U
 #define UKE_WPSS_DIAG_STEP_CLOSE_POST_SHUTDOWN  0x112U
+#define UKE_WPSS_DIAG_STEP_D0EXIT_ENTER         0x113U
+#define UKE_WPSS_DIAG_STEP_D0EXIT_POST_DISC     0x114U
+#define UKE_WPSS_DIAG_STEP_D0EXIT_POST_STOP     0x115U
+#define UKE_WPSS_DIAG_STEP_D0EXIT_DEGRADED      0x116U
+#define UKE_WPSS_DIAG_STEP_D0ENTRY_RESUME_FAIL  0x117U
+#define UKE_WPSS_DIAG_STEP_WDOG_RESTART         0x118U
 #define UKE_WPSS_DIAG_STEP_CMD_QUIESCE_TIMEOUT  0x12EU
 
 /*
@@ -37,9 +43,13 @@
  *    stopped on release, so a BootStack in flight cannot restart polling;
  *  - the poll-thread stop wait covers one 20 s ctx->Lock wait plus a 2 s poll
  *    iteration and margin.
+ *  - D0Exit uses much tighter bounds so power-down IRPs never block for 35 s+.
  */
 #define UKE_WPSS_CMD_QUIESCE_TIMEOUT_MS         10000U
 #define UKE_WPSS_POLL_STOP_TIMEOUT_MS           25000U
+#define UKE_WPSS_D0EXIT_QUIESCE_TIMEOUT_MS      2000U
+#define UKE_WPSS_D0EXIT_POLL_STOP_TIMEOUT_MS    3000U
+#define UKE_WPSS_D0EXIT_SHUTDOWN_BUDGET_MS     12000U
 
 #ifdef UKE_KERNEL_BUILD
 
@@ -91,6 +101,9 @@ NTSTATUS UkeWifiOnPrepareHardware(_In_ WDFDEVICE Device);
 VOID UkeWifiSignalPoll(_In_ WDFDEVICE Device);
 BOOLEAN UkeWpssWifiNeedsPollRetry(_In_ WDFDEVICE Device);
 VOID UkeWifiOnD0Entry(_In_ WDFDEVICE Device);
+NTSTATUS UkeWifiOnD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device);
+VOID UkeWifiOnD0Exit(_In_ WDFDEVICE Device);
+VOID UkeWifiOnWdogFault(_In_ WDFDEVICE Device);
 /* Release-side teardown, in this exact order:
  *   1. UkeWifiQuiesceCmdWorkItem()  (bounded UKE_WPSS_CMD_QUIESCE_TIMEOUT_MS)
  *   2. UkeWifiStopPollThread()      (bounded UKE_WPSS_POLL_STOP_TIMEOUT_MS)
@@ -140,10 +153,15 @@ VOID UkeWpssWifiRegisterLinkLostCallback(
 );
 
 /* Full WPSS boot (PowerOn -> PIL -> SMMU -> QMI Mission -> WMI Init + DP UMAC/HTT + TxPools) */
+NTSTATUS UkeWpssWifiPublishReady(_In_ WDFDEVICE Device);
 NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device);
 
 /* Clean WPSS shutdown (WMI/DP/CE/QMI/SMMU/PIL/Power) */
 VOID UkeWpssWifiShutdownStack(_In_ WDFDEVICE Device);
+NTSTATUS UkeWpssWifiShutdownStackEx(_In_ WDFDEVICE Device, _In_ ULONG BudgetMs);
+
+/* Immediately disable BAR MMIO access across all IRQLs (including DISPATCH_LEVEL TX). */
+VOID UkeWpssWifiDisableBarMmio(_In_ WDFDEVICE Device);
 
 /* Control-path lock (PASSIVE_LEVEL only, bounded 20 s). Re-checks
  * ShutdownInProgress after acquiring; STATUS_DEVICE_BUSY on timeout or when a

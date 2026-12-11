@@ -2136,7 +2136,8 @@ UINT32 UkeDpPollAndReplenish(UKE_DP_STATE *dp)
     UINT32 i;
     UINT32 burst;
 
-    if (dp == 0 || dp->UmacInitialized == 0U || dp->HttAttached == 0U || dp->BarVa == 0) {
+    if (dp == 0 || dp->UmacInitialized == 0U || dp->HttAttached == 0U || dp->BarVa == 0 ||
+        UkeDpWdogFired(dp) != 0) {
         return 0U;
     }
 
@@ -2214,6 +2215,9 @@ static UINT32 UkeDpReadUmacHpTp(
 )
 {
     UINT32 val = 0U;
+    if (UkeDpWdogFired(dp) != 0) {
+        return fallbackVal;
+    }
     if (UkeDpReadRawUmacHpTp(dp, ringId, &val) != 0U) {
         return val;
     }
@@ -2297,24 +2301,28 @@ void UkeDpTeardown(UKE_DP_STATE *dp)
         return;
     }
 
-    if (dp->UmacInitialized != 0U && dp->BarVa != 0) {
+    if (dp->UmacInitialized != 0U) {
+        int barSafe = (dp->BarVa != 0 && UkeDpWdogFired(dp) == 0) ? 1 : 0;
         for (i = 0U; i < dp->UmacRingCount && i < UKE_DP_UMAC_MAX_RINGS; ++i) {
             UKE_DP_UMAC_RING *r = &dp->UmacRings[i];
-            UINT32 misc;
             if (r->Initialized == 0U) {
                 continue;
             }
-            misc = UkeDpRead32(dp->BarVa, r->Reg0BarOff + UKE_SRNG_REG_MISC);
-            misc &= ~(UKE_SRNG_MISC_RING_ENABLE | 0x1U);
-            UkeDpWrite32(dp->BarVa, r->Reg0BarOff + UKE_SRNG_REG_MISC, misc);
-            UkeDpWrite32(dp->BarVa, r->Reg0BarOff + UKE_SRNG_REG_MSI1_BASE_MSB, 0U);
-            UkeDpWrite32(dp->BarVa, r->Reg0BarOff + UKE_SRNG_REG_MSI1_BASE_LSB, 0U);
-            UkeDpWrite32(dp->BarVa, r->Reg0BarOff + UKE_SRNG_REG_MSI1_DATA, 0U);
-            UkeDpWrite32(dp->BarVa, r->Reg1BarOff + UKE_SRNG_REG1_HP, 0U);
-            UkeDpWrite32(dp->BarVa, r->Reg1BarOff + UKE_SRNG_REG1_TP, 0U);
+            if (barSafe != 0) {
+                UINT32 misc = UkeDpRead32(dp->BarVa, r->Reg0BarOff + UKE_SRNG_REG_MISC);
+                misc &= ~(UKE_SRNG_MISC_RING_ENABLE | 0x1U);
+                UkeDpWrite32(dp->BarVa, r->Reg0BarOff + UKE_SRNG_REG_MISC, misc);
+                UkeDpWrite32(dp->BarVa, r->Reg0BarOff + UKE_SRNG_REG_MSI1_BASE_MSB, 0U);
+                UkeDpWrite32(dp->BarVa, r->Reg0BarOff + UKE_SRNG_REG_MSI1_BASE_LSB, 0U);
+                UkeDpWrite32(dp->BarVa, r->Reg0BarOff + UKE_SRNG_REG_MSI1_DATA, 0U);
+                UkeDpWrite32(dp->BarVa, r->Reg1BarOff + UKE_SRNG_REG1_HP, 0U);
+                UkeDpWrite32(dp->BarVa, r->Reg1BarOff + UKE_SRNG_REG1_TP, 0U);
+            }
             r->Initialized = 0U;
         }
-        UkeDpBarrierSt();
+        if (barSafe != 0) {
+            UkeDpBarrierSt();
+        }
     }
 
     for (i = 0U; i < UKE_DP_LMAC_RING_COUNT; ++i) {
@@ -2614,6 +2622,9 @@ UINT32 UkeDpTransmitEthFrameEx(
     }
     if (dp->UmacInitialized == 0U || dp->BarVa == 0) {
         return UKE_DP_ERR_NOT_INIT;
+    }
+    if (UkeDpWdogFired(dp) != 0) {
+        return UKE_DP_ERR_WDOG_FIRED;
     }
     if (ethLen > UKE_DP_TX_BUF_SIZE) {
         return UKE_DP_ERR_FRAME_TOO_LARGE;

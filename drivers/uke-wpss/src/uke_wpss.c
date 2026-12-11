@@ -69,6 +69,8 @@ static const GUID GUID_UKE_ARB_CLIENT_WPSS = {
 #define UKE_WPSS_F2B_POST_RESERVE_MS        5000U
 /* A single poll-thread iteration (16 WMI RX pumps + one DP poll) is bounded. */
 #define UKE_WPSS_POLL_ITERATION_BUDGET_MS   2000U
+/* Poll thread lock acquire bound: short enough that D0Exit/StopPoll exits promptly. */
+#define UKE_WPSS_POLL_LOCK_TIMEOUT_MS       1000U
 
 /* Lock-timeout / F2B-shutdown DiagStep sub-codes (written WITHOUT ctx->Lock). */
 #define UKE_WPSS_DIAG_STEP_PREPARE_LOCK_TIMEOUT   0x120U
@@ -151,12 +153,15 @@ typedef struct _UKE_WPSS_CTX {
      * the PAS_SHUTDOWN SMC); BootStack/Poll must not touch a half-torn stack.
      * ShutdownInProgress is a transient hint: every path clears it. */
     volatile LONG           ShutdownInProgress;
-    /* Set when a shutdown lost ctx->Lock after the PAS_SHUTDOWN SMC, so the
-     * stack is partially torn down and must not be used until a fresh
-     * EvtPrepareHardware. Kept separate so ShutdownInProgress can be cleared
-     * on every path without allowing BootStack to run on a broken stack. */
-    volatile LONG           StackInvalid;
+    /* A later shutdown must finish before boot or runtime I/O may proceed. */
+    volatile LONG           ShutdownIncomplete;
     volatile LONG           PollLockTimeouts;
+    /* Gates BAR access once the shutdown owner stops the rings. Firmware
+     * watchdogs independently fence BAR access through WdogIrqCount. */
+    volatile LONG           BarMmioDisabled;
+    volatile LONG           WifiIoReady;
+    volatile LONG           D0Exited;
+    WDFWORKITEM             WdogWorkItem;
 
     /* Connected WCN0 interrupts (slot 0 = IPCC 0x105, 1 = wdog 0xE8, 2..11 = CE0..CE9) */
     UINT32                  IrqConnectedCount;
@@ -227,6 +232,7 @@ typedef struct _UKE_WPSS_CTX {
     volatile LONG           IpccAopIrqCount;
     volatile LONG           IpccWpssIrqCount;
     volatile LONG           WdogIrqCount;
+    volatile LONG           WdogBootBaseline;
     volatile LONG           TotalCeIrqCount;
     volatile LONG           CeIrqCount[UKE_WPSS_F2B_CE_IRQ_SLOTS];
 
@@ -332,9 +338,8 @@ static NTSTATUS UkeWpssAcquireLockTimed(_In_ PUKE_WPSS_CTX Ctx, _In_ ULONG Milli
  * so the pre-lock check in BootStack/the WDI layer is only a fast-path hint.
  * The authoritative check happens here, after acquisition: either we see the
  * flag and bail with STATUS_DEVICE_BUSY (releasing the lock), or the
- * orchestrator must wait for this holder before it can start. StackInvalid is
- * a persistent "a shutdown lost the lock mid-teardown" marker cleared only by
- * EvtPrepareHardware.
+ * orchestrator must wait for this holder before it can start. An incomplete
+ * shutdown remains fenced until a subsequent attempt finishes teardown.
  */
 static NTSTATUS UkeWpssAcquireLockChecked(_In_ PUKE_WPSS_CTX Ctx, _In_ ULONG Milliseconds)
 {
@@ -348,16 +353,46 @@ static NTSTATUS UkeWpssAcquireLockChecked(_In_ PUKE_WPSS_CTX Ctx, _In_ ULONG Mil
         return status;
     }
     if (InterlockedCompareExchange(&Ctx->ShutdownInProgress, 0L, 0L) != 0L ||
-        InterlockedCompareExchange(&Ctx->StackInvalid, 0L, 0L) != 0L) {
+        InterlockedCompareExchange(&Ctx->ShutdownIncomplete, 0L, 0L) != 0L) {
         WdfWaitLockRelease(Ctx->Lock);
         return STATUS_DEVICE_BUSY;
     }
     return STATUS_SUCCESS;
 }
 
+/* Read the baseline first so an IRQ racing the check stays visible. */
+static BOOLEAN UkeWpssHasNewWatchdog(_In_ PUKE_WPSS_CTX Ctx)
+{
+    LONG baseline = InterlockedCompareExchange(&Ctx->WdogBootBaseline, 0L, 0L);
+    return InterlockedCompareExchange(&Ctx->WdogIrqCount, 0L, 0L) != baseline;
+}
+
+static BOOLEAN UkeWpssIsBarAccessBlocked(_In_ PUKE_WPSS_CTX Ctx)
+{
+    return InterlockedCompareExchange(&Ctx->BarMmioDisabled, 0L, 0L) != 0L ||
+           UkeWpssHasNewWatchdog(Ctx) || Ctx->BarVa == NULL;
+}
+
+static BOOLEAN UkeWpssWifiRuntimeBlocked(_In_ PUKE_WPSS_CTX Ctx)
+{
+    return InterlockedCompareExchange(&Ctx->D0Exited, 0L, 0L) != 0L ||
+           InterlockedCompareExchange(&Ctx->WifiIoReady, 0L, 0L) == 0L ||
+           InterlockedCompareExchange(&Ctx->ShutdownInProgress, 0L, 0L) != 0L ||
+           InterlockedCompareExchange(&Ctx->ShutdownIncomplete, 0L, 0L) != 0L ||
+           UkeWpssIsBarAccessBlocked(Ctx);
+}
+
+static UINT64 UkeWpssF2bDeadlineFromNowMs(_In_ ULONG BudgetMs)
+{
+    if (BudgetMs == 0U) {
+        BudgetMs = 1U;
+    }
+    return (UINT64)KeQueryInterruptTime() + ((UINT64)BudgetMs * 10000ULL);
+}
+
 static UINT64 UkeWpssF2bDeadlineFromNow(VOID)
 {
-    return (UINT64)KeQueryInterruptTime() + ((UINT64)UKE_WPSS_F2B_SHUTDOWN_BUDGET_MS * 10000ULL);
+    return UkeWpssF2bDeadlineFromNowMs(UKE_WPSS_F2B_SHUTDOWN_BUDGET_MS);
 }
 
 static ULONG UkeWpssF2bRemainingMs(_In_ UINT64 Deadline)
@@ -1322,7 +1357,7 @@ static UINT32 UkeKernelCheckWdogFired(_In_opt_ void *UserCtx)
     if (ctx == NULL) {
         return 0U;
     }
-    return (InterlockedCompareExchange(&ctx->WdogIrqCount, 0L, 0L) != 0L) ? 1U : 0U;
+    return UkeWpssHasNewWatchdog(ctx) ? 1U : 0U;
 }
 
 static UINT32 UkeKernelScanQuiescing(_In_ void *UserCtx)
@@ -1398,6 +1433,19 @@ static VOID UkeWpssFreeF2bMappingsAndDmaEx(_Inout_ PUKE_WPSS_CTX Ctx, _In_ BOOLE
         Ctx->WmiCtx = NULL;
     }
     UkeWpssFreeHostChunksLocked(Ctx, QuarantineDma);
+    /* Fence off all DISPATCH_LEVEL TX/DP paths and clear DpState BEFORE unmapping BarVa. */
+    InterlockedExchange(&Ctx->BarMmioDisabled, 1L);
+    {
+        KIRQL oldIrql;
+        UKE_DP_STATE *dpToFree;
+        KeAcquireSpinLock(&Ctx->DpTxLock, &oldIrql);
+        dpToFree = Ctx->DpState;
+        Ctx->DpState = NULL;
+        KeReleaseSpinLock(&Ctx->DpTxLock, oldIrql);
+        if (dpToFree != NULL) {
+            ExFreePoolWithTag(dpToFree, UKE_WPSS_DP_POOL_TAG);
+        }
+    }
     if (Ctx->BarVa != NULL) {
         MmUnmapIoSpace(Ctx->BarVa, Ctx->BarSpan);
         Ctx->BarVa = NULL;
@@ -1485,17 +1533,6 @@ static VOID UkeWpssFreeF2bMappingsAndDmaEx(_Inout_ PUKE_WPSS_CTX Ctx, _In_ BOOLE
         ExFreePoolWithTag(Ctx->QmiCtx, UKE_WPSS_QMI_POOL_TAG);
         Ctx->QmiCtx = NULL;
     }
-    {
-        KIRQL oldIrql;
-        UKE_DP_STATE *dpToFree;
-        KeAcquireSpinLock(&Ctx->DpTxLock, &oldIrql);
-        dpToFree = Ctx->DpState;
-        Ctx->DpState = NULL;
-        KeReleaseSpinLock(&Ctx->DpTxLock, oldIrql);
-        if (dpToFree != NULL) {
-            ExFreePoolWithTag(dpToFree, UKE_WPSS_DP_POOL_TAG);
-        }
-    }
 }
 
 static VOID UkeWpssTeardownDpSynchronized(_Inout_ PUKE_WPSS_CTX Ctx)
@@ -1506,7 +1543,14 @@ static VOID UkeWpssTeardownDpSynchronized(_Inout_ PUKE_WPSS_CTX Ctx)
     }
     KeAcquireSpinLock(&Ctx->DpTxLock, &oldIrql);
     if (Ctx->DpState != NULL && Ctx->DpState->UmacInitialized != 0U) {
-        UkeDpTeardown(Ctx->DpState);
+        if (InterlockedCompareExchange(&Ctx->BarMmioDisabled, 0L, 0L) != 0L ||
+            UkeWpssHasNewWatchdog(Ctx)) {
+            Ctx->DpState->UmacInitialized = 0U;
+            Ctx->DpState->HttAttached = 0U;
+            Ctx->DpState->TxPoolsReady = 0U;
+        } else {
+            UkeDpTeardown(Ctx->DpState);
+        }
     }
     KeReleaseSpinLock(&Ctx->DpTxLock, oldIrql);
 }
@@ -2077,15 +2121,18 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
     Report->StructSize     = (UINT32)sizeof(*Report);
     Report->FailedSegIndex = 0xFFFFFFFFU;
 
+    if (Ctx->PilCtx.FirmwareRunning != 0U ||
+        InterlockedCompareExchange(&Ctx->ShutdownIncomplete, 0L, 0L) != 0L) {
+        Report->ErrorCode = (UINT32)STATUS_DEVICE_BUSY;
+        return;
+    }
+
     Ctx->LastFwNtStatus       = STATUS_SUCCESS;
     Ctx->LastFwFailedSeg      = 0xFFFFFFFFU;
     Ctx->HandoverProxyDropped = 0U;
     Ctx->Smp2pActive          = FALSE;
     Ctx->Smp2pWlanSeq         = 0U;
     Ctx->Smp2pEpPsSeq         = 0U;
-    /* Do NOT clear WdogIrqCount here. Merely entering PIL (or a fast-path boot)
-     * is not a completed firmware reset; the latch is cleared only by a full
-     * BootStack that actually ran PIL successfully (BootWasReal). */
 
     (VOID)UkeWpssEnsureF2bPowerMmioLocked(Ctx);
     if (Ctx->SmemVa == NULL || Ctx->IpccVa == NULL || Ctx->TcsrLock3Va == NULL) {
@@ -2136,27 +2183,20 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
         &pilOps
     );
 
+    /* Only a new PIL attempt starts a fresh watchdog observation window. */
+    {
+        LONG baseline = InterlockedCompareExchange(&Ctx->WdogIrqCount, 0L, 0L);
+        InterlockedExchange(&Ctx->WdogBootBaseline, baseline);
+        UkeWpssWifiWriteDiag(L"WifiBootWdogBaseline", (ULONG)baseline);
+    }
     err = UkePilBoot(&Ctx->PilCtx, mdtBuf, mdtSize);
     ExFreePoolWithTag(mdtBuf, UKE_WPSS_FW_POOL_TAG);
 
-    if (err == UKE_PIL_OK) {
-        Ctx->PilBooted = TRUE;
-    } else {
-        /*
-         * The PIL boot failed. NEVER issue PAS_SHUTDOWN from this path: it is
-         * an SMC and this function runs with ctx->Lock held, where a stalled
-         * EL3 would wedge every other caller for the whole lock timeout. Drop
-         * the cached boot state so the shutdown path skips UkePilStop /
-         * PAS_SHUTDOWN, and power WPSS off through the QMP/VRM path (plain
-         * MMIO, no SMC) when auth/reset failed.
-         */
-        Ctx->PilBooted = FALSE;
+    Ctx->PilBooted = (err == UKE_PIL_OK);
+    if (err != UKE_PIL_OK) {
         UkeWpssWifiWriteDiag(L"WifiPilBootErr", err);
-        if (err == UKE_PIL_ERR_SMC_AUTH_RESET && Ctx->PowerActive) {
-            Report->Flags |= UKE_F2B_PIL_FLAG_POWER_OFF_ON_FAIL;
-            Report->PowerOffError = UkePowerWpssOff(&Ctx->PowerCtx);
-            Ctx->PowerActive = FALSE;
-            UkeWpssWifiWriteDiag(L"WifiPilPwrOffErr", Report->PowerOffError);
+        if (Ctx->PilCtx.FirmwareRunning != 0U) {
+            InterlockedExchange(&Ctx->ShutdownIncomplete, 1L);
         }
     }
 
@@ -2492,6 +2532,10 @@ static UINT32 UkeWpssQmiHookOnDeviceInfo(_In_opt_ void *HookCtx, _In_ const UKE_
     }
 
     if (ctx->BarVa != NULL) {
+        KIRQL oldIrql;
+        InterlockedExchange(&ctx->BarMmioDisabled, 1L);
+        KeAcquireSpinLock(&ctx->DpTxLock, &oldIrql);
+        KeReleaseSpinLock(&ctx->DpTxLock, oldIrql);
         MmUnmapIoSpace(ctx->BarVa, ctx->BarSpan);
         ctx->BarVa = NULL;
         ctx->BarSpan = 0U;
@@ -2507,6 +2551,11 @@ static UINT32 UkeWpssQmiHookOnDeviceInfo(_In_opt_ void *HookCtx, _In_ const UKE_
     }
     ctx->BarSpan     = mapLen;
     ctx->BarPhysAddr = DevInfo->BarAddr;
+    InterlockedExchange(&ctx->BarMmioDisabled, 0L);
+    if (UkeWpssHasNewWatchdog(ctx)) {
+        InterlockedExchange(&ctx->BarMmioDisabled, 1L);
+        return 1U;
+    }
     return 0U;
 }
 
@@ -3192,7 +3241,9 @@ static void UkeWpssOnWmiPollTick(_In_opt_ void *UserCtx)
     if (ctx != NULL && ctx->DpState != NULL && ctx->DpState->HttAttached != 0U) {
         KIRQL oldIrql;
         KeAcquireSpinLock(&ctx->DpTxLock, &oldIrql);
-        (VOID)UkeDpPollAndReplenish(ctx->DpState);
+        if (!UkeWpssIsBarAccessBlocked(ctx) && ctx->DpState != NULL && ctx->DpState->HttAttached != 0U) {
+            (VOID)UkeDpPollAndReplenish(ctx->DpState);
+        }
         KeReleaseSpinLock(&ctx->DpTxLock, oldIrql);
     }
 }
@@ -3207,7 +3258,9 @@ static void UkeWpssOnWmiHttT2h(
     if (ctx != NULL && ctx->DpState != NULL && HttBody != NULL && HttLen >= 4U) {
         KIRQL oldIrql;
         KeAcquireSpinLock(&ctx->DpTxLock, &oldIrql);
-        UkeDpProcessHttT2hMsg(ctx->DpState, HttBody, HttLen);
+        if (!UkeWpssIsBarAccessBlocked(ctx) && ctx->DpState != NULL) {
+            UkeDpProcessHttT2hMsg(ctx->DpState, HttBody, HttLen);
+        }
         KeReleaseSpinLock(&ctx->DpTxLock, oldIrql);
     }
 }
@@ -3443,29 +3496,43 @@ static VOID UkeWpssExecuteF3WifiScanLocked(
 /* Steps 0..3 of F2B shutdown, executed with ctx->Lock held. */
 static VOID UkeWpssExecuteF2bShutdownPreLocked(
     _Inout_ PUKE_WPSS_CTX Ctx,
-    _Out_ UKE_WPSS_F2B_SHUTDOWN_REPORT *Report,
+    _Inout_ UKE_WPSS_F2B_SHUTDOWN_REPORT *Report,
     _In_ UINT64 Deadline
 )
 {
     UKE_SMMU_FAULT_INFO fault;
+    BOOLEAN barDead = (InterlockedCompareExchange(&Ctx->BarMmioDisabled, 0L, 0L) != 0L ||
+                       UkeWpssHasNewWatchdog(Ctx)) ? TRUE : FALSE;
 
-    /* 0. Stop any active WMI scan prior to DP/CE teardown */
-    if (Ctx->WmiCtx != NULL && Ctx->WmiCtx->ScanActive != 0U && Ctx->CeState.Initialized != 0U) {
+    /* 0. Stop any active WMI scan prior to DP/CE teardown (skip if BAR/FW is already dead) */
+    if (!barDead && Ctx->WmiCtx != NULL && Ctx->WmiCtx->ScanActive != 0U && Ctx->CeState.Initialized != 0U) {
         (VOID)UkeWmiStopScan(Ctx->WmiCtx, 1U);
     }
 
     /* 0b. Cleanly stop/zero BAR Slot 1 UMAC SRNGs & LMAC shadows BEFORE UkeCeTeardown / QMI_OFF */
     UkeWpssTeardownDpSynchronized(Ctx);
 
-    /* 1. Stop CE0..CE4 + CE7 SRNG rings & MSI1 */
+    /* 1. Stop CE0..CE4 + CE7 SRNG rings & MSI1 (skip BAR writes if WDOG/BAR-dead) */
     if (Ctx->CeState.Initialized != 0U) {
-        UkeCeTeardown(&Ctx->CeState);
+        if (!barDead && !UkeWpssHasNewWatchdog(Ctx)) {
+            UkeCeTeardown(&Ctx->CeState);
+        } else {
+            Ctx->CeState.Initialized = 0U;
+        }
         Report->CeTornDown = 1U;
     }
+
+    /* Disable all further BAR MMIO access before QMI_OFF / PAS_SHUTDOWN / power-off. */
+    InterlockedExchange(&Ctx->BarMmioDisabled, 1L);
 
     /* 2. QMI WLFW_WLAN_MODE(OFF=4) if in mission mode, clamped to the F2B budget */
     if (Ctx->QmiCtx != NULL && Ctx->QmiCtx->Diag.MissionModeActive != 0U) {
         ULONG remainingMs = UkeWpssF2bPhaseMs(Deadline);
+        /* Preserve the StopAck window even when the QMI endpoint is silent. */
+        if (Ctx->PilCtx.FirmwareRunning != 0U) {
+            remainingMs = remainingMs > UKE_PIL_STOP_TIMEOUT_MS
+                ? remainingMs - UKE_PIL_STOP_TIMEOUT_MS : 0U;
+        }
 
         if (remainingMs == 0U) {
             Report->QmiOffError = UKE_WPSS_ERR_F2B_DEADLINE;
@@ -3501,9 +3568,18 @@ static VOID UkeWpssExecuteF2bShutdownPostLocked(
     WdfWaitLockRelease(Ctx->LpassLock);
     KeFlushQueuedDpcs();
 
-    /* 5. Power off WPSS (AOSS QMP load_state=off, drop proxy ARC if needed, VRM off en=0 FIRST) */
+    /* Shared rail votes do not establish that WPSS stopped DMA. Retain its
+     * mappings and power request so a subsequent stop can use the same state. */
+    if (Ctx->PilCtx.FirmwareRunning != 0U) {
+        return;
+    }
+
+    /* 5. Send AOSS load_state=off and withdraw the power votes. */
     if (Ctx->PowerActive) {
         Report->PowerOffError = UkePowerWpssOff(&Ctx->PowerCtx);
+        if (Report->PowerOffError != UKE_PWR_OK) {
+            return;
+        }
         Ctx->PowerActive = FALSE;
     }
 
@@ -3518,16 +3594,12 @@ static VOID UkeWpssExecuteF2bShutdownPostLocked(
         Report->SmmuTornDown = 1U;
     }
 
-    /* 6. Disable F2b IPCC ISR mode & unmap persistent F2b MMIO/DMA allocations.
-     * S6 / ADR-005: if PIL shutdown or WPSS power-off failed, quarantine DMA pools
-     * instead of freeing memory that a live WPSS could still touch. */
+    /* 6. Release the mappings and DMA only after the secure stop completes. */
     if (InterlockedCompareExchange(&Ctx->F2bIpccActive, 0L, 0L) != 0L) {
         UkeWpssConfigureIpccF2bLocked(Ctx, FALSE);
     }
-    {
-        BOOLEAN quarantineDma = (Report->PilShutdownError != 0U || Report->PowerOffError != 0U) ? TRUE : FALSE;
-        UkeWpssFreeF2bMappingsAndDmaEx(Ctx, quarantineDma);
-    }
+    UkeWpssFreeF2bMappingsAndDma(Ctx);
+    InterlockedExchange(&Ctx->ShutdownIncomplete, 0L);
 }
 
 /*
@@ -3537,9 +3609,9 @@ static VOID UkeWpssExecuteF2bShutdownPostLocked(
  *   remaining F2B budget, never indefinitely.
  * - Runs SMP2P stop / stop-ack under the lock (bounded), then RELEASES the
  *   lock across PAS_SHUTDOWN because a synchronous SMC can block inside EL3.
- * - Skips PAS_SHUTDOWN entirely when no stop-ack was received and proceeds
- *   straight to the QMP/VRM power-off path.
- * - The whole sequence is bounded by Deadline (~30 s from ShutdownStack).
+ * - Retains the firmware and DMA state when a fresh stop-ack or PAS shutdown
+ *   is missing. A later attempt still owns the same hardware and allocations.
+ * - Deadline limits driver waits. It cannot preempt a synchronous SMC.
  */
 static VOID UkeWpssExecuteF2bShutdown(
     _Inout_ PUKE_WPSS_CTX Ctx,
@@ -3566,6 +3638,8 @@ static VOID UkeWpssExecuteF2bShutdown(
         return;
     }
 
+    InterlockedExchange(&Ctx->WifiIoReady, 0L);
+    InterlockedExchange(&Ctx->ShutdownIncomplete, 1L);
     timeout = UkeWpssMakeRelativeTimeout(UkeWpssDeadlineLockTimeoutMs(Deadline));
     lockStatus = WdfWaitLockAcquire(Ctx->Lock, &timeout);
     if (lockStatus != STATUS_SUCCESS) {
@@ -3580,9 +3654,8 @@ static VOID UkeWpssExecuteF2bShutdown(
     UkeWpssExecuteF2bShutdownPreLocked(Ctx, Report, Deadline);
 
     /* 4a. SMP2P stop request + stop-ack rising-edge wait (bounded by the F2B budget). */
-    if (Ctx->PilBooted) {
+    if (Ctx->PilCtx.FirmwareRunning != 0U) {
         remainingMs = UkeWpssF2bPhaseMs(Deadline);
-        Ctx->PilBooted = FALSE;
         if (remainingMs == 0U) {
             Ctx->PilCtx.Diag.StopAckReceived = 0U;
             Report->PilShutdownError = UKE_WPSS_ERR_F2B_DEADLINE;
@@ -3629,20 +3702,19 @@ static VOID UkeWpssExecuteF2bShutdown(
     timeout = UkeWpssMakeRelativeTimeout(UkeWpssDeadlineLockTimeoutMs(Deadline));
     lockStatus = WdfWaitLockAcquire(Ctx->Lock, &timeout);
     if (lockStatus != STATUS_SUCCESS) {
-        /* The stack is partially torn down (QMI off, SMMU/CE down, SMC done).
-         * Clear the transient ShutdownInProgress hint on this path too, but
-         * latch StackInvalid so BootStack/IsStackReady keep rejecting the
-         * half-torn stack until a fresh EvtPrepareHardware. */
-        InterlockedExchange(&Ctx->StackInvalid, 1L);
+        /* ShutdownIncomplete blocks reuse. The next owner can retry the
+         * remaining teardown with the same resources. */
         InterlockedExchange(&Ctx->ShutdownInProgress, 0L);
         Report->ErrorCode = UKE_WPSS_ERR_F2B_LOCK_TIMEOUT;
         Report->Flags |= UKE_F2B_SD_FLAG_LOCK_TIMEOUT;
-        UkeWpssWifiWriteDiag(L"WifiStackInvalid", 1U);
         UkeWpssWifiWriteDiag(L"WifiLockTimeout", 1U);
         UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_SHUTDOWN_LOCK_TIMEOUT);
         return;
     }
 
+    if (Ctx->PilCtx.FirmwareRunning == 0U) {
+        Ctx->PilBooted = FALSE;
+    }
     UkeWpssExecuteF2bShutdownPostLocked(Ctx, Report);
 
     if (Report->QmiOffError != 0U) {
@@ -3746,12 +3818,44 @@ static BOOLEAN UkeWpssEvtEdgeIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG Message
     return FALSE;
 }
 
+static VOID UkeWpssWdogWorkItem(_In_ WDFWORKITEM WorkItem)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    PUKE_WPSS_CTX ctx = UkeWpssGetCtx(device);
+
+    if (ctx == NULL) {
+        return;
+    }
+
+    if (!UkeWpssHasNewWatchdog(ctx) ||
+        InterlockedCompareExchange(&ctx->D0Exited, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&ctx->WifiIoReady, 0L, 1L) != 1L) {
+        return;
+    }
+
+    /* Only an online stack owns a watchdog restart. Boot failures are
+     * reported by the caller that is bringing up the stack. */
+    UkeWifiOnWdogFault(device);
+    UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_WDOG_RESTART);
+    UkeWpssWifiWriteDiag(L"WifiWdogRestart", 1U);
+    WdfDeviceSetFailed(device, WdfDeviceFailedAttemptRestart);
+}
+
 static VOID UkeWpssEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
 {
     WDFDEVICE device = WdfInterruptGetDevice(Interrupt);
     PUKE_WPSS_CTX ctx = UkeWpssGetCtx(device);
     PUKE_IRQ_CTX irq = UkeWpssGetIrqCtx(Interrupt);
     UNREFERENCED_PARAMETER(AssociatedObject);
+
+    if (irq->Kind == UKE_IRQ_KIND_WDOG) {
+        if (InterlockedCompareExchange(&ctx->WifiIoReady, 0L, 0L) != 0L &&
+            UkeWpssHasNewWatchdog(ctx)) {
+            WdfWorkItemEnqueue(ctx->WdogWorkItem);
+        }
+        UkeWifiSignalPoll(device);
+        return;
+    }
 
     if (irq->Kind == UKE_IRQ_KIND_IPCC) {
         LONG pending = InterlockedExchange(&ctx->LpassPending, 0);
@@ -3799,9 +3903,8 @@ static NTSTATUS UkeWpssEvtPrepareHardware(
     UKE_WPSS_RES_SUMMARY resSummary;
     NTSTATUS lockStatus;
 
-    /* Recovery path: acquire raw (not the checked variant) so a stale
-     * ShutdownInProgress/StackInvalid marker cannot block the reset that is
-     * supposed to clear it. */
+    /* Resource assignment takes the raw lock to verify that no prior
+     * firmware instance still owns this device's state. */
     lockStatus = UkeWpssAcquireLockTimed(ctx, UKE_WPSS_LOCK_TIMEOUT_MS);
     if (lockStatus != STATUS_SUCCESS) {
         UkeWpssWifiWriteDiag(L"WifiLockTimeout", 1U);
@@ -3809,10 +3912,16 @@ static NTSTATUS UkeWpssEvtPrepareHardware(
         return STATUS_DEVICE_BUSY;
     }
 
-    /* A fresh PrepareHardware is the recovery point after a lost-lock shutdown. */
+    if (ctx->PilCtx.FirmwareRunning != 0U) {
+        WdfWaitLockRelease(ctx->Lock);
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
     InterlockedExchange(&ctx->ShutdownInProgress, 0L);
-    InterlockedExchange(&ctx->StackInvalid, 0L);
+    InterlockedExchange(&ctx->ShutdownIncomplete, 0L);
     InterlockedExchange(&ctx->PollLockTimeouts, 0L);
+    InterlockedExchange(&ctx->BarMmioDisabled, 1L);
+    InterlockedExchange(&ctx->WifiIoReady, 0L);
+    InterlockedExchange(&ctx->D0Exited, 0L);
 
     UkeWpssUnmapCoreResources(ctx);
 
@@ -3835,9 +3944,6 @@ static NTSTATUS UkeWpssEvtPrepareHardware(
     InterlockedExchange(&ctx->IrqCount, 0L);
     InterlockedExchange(&ctx->IpccAopIrqCount, 0L);
     InterlockedExchange(&ctx->IpccWpssIrqCount, 0L);
-    /* WdogIrqCount is deliberately NOT cleared here. A resource re-balance is
-     * not a completed firmware reset; the watchdog latch may only be cleared
-     * by a full BootStack that actually re-ran PIL (BootWasReal). */
     InterlockedExchange(&ctx->TotalCeIrqCount, 0L);
     for (i = 0U; i < UKE_WPSS_F2B_CE_IRQ_SLOTS; ++i) {
         InterlockedExchange(&ctx->CeIrqCount[i], 0L);
@@ -4068,7 +4174,7 @@ static NTSTATUS UkeWpssEvtReleaseHardware(
 
     if (ctx->CeState.Initialized != 0U ||
         ctx->SmmuState.Initialized != 0U ||
-        ctx->PilBooted ||
+        ctx->PilCtx.FirmwareRunning != 0U ||
         ctx->PowerActive ||
         ctx->QmiCtx != NULL ||
         ctx->WmiCtx != NULL ||
@@ -4091,6 +4197,10 @@ static NTSTATUS UkeWpssEvtReleaseHardware(
     if (hadActiveF2b) {
         UkeWpssExecuteF2bShutdown(ctx, &sdRep, deadline);
         UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_RELEASE_POST_F2B);
+        if ((sdRep.Flags & UKE_F2B_SD_FLAG_LOCK_TIMEOUT) != 0U) {
+            UkeWpssPublishF2bShutdownDiag(UKE_WPSS_DIAG_STEP_RELEASE_HW, &sdRep);
+            return STATUS_DEVICE_BUSY;
+        }
     }
 
     timeout = UkeWpssMakeRelativeTimeout(UkeWpssDeadlineLockTimeoutMs(deadline));
@@ -4104,8 +4214,17 @@ static NTSTATUS UkeWpssEvtReleaseHardware(
         return STATUS_DEVICE_BUSY;
     }
 
+    /* Final removal cannot retain a live arbiter session. The arbiter faults
+     * the owned DMA streams and quarantines their context bank if PAS never
+     * stopped the firmware. Keep the corresponding pages out of reuse. */
+    BOOLEAN dmaUnconfirmed = ctx->PilCtx.FirmwareRunning != 0U;
+    if (InterlockedCompareExchange(&ctx->F2bIpccActive, 0L, 0L) != 0L) {
+        UkeWpssConfigureIpccF2bLocked(ctx, FALSE);
+    }
+    UkeArbClientDisconnect(&ctx->Arb, !dmaUnconfirmed);
+    UkeWpssFreeF2bMappingsAndDmaEx(ctx, dmaUnconfirmed);
+    ctx->SmmuState.Initialized = 0U;
     UkeWpssUnmapCoreResources(ctx);
-    UkeArbClientDisconnect(&ctx->Arb, TRUE);
     ctx->Info.Flags &= ~(UKE_WPSS_INFO_FLAG_IPCC_MAPPED | UKE_WPSS_INFO_FLAG_SMEM_MAPPED);
     ctx->Info.DiagStep = UKE_WPSS_DIAG_STEP_RELEASE_HW;
     ctx->Info.IrqCount = (UINT32)InterlockedCompareExchange(&ctx->IrqCount, 0L, 0L);
@@ -4133,25 +4252,26 @@ static NTSTATUS UkeWpssEvtD0Entry(
 
     UNREFERENCED_PARAMETER(PreviousState);
 
-    /* A PnP restart does not run PrepareHardware: clear the release gate
-     * here so the WDI stack can reopen after the restart. */
+    InterlockedExchange(&ctx->D0Exited, 0L);
+
+    /* Clear suspend/release gates; actual WPSS stack rebuild on resume runs in
+     * EvtD0EntryPostInterruptsEnabled once IPCC/WDOG/CE interrupts are enabled. */
     UkeWifiOnD0Entry(Device);
 
-    /* PnP power-up path: a raw bounded acquire (telemetry snapshot only, no
-     * stack access). Do not fail resume merely because a diagnostic shutdown
-     * hint is momentarily set. */
-    lockStatus = UkeWpssAcquireLockTimed(ctx, UKE_WPSS_LOCK_TIMEOUT_MS);
-    if (lockStatus != STATUS_SUCCESS) {
+    /* Best-effort telemetry snapshot (short 2 s bound; never stall or fail D0Entry
+     * with STATUS_DEVICE_BUSY merely for a diagnostic registry write). */
+    lockStatus = UkeWpssAcquireLockTimed(ctx, 2000U);
+    if (lockStatus == STATUS_SUCCESS) {
+        ctx->Info.DiagStep = UKE_WPSS_DIAG_STEP_D0_ENTRY;
+        ctx->Info.IrqCount = (UINT32)InterlockedCompareExchange(&ctx->IrqCount, 0L, 0L);
+        diagCopy = ctx->Info;
+        WdfWaitLockRelease(ctx->Lock);
+        UkeWpssPublishInfoDiag(&diagCopy, NULL);
+    } else {
         UkeWpssWifiWriteDiag(L"WifiLockTimeout", 1U);
         UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_D0_LOCK_TIMEOUT);
-        return STATUS_DEVICE_BUSY;
     }
-    ctx->Info.DiagStep = UKE_WPSS_DIAG_STEP_D0_ENTRY;
-    ctx->Info.IrqCount = (UINT32)InterlockedCompareExchange(&ctx->IrqCount, 0L, 0L);
-    diagCopy = ctx->Info;
-    WdfWaitLockRelease(ctx->Lock);
 
-    UkeWpssPublishInfoDiag(&diagCopy, NULL);
     UKE_TRACE_POWER(g_UkeWpssTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
@@ -4159,12 +4279,22 @@ static NTSTATUS UkeWpssEvtD0Entry(
 static NTSTATUS UkeWpssEvtD0PostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_WPSS_CTX ctx = UkeWpssGetCtx(Device);
+    NTSTATUS wifiSt;
+
     UNREFERENCED_PARAMETER(PreviousState);
+
     WdfWaitLockAcquire(ctx->LpassLock, NULL);
     ctx->LpassD0 = TRUE;
     UkeWpssUpdateLpassLocked(ctx, FALSE);
     WdfWaitLockRelease(ctx->LpassLock);
-    return STATUS_SUCCESS;
+
+    /* Rebuild WPSS stack (PIL/SMMU/QMI/WMI/DP) and restart PollThread when
+     * resuming from D0Exit; no-op on initial boot before EvtCreateAdapter. */
+    wifiSt = UkeWifiOnD0EntryPostInterruptsEnabled(Device);
+    if (!NT_SUCCESS(wifiSt)) {
+        UKE_TRACE_POWER(g_UkeWpssTrace, "D0PostIrqResumeFail", (ULONG)PreviousState, wifiSt);
+    }
+    return wifiSt;
 }
 
 static NTSTATUS UkeWpssEvtD0PreInterruptsDisabled(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
@@ -4175,7 +4305,13 @@ static NTSTATUS UkeWpssEvtD0PreInterruptsDisabled(WDFDEVICE Device, WDF_POWER_DE
     ctx->LpassD0 = FALSE;
     UkeWpssUpdateLpassLocked(ctx, FALSE);
     WdfWaitLockRelease(ctx->LpassLock);
+    InterlockedExchange(&ctx->D0Exited, 1L);
+    InterlockedExchange(&ctx->WifiIoReady, 0L);
     KeFlushQueuedDpcs();
+    WdfWorkItemFlush(ctx->WdogWorkItem);
+
+    /* Keep IPCC available for QMI and the SMP2P stop exchange. */
+    UkeWifiOnD0Exit(Device);
     return STATUS_SUCCESS;
 }
 
@@ -4184,12 +4320,9 @@ static NTSTATUS UkeWpssEvtD0Exit(
     _In_ WDF_POWER_DEVICE_STATE TargetState
 )
 {
-    NTSTATUS wifiSt;
-
-    /* S6: Quiesce WDI command work item, stop poll thread, and shut down WPSS stack on D3/S0ix. */
-    wifiSt = UkeWifiOnReleaseHardware(Device);
-    UKE_TRACE_POWER(g_UkeWpssTrace, "D0Exit", (ULONG)TargetState, wifiSt);
-    return NT_SUCCESS(wifiSt) ? STATUS_SUCCESS : wifiSt;
+    UNREFERENCED_PARAMETER(Device);
+    UKE_TRACE_POWER(g_UkeWpssTrace, "D0Exit", (ULONG)TargetState, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
 }
 
 /* =========================================================================
@@ -4531,7 +4664,7 @@ static VOID UkeWpssEvtDeviceCleanup(_In_ WDFOBJECT DeviceObject)
             UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_CLEANUP_LEAKED);
             return;
         }
-        UkeWpssFreeF2bMappingsAndDma(ctx);
+        UkeWpssFreeF2bMappingsAndDmaEx(ctx, ctx->PilCtx.FirmwareRunning != 0U);
         UkeWpssUnmapCoreResources(ctx);
     }
 }
@@ -4580,6 +4713,7 @@ static NTSTATUS UkeWpssEvtDeviceAdd(
     KeInitializeSpinLock(&ctx->DpTxLock);
     UkeDmaQuarantineInit(&ctx->DmaQuarantine, UKE_DMA_QUARANTINE_DEFAULT_CAP);
     ctx->Device            = device;
+    ctx->BarMmioDisabled   = 1L;
     ctx->HostChunkNextIova = UKE_SMMU_IOVA_DYNAMIC_BASE;
     ctx->Info.Version      = UKE_WPSS_IOCTL_VERSION;
     ctx->Info.StructSize   = (UINT32)sizeof(UKE_WPSS_INFO);
@@ -4601,6 +4735,15 @@ static NTSTATUS UkeWpssEvtDeviceAdd(
         WDF_WORKITEM_CONFIG_INIT(&config, UkeWpssLpassTelemetry);
         config.AutomaticSerialization = FALSE;
         status = WdfWorkItemCreate(&config, &attrs, &ctx->LpassTelemetry);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+    {
+        WDF_WORKITEM_CONFIG wdogCfg;
+        WDF_WORKITEM_CONFIG_INIT(&wdogCfg, UkeWpssWdogWorkItem);
+        wdogCfg.AutomaticSerialization = FALSE;
+        status = WdfWorkItemCreate(&wdogCfg, &attrs, &ctx->WdogWorkItem);
         if (!NT_SUCCESS(status)) {
             return status;
         }
@@ -4679,6 +4822,8 @@ VOID UkeWpssWifiRegisterLinkLostCallback(
     KeReleaseSpinLock(&ctx->DpTxLock, oldIrql);
 }
 
+static BOOLEAN UkeWpssStackReadyLocked(_In_ PUKE_WPSS_CTX ctx);
+
 NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
 {
     PUKE_WPSS_CTX ctx = UkeWpssGetCtx(Device);
@@ -4690,15 +4835,21 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
     NTSTATUS status = STATUS_SUCCESS;
     NTSTATUS lockStatus;
     BOOLEAN bootWasReal = FALSE;
-    LONG wdogLatched;
 
     if (ctx == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
 
+    if (InterlockedCompareExchange(&ctx->ShutdownIncomplete, 0L, 0L) != 0L) {
+        status = UkeWpssWifiShutdownStackEx(Device, UKE_WPSS_D0EXIT_SHUTDOWN_BUDGET_MS);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
     /* Hint only: the authoritative check is repeated after ctx->Lock is held. */
     if (InterlockedCompareExchange(&ctx->ShutdownInProgress, 0L, 0L) != 0L ||
-        InterlockedCompareExchange(&ctx->StackInvalid, 0L, 0L) != 0L) {
+        InterlockedCompareExchange(&ctx->ShutdownIncomplete, 0L, 0L) != 0L) {
         UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_BOOT_LOCK_TIMEOUT);
         return STATUS_DEVICE_BUSY;
     }
@@ -4712,31 +4863,15 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
         return STATUS_DEVICE_BUSY;
     }
 
-    wdogLatched = InterlockedCompareExchange(&ctx->WdogIrqCount, 0L, 0L);
-
-    /* Idempotent fast path: already booted and ready AND no watchdog latch.
-     * This is NOT a firmware boot: it must never clear WdogIrqCount or the
-     * WiFiCx WdogDumped latch. A latched watchdog forces the full path below
-     * (which can only clear the latch if it really re-runs PIL). */
-    if (wdogLatched == 0L &&
-        ctx->WmiCtx != NULL &&
-        ctx->WmiCtx->WmiReadyReceived != 0U &&
-        ctx->WmiCtx->FwReadyStatus == 0U &&
-        ctx->WmiCtx->VdevCreated != 0U &&
-        ctx->DpState != NULL &&
-        ctx->DpState->HttAttached != 0U &&
-        ctx->DpState->TxPoolsReady != 0U) {
+    if (UkeWpssStackReadyLocked(ctx)) {
         WdfWaitLockRelease(ctx->Lock);
         return STATUS_SUCCESS;
     }
-
-    /* A latched watchdog means the firmware tripped its own watchdog: the
-     * cached PilBooted state is not trustworthy. Force a real
-     * PAS_AUTH_AND_RESET below so the latch can only be cleared by an actual
-     * firmware reset (and not by a WMI-ready-looking stale stack). */
-    if (wdogLatched != 0L && ctx->PilBooted) {
-        ctx->PilBooted = FALSE;
-        UkeWpssWifiWriteDiag(L"WifiBootWdogReset", 1U);
+    if (ctx->PilBooted && UkeWpssHasNewWatchdog(ctx)) {
+        /* The firmware still owns this boot's resources. Only shutdown
+         * followed by a new PIL attempt can retire this watchdog. */
+        WdfWaitLockRelease(ctx->Lock);
+        return STATUS_DEVICE_HARDWARE_ERROR;
     }
 
     /* Clear stale boot telemetry from prior boots before attempting fresh WPSS boot */
@@ -4815,44 +4950,20 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
         goto out;
     }
 
-    /*
-     * Only a boot that actually re-ran PIL (real firmware reset) may clear the
-     * watchdog latch and the WiFiCx one-shot dump latch. A stack that merely
-     * looks WMI-ready on top of a latched watchdog is NOT healthy: keep the
-     * latch, keep WdogDumped armed, and report not-ready so the caller does
-     * not mark the stack opened.
-     */
-    if (bootWasReal) {
-        /* Clear the latch atomically only if no NEW watchdog interrupted the
-         * reset: CAS from the entry snapshot to 0. If the firmware tripped its
-         * watchdog while PIL was running, the CAS fails, the latch stays set
-         * and the stack is reported not-ready. */
-        if (InterlockedCompareExchange(&ctx->WdogIrqCount, 0L, wdogLatched) != wdogLatched) {
-            UkeWpssWifiWriteDiag(L"WifiBootWasReal", 1U);
-            UkeWpssWifiWriteDiag(L"WifiBootOk", 0U);
-            UkeWpssWifiWriteDiag(L"WifiBootWdogDuringBoot", 1U);
-            UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_BOOT_NOT_REAL);
-            status = STATUS_DEVICE_NOT_READY;
-        } else {
-            UkeWifiOnStackBooted(Device);
-            UkeWpssWifiWriteDiag(L"WifiBootWasReal", 1U);
-            UkeWpssWifiWriteDiag(L"WifiBootOk", 1U);
-            status = STATUS_SUCCESS;
-        }
-    } else if (InterlockedCompareExchange(&ctx->WdogIrqCount, 0L, 0L) != 0L) {
-        UkeWpssWifiWriteDiag(L"WifiBootWasReal", 0U);
-        UkeWpssWifiWriteDiag(L"WifiBootOk", 0U);
-        UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_BOOT_NOT_REAL);
-        status = STATUS_DEVICE_NOT_READY;
-    } else {
-        /* No watchdog latch and no PIL needed (stack was already booted by an
-         * earlier path): nothing to clear, the WMI/DP state is ready. */
-        UkeWpssWifiWriteDiag(L"WifiBootWasReal", 0U);
-        UkeWpssWifiWriteDiag(L"WifiBootOk", 1U);
-        status = STATUS_SUCCESS;
+    if (UkeWpssHasNewWatchdog(ctx)) {
+        InterlockedExchange(&ctx->BarMmioDisabled, 1L);
+        UkeWpssWifiWriteDiag(L"WifiBootWdogDuringBoot", 1U);
+        status = STATUS_DEVICE_HARDWARE_ERROR;
     }
 
 out:
+    if (!NT_SUCCESS(status)) {
+        InterlockedExchange(&ctx->ShutdownIncomplete, 1L);
+    } else if (bootWasReal) {
+        UkeWifiOnStackBooted(Device);
+    }
+    UkeWpssWifiWriteDiag(L"WifiBootWasReal", bootWasReal ? 1U : 0U);
+    UkeWpssWifiWriteDiag(L"WifiBootOk", NT_SUCCESS(status) ? 1U : 0U);
     WdfWaitLockRelease(ctx->Lock);
     if (pwrRep  != NULL) { ExFreePoolWithTag(pwrRep, UKE_WPSS_POOL_TAG); }
     if (pilRep  != NULL) { ExFreePoolWithTag(pilRep, UKE_WPSS_POOL_TAG); }
@@ -4862,25 +4973,62 @@ out:
     return status;
 }
 
-VOID UkeWpssWifiShutdownStack(_In_ WDFDEVICE Device)
+NTSTATUS UkeWpssWifiShutdownStackEx(_In_ WDFDEVICE Device, _In_ ULONG BudgetMs)
 {
     PUKE_WPSS_CTX ctx = UkeWpssGetCtx(Device);
-    UKE_WPSS_F2B_SHUTDOWN_REPORT *sdRep;
-    UINT64 deadline;
+    UKE_WPSS_F2B_SHUTDOWN_REPORT report;
 
-    if (ctx == NULL) {
-        return;
+    UkeWpssExecuteF2bShutdown(ctx, &report, UkeWpssF2bDeadlineFromNowMs(BudgetMs));
+    UkeWpssPublishF2bShutdownDiag(UKE_WPSS_DIAG_STEP_F2B_SHUTDOWN, &report);
+    if ((report.Flags & UKE_F2B_SD_FLAG_LOCK_TIMEOUT) != 0U) {
+        return STATUS_DEVICE_BUSY;
     }
-    sdRep = (UKE_WPSS_F2B_SHUTDOWN_REPORT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*sdRep), UKE_WPSS_POOL_TAG);
-    if (sdRep == NULL) {
-        return;
+    if (report.PilShutdownError != UKE_PIL_OK) {
+        return (report.Flags & (UKE_F2B_SD_FLAG_STOP_TIMEOUT | UKE_F2B_SD_FLAG_DEADLINE)) != 0U
+            ? STATUS_IO_TIMEOUT : STATUS_DEVICE_HARDWARE_ERROR;
     }
+    if (report.PowerOffError != UKE_PWR_OK) {
+        return STATUS_DEVICE_POWER_FAILURE;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS UkeWpssWifiPublishReady(_In_ WDFDEVICE Device)
+{
+    PUKE_WPSS_CTX ctx = UkeWpssGetCtx(Device);
+    if (InterlockedCompareExchange(&ctx->D0Exited, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&ctx->ShutdownInProgress, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&ctx->ShutdownIncomplete, 0L, 0L) != 0L ||
+        UkeWpssHasNewWatchdog(ctx)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    InterlockedExchange(&ctx->WifiIoReady, 1L);
+    /* Publication transfers ownership to the runtime watchdog handler.
+     * Catch an IRQ whose DPC ran before the Ready store. */
+    if (UkeWpssHasNewWatchdog(ctx)) {
+        WdfWorkItemEnqueue(ctx->WdogWorkItem);
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID UkeWpssWifiShutdownStack(_In_ WDFDEVICE Device)
+{
     /* Hard 30 s budget for the whole F2B teardown (lock + QMI + stop-ack + SMC
      * + power-off/unmap), with a 5 s post-SMC reserve and a 2 s floor for the
      * final reacquire. A healthy 15 s WMI scan can no longer cause a timeout. */
-    deadline = UkeWpssF2bDeadlineFromNow();
-    UkeWpssExecuteF2bShutdown(ctx, sdRep, deadline);
-    ExFreePoolWithTag(sdRep, UKE_WPSS_POOL_TAG);
+    UkeWpssWifiShutdownStackEx(Device, UKE_WPSS_F2B_SHUTDOWN_BUDGET_MS);
+}
+
+VOID UkeWpssWifiDisableBarMmio(_In_ WDFDEVICE Device)
+{
+    PUKE_WPSS_CTX ctx = UkeWpssGetCtx(Device);
+    if (ctx != NULL) {
+        KIRQL oldIrql;
+        InterlockedExchange(&ctx->BarMmioDisabled, 1L);
+        /* Drain any in-flight DISPATCH_LEVEL TX/DP caller holding DpTxLock. */
+        KeAcquireSpinLock(&ctx->DpTxLock, &oldIrql);
+        KeReleaseSpinLock(&ctx->DpTxLock, oldIrql);
+    }
 }
 
 NTSTATUS UkeWpssWifiLock(_In_ WDFDEVICE Device)
@@ -4928,7 +5076,9 @@ UKE_DP_STATE *UkeWpssWifiGetDpState(_In_ WDFDEVICE Device)
 /* WMI and DP are replaced or freed under ctx->Lock during boot/teardown. */
 static BOOLEAN UkeWpssStackReadyLocked(_In_ PUKE_WPSS_CTX ctx)
 {
-    return (InterlockedCompareExchange(&ctx->WdogIrqCount, 0L, 0L) == 0L &&
+    return (!UkeWpssHasNewWatchdog(ctx) &&
+            InterlockedCompareExchange(&ctx->BarMmioDisabled, 0L, 0L) == 0L &&
+            InterlockedCompareExchange(&ctx->ShutdownIncomplete, 0L, 0L) == 0L &&
             ctx->WmiCtx != NULL && ctx->DpState != NULL &&
             ctx->WmiCtx->WmiReadyReceived != 0U &&
             ctx->WmiCtx->FwReadyStatus == 0U &&
@@ -5003,8 +5153,9 @@ UINT32 UkeWpssWifiPollOnce(_In_ WDFDEVICE Device, _Out_ BOOLEAN *TxOutstanding)
         return 0U;
     }
 
-    /* ShutdownInProgress/StackInvalid are re-checked while ctx->Lock is held. */
-    lockStatus = UkeWpssAcquireLockChecked(ctx, UKE_WPSS_LOCK_TIMEOUT_MS);
+    /* ShutdownInProgress/ShutdownIncomplete are re-checked while ctx->Lock is held.
+     * Use a short 1 s bound so the poll thread stays responsive to D0Exit/Stop. */
+    lockStatus = UkeWpssAcquireLockChecked(ctx, UKE_WPSS_POLL_LOCK_TIMEOUT_MS);
     if (lockStatus != STATUS_SUCCESS) {
         /* The poll thread must never block on a wedged control lock: skip this
          * iteration and let the next timer tick retry. STATUS_TIMEOUT (0x102)
@@ -5017,7 +5168,7 @@ UINT32 UkeWpssWifiPollOnce(_In_ WDFDEVICE Device, _Out_ BOOLEAN *TxOutstanding)
         return 0U;
     }
     InterlockedExchange(&ctx->PollLockTimeouts, 0L);
-    if (!UkeWpssStackReadyLocked(ctx)) {
+    if (!UkeWpssStackReadyLocked(ctx) || UkeWpssWifiRuntimeBlocked(ctx)) {
         WdfWaitLockRelease(ctx->Lock);
         return 0U;
     }
@@ -5031,6 +5182,7 @@ UINT32 UkeWpssWifiPollOnce(_In_ WDFDEVICE Device, _Out_ BOOLEAN *TxOutstanding)
     if (ctx->WmiCtx != NULL && ctx->WmiCtx->WmiReadyReceived != 0U && ctx->CeState.Initialized != 0U) {
         for (i = 0U; i < 16U; ++i) {
             if (UkeWpssWifiPollAbortRequested(Device) ||
+                UkeWpssWifiRuntimeBlocked(ctx) ||
                 (UINT64)KeQueryInterruptTime() >= iterationDeadline) {
                 break;
             }
@@ -5041,11 +5193,14 @@ UINT32 UkeWpssWifiPollOnce(_In_ WDFDEVICE Device, _Out_ BOOLEAN *TxOutstanding)
         }
     }
     if (!UkeWpssWifiPollAbortRequested(Device) &&
+        !UkeWpssWifiRuntimeBlocked(ctx) &&
         ctx->DpState != NULL && ctx->DpState->HttAttached != 0U) {
         KIRQL oldIrql;
         KeAcquireSpinLock(&ctx->DpTxLock, &oldIrql);
-        work += UkeDpPollAndReplenish(ctx->DpState);
-        *TxOutstanding = ctx->DpState->TxOutstanding != 0U || ctx->DpState->MgmtTxOutstanding != 0U;
+        if (!UkeWpssWifiRuntimeBlocked(ctx) && ctx->DpState != NULL && ctx->DpState->HttAttached != 0U) {
+            work += UkeDpPollAndReplenish(ctx->DpState);
+            *TxOutstanding = ctx->DpState->TxOutstanding != 0U || ctx->DpState->MgmtTxOutstanding != 0U;
+        }
         KeReleaseSpinLock(&ctx->DpTxLock, oldIrql);
     }
     WdfWaitLockRelease(ctx->Lock);
@@ -5085,9 +5240,13 @@ NTSTATUS UkeWpssWifiTransmitEthFrame(
     if (ctx == NULL || EthFrame == NULL || FrameLen < 14U) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (UkeWpssWifiRuntimeBlocked(ctx)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
 
     KeAcquireSpinLock(&ctx->DpTxLock, &oldIrql);
-    if (ctx->DpState == NULL || ctx->DpState->HttAttached == 0U || ctx->DpState->TxPoolsReady == 0U) {
+    if (UkeWpssWifiRuntimeBlocked(ctx) ||
+        ctx->DpState == NULL || ctx->DpState->HttAttached == 0U || ctx->DpState->TxPoolsReady == 0U) {
         KeReleaseSpinLock(&ctx->DpTxLock, oldIrql);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -5151,7 +5310,7 @@ BOOLEAN UkeWpssWifiIsWdogFired(_In_ WDFDEVICE Device)
     if (ctx == NULL) {
         return FALSE;
     }
-    return (InterlockedCompareExchange(&ctx->WdogIrqCount, 0L, 0L) != 0L) ? TRUE : FALSE;
+    return UkeWpssHasNewWatchdog(ctx);
 }
 
 NTSTATUS UkeWpssWifiDumpDiagLog(

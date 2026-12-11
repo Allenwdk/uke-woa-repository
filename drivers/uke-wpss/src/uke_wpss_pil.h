@@ -223,6 +223,8 @@ typedef struct _UKE_PIL_CTX {
 
     UKE_PIL_OPS        Ops;
     UINT32             BootTimeoutMs;   /* default 5000 ms */
+    /* PAS accepted AUTH_AND_RESET and has not confirmed SHUTDOWN. */
+    UINT32 FirmwareRunning;
     UINT32             StopTimeoutMs;   /* default 5000 ms */
 
     /* Cached SMP2P SMEM offsets & state */

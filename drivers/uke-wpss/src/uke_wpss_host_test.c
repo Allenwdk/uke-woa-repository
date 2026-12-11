@@ -735,6 +735,8 @@ typedef struct _MOCK_PIL_ENV {
     int    Seg11Opened;
     int    AuthEbusyLeft;
     int    SuppressStopAck;
+    int    FailPasShutdown;
+    UINT32 WatchdogFired;
     int    PasShutdownCount;
     UINT32 In269Offset;
 } MOCK_PIL_ENV;
@@ -815,6 +817,9 @@ static void MockPilSmcInvoker(
     memset(out, 0, sizeof(*out));
     if (x0 == UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, UKE_SCM_PIL_PAS_SHUTDOWN)) {
         e->PasShutdownCount++;
+        if (e->FailPasShutdown != 0) {
+            out->R0 = (UINT64)(INT64)-1;
+        }
         return;
     }
     if (x0 == UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, UKE_SCM_PIL_PAS_AUTH_AND_RESET)) {
@@ -907,6 +912,11 @@ static void BuildSyntheticWpssMdt(UINT8 *mdt, UINT32 *outSize)
     *outSize = total;
 }
 
+static UINT32 MockPilCheckWdog(void *context)
+{
+    return ((const MOCK_PIL_ENV *)context)->WatchdogFired;
+}
+
 static void TestF2bPil(void)
 {
     UINT8 *smem   = (UINT8 *)malloc(UKE_WPSS_SMEM_SPAN);
@@ -949,6 +959,7 @@ static void TestF2bPil(void)
     ops.UnmapPilRam   = MockPilUnmapRam;
     ops.ReadSegment   = MockPilReadSeg;
     ops.OnHandover    = MockPilOnHandover;
+    ops.CheckWdogFired = MockPilCheckWdog;
     ops.UserCtx       = &env;
 
     /* Pre-allocate 0x269 slot in SMEM (left blank until MockPilSmcInvoker populates it on AUTH_AND_RESET) */
@@ -965,7 +976,7 @@ static void TestF2bPil(void)
 
     UkePilCtxInit(&pil, smem, UKE_WPSS_SMEM_SPAN, tcsr, 0x1000U, ipcc, 0x1000U, &ops);
     err = UkePilBoot(&pil, mdt, mdtSz);
-    CHECK(err == UKE_PIL_OK, "UkePilBoot full sequence passes");
+    CHECK(err == UKE_PIL_OK && pil.FirmwareRunning == 1U, "successful PIL boot retains firmware ownership");
     CHECK(env.Seg11Opened == 0, "seg 11 never attempted file open");
     CHECK(env.DcCivacCalledBeforeAuth == 1, "DcCivacRange called before PAS_AUTH_AND_RESET");
     CHECK(env.UnmappedBeforeAuth == 1, "PIL RAM unmapped before PAS_AUTH_AND_RESET");
@@ -978,6 +989,14 @@ static void TestF2bPil(void)
 
     err = UkePilShutdown(&pil);
     CHECK(err == UKE_PIL_OK && pil.Diag.StopAckReceived == 1U, "UkePilShutdown stop -> stop-ack -> PAS_SHUTDOWN");
+
+    CHECK(pil.FirmwareRunning == 0U, "successful PAS shutdown releases firmware ownership");
+
+    env.WatchdogFired = 1U;
+    err = UkePilBoot(&pil, mdt, mdtSz);
+    CHECK(err == UKE_PIL_ERR_WDOG_FIRED && pil.FirmwareRunning == 1U,
+          "an IRQ after AUTH_AND_RESET fails the boot and retains firmware ownership");
+    env.WatchdogFired = 0U;
 
     /* Stop-ack timeout: the PAS_SHUTDOWN SMC can block inside EL3, so it must
      * be skipped entirely and the error reported to the caller. */
@@ -993,6 +1012,7 @@ static void TestF2bPil(void)
         err = UkePilShutdown(&pil);
         CHECK(err == UKE_PIL_ERR_STOP_TIMEOUT, "UkePilShutdown reports stop-ack timeout");
         CHECK(pil.Diag.StopAckReceived == 0U, "stop-ack not latched on timeout");
+        CHECK(pil.FirmwareRunning == 1U, "stop timeout keeps firmware ownership for a later attempt");
         CHECK(pil.Diag.LastStep == 32U && pil.Diag.LastError == UKE_PIL_ERR_STOP_TIMEOUT,
               "stop-ack timeout records LastStep=32 / LastError=STOP_TIMEOUT");
         CHECK(env.PasShutdownCount == 0, "PAS_SHUTDOWN skipped when stop-ack timed out");
@@ -1024,6 +1044,7 @@ static void TestF2bPil(void)
         CHECK(pil.Diag.LastStep == 35U && pil.Diag.LastError == UKE_PIL_ERR_STOP_ACK_UNKNOWN,
               "unknown pre-state records LastStep=35 / LastError=STOP_ACK_UNKNOWN");
         CHECK(env.PasShutdownCount == 0, "PAS_SHUTDOWN skipped when 0x269 was never visible");
+        CHECK(pil.FirmwareRunning == 1U, "invisible StopAck keeps firmware ownership");
         CHECK(env.TimeUs == beforeUs, "unknown pre-state fails without waiting for an edge");
 
         WriteLe32(env.Smem, env.In269Offset + 0x00U, savedMagic);
@@ -1047,9 +1068,19 @@ static void TestF2bPil(void)
         CHECK(pil.Diag.LastStep == 34U && pil.Diag.LastError == UKE_PIL_ERR_STOP_ACK_STALE,
               "stale stop-ack records LastStep=34 / LastError=STOP_ACK_STALE");
         CHECK(env.PasShutdownCount == 0, "PAS_SHUTDOWN skipped for stale stop-ack");
+        CHECK(pil.FirmwareRunning == 1U, "stale StopAck keeps firmware ownership");
         CHECK(env.TimeUs == beforeUs,
               "stale pre-state fails without a 5 s fall->rise wait");
     }
+
+    WriteLe32(env.Smem, env.In269Offset + 0x24U,
+              ReadLe32(env.Smem, env.In269Offset + 0x24U) & ~UKE_SMP2P_IN_BIT_STOP_ACK);
+    env.SuppressStopAck = 0;
+    env.FailPasShutdown = 1;
+    err = UkePilShutdown(&pil);
+    CHECK(err == UKE_PIL_ERR_SMC_SHUTDOWN && pil.FirmwareRunning == 1U,
+          "PAS failure after a valid StopAck keeps firmware ownership");
+    env.FailPasShutdown = 0;
 
     /* A genuine visible 0 -> visible 1 edge after the request is accepted. */
     WriteLe32(env.Smem, env.In269Offset + 0x24U,
@@ -1060,6 +1091,7 @@ static void TestF2bPil(void)
     CHECK(err == UKE_PIL_OK && pil.Diag.StopAckReceived == 1U && pil.Diag.StopAckStale == 0U,
           "visible 0->1 stop-ack edge accepted after the stale bit cleared");
     CHECK(env.PasShutdownCount == 1, "PAS_SHUTDOWN issued exactly once for a valid edge");
+    CHECK(pil.FirmwareRunning == 0U, "a confirmed retry releases firmware ownership");
 
     /* PIL auth/reset failure: NO PAS_SHUTDOWN on the failure path (it would be
      * an SMC issued under the caller's ctx->Lock). The caller marks the PIL

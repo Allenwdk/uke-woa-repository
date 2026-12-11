@@ -1375,6 +1375,8 @@ UINT32 UkePilBoot(
         return UkePilFail(ctx, 18U, UKE_PIL_ERR_SMC_AUTH_RESET);
     }
 
+    ctx->FirmwareRunning = 1U;
+
     /* Step 10: Wait up to 5000 ms for inbound SMP2P 0x269 "slave-kernel" ready & handover */
     bootTimeoutMs = (ctx->BootTimeoutMs == 0U || ctx->BootTimeoutMs > UKE_PIL_BOOT_TIMEOUT_MS)
         ? UKE_PIL_BOOT_TIMEOUT_MS
@@ -1616,6 +1618,7 @@ UINT32 UkePilPasShutdown(UKE_PIL_CTX *ctx)
     }
 
     ctx->Diag.LastError = UKE_PIL_OK;
+    ctx->FirmwareRunning = 0U;
     return UKE_PIL_OK;
 }
 
