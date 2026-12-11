@@ -97,6 +97,7 @@ typedef struct _UKE_SMMU_HANDLE_REC {
     uke_u32             ClientId;
     uke_u32             SmrIdx;
     uke_u32             ExtraSmrIdx[4];
+    uke_u32             ExtraSmrVal[4];
     uke_u32             CbIdx;
     UKE_SMMU_ALLOC_MODE TransMode;
     uke_u64             IovaBase;
@@ -159,6 +160,9 @@ UKE_STATUS UkeSmmuReleaseClient(
     uke_u32 clientId,
     uke_bool dmaConfirmedStopped
 );
+
+/* Replay all active managed CB/S2CR/SMR mappings to hardware (e.g., after S4 D3cold -> D0). */
+UKE_STATUS UkeSmmuReplay(UKE_SMMU_ALLOC *alloc);
 
 #ifdef __cplusplus
 }

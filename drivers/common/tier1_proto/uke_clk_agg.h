@@ -48,6 +48,9 @@ UKE_STATUS UkeClkAggVote(
 
 UKE_STATUS UkeClkAggUnregisterClient(UKE_CLK_AGG *agg, uke_u32 clientId);
 
+/* Replay all active UnionMask votes to hardware (e.g., after S4 D3cold -> D0). */
+UKE_STATUS UkeClkAggReplay(UKE_CLK_AGG *agg);
+
 #ifdef __cplusplus
 }
 #endif

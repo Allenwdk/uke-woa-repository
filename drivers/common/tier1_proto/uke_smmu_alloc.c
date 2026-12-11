@@ -407,6 +407,7 @@ UKE_STATUS UkeSmmuBindExtraSid(
     SmmuBarrier(alloc);
 
     alloc->SmrRefCount[smrIdx]++;
+    h->ExtraSmrVal[h->ExtraSmrCount] = smrVal;
     h->ExtraSmrIdx[h->ExtraSmrCount++] = smrIdx;
     *outExtraSmrIdx = smrIdx;
     return UKE_STATUS_OK;
@@ -573,4 +574,80 @@ UKE_STATUS UkeSmmuReleaseClient(
         }
     }
     return finalStatus;
+}
+
+UKE_STATUS UkeSmmuReplay(UKE_SMMU_ALLOC *alloc)
+{
+    uke_u8 cbReplayed[UKE_SMMU_MAX_CBS];
+    uke_u32 i;
+    uke_u32 k;
+
+    if (alloc == NULL || alloc->Ops.WriteGr0 == NULL ||
+        alloc->Ops.WriteGr1 == NULL || alloc->Ops.WriteCb == NULL) {
+        return UKE_STATUS_INVALID_PARAM;
+    }
+
+    UkeBufZero(cbReplayed, sizeof(cbReplayed));
+
+    for (i = 0U; i < UKE_SMMU_MAX_HANDLES; ++i) {
+        const UKE_SMMU_HANDLE_REC *h = &alloc->Handles[i];
+        uke_u32 cbIdx;
+        uke_u32 smrIdx;
+        uke_u32 smrVal;
+
+        if (h->Active == 0U) {
+            continue;
+        }
+        cbIdx = h->CbIdx;
+        smrIdx = h->SmrIdx;
+        if (cbIdx >= alloc->NumCbs || smrIdx >= alloc->NumSmrs ||
+            alloc->CbQuarantined[cbIdx] != 0U) {
+            continue;
+        }
+
+        if (h->ExternalOwned == 0U && alloc->CbExternalOwned[cbIdx] == 0U) {
+            if (cbReplayed[cbIdx] == 0U) {
+                /* Claim CB for NS-EL1 under hyp.img: CBA2R before CBAR. */
+                alloc->Ops.WriteGr1(alloc->Ops.Ctx, UKE_SMMU_GR1_CBA2R(cbIdx), 1U);
+                alloc->Ops.WriteGr1(alloc->Ops.Ctx, UKE_SMMU_GR1_CBAR(cbIdx), h->CbarAttr);
+                SmmuBarrier(alloc);
+                if (h->TransMode == UKE_SMMU_ALLOC_BYPASS_S1_OFF) {
+                    alloc->Ops.WriteCb(alloc->Ops.Ctx, cbIdx, UKE_SMMU_CB_SCTLR, 0U);
+                    alloc->Ops.WriteCb(alloc->Ops.Ctx, cbIdx, UKE_SMMU_CB_FSR, 0xFFFFFFFFU);
+                    SmmuBarrier(alloc);
+                }
+                cbReplayed[cbIdx] = 1U;
+            }
+
+            /* S2CR BEFORE SMR (mandatory H3 ordering). */
+            alloc->Ops.WriteGr0(
+                alloc->Ops.Ctx,
+                UKE_SMMU_GR0_S2CR(smrIdx),
+                UKE_SMMU_S2CR_TYPE_TRANS | (cbIdx & UKE_SMMU_S2CR_CBNDX_MASK)
+            );
+            SmmuBarrier(alloc);
+
+            smrVal = UKE_SMMU_SMR_VALID |
+                     (((uke_u32)(h->SidMask & 0x7FFFU)) << 16) |
+                     ((uke_u32)(h->Sid & 0x7FFFU));
+            alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_SMR(smrIdx), smrVal);
+            SmmuBarrier(alloc);
+        }
+
+        for (k = 0U; k < h->ExtraSmrCount && k < 4U; ++k) {
+            uke_u32 es = h->ExtraSmrIdx[k];
+            if (es < alloc->NumSmrs && h->ExtraSmrVal[k] != 0U) {
+                alloc->Ops.WriteGr0(
+                    alloc->Ops.Ctx,
+                    UKE_SMMU_GR0_S2CR(es),
+                    UKE_SMMU_S2CR_TYPE_TRANS | (cbIdx & UKE_SMMU_S2CR_CBNDX_MASK)
+                );
+                SmmuBarrier(alloc);
+                alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_SMR(es), h->ExtraSmrVal[k]);
+                SmmuBarrier(alloc);
+            }
+        }
+    }
+
+    return UKE_STATUS_OK;
 }

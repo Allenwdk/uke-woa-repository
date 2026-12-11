@@ -86,6 +86,7 @@ typedef struct _UKE_UART_DEV_CTX {
     SERIAL_CHARS         SerialChars;
 
     BOOLEAN          InD0;
+    BOOLEAN          HasEnteredD0;
     EX_RUNDOWN_REF   IoRundown;
     BOOLEAN          FileOpen;
     BOOLEAN          TxActive;
@@ -1258,6 +1259,7 @@ NTSTATUS UkeUartEvtPrepareHardware(
         return status;
     }
 
+    ctx->HasEnteredD0 = FALSE;
     ctx->HasHwCfg = UkeUartLookupConfig((uke_u64)ctx->SePhysBase.QuadPart, &ctx->HwCfg);
     ctx->HasWrapSpec = UkeUartGetWrapClockSpec((uke_u64)ctx->SePhysBase.QuadPart, &ctx->WrapSpec);
     status = UkeUartEnableClocksAndPins(ctx);
@@ -1305,6 +1307,7 @@ NTSTATUS UkeUartEvtReleaseHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     ctx->InD0 = FALSE;
+    ctx->HasEnteredD0 = FALSE;
     if (ctx->SeBase != NULL && ctx->ClocksReady) {
         UkeUartDisableIrqsLocked(ctx);
     }
@@ -1335,11 +1338,20 @@ NTSTATUS UkeUartEvtReleaseHardware(
 NTSTATUS UkeUartEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_UART_DEV_CTX ctx = UkeUartGetCtx(Device);
+    NTSTATUS status;
 
     UNREFERENCED_PARAMETER(PreviousState);
 
-    if (ctx->SeBase == NULL || !ctx->ClocksReady) {
+    if (ctx->SeBase == NULL) {
         return STATUS_DEVICE_NOT_READY;
+    }
+
+    if (!ctx->ClocksReady || ctx->HasEnteredD0) {
+        status = UkeUartEnableClocksAndPins(ctx);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        UkeUartInitAndQuiesceSe(ctx);
     }
 
     UkeUartStopCommand(ctx, UKE_GENI_S_CMD_CTRL, UKE_GENI_S_ACTIVE, UKE_GENI_S_IRQ_CLEAR, UKE_S_IRQ_CMD_CANCEL | UKE_S_IRQ_CMD_ABORT);
@@ -1353,6 +1365,7 @@ NTSTATUS UkeUartEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pr
         UkeUartStartRxLocked(ctx);
     }
     WdfInterruptReleaseLock(ctx->Interrupt);
+    ctx->HasEnteredD0 = TRUE;
     ExReInitializeRundownProtection(&ctx->IoRundown);
 
     if (ctx->TelemetryWorkItem != NULL) {
@@ -1392,6 +1405,11 @@ NTSTATUS UkeUartEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Tar
 
     if (ctx->TelemetryWorkItem != NULL) {
         WdfWorkItemFlush(ctx->TelemetryWorkItem);
+    }
+
+    if (ctx->ClocksReady && ctx->HasHwCfg) {
+        (VOID)UkeArbClkVoteByGccOffset(&ctx->Arb, ctx->HwCfg.WrapVoteRegOffset, ctx->HwCfg.WrapVoteMask, FALSE);
+        ctx->ClocksReady = FALSE;
     }
 
     return STATUS_SUCCESS;

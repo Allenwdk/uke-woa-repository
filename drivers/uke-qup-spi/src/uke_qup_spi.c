@@ -223,6 +223,8 @@ typedef struct _UKE_SPI_DEV_CTX {
     uke_u32         HwProto;
     BOOLEAN         ClocksReady;
     BOOLEAN         EngineUsable;
+    BOOLEAN         HasEnteredD0;
+    BOOLEAN         Gpll0Voted;
     UKE_SPI_HW_CONFIG HwCfg;
     BOOLEAN         DfsEnabled;
     uke_u32         DfsCtrlVal;
@@ -2075,6 +2077,7 @@ static NTSTATUS UkeSpiEnableClocksAndPins(PUKE_SPI_DEV_CTX Ctx)
             if (!NT_SUCCESS(status)) {
                 return status;
             }
+            Ctx->Gpll0Voted = TRUE;
             (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + UKE_GCC_APCS_PLL_ENA_VOTE, &Ctx->ClkPllVoteAfter);
         }
         UkeSpiFlushStepFile("2_CLK_PLL_DONE");
@@ -3279,6 +3282,29 @@ static NTSTATUS EvtInterruptDisable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE 
     return STATUS_SUCCESS;
 }
 
+static VOID UkeSpiProgramSeRegisters(_In_ PUKE_SPI_DEV_CTX ctx)
+{
+    /* Keep the CPU route masked until D0 entry knows the transfer mode. */
+    UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
+    UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
+    UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_GENI_CGC_CTRL, UkeRead32(ctx, UKE_GENI_CGC_CTRL) | 0x7FU);
+    UkeWrite32(ctx, UKE_SE_DMA_GENERAL_CFG, UkeRead32(ctx, UKE_SE_DMA_GENERAL_CFG) | 0xFU);
+    UkeWrite32(ctx, UKE_GENI_OUTPUT_CTRL, 0x7FU);
+    UkeWrite32(ctx, UKE_GENI_FORCE_DEFAULT_REG, 1U);
+    UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
+    UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
+    UkeWrite32(ctx, UKE_GENI_RX_WATERMARK, 0U);
+    UkeWrite32(ctx, UKE_GENI_RX_RFR_WATERMARK, (ctx->RxFifoDepth >= 2U) ? (ctx->RxFifoDepth - 2U) : 0U);
+    UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
+    UkeWrite32(ctx, UKE_GENI_S_IRQ_EN, 0U);
+    KeMemoryBarrier();
+    KeStallExecutionProcessor(10U);
+}
+
 static NTSTATUS EvtDevicePrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
@@ -3294,6 +3320,8 @@ static NTSTATUS EvtDevicePrepareHardware(
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
     ctx->EngineUsable = FALSE;
+    ctx->HasEnteredD0 = FALSE;
+    ctx->Gpll0Voted = FALSE;
     ctx->UseSeDma = FALSE;
     ctx->UseGpiDma = FALSE;
     ctx->GsiReady = FALSE;
@@ -3374,24 +3402,7 @@ static NTSTATUS EvtDevicePrepareHardware(
         ctx->EngineUsable = TRUE;
     }
 
-    /* Keep the CPU route masked until D0 entry knows the transfer mode. */
-    UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
-    UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
-    UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
-    UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
-    UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
-    UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
-    UkeWrite32(ctx, UKE_GENI_CGC_CTRL, UkeRead32(ctx, UKE_GENI_CGC_CTRL) | 0x7FU);
-    UkeWrite32(ctx, UKE_SE_DMA_GENERAL_CFG, UkeRead32(ctx, UKE_SE_DMA_GENERAL_CFG) | 0xFU);
-    UkeWrite32(ctx, UKE_GENI_OUTPUT_CTRL, 0x7FU);
-    UkeWrite32(ctx, UKE_GENI_FORCE_DEFAULT_REG, 1U);
-    UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
-    UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
-    UkeWrite32(ctx, UKE_GENI_RX_WATERMARK, 0U);
-    UkeWrite32(ctx, UKE_GENI_RX_RFR_WATERMARK, (ctx->RxFifoDepth >= 2U) ? (ctx->RxFifoDepth - 2U) : 0U);
-    UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
-    UkeWrite32(ctx, UKE_GENI_S_IRQ_EN, 0U);
-    KeStallExecutionProcessor(10U);
+    UkeSpiProgramSeRegisters(ctx);
     UkeSpiFlushStepFile("5_SE_INIT_DONE");
 
     ctx->BounceCapacity = UKE_SPI_DEFAULT_BOUNCE;
@@ -3435,19 +3446,41 @@ static NTSTATUS EvtDevicePrepareHardware(
 static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(Device);
-    if (ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable) {
-        UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
-        UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
-        /* SE_DMA polls DONE/ERR latches; only FIFO transfers need a CPU IRQ. */
-        if (!ctx->UseSeDma) {
-            UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0xFFFFFFFFU);
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (ctx->SeBase != NULL) {
+        if (!ctx->ClocksReady || ctx->HasEnteredD0) {
+            status = UkeSpiEnableClocksAndPins(ctx);
+            if (!NT_SUCCESS(status)) {
+                UKE_TRACE_POWER(g_UkeSpiTrace, "D0Entry", (ULONG)PreviousState, status);
+                return status;
+            }
+            if (ctx->EngineUsable) {
+                UkeSpiProgramSeRegisters(ctx);
+                if (ctx->UseSeDma && !ctx->SmmuBypassConfigured) {
+                    status = UkeSpiConfigureSmmuBypass(ctx);
+                    if (!NT_SUCCESS(status)) {
+                        UKE_TRACE_POWER(g_UkeSpiTrace, "D0Entry", (ULONG)PreviousState, status);
+                        return status;
+                    }
+                }
+            }
         }
-        UkeSpiWriteParamDword(L"SpiD0SeIrqEn", UkeRead32(ctx, UKE_GENI_SE_IRQ_EN));
-        ctx->SeDmaConfigValid = FALSE;
+        if (ctx->ClocksReady && ctx->EngineUsable) {
+            UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
+            UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+            UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+            UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
+            UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
+            /* SE_DMA polls DONE/ERR latches; only FIFO transfers need a CPU IRQ. */
+            if (!ctx->UseSeDma) {
+                UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0xFFFFFFFFU);
+            }
+            UkeSpiWriteParamDword(L"SpiD0SeIrqEn", UkeRead32(ctx, UKE_GENI_SE_IRQ_EN));
+            ctx->SeDmaConfigValid = FALSE;
+        }
     }
+    ctx->HasEnteredD0 = TRUE;
     ExReInitializeRundownProtection(&ctx->IoRundown);
     InterlockedExchange(&ctx->InD0, 1);
     UKE_TRACE_POWER(g_UkeSpiTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
@@ -3470,6 +3503,18 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     if (ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable && ctx->UseSeDma) {
         UkeSpiSeDmaRecover(ctx);
         UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
+    }
+    if (ctx->UseSeDma && ctx->SmmuBypassConfigured) {
+        /* Release SMMU bypass after DMA halt so D0Entry cleanly re-acquires after D3cold. */
+        UkeSpiReleaseSmmuBypass(ctx);
+    }
+    if (ctx->ClocksReady) {
+        (VOID)UkeArbClkVoteByGccOffset(&ctx->Arb, ctx->HwCfg.VoteRegOffset, ctx->HwCfg.VoteMask, FALSE);
+        ctx->ClocksReady = FALSE;
+    }
+    if (ctx->Gpll0Voted) {
+        (VOID)UkeArbClkVoteByGccOffset(&ctx->Arb, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT, FALSE);
+        ctx->Gpll0Voted = FALSE;
     }
     UKE_TRACE_POWER(g_UkeSpiTrace, "D0Exit", (ULONG)TargetState, STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -3513,6 +3558,8 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     ctx->UseGpiDma = FALSE;
     ctx->ClocksReady = FALSE;
     ctx->EngineUsable = FALSE;
+    ctx->HasEnteredD0 = FALSE;
+    ctx->Gpll0Voted = FALSE;
     UkeArbClientDisconnect(&ctx->Arb, TRUE);
     UKE_TRACE_LIFECYCLE(g_UkeSpiTrace, "ReleaseHardware", STATUS_SUCCESS, 0U);
     return STATUS_SUCCESS;

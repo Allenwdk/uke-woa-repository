@@ -77,6 +77,7 @@ typedef struct _UKE_ARB_DEV_CTX {
     EX_RUNDOWN_REF       HwRundown;
     BOOLEAN              HwReady;
     BOOLEAN              SleepIoReady;
+    BOOLEAN              HasEnteredD0;
 } UKE_ARB_DEV_CTX, *PUKE_ARB_DEV_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_ARB_DEV_CTX, UkeArbGetCtx)
@@ -1156,11 +1157,40 @@ static EVT_WDF_DEVICE_D0_ENTRY ArbEvtD0Entry;
 static NTSTATUS ArbEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_ARB_DEV_CTX dev = UkeArbGetCtx(Device);
+    BOOLEAN needReplay;
+    UKE_STATUS rpmhSt = UKE_STATUS_OK;
+    UKE_STATUS clkSt = UKE_STATUS_OK;
+    UKE_STATUS smmuSt = UKE_STATUS_OK;
+    KIRQL oldIrql;
+
     UNREFERENCED_PARAMETER(PreviousState);
 
     KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
+    needReplay = (dev->HwReady && dev->HasEnteredD0) ? TRUE : FALSE;
+    dev->HasEnteredD0 = TRUE;
     dev->SleepIoReady = TRUE;
+    if (needReplay) {
+        /* 1. Replay RPMh VRM/ARC/BCM active votes before clocks & SMMU. */
+        rpmhSt = UkeRpmhReplay(&dev->RpmhAgg);
+    }
     KeReleaseMutex(&dev->RscLock, FALSE);
+
+    if (needReplay) {
+        /* 2. Replay GCC APCS clock vote UnionMask to cold-booted hardware. */
+        KeAcquireSpinLock(&dev->ClkLock, &oldIrql);
+        clkSt = UkeClkAggReplay(&dev->ClkAgg);
+        KeReleaseSpinLock(&dev->ClkLock, oldIrql);
+
+        /* 3. Replay QSMMUv500 managed CB/S2CR/SMR mappings. */
+        KeWaitForSingleObject(&dev->SmmuLock, Executive, KernelMode, FALSE, NULL);
+        smmuSt = UkeSmmuReplay(&dev->SmmuAlloc);
+        KeReleaseMutex(&dev->SmmuLock, FALSE);
+
+        WriteDiagDword(L"D0ReplayRpmhSt", (ULONG)MapStatusToNt(rpmhSt));
+        WriteDiagDword(L"D0ReplayClkSt", (ULONG)MapStatusToNt(clkSt));
+        WriteDiagDword(L"D0ReplaySmmuSt", (ULONG)MapStatusToNt(smmuSt));
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -1203,6 +1233,7 @@ static NTSTATUS EvtReleaseHardware(
         ArbPublishSleepSet(dev, MapStatusToNt(st));
     }
     UnmapAllMmio(dev);
+    dev->HasEnteredD0 = FALSE;
     KeReleaseMutex(&dev->RscLock, FALSE);
     WriteDiagDword(L"ArbReady", 0U);
     return STATUS_SUCCESS;

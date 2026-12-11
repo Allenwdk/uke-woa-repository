@@ -120,6 +120,7 @@ typedef struct _UKE_I2C_DEV_CTX {
     uke_u32         HwProto;
     BOOLEAN         ClocksReady;
     BOOLEAN         EngineUsable;
+    BOOLEAN         HasEnteredD0;
     UKE_I2C_HW_CONFIG HwCfg;
     UKE_I2C_WRAP_CLOCK_SPEC WrapSpec;
 
@@ -1659,6 +1660,32 @@ static VOID UkeI2cQuiesceEngine(_In_ PUKE_I2C_DEV_CTX ctx)
     }
 }
 
+static VOID UkeI2cProgramSeRegisters(_In_ PUKE_I2C_DEV_CTX ctx)
+{
+    /* Exact qcom-geni-se geni_se_init sequence with idle IRQs masked until segment kick */
+    UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
+    UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
+    UkeWrite32(ctx, UKE_GENI_S_IRQ_EN, 0U);
+    UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_GENI_CGC_CTRL, UkeRead32(ctx, UKE_GENI_CGC_CTRL) | 0x7FU);
+    UkeWrite32(ctx, UKE_SE_DMA_GENERAL_CFG, UkeRead32(ctx, UKE_SE_DMA_GENERAL_CFG) | 0xFU);
+    UkeWrite32(ctx, UKE_GENI_OUTPUT_CTRL, 0x7FU);
+    UkeWrite32(ctx, UKE_GENI_FORCE_DEFAULT_REG, 1U);
+    UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, UkeRead32(ctx, UKE_GENI_SE_IRQ_EN) | 0xFU);
+    UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
+    UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
+    UkeWrite32(ctx, UKE_GENI_RX_WATERMARK, 0U);
+    UkeWrite32(ctx, UKE_GENI_RX_RFR_WATERMARK, (ctx->RxFifoDepth >= 2U) ? (ctx->RxFifoDepth - 2U) : 0U);
+    UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+    KeMemoryBarrier();
+    KeStallExecutionProcessor(10U);
+}
+
 static NTSTATUS EvtDevicePrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
@@ -1675,6 +1702,7 @@ static NTSTATUS EvtDevicePrepareHardware(
 
     ctx->ClocksReady = FALSE;
     ctx->EngineUsable = FALSE;
+    ctx->HasEnteredD0 = FALSE;
 
     for (i = 0U; i < count; ++i) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
@@ -1741,31 +1769,9 @@ static NTSTATUS EvtDevicePrepareHardware(
             MmUnmapIoSpace((PVOID)wrapBase, 0x1000U);
         }
 
-        /* Exact qcom-geni-se geni_se_init sequence with idle IRQs masked until segment kick */
-        UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
-        UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
-        UkeWrite32(ctx, UKE_GENI_S_IRQ_EN, 0U);
-        UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_GENI_CGC_CTRL, UkeRead32(ctx, UKE_GENI_CGC_CTRL) | 0x7FU);
-        UkeWrite32(ctx, UKE_SE_DMA_GENERAL_CFG, UkeRead32(ctx, UKE_SE_DMA_GENERAL_CFG) | 0xFU);
-        UkeWrite32(ctx, UKE_GENI_OUTPUT_CTRL, 0x7FU);
-        UkeWrite32(ctx, UKE_GENI_FORCE_DEFAULT_REG, 1U);
-        UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, UkeRead32(ctx, UKE_GENI_SE_IRQ_EN) | 0xFU);
-        UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
-        UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
-
         ctx->TxFifoDepth = UkeI2cDecodeFifoDepth(qupHwVer, UkeRead32(ctx, UKE_GENI_HW_PARAM_0));
         ctx->RxFifoDepth = UkeI2cDecodeFifoDepth(qupHwVer, UkeRead32(ctx, UKE_GENI_HW_PARAM_1));
-        UkeWrite32(ctx, UKE_GENI_RX_WATERMARK, 0U);
-        UkeWrite32(ctx, UKE_GENI_RX_RFR_WATERMARK, (ctx->RxFifoDepth >= 2U) ? (ctx->RxFifoDepth - 2U) : 0U);
-        UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
-        KeMemoryBarrier();
-        KeStallExecutionProcessor(10U);
+        UkeI2cProgramSeRegisters(ctx);
     }
 
     if ((uke_u64)ctx->SePhysBase.QuadPart == 0x00A8C000ULL) {
@@ -1798,13 +1804,28 @@ static NTSTATUS EvtDevicePrepareHardware(
 static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_I2C_DEV_CTX ctx = UkeI2cGetDevCtx(Device);
-    if (ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable) {
-        UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0xFFFFFFFFU);
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (ctx->SeBase != NULL) {
+        if (!ctx->ClocksReady || ctx->HasEnteredD0) {
+            status = UkeI2cEnableClocksAndPins(ctx);
+            if (!NT_SUCCESS(status)) {
+                UKE_TRACE_POWER(g_UkeI2cTrace, "D0Entry", (ULONG)PreviousState, status);
+                return status;
+            }
+            if (ctx->EngineUsable) {
+                UkeI2cProgramSeRegisters(ctx);
+            }
+        }
+        if (ctx->ClocksReady && ctx->EngineUsable) {
+            UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+            UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+            UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
+            UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
+            UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0xFFFFFFFFU);
+        }
     }
+    ctx->HasEnteredD0 = TRUE;
     ExReInitializeRundownProtection(&ctx->IoRundown);
     InterlockedExchange(&ctx->InD0, 1);
     UKE_TRACE_POWER(g_UkeI2cTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
@@ -1827,6 +1848,11 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
         WdfWorkItemFlush(ctx->TelemetryWorkItem);
     }
     UkeI2cQuiesceEngine(ctx);
+
+    if (ctx->ClocksReady) {
+        (VOID)UkeArbClkVoteByGccOffset(&ctx->Arb, ctx->HwCfg.VoteRegOffset, ctx->HwCfg.VoteMask, FALSE);
+        ctx->ClocksReady = FALSE;
+    }
 
     WdfSpinLockAcquire(ctx->ReqLock);
     if (ctx->ActiveRequest != NULL && !ctx->Completing) {
@@ -1865,6 +1891,7 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     }
     ctx->ClocksReady = FALSE;
     ctx->EngineUsable = FALSE;
+    ctx->HasEnteredD0 = FALSE;
     UkeArbClientDisconnect(&ctx->Arb, TRUE);
     UKE_TRACE_LIFECYCLE(g_UkeI2cTrace, "ReleaseHardware", STATUS_SUCCESS, 0U);
 

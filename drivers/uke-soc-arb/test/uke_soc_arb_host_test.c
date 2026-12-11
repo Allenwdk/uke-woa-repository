@@ -4,6 +4,8 @@
 
 #include "../src/uke_soc_arb_hw.h"
 #include "../../common/tier0_hdr/uke_endian.h"
+#include "../../common/tier1_proto/uke_clk_agg.h"
+#include "../../common/tier1_proto/uke_smmu_alloc.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -228,12 +230,139 @@ static void TestRetainedVotes(void)
     CHECK(UkeArbBuildRetainedVotes(&agg, cmds) == 0U, "reject out-of-range hardware level");
 }
 
+typedef struct _MOCK_CLK_HW {
+    uke_u32 Regs[UKE_CLK_VOTE_REGS];
+    uke_u32 Writes;
+} MOCK_CLK_HW;
+
+static uke_u32 MockClkRead(void *ctx, uke_u32 regIdx) { return ((MOCK_CLK_HW *)ctx)->Regs[regIdx]; }
+static void MockClkWrite(void *ctx, uke_u32 regIdx, uke_u32 val)
+{
+    MOCK_CLK_HW *m = (MOCK_CLK_HW *)ctx;
+    m->Regs[regIdx] = val;
+    m->Writes++;
+}
+
+typedef struct _MOCK_RPMH_HW {
+    uke_u32 EmitCalls;
+    uke_u32 LastAddr;
+    uke_u32 LastData;
+} MOCK_RPMH_HW;
+
+static UKE_STATUS MockRpmhEmit(void *ctx, const UKE_RPMH_CMD *cmds, uke_u32 count)
+{
+    MOCK_RPMH_HW *m = (MOCK_RPMH_HW *)ctx;
+    m->EmitCalls++;
+    if (count > 0U) {
+        m->LastAddr = cmds[count - 1U].Addr;
+        m->LastData = cmds[count - 1U].Data;
+    }
+    return UKE_STATUS_OK;
+}
+
+typedef struct _MOCK_SMMU_HW {
+    uke_u32 Gr0[0x1000];
+    uke_u32 Gr1[0x1000];
+    uke_u32 CbSctlr[UKE_SMMU_MAX_CBS];
+    uke_u32 CbFsr[UKE_SMMU_MAX_CBS];
+} MOCK_SMMU_HW;
+
+static uke_u32 MockSmmuRdGr0(void *ctx, uke_u32 off) { return ((MOCK_SMMU_HW *)ctx)->Gr0[off / 4U]; }
+static void MockSmmuWrGr0(void *ctx, uke_u32 off, uke_u32 val) { ((MOCK_SMMU_HW *)ctx)->Gr0[off / 4U] = val; }
+static uke_u32 MockSmmuRdGr1(void *ctx, uke_u32 off) { return ((MOCK_SMMU_HW *)ctx)->Gr1[off / 4U]; }
+static void MockSmmuWrGr1(void *ctx, uke_u32 off, uke_u32 val) { ((MOCK_SMMU_HW *)ctx)->Gr1[off / 4U] = val; }
+static uke_u32 MockSmmuRdCb(void *ctx, uke_u32 cb, uke_u32 off)
+{
+    MOCK_SMMU_HW *m = (MOCK_SMMU_HW *)ctx;
+    if (off == UKE_SMMU_CB_SCTLR) return m->CbSctlr[cb];
+    if (off == UKE_SMMU_CB_FSR) return m->CbFsr[cb];
+    return 0U;
+}
+static void MockSmmuWrCb(void *ctx, uke_u32 cb, uke_u32 off, uke_u32 val)
+{
+    MOCK_SMMU_HW *m = (MOCK_SMMU_HW *)ctx;
+    if (off == UKE_SMMU_CB_SCTLR) m->CbSctlr[cb] = val;
+    if (off == UKE_SMMU_CB_FSR) m->CbFsr[cb] = val;
+}
+
+static void TestS4ColdResumeReplay(void)
+{
+    MOCK_CLK_HW clkHw;
+    UKE_CLK_HW_OPS clkOps = { &clkHw, MockClkRead, MockClkWrite };
+    UKE_CLK_AGG clkAgg;
+    MOCK_RPMH_HW rpmhHw;
+    UKE_RPMH_HW_OPS rpmhOps = { &rpmhHw, MockRpmhEmit };
+    UKE_RPMH_AGG rpmhAgg;
+    static MOCK_SMMU_HW smmuHw;
+    UKE_SMMU_HW_OPS smmuOps = { &smmuHw, MockSmmuRdGr0, MockSmmuWrGr0, MockSmmuRdGr1, MockSmmuWrGr1, MockSmmuRdCb, MockSmmuWrCb, MockBar };
+    UKE_SMMU_ALLOC smmuAlloc;
+    UKE_SMMU_ALLOC_REQ req;
+    uke_u32 clientId = 0U, handleId = 0U, smrIdx = 0U, cbIdx = 0U, extraSmr = 0U;
+    uke_u8 shared = 0U;
+    uke_u16 lut[3] = { 0x0000U, 0x0040U, 0x0080U };
+
+    /* 1. GCC clock aggregator: cold-boot reset clears HW reg while UnionMask retains bit. */
+    memset(&clkHw, 0, sizeof(clkHw));
+    clkHw.Regs[0] = 0x00000001U; /* BootMask bit 0 */
+    CHECK(UkeClkAggInit(&clkAgg, &clkOps) == UKE_STATUS_OK, "clk agg init");
+    CHECK(UkeClkAggVote(&clkAgg, 0U, 0U, 0x00000010U, UKE_TRUE) == UKE_STATUS_OK, "clk vote bit 4");
+    CHECK((clkHw.Regs[0] & 0x10U) == 0x10U, "clk hw bit 4 set");
+    /* Simulate S4 cold boot clearing HW register to 0 while client did not unvote. */
+    clkHw.Regs[0] = 0U;
+    CHECK(UkeClkAggVote(&clkAgg, 0U, 0U, 0x00000010U, UKE_TRUE) == UKE_STATUS_OK, "clk re-vote after cold boot");
+    CHECK((clkHw.Regs[0] & 0x10U) == 0x10U, "ApplyDelta restores bit 4 even when oldUnion == newUnion");
+    clkHw.Regs[0] = 0U;
+    CHECK(UkeClkAggReplay(&clkAgg) == UKE_STATUS_OK, "clk replay OK");
+    CHECK((clkHw.Regs[0] & 0x10U) == 0x10U, "clk replay restores UnionMask bit 4");
+
+    /* 2. RPMh aggregator replay after S4 cold boot. */
+    memset(&rpmhHw, 0, sizeof(rpmhHw));
+    CHECK(UkeRpmhInit(&rpmhAgg, &rpmhOps) == UKE_STATUS_OK, "rpmh init");
+    CHECK(UkeRpmhBindVrmAddr(&rpmhAgg, "smpb2", 0x30100U) == UKE_STATUS_OK, "bind smpb2");
+    CHECK(UkeRpmhBindArcAddr(&rpmhAgg, "xo.lvl", 0x31000U, lut, 3U) == UKE_STATUS_OK, "bind xo.lvl");
+    CHECK(UkeRpmhBindBcmAddr(&rpmhAgg, "MM0", 0x32000U) == UKE_STATUS_OK, "bind MM0");
+    CHECK(UkeRpmhRegisterClient(&rpmhAgg, &clientId) == UKE_STATUS_OK, "register rpmh client");
+    CHECK(UkeRpmhVoteVrm(&rpmhAgg, clientId, "smpb2", 1256U, 1U, 7U, 1U) == UKE_STATUS_OK, "vote smpb2");
+    CHECK(UkeRpmhVoteArc(&rpmhAgg, clientId, "xo.lvl", 0x0080U) == UKE_STATUS_OK, "vote xo.lvl");
+    CHECK(UkeRpmhVoteBcm(&rpmhAgg, clientId, "MM0", 100U, 50U) == UKE_STATUS_OK, "vote MM0");
+    rpmhHw.EmitCalls = 0U;
+    CHECK(UkeRpmhReplay(&rpmhAgg) == UKE_STATUS_OK, "rpmh replay OK");
+    CHECK(rpmhHw.EmitCalls == 3U, "rpmh replay emitted VRM + ARC + BCM batches");
+
+    /* 3. QSMMUv500 allocator replay (primary + extra SID). */
+    memset(&smmuHw, 0, sizeof(smmuHw));
+    smmuHw.Gr0[UKE_SMMU_GR0_IDR0 / 4U] = 32U;
+    smmuHw.Gr0[UKE_SMMU_GR0_IDR1 / 4U] = 32U;
+    CHECK(UkeSmmuAllocInit(&smmuAlloc, &smmuOps, 0U) == UKE_STATUS_OK, "smmu init");
+    memset(&req, 0, sizeof(req));
+    req.ClientId = 1U;
+    req.Sid = 0x00A3U;
+    req.TransMode = UKE_SMMU_ALLOC_BYPASS_S1_OFF;
+    req.CbarAttr = 0x00010000U;
+    req.PreferCbHint = 0xFFU;
+    CHECK(UkeSmmuAcquire(&smmuAlloc, &req, &handleId, &smrIdx, &cbIdx, &shared) == UKE_STATUS_OK, "smmu acquire");
+    CHECK(UkeSmmuBindExtraSid(&smmuAlloc, 1U, handleId, 0x00A4U, 0U, &extraSmr) == UKE_STATUS_OK, "smmu extra sid");
+    /* Simulate S4 cold boot wiping GR0/GR1/CB registers. */
+    memset(&smmuHw.Gr0, 0, sizeof(smmuHw.Gr0));
+    memset(&smmuHw.Gr1, 0, sizeof(smmuHw.Gr1));
+    smmuHw.CbSctlr[cbIdx] = 0xFFFFFFFFU;
+    CHECK(UkeSmmuReplay(&smmuAlloc) == UKE_STATUS_OK, "smmu replay OK");
+    CHECK(smmuHw.Gr1[UKE_SMMU_GR1_CBA2R(cbIdx) / 4U] == 1U &&
+          smmuHw.Gr1[UKE_SMMU_GR1_CBAR(cbIdx) / 4U] == 0x00010000U, "smmu replay restored CBA2R/CBAR");
+    CHECK(smmuHw.CbSctlr[cbIdx] == 0U, "smmu replay cleared SCTLR for S1-OFF bypass");
+    CHECK(smmuHw.Gr0[UKE_SMMU_GR0_S2CR(smrIdx) / 4U] == (UKE_SMMU_S2CR_TYPE_TRANS | cbIdx) &&
+          smmuHw.Gr0[UKE_SMMU_GR0_SMR(smrIdx) / 4U] == (UKE_SMMU_SMR_VALID | 0x00A3U), "smmu replay restored primary SMR/S2CR");
+    CHECK(smmuHw.Gr0[UKE_SMMU_GR0_S2CR(extraSmr) / 4U] == (UKE_SMMU_S2CR_TYPE_TRANS | cbIdx) &&
+          smmuHw.Gr0[UKE_SMMU_GR0_SMR(extraSmr) / 4U] == (UKE_SMMU_SMR_VALID | 0x00A4U), "smmu replay restored extra SMR/S2CR");
+}
+
 int main(void)
 {
     TestCmdDbParsing();
     TestRscQmpTcsr();
     TestSleepWakeProgramming();
     TestRetainedVotes();
+    TestS4ColdResumeReplay();
     printf("UKE_SOC_ARB_HOST_TEST=%s (pass=%d fail=%d)\n",
            (g_fail == 0) ? "PASS" : "FAIL", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

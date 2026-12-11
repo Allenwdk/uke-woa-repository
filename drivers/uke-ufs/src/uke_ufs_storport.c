@@ -682,11 +682,21 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
         PMINIPORT_DUMP_POINTERS dp = (PMINIPORT_DUMP_POINTERS)SrbGetDataBuffer(req);
         ULONG dpLen = SrbGetDataTransferLength(req);
         if (ext->DumpMode == 0u && dp != NULL && dpLen >= sizeof(*dp)) {
-            /* Storport supplies DriverName, AdapterObject and resource mappings.
-             * Version 1 is the MINIPORT_DUMP_POINTERS layout in the 26100 WDK. */
+            /*
+             * Per Microsoft MINIPORT_DUMP_POINTERS contract for physical miniports:
+             * - Version = DUMP_MINIPORT_VERSION_1, Size = sizeof(*dp)
+             * - AdapterObject = NULL and MappedRegisterBase = NULL (Storport owns
+             *   MappedAddressList / PMAPPED_ADDRESS*; passing raw ext->MmioBase
+             *   corrupts MappedRegisterBase and triggers STATUS_CONFLICTING_ADDRESSES)
+             * - Do not overwrite Storport-initialized fields (SystemIoBusNumber,
+             *   AdapterInterfaceType, AccessRanges, NumberOfAccessRanges, Master)
+             * - Leave DriverName empty so Storport loads the physical miniport from
+             *   its DriverStore (DIRID 13) ServiceBinary path.
+             */
             dp->Version = DUMP_MINIPORT_VERSION_1;
             dp->Size = sizeof(*dp);
-            dp->MappedRegisterBase = ext->MmioBase;
+            dp->AdapterObject = NULL;
+            dp->MappedRegisterBase = NULL;
             dp->MiniportPrivateDumpData = &ext->DumpData;
             dp->CommonBufferSize = UFS_DUMP_UNCACHED_POOL_BYTES;
             dp->MaximumTransferLength = UFS_DUMP_MAX_XFER_BYTES;
@@ -694,7 +704,6 @@ BOOLEAN UkeUfsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb) {
             dp->AlignmentMask = 3u;
             dp->NumberOfBuses = 1u;
             dp->MaximumNumberOfTargets = 1u;
-            dp->Master = TRUE;
             dp->MapBuffers = TRUE;
             SrbSetSrbStatus(req, SRB_STATUS_SUCCESS);
         } else {
