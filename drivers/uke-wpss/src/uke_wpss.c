@@ -2668,6 +2668,24 @@ static VOID UkeWpssExecuteF2bQmiMissionLocked(
 
     err = UkeQmiRunMissionBringup(Ctx->QmiCtx, &params, &hooks);
 
+    {
+        const UKE_QMI_CTX *qmi = Ctx->QmiCtx;
+        const UKE_WPSS_DIAG_DWORD entries[] = {
+            { L"WifiBootQmiStep",       qmi->Diag.LastStep },
+            { L"WifiBootQmiMsg",        qmi->Diag.LastMsgId },
+            { L"WifiBootQmiTxn",        qmi->Diag.LastTxnId },
+            { L"WifiBootQmiFwStatus",   (ULONG)qmi->Diag.IndRegFwStatus },
+            { L"WifiBootQmiGlinkTx",    qmi->Glink.TxPackets },
+            { L"WifiBootQmiGlinkRx",    qmi->Glink.RxPackets },
+            { L"WifiBootQmiRegdb",      qmi->Diag.RegdbChunksSent },
+            { L"WifiBootQmiBdf",        qmi->Diag.BdfChunksSent },
+            { L"WifiBootQmiFwInit",     qmi->Diag.FwInitDoneReceived },
+            { L"WifiBootQmiFwReady",    qmi->Diag.FwReadyReceived },
+            { L"WifiBootQmiModeActive", qmi->Diag.MissionModeActive }
+        };
+        UkeWpssWriteDiagDwords(entries, ARRAYSIZE(entries));
+    }
+
     ExFreePoolWithTag(regdbBuf, UKE_WPSS_FW_POOL_TAG);
     ExFreePoolWithTag(bdfBuf, UKE_WPSS_FW_POOL_TAG);
 
