@@ -105,7 +105,7 @@ typedef struct _UKE_WIFI_CMD_NODE {
     UINT16             MessageId;
     BOOLEAN            IsTask;
     BOOLEAN            Reserved0;
-    WIFIREQUEST        PendingRequest; /* non-NULL only for synchronous properties (SET/GET/ABORT) */
+    WIFIREQUEST        PendingRequest; /* M1 remains pending until the worker takes the command */
     WDI_MESSAGE_HEADER Header;
     UINT32             PayloadLen;
     UINT8              Payload[1];     /* variable length */
@@ -3397,7 +3397,9 @@ static VOID UkeWifiEvtCmdWorkItem(_In_ WDFWORKITEM WorkItem)
     KIRQL oldIrql;
 
     KeAcquireSpinLock(&devCtx->CmdListLock, &oldIrql);
-    if (devCtx->CmdWorkerActive) {
+    if (devCtx->CmdWorkerActive ||
+        InterlockedCompareExchange(&devCtx->D0Suspended, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) != 0L) {
         KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
         return;
     }
@@ -3410,8 +3412,9 @@ static VOID UkeWifiEvtCmdWorkItem(_In_ WDFWORKITEM WorkItem)
 
         KeAcquireSpinLock(&devCtx->CmdListLock, &oldIrql);
         if (IsListEmpty(&devCtx->CmdListHead) ||
-            (InterlockedCompareExchange(&devCtx->ShutdownQuiesce, 0L, 0L) != 0L &&
-             InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) == 0L)) {
+            InterlockedCompareExchange(&devCtx->ShutdownQuiesce, 0L, 0L) != 0L ||
+            InterlockedCompareExchange(&devCtx->D0Suspended, 0L, 0L) != 0L ||
+            InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) != 0L) {
             devCtx->CmdWorkerActive = FALSE;
             KeSetEvent(&devCtx->CmdIdleEvent, IO_NO_INCREMENT, FALSE);
             KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
@@ -3421,19 +3424,21 @@ static VOID UkeWifiEvtCmdWorkItem(_In_ WDFWORKITEM WorkItem)
         node = CONTAINING_RECORD(entry, UKE_WIFI_CMD_NODE, Link);
         KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
 
-        /*
-         * ReleaseHardware quiesces this work item first (bounded). If the
-         * quiesce timed out and release has already started, never dispatch
-         * another WDI operation against the leaving device: cancel the queued
-         * node instead and let the drain/fail-safe path finish.
-         */
-        if (InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) != 0L) {
-            if (node->PendingRequest != NULL) {
-                WifiRequestComplete(node->PendingRequest, STATUS_CANCELLED, 0U);
-                node->PendingRequest = NULL;
+        /* Only a dequeued task gets a success M3 and therefore owns an M4.
+         * Suspend/removal can cancel anything still queued as a pending M1. */
+        if (node->IsTask && node->PendingRequest != NULL) {
+            WIFIREQUEST request = node->PendingRequest;
+            UINT outLen;
+            WDI_MESSAGE_HEADER *header = (WDI_MESSAGE_HEADER *)WifiRequestGetInOutBuffer(request, NULL, &outLen);
+            node->PendingRequest = NULL;
+            if (header == NULL || outLen < sizeof(*header)) {
+                WifiRequestSetBytesNeeded(request, (UINT)sizeof(*header));
+                WifiRequestComplete(request, STATUS_BUFFER_TOO_SMALL, 0U);
+                UkeWifiRetireCmd(devCtx, node);
+                continue;
             }
-            UkeWifiRetireCmd(devCtx, node);
-            continue;
+            header->Status = NDIS_STATUS_SUCCESS;
+            WifiRequestComplete(request, STATUS_SUCCESS, (UINT)sizeof(*header));
         }
 
         UkeWpssWifiWriteDiag(L"WifiCmdCount", (ULONG)InterlockedCompareExchange(&devCtx->CmdCount, 0L, 0L));
@@ -3691,7 +3696,8 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
     UKE_WIFI_CMD_NODE *node;
     KIRQL oldIrql;
 
-    if (InterlockedCompareExchange(&devCtx->D0Suspended, 0L, 0L) != 0L) {
+    if (InterlockedCompareExchange(&devCtx->D0Suspended, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) != 0L) {
         WifiRequestComplete(SendRequest, STATUS_DEVICE_NOT_READY, 0U);
         return;
     }
@@ -3808,24 +3814,20 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
         RtlCopyMemory(node->Payload, (const UINT8 *)buf + sizeof(WDI_MESSAGE_HEADER), payloadLen);
     }
 
-    if (isTask) {
-        /* Tasks complete the initial request immediately, then indicate *_COMPLETE asynchronously */
-        WDI_MESSAGE_HEADER *hdr = (WDI_MESSAGE_HEADER *)buf;
-        node->PendingRequest = NULL;
-        if (msgId == WDI_TASK_CLOSE) {
-            /* The same worker may still own a 15 s scan or SAE handshake. Publish
-             * the close before acknowledging it and wake any SAE wait. */
-            InterlockedIncrement(&devCtx->CloseQueued);
-            KeSetEvent(&devCtx->SaeParamsEvent, IO_NO_INCREMENT, FALSE);
-        }
-        hdr->Status = NDIS_STATUS_SUCCESS;
-        WifiRequestComplete(SendRequest, STATUS_SUCCESS, (UINT)sizeof(WDI_MESSAGE_HEADER));
-    } else {
-        /* Properties stay pending until the PASSIVE_LEVEL workitem completes SendRequest */
-        node->PendingRequest = SendRequest;
-    }
-
+    node->PendingRequest = SendRequest;
     KeAcquireSpinLock(&devCtx->CmdListLock, &oldIrql);
+    if (InterlockedCompareExchange(&devCtx->D0Suspended, 0L, 0L) != 0L ||
+        InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) != 0L) {
+        KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
+        ExFreePoolWithTag(node, UKE_WIFI_POOL_TAG);
+        WifiRequestComplete(SendRequest, STATUS_DEVICE_NOT_READY, 0U);
+        return;
+    }
+    if (msgId == WDI_TASK_CLOSE) {
+        /* Interrupt a scan or SAE wait before the worker takes the close. */
+        InterlockedIncrement(&devCtx->CloseQueued);
+        KeSetEvent(&devCtx->SaeParamsEvent, IO_NO_INCREMENT, FALSE);
+    }
     if (devCtx->CmdHistCount < 16U) {
         devCtx->CmdHist[devCtx->CmdHistCount++] = msgId;
     } else {

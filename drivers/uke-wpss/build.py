@@ -470,6 +470,23 @@ def check_release_failsafe_semantics() -> None:
         raise RuntimeError("UkePilStop does not require a visible pre-sample before accepting an edge")
 
 
+
+def check_command_completion_on_suspend() -> None:
+    cx = (ROOT / "src/uke_wpss_wificx.cpp").read_text(encoding="utf-8")
+    send = extract_c_function(cx, r"static\s+VOID\s+NTAPI\s+UkeWifiEvtSendCommand\s*\(")
+    queue = send.split("node->PendingRequest = SendRequest;", 1)[-1]
+    if "InsertTailList" not in queue or "WifiRequestComplete(SendRequest, STATUS_SUCCESS" in queue:
+        raise RuntimeError("Queued WDI commands must retain the original request")
+    worker = extract_c_function(cx, r"static\s+VOID\s+UkeWifiEvtCmdWorkItem\s*\(")
+    dequeue = worker.index("RemoveHeadList")
+    acknowledge = worker.index("WifiRequestComplete(request, STATUS_SUCCESS")
+    dispatch = worker.index("switch (node->MessageId)")
+    if not dequeue < acknowledge < dispatch:
+        raise RuntimeError("A WDI task must be dequeued before it can be acknowledged")
+    drain = extract_c_function(cx, r"static\s+VOID\s+UkeWifiDrainPendingCmds\s*\(")
+    if "WifiRequestComplete(node->PendingRequest, STATUS_CANCELLED" not in drain:
+        raise RuntimeError("Suspending must complete queued WDI requests with cancellation")
+
 def check_baseline_bss_semantics() -> None:
     cx = (ROOT / "src/uke_wpss_wificx.cpp").read_text(encoding="utf-8")
     if "UKE_WIFI_INTERNAL_BSS_INDICATE" in cx or "BssIndicateQueued" in cx:
@@ -489,6 +506,8 @@ def main() -> None:
     check_release_failsafe_semantics()
     print("RELEASE_FAILSAFE_CHECK=PASS")
     check_baseline_bss_semantics()
+    check_command_completion_on_suspend()
+    print("WDI_SUSPEND_COMPLETION_CHECK=PASS")
     for d in (OUT, OUT_X64, OUT_ARM64, OUT_PKG):
         d.mkdir(parents=True, exist_ok=True)
 
