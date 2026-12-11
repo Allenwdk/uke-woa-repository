@@ -19,6 +19,7 @@
 #pragma warning(pop)
 
 #include "uke_wpss_poll.h"
+#include "uke_wpss_lifecycle.h"
 #include "uke_wpss_internal.h"
 #include "uke_wpss_wifi_util.h"
 
@@ -186,7 +187,7 @@ typedef struct _UKE_WIFI_DEV_CTX {
     KSPIN_LOCK          SaeLock;
     KEVENT              SaeParamsEvent;
     volatile LONG       SaeActive;
-    volatile LONG       ConnectAbortRequested;
+    volatile LONG       TaskAbortRequested;
     UKE_WIFI_SAE_INBOX *SaeInbox;
 
     /* Background DP/WMI poll thread (active between WDI_TASK_OPEN and WDI_TASK_CLOSE/Release) */
@@ -2143,7 +2144,7 @@ static UINT32 UkeWifiRunSaeConnect(
         NTSTATUS waitStatus;
         BOOLEAN gotInbox = FALSE;
 
-        if (InterlockedCompareExchange(&DevCtx->ConnectAbortRequested, 0L, 0L) != 0L ||
+        if (InterlockedCompareExchange(&DevCtx->TaskAbortRequested, 0L, 0L) != 0L ||
             UkeWifiCommandsQuiescing(DevCtx->Device)) {
             wmiErr = UKE_WMI_ERR_AUTH_TIMEOUT;
             *OutAssocStatus = WDI_ASSOC_STATUS_ABORTED;
@@ -2158,7 +2159,7 @@ static UINT32 UkeWifiRunSaeConnect(
             break;
         }
 
-        if (InterlockedCompareExchange(&DevCtx->ConnectAbortRequested, 0L, 0L) != 0L ||
+        if (InterlockedCompareExchange(&DevCtx->TaskAbortRequested, 0L, 0L) != 0L ||
             UkeWifiCommandsQuiescing(DevCtx->Device)) {
             wmiErr = UKE_WMI_ERR_AUTH_TIMEOUT;
             *OutAssocStatus = WDI_ASSOC_STATUS_ABORTED;
@@ -3382,7 +3383,7 @@ static VOID UkeWifiRetireCmd(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UKE_WIFI_CMD_NO
     if (DevCtx->ActiveCmd == Node) {
         DevCtx->ActiveCmd = NULL;
         InterlockedExchange(&DevCtx->TeardownActive, 0L);
-        InterlockedExchange(&DevCtx->ConnectAbortRequested, 0L);
+        InterlockedExchange(&DevCtx->TaskAbortRequested, 0L);
         UkeWpssRecord(DevCtx->Device, UkeLogFinish, Node->MessageId, Node->Header.TransactionId);
     }
     KeReleaseSpinLock(&DevCtx->CmdListLock, irql);
@@ -3665,9 +3666,9 @@ static BOOLEAN UkeWifiMatchesAbort(const UKE_WIFI_CMD_NODE *node,
                                    const WDI_CANCEL_PARAMETERS_STRUCT *cancel)
 {
     return node != NULL && node->IsTask &&
-           WDI_DEFINE_OID(node->MessageId) == cancel->OriginalTaskOID &&
-           node->Header.TransactionId == cancel->OriginalTransactionId &&
-           node->Header.PortId == cancel->OriginalPortId;
+           UkeWifiAbortMatches(node->MessageId, WDI_DEFINE_OID(node->MessageId),
+               node->Header.TransactionId, node->Header.PortId, cancel->OriginalTaskOID,
+               cancel->OriginalTransactionId, cancel->OriginalPortId);
 }
 
 static NDIS_STATUS UkeWifiAbortTask(PUKE_WIFI_DEV_CTX ctx, const UINT8 *payload, UINT32 length)
@@ -3683,7 +3684,7 @@ static NDIS_STATUS UkeWifiAbortTask(PUKE_WIFI_DEV_CTX ctx, const UINT8 *payload,
     }
     KeAcquireSpinLock(&ctx->CmdListLock, &irql);
     if (UkeWifiMatchesAbort(ctx->ActiveCmd, &abortTask.CancelParameters)) {
-        InterlockedExchange(&ctx->ConnectAbortRequested, 1L);
+        InterlockedExchange(&ctx->TaskAbortRequested, 1L);
         KeSetEvent(&ctx->SaeParamsEvent, IO_NO_INCREMENT, FALSE);
     } else {
         for (PLIST_ENTRY link = ctx->CmdListHead.Flink; link != &ctx->CmdListHead; link = link->Flink) {
@@ -4813,7 +4814,7 @@ extern "C" NTSTATUS UkeWifiOnPrepareHardware(_In_ WDFDEVICE Device)
         InterlockedExchange(&devCtx->ResumeBootNeeded, 0L);
         devCtx->SuspendDrainStatus = STATUS_SUCCESS;
         RtlZeroMemory(&devCtx->LostLinkOnSuspend, sizeof(devCtx->LostLinkOnSuspend));
-        InterlockedExchange(&devCtx->ConnectAbortRequested, 0L);
+        InterlockedExchange(&devCtx->TaskAbortRequested, 0L);
         InterlockedExchange(&devCtx->Releasing, 0L);
         InterlockedExchange(&devCtx->ReleaseFailed, 0L);
     }
@@ -4835,7 +4836,7 @@ extern "C" VOID UkeWifiOnD0Entry(_In_ WDFDEVICE Device)
     if (!devCtx->ResumeBootNeeded) {
         InterlockedExchange(&devCtx->D0Suspended, 0L);
         InterlockedExchange(&devCtx->Suspending, 0L);
-        InterlockedExchange(&devCtx->ConnectAbortRequested, 0L);
+        InterlockedExchange(&devCtx->TaskAbortRequested, 0L);
         UkeWifiResumeCmdWorkItem(Device);
     }
 }
@@ -4873,7 +4874,7 @@ extern "C" NTSTATUS UkeWifiOnSelfManagedIoRestart(_In_ WDFDEVICE Device)
     if (ctx->Releasing || ctx->ReleaseFailed || ctx->PollLeaked) {
         return STATUS_DEVICE_NOT_READY;
     }
-    InterlockedExchange(&ctx->ConnectAbortRequested, 0L);
+    InterlockedExchange(&ctx->TaskAbortRequested, 0L);
     InterlockedExchange(&ctx->D0Suspended, 0L);
     InterlockedExchange(&ctx->Suspending, 0L);
     UkeWifiResumeCmdWorkItem(Device);
@@ -5057,13 +5058,20 @@ extern "C" BOOLEAN UkeWpssWifiPollAbortRequested(_In_ WDFDEVICE Device)
     return (InterlockedCompareExchange(&devCtx->Removing, 0L, 0L) != 0L) ? TRUE : FALSE;
 }
 
+extern "C" BOOLEAN UkeWifiTaskAborting(WDFDEVICE Device)
+{
+    PUKE_WIFI_DEV_CTX ctx = UkeWifiGetDevCtx(Device);
+    return ctx->TaskAbortRequested && !ctx->Suspending && !ctx->D0Suspended &&
+           !ctx->Releasing && !ctx->ShutdownQuiesce && !ctx->CloseQueued;
+}
+
 extern "C" BOOLEAN UkeWifiCommandsQuiescing(_In_ WDFDEVICE Device)
 {
     PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx(Device);
     return devCtx != NULL &&
            ((InterlockedCompareExchange(&devCtx->Suspending, 0L, 0L) != 0L &&
              InterlockedCompareExchange(&devCtx->TeardownActive, 0L, 0L) == 0L) ||
-            InterlockedCompareExchange(&devCtx->ConnectAbortRequested, 0L, 0L) != 0L ||
+            InterlockedCompareExchange(&devCtx->TaskAbortRequested, 0L, 0L) != 0L ||
             InterlockedCompareExchange(&devCtx->CloseQueued, 0L, 0L) != 0L ||
             InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) != 0L ||
             InterlockedCompareExchange(&devCtx->D0Suspended, 0L, 0L) != 0L ||
@@ -5084,7 +5092,7 @@ extern "C" NTSTATUS UkeWifiQuiesceCmdWorkItem(_In_ WDFDEVICE Device, _In_ ULONG 
      * start while an F2B shutdown owns the stack. Also wake any in-flight SAE
      * handshake wait so CmdWorkItem drains immediately instead of timing out. */
     InterlockedExchange(&devCtx->ShutdownQuiesce, 1L);
-    InterlockedExchange(&devCtx->ConnectAbortRequested, 1L);
+    InterlockedExchange(&devCtx->TaskAbortRequested, 1L);
     KeSetEvent(&devCtx->SaeParamsEvent, IO_NO_INCREMENT, FALSE);
 
     if (TimeoutMs == 0U) {

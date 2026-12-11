@@ -2892,11 +2892,18 @@ UINT32 UkeWmiRunScan(
 
     for (iter = 0U; iter < maxIter; ++iter) {
         UINT32 burst;
-        if (UkeWmiScanQuiescing(ctx)) {
-            /* Release the command worker and the control lock. The F2B owner
-             * stops the outstanding firmware scan using this same scan ID. */
+        UINT32 cancel = ctx->Ops.ScanQuiescing ? ctx->Ops.ScanQuiescing(ctx->Ops.UserCtx) : 0U;
+        if (cancel != 0U) {
+            /* In D0 the worker owns STOP_ONE. During a power transition
+             * F2B retains the outstanding ID and owns STOP_ALL instead. */
             UINT64 now = UkeWmiNowUs(ctx);
             ctx->ScanDurationMs = now >= startUs ? (UINT32)((now - startUs) / 1000ULL) : 0U;
+            if (cancel == UKE_WMI_CANCEL_TASK) {
+                rc = UkeWmiStopScan(ctx, 0U);
+                if (rc != UKE_WMI_OK) {
+                    return rc;
+                }
+            }
             return UKE_WMI_ERR_SCAN_QUIESCED;
         }
         for (burst = 0U; burst < 64U; ++burst) {

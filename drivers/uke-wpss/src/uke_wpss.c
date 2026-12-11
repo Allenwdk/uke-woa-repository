@@ -1473,7 +1473,10 @@ static UINT32 UkeKernelBootCancelled(void *UserCtx)
 static UINT32 UkeKernelScanQuiescing(_In_ void *UserCtx)
 {
     PUKE_WPSS_CTX ctx = (PUKE_WPSS_CTX)UserCtx;
-    return UkeWifiCommandsQuiescing(ctx->Device) ? 1U : 0U;
+    if (UkeWifiTaskAborting(ctx->Device) && !UkeWpssWifiRuntimeBlocked(ctx)) {
+        return UKE_WMI_CANCEL_TASK;
+    }
+    return UkeWifiCommandsQuiescing(ctx->Device) ? UKE_WMI_CANCEL_POWER : 0U;
 }
 
 /* =========================================================================
@@ -5077,7 +5080,7 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
 
     {
         const UKE_WPSS_DIAG_DWORD fresh[] = {
-            { L"WifiDriverVer", 0x02002501U },
+            { L"WifiDriverVer", 0x02002502U },
             { L"WifiInstanceLo", (ULONG)ctx->Instance },
             { L"WifiInstanceHi", (ULONG)(ctx->Instance >> 32U) },
             { L"WifiD0Number", ctx->Life.D0 },

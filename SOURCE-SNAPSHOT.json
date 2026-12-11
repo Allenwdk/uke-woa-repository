@@ -1802,12 +1802,12 @@
     {
       "path": "drivers/uke-wpss/inf/uke_wpss.inf",
       "bytes": 2117,
-      "sha256": "f081e02d99c3660ca9c0c1909cddcee67710944f3de6f9e74cac51dde81dd5b6"
+      "sha256": "d60d559d32ee3b3b4c42bb8d307ff69dada8fcb0434b33ffe9802d6e0177c1b1"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss.c",
-      "bytes": 225221,
-      "sha256": "5b90715f19b545838ce6ac0889b8f4a1967955e3c5cd6acf54af1c9cae3338bc"
+      "bytes": 225360,
+      "sha256": "a8fc1756a70a2ff718bdda41d1ecc15a714f718b1bf527faee67e1942f46a2bc"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_ce.c",
@@ -1836,8 +1836,8 @@
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_host_test.c",
-      "bytes": 361062,
-      "sha256": "018a0a617827dcd1fd1ad1d6be975e3f1ef6ec4836d238af648953fc5eda7e55"
+      "bytes": 362329,
+      "sha256": "8a016456d9f1a50cfd8288eb044156a5c2d776d2ca3a833829fa70cfbb63eb26"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_hw.c",
@@ -1851,13 +1851,13 @@
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_internal.h",
-      "bytes": 10368,
-      "sha256": "27328852d563c8704a98e077f1e4f521a03f6cb9907ea05d2505de1bba0f3766"
+      "bytes": 10421,
+      "sha256": "ad3f4d653c2b6506282ba584f5243a6ed5b8b133b6d80f50142e21472415adbe"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_lifecycle.h",
-      "bytes": 1975,
-      "sha256": "125f7fc55b3789245af0611922d084cdfaf71abe983570498c952e0a34796570"
+      "bytes": 2476,
+      "sha256": "eed7307da15167daa657ec9b1a3322597f31547974fc4a4c2d65bc3516b1bd14"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_ioctl.h",
@@ -1936,18 +1936,18 @@
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_wificx.cpp",
-      "bytes": 206038,
-      "sha256": "a0eacbb4c0a164632091528f8da736db1d774b75e88301cfb4a86a5b38e6d4f0"
+      "bytes": 206345,
+      "sha256": "3a8bc7eb5af015823ff5c195fc0ebd69eed624e8f2acd0723b2b1911d7b6a267"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_wmi.c",
-      "bytes": 173689,
-      "sha256": "3daaa9e7d7028b0b6db4ed511b593eb187082700c0940f0850b935af89065737"
+      "bytes": 173963,
+      "sha256": "d51666f7ffe6097e09c50311f97b488ee81489a7942db65f43fa825357cf5457"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_wmi.h",
-      "bytes": 42577,
-      "sha256": "47ab363fed9fccb60ed7dd2192e473c4876d4fc4c913cedab1fdf731d34286e1"
+      "bytes": 42641,
+      "sha256": "40cdfa41cb975279be0190e9e8fa9758c6b49962d98b8b28bd3afcbf76996f84"
     },
     {
       "path": "gpl/uke-touch-thp/COPYING.GPL-3.0",

@@ -145,6 +145,7 @@ BOOLEAN  UkeWifiIsPollThreadLeaked(_In_ WDFDEVICE Device);
 /* TRUE when the poll thread has been asked to stop (Removing). Checked between
  * poll work items so a stop request is honoured inside a single iteration. */
 BOOLEAN  UkeWpssWifiPollAbortRequested(_In_ WDFDEVICE Device);
+BOOLEAN  UkeWifiTaskAborting(_In_ WDFDEVICE Device);
 BOOLEAN  UkeWifiCommandsQuiescing(_In_ WDFDEVICE Device);
 
 /* F2B IOCTL / release serialization with the WDI command work item:

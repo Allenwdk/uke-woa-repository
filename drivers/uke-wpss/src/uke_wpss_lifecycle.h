@@ -76,3 +76,13 @@ static inline void UkeLifeRemove(UKE_WIFI_LIFETIME *life)
     UkeLifeQuiesce(life, 1, 0U);
     life->Phase = UkeWifiRemoved;
 }
+
+/* WiFiCx delivers the task message ID in OriginalTaskOID on Windows 11.
+ * Match it or the exact WDI OID. Never mask an unrelated OID down to 16 bits. */
+static inline int UkeWifiAbortMatches(unsigned int message, unsigned int oid,
+    unsigned int transaction, unsigned int port, unsigned int original,
+    unsigned int originalTransaction, unsigned int originalPort)
+{
+    return (original == message || original == oid) &&
+           transaction == originalTransaction && port == originalPort;
+}

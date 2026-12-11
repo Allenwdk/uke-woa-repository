@@ -1869,6 +1869,7 @@ typedef struct _MOCK_FW_LOOPBACK {
     UINT32          WmiStartScanSeen;
     UINT32          HoldScanCompletion;
     UINT64          ScanQuiesceAtUs;
+    UINT32          AbortScanTask;
     UINT32          WmiRegdomainSeen;
     UINT32          WmiStopScanSeen;
     UINT32          WmiPdevParamSeen;
@@ -2438,7 +2439,10 @@ static UINT64 MockFwGetTimeUs(void *userCtx)
 static UINT32 MockFwScanQuiescing(void *userCtx)
 {
     MOCK_FW_LOOPBACK *fw = (MOCK_FW_LOOPBACK *)userCtx;
-    return fw->ScanQuiesceAtUs != 0ULL && fw->TimeUs >= fw->ScanQuiesceAtUs;
+    if (fw->ScanQuiesceAtUs == 0ULL || fw->TimeUs < fw->ScanQuiesceAtUs) {
+        return 0U;
+    }
+    return fw->AbortScanTask ? UKE_WMI_CANCEL_TASK : UKE_WMI_CANCEL_POWER;
 }
 
 static void MockFwDelayUs(void *userCtx, UINT32 us)
@@ -2614,6 +2618,18 @@ static void TestF3HtcWmiScanLoopback(void)
               "already quiescing refuses another scan without sending START_SCAN");
     }
 
+    CHECK(UkeWmiStopScan(wmi, 1U) == UKE_WMI_OK, "owner retires the suspended scan");
+    MockFwProcessTxRings(&fw);
+    fw.AbortScanTask = 1U;
+    fw.ScanQuiesceAtUs = fw.TimeUs + 25000ULL;
+    {
+        UINT32 stopped = fw.WmiStopScanSeen;
+        rc = UkeWmiRunScan(wmi, NULL, 0U, 0U, UKE_WMI_DEFAULT_SCAN_TIMEOUT_MS);
+        MockFwProcessTxRings(&fw);
+        CHECK(rc == UKE_WMI_ERR_SCAN_QUIESCED && !wmi->ScanActive &&
+              fw.WmiStopScanSeen == stopped + 1U && wmi->ScanStopped,
+              "in-D0 abort stops exactly the current scan without waiting for D0 exit");
+    }
     CHECK(UKE_WMI_SCAN_CTRL_PASSIVE == 0x0001002DU && UKE_WMI_DEFAULT_SCAN_TIMEOUT_MS == 15000U,
           "strict passive scan flags 0x0001002D & 15000 ms timeout");
 
@@ -6597,6 +6613,14 @@ static void TestStage8DfsCsaAndAntiDisconnect(void)
 static void TestPowerTransitions(void)
 {
     UKE_WIFI_LIFETIME life = {0};
+    CHECK(UkeWifiAbortMatches(4U, 0xe4400004U, 22U, 0U, 4U, 22U, 0U),
+          "match WiFiCx scan abort with message ID");
+    CHECK(UkeWifiAbortMatches(4U, 0xe4400004U, 22U, 0U, 0xe4400004U, 22U, 0U),
+          "match WDI task OID");
+    CHECK(!UkeWifiAbortMatches(4U, 0xe4400004U, 22U, 0U, 0xf4400004U, 22U, 0U) &&
+          !UkeWifiAbortMatches(4U, 0xe4400004U, 22U, 0U, 4U, 23U, 0U) &&
+          !UkeWifiAbortMatches(4U, 0xe4400004U, 22U, 0U, 4U, 22U, 1U),
+          "wrong OID namespace, transaction or port cannot abort another task");
     CHECK(!UkeLifeStart(&life), "no boot outside D0");
     for (unsigned int round = 0; round < 4U; ++round) {
         CHECK(UkeLifeEnter(&life) && life.D0 == round + 1U, "new D0");
