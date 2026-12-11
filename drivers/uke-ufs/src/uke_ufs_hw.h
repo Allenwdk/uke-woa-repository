@@ -162,8 +162,10 @@ extern "C" {
 #define UFS_TM_RESP_COMPLETE            0x00u
 #define UFS_TM_RESP_SUCCEEDED           0x08u
 
-#define UFS_UPIU_CMD_FLAG_READ    0x40u
-#define UFS_UPIU_CMD_FLAG_WRITE   0x20u
+#define UFS_UPIU_CMD_FLAG_READ      0x40u
+#define UFS_UPIU_CMD_FLAG_WRITE     0x20u
+#define UFS_UPIU_RSP_FLAG_OVERFLOW  0x40u
+#define UFS_UPIU_RSP_FLAG_UNDERFLOW 0x20u
 
 #define UFS_QUERY_FUNC_STD_READ   0x01u
 #define UFS_QUERY_FUNC_STD_WRITE  0x81u

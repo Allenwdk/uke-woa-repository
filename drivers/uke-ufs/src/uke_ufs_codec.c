@@ -404,9 +404,12 @@ void UkeUfsDecodeResponse(
     uke_zero(outResult, sizeof(*outResult));
     outResult->Ocs = (uint8_t)(utrd->Dw2 & 0xFFu);
     outResult->UpiuTransType = (uint8_t)(resp->Hdr.TransType & 0x3Fu);
+    outResult->UpiuFlags = resp->Hdr.Flags;
     outResult->UpiuResponse = resp->Hdr.Response;
     outResult->ScsiStatus = resp->Hdr.Status;
-    outResult->ResidualCount = UkeSwap32(resp->ResidualTranCountBe);
+    if ((resp->Hdr.Flags & (UFS_UPIU_RSP_FLAG_OVERFLOW | UFS_UPIU_RSP_FLAG_UNDERFLOW)) != 0u) {
+        outResult->ResidualCount = UkeSwap32(resp->ResidualTranCountBe);
+    }
     senseLen = UkeSwap16(resp->SenseDataLenBe);
     if (senseLen > sizeof(outResult->SenseData)) {
         senseLen = (uint16_t)sizeof(outResult->SenseData);

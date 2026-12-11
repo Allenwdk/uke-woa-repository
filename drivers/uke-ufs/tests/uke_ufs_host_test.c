@@ -114,11 +114,22 @@ int main(void) {
         UkeUfsDecodeResponse(&utrd, &slot, &decoded);
         CHECK(decoded.Ocs == 0u);
         CHECK(decoded.UpiuTransType == UFS_UPIU_TX_RESPONSE);
+        CHECK(decoded.UpiuFlags == 0u);
         CHECK(decoded.UpiuResponse == 0x01u);
         CHECK(decoded.ScsiStatus == 0x02u);
-        CHECK(decoded.ResidualCount == 512u);
+        CHECK(decoded.ResidualCount == 0u); /* Ignored unless UNDERFLOW/OVERFLOW flag set */
         CHECK(decoded.SenseLength == 18u);
         CHECK(decoded.SenseData[0] == 0x70u && decoded.SenseData[2] == 0x05u && decoded.SenseData[12] == 0x20u);
+
+        resp->Hdr.Flags = UFS_UPIU_RSP_FLAG_UNDERFLOW;
+        UkeUfsDecodeResponse(&utrd, &slot, &decoded);
+        CHECK(decoded.UpiuFlags == UFS_UPIU_RSP_FLAG_UNDERFLOW);
+        CHECK(decoded.ResidualCount == 512u);
+
+        resp->Hdr.Flags = UFS_UPIU_RSP_FLAG_OVERFLOW;
+        UkeUfsDecodeResponse(&utrd, &slot, &decoded);
+        CHECK(decoded.UpiuFlags == UFS_UPIU_RSP_FLAG_OVERFLOW);
+        CHECK(decoded.ResidualCount == 512u);
 
         CHECK(UkeUfsIsWriteCommand(0x2Au) == 1);
         CHECK(UkeUfsIsWriteCommand(0x8Au) == 1);

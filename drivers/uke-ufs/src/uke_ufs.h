@@ -124,8 +124,9 @@ typedef struct _UKE_UFS_EXTENSION {
 
     /* Active SCSI slots (0..MaxScsiSlots - 1) synchronized by StorPort StartIo/ISR */
     volatile ULONG      ActiveSlotMask;
+    volatile BOOLEAN    InternalSlotBusy;
     UCHAR               NextTaskTag;
-    UCHAR               Reserved2[3];
+    UCHAR               Reserved2[2];
     PVOID               SlotSrbs[UFS_MAX_TRD_SLOTS];
 } UKE_UFS_EXTENSION, *PUKE_UFS_EXTENSION;
 

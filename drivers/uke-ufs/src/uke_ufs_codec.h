@@ -15,6 +15,7 @@ typedef struct _UKE_UFS_SG_FRAGMENT {
 typedef struct _UKE_UFS_DECODED_RESULT {
     uint8_t  Ocs;
     uint8_t  UpiuTransType;
+    uint8_t  UpiuFlags;
     uint8_t  UpiuResponse;
     uint8_t  ScsiStatus;
     uint32_t ResidualCount;
