@@ -435,18 +435,29 @@ def check_release_failsafe_semantics() -> None:
     start = extract_c_function(cx, r"static\s+NTSTATUS\s+UkeWifiStartPollThread\s*\(")
     if "Removing" not in start or "UkeWpssWifiIsShutdownInProgress" not in start:
         raise RuntimeError("UkeWifiStartPollThread must refuse when Removing/ShutdownInProgress is set")
-    if start.find("UkeWpssWifiIsShutdownInProgress") > start.find("PsCreateSystemThread"):
+    if "ZwWaitForSingleObject(threadHandle" not in stop or "ZwClose(threadHandle)" not in stop:
+        raise RuntimeError("Poll stop must join and close the retained system thread handle")
+    if "UkeWpssPollReference" not in start or "IoCreateSystemThread" not in start:
+        raise RuntimeError("Polling must retain framework and I/O manager references")
+    if start.find("UkeWpssWifiIsShutdownInProgress") > start.find("IoCreateSystemThread"):
         raise RuntimeError("UkeWifiStartPollThread checks shutdown only after creating the thread")
 
     boot = extract_c_function(cx, r"static\s+NTSTATUS\s+UkeWifiBootStack\s*\(")
     i_boot_call = boot.find("UkeWpssWifiBootStack")
     i_recheck = boot.find("UkeWpssWifiIsShutdownInProgress")
-    i_opened = boot.find("StackOpened = TRUE", i_recheck) if i_recheck >= 0 else -1
+    i_opened = boot.find("UkeWifiIndicateRadioStatus", i_recheck) if i_recheck >= 0 else -1
     i_mac = boot.find("UkeWpssWifiGetPermanentMac")
     i_poll = boot.find("UkeWifiStartPollThread")
     i_ready = boot.find("UkeWpssWifiPublishReady")
     if not (0 <= i_boot_call < i_recheck < i_mac < i_poll < i_ready < i_opened):
         raise RuntimeError("Wi-Fi boot must re-check shutdown, start polling, then publish Ready")
+    publish = extract_c_function(drv, r"NTSTATUS\s+UkeWpssWifiPublishReady\s*\(")
+    if not 0 <= publish.find("UkeLifePublish") < publish.find("InterlockedExchange(&ctx->WifiIoReady, 1L)"):
+        raise RuntimeError("Only the current Starting generation may publish Online")
+    for action in ("Scan", "Connect", "CreatePort"):
+        handler = extract_c_function(cx, rf"static\s+VOID\s+UkeWifiHandleTask{action}\s*\(")
+        if "UkeWifiEnsureStackBooted" in handler or "UkeWpssWifiIsStackReady" not in handler:
+            raise RuntimeError(f"{action} must use online hardware without booting firmware")
     if "Removing" not in boot[i_boot_call:i_recheck]:
         raise RuntimeError("UkeWifiBootStack post-boot re-check does not include Removing")
 

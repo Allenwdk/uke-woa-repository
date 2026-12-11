@@ -617,24 +617,31 @@ void UkeSmmuClearFsr(
     UkeSmmuDsbSy();
 }
 
-void UkeSmmuTeardown(UKE_SMMU_STATE *state)
+UINT32 UkeSmmuTeardown(UKE_SMMU_STATE *state)
 {
     UINT32 smrIdx;
     UINT32 cbIdx;
 
-    if (state == 0 || state->Initialized == 0U) {
-        return;
+    if (state == 0) {
+        return UKE_SMMU_ERR_INVALID_ARG;
+    }
+    if (!state->Initialized && !state->ArbHandle) {
+        return UKE_SMMU_OK;
     }
 
     smrIdx = state->SmrIdx;
     cbIdx  = state->CbIdx;
 
     /* 1. Disable our Context Bank and invalidate its TLB entries */
-    if (state->CbVa != 0 && state->CbSpan >= UKE_SMMU_PAGE_SIZE) {
+    if (state->Initialized && state->CbVa != 0 && state->CbSpan >= UKE_SMMU_PAGE_SIZE) {
         UkeSmmuWrite32(state->CbVa, UKE_SMMU_CB_SCTLR, 0U);
         UkeSmmuDsbSy();
         UkeSmmuWrite32(state->CbVa, UKE_SMMU_CB_TLBIALL, 0U);
-        (void)UkeSmmuPollTlbSync(state->CbVa);
+        if (!UkeSmmuPollTlbSync(state->CbVa)) {
+            state->TlbSyncTimedOut = 1U;
+            return UKE_SMMU_ERR_TLB_TIMEOUT;
+        }
+        state->TlbSyncTimedOut = 0U;
         UkeSmmuWrite32(state->CbVa, UKE_SMMU_CB_TTBR0_LO, 0U);
         UkeSmmuWrite32(state->CbVa, UKE_SMMU_CB_TTBR0_HI, 0U);
         UkeSmmuWrite32(state->CbVa, UKE_SMMU_CB_TTBR1_LO, 0U);
@@ -657,13 +664,16 @@ void UkeSmmuTeardown(UKE_SMMU_STATE *state)
 #if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
     (void)smrIdx;
     (void)cbIdx;
-    if (state->ArbSession != 0 && state->ArbHandle != 0U) {
-        (VOID)UkeArbSmmuRelease(
+    if (state->ArbHandle != 0U) {
+        NTSTATUS status = UkeArbSmmuRelease(
             (PUKE_ARB_CLIENT_SESSION)state->ArbSession,
             state->ArbHandle,
             TRUE,
             0ULL
         );
+        if (status != STATUS_SUCCESS) {
+            return UKE_SMMU_ERR_RELEASE;
+        }
         state->ArbHandle = 0U;
     }
 #else
@@ -680,4 +690,5 @@ void UkeSmmuTeardown(UKE_SMMU_STATE *state)
 #endif
 
     state->Initialized = 0U;
+    return UKE_SMMU_OK;
 }

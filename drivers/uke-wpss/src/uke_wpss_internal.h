@@ -98,11 +98,27 @@ typedef void (*PFN_UKE_WIFI_ON_LINK_LOST)(
 NTSTATUS UkeWifiOnDeviceInit(_Inout_ PWDFDEVICE_INIT DeviceInit);
 NTSTATUS UkeWifiOnDeviceCreated(_In_ WDFDEVICE Device);
 NTSTATUS UkeWifiOnPrepareHardware(_In_ WDFDEVICE Device);
+VOID UkeWpssPollReference(WDFDEVICE Device);
+VOID UkeWpssPollDereference(WDFDEVICE Device);
 VOID UkeWifiSignalPoll(_In_ WDFDEVICE Device);
 BOOLEAN UkeWpssWifiNeedsPollRetry(_In_ WDFDEVICE Device);
 VOID UkeWifiOnD0Entry(_In_ WDFDEVICE Device);
 NTSTATUS UkeWifiOnD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device);
-VOID UkeWifiOnD0Exit(_In_ WDFDEVICE Device);
+NTSTATUS UkeWifiOnD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target);
+VOID UkeWifiOnSurpriseRemoval(_In_ WDFDEVICE Device);
+typedef enum {
+    UkeLogEnter = 1, UkeLogSuspend, UkeLogExit, UkeLogRemove, UkeLogRelease,
+    UkeLogStart, UkeLogReady, UkeLogStop, UkeLogStopped, UkeLogWatchdog,
+    UkeLogQueue, UkeLogTake, UkeLogAck, UkeLogFinish, UkeLogCancel, UkeLogAbort,
+    UkeLogAdapter, UkeLogRxCancel, UkeLogTxCancel, UkeLogPower, UkeLogRestart,
+    UkeLogPil, UkeLogQmi, UkeLogScan
+} UKE_WIFI_EVENT;
+VOID UkeWpssRecord(_In_ WDFDEVICE Device, UKE_WIFI_EVENT Event, ULONG Detail, ULONG Value);
+BOOLEAN UkeWpssClaimBoot(_In_ WDFDEVICE Device, _Out_ ULONG *Attempt);
+VOID UkeWpssQuiesce(_In_ WDFDEVICE Device, NTSTATUS Reason, BOOLEAN Leave);
+BOOLEAN UkeWpssCanReuse(_In_ WDFDEVICE Device);
+NTSTATUS UkeWifiOnSelfManagedIoSuspend(_In_ WDFDEVICE Device);
+NTSTATUS UkeWifiOnSelfManagedIoRestart(_In_ WDFDEVICE Device);
 VOID UkeWifiOnWdogFault(_In_ WDFDEVICE Device);
 /* Release-side teardown, in this exact order:
  *   1. UkeWifiQuiesceCmdWorkItem()  (bounded UKE_WPSS_CMD_QUIESCE_TIMEOUT_MS)
@@ -153,11 +169,11 @@ VOID UkeWpssWifiRegisterLinkLostCallback(
 );
 
 /* Full WPSS boot (PowerOn -> PIL -> SMMU -> QMI Mission -> WMI Init + DP UMAC/HTT + TxPools) */
-NTSTATUS UkeWpssWifiPublishReady(_In_ WDFDEVICE Device);
+NTSTATUS UkeWpssWifiPublishReady(_In_ WDFDEVICE Device, ULONG Attempt);
 NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device);
 
 /* Clean WPSS shutdown (WMI/DP/CE/QMI/SMMU/PIL/Power) */
-VOID UkeWpssWifiShutdownStack(_In_ WDFDEVICE Device);
+NTSTATUS UkeWpssWifiShutdownStack(_In_ WDFDEVICE Device);
 NTSTATUS UkeWpssWifiShutdownStackEx(_In_ WDFDEVICE Device, _In_ ULONG BudgetMs);
 
 /* Immediately disable BAR MMIO access across all IRQLs (including DISPATCH_LEVEL TX). */

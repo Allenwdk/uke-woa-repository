@@ -878,6 +878,24 @@ UINT32 UkeSmp2pUpdateOutboundBits(
     return UKE_PIL_OK;
 }
 
+/* SSR is a toggle handshake independent of the slave-kernel STOP_ACK.
+ * Both flag words outlive the WDF device. Compare against the published
+ * APSS bit so a new context neither loses nor repeats an acknowledgement. */
+static UINT32 UkeSmp2pAckRestart(UKE_PIL_CTX *ctx)
+{
+    UINT32 inFlags = UkePilReadU32(ctx->SmemBase, ctx->Smp2pInOffset + 0x10U);
+    UINT32 outFlags = UkePilReadU32(ctx->SmemBase, ctx->Smp2pOutOffset + 0x10U);
+    UINT32 ack = (inFlags & UKE_SMP2P_FLAGS_RESTART_DONE) != 0U ? UKE_SMP2P_FLAGS_RESTART_ACK : 0U;
+
+    if ((outFlags & UKE_SMP2P_FLAGS_RESTART_ACK) == ack) {
+        return UKE_PIL_OK;
+    }
+    outFlags = (outFlags & ~UKE_SMP2P_FLAGS_RESTART_ACK) | ack;
+    UkePilWriteU32(ctx->SmemBase, ctx->Smp2pOutOffset + 0x10U, outFlags);
+    ctx->Diag.RestartAcks++;
+    return UkePilKickIpcc(ctx, UKE_IPCC_CLIENT_WPSS, UKE_IPCC_SIG_WPSS_SMP2P);
+}
+
 UINT32 UkeSmp2pPollInbound(
     UKE_PIL_CTX *ctx,
     UKE_SMP2P_IN_STATE *outState
@@ -945,6 +963,7 @@ UINT32 UkeSmp2pPollInbound(
             ((UINT32)UKE_SMP2P_VERSION) | (negotiated << 8U)
         );
         UkePilBarrier();
+        ctx->Smp2pFeatures = negotiated;
         ctx->Smp2pNegotiated = 1U;
     }
     outState->Negotiated = ctx->Smp2pNegotiated;
@@ -980,6 +999,9 @@ UINT32 UkeSmp2pPollInbound(
         }
     }
 
+    if ((ctx->Smp2pFeatures & UKE_SMP2P_FEATURE_SSR_ACK) != 0U) {
+        return UkeSmp2pAckRestart(ctx);
+    }
     return UKE_PIL_OK;
 }
 
@@ -1228,6 +1250,33 @@ UINT32 UkePilSmcCall(
     return UKE_PIL_ERR_SMC_AUTH_RESET;
 }
 
+/* PAS stops the processor, but its SMEM partition survives a PnP restart.
+ * Withdraw old TX data before WPSS can read it. The peer resets the other
+ * two cursors itself. A first boot has no descriptor until GLINK init. */
+static UINT32 UkePilPrepareGlink(UKE_PIL_CTX *ctx, UINT32 *descOffset)
+{
+    UINT32 size;
+    UINT32 cached;
+    UINT32 err = UkeSmemGetItem(ctx->SmemBase, ctx->SmemSize, UKE_SMEM_ITEM_GLINK_DESC,
+                                0U, descOffset, &size, &cached);
+    if (err == UKE_PIL_ERR_SMEM_NOT_FOUND) {
+        *descOffset = 0U;
+        return UKE_PIL_OK;
+    }
+    if (err != UKE_PIL_OK) {
+        return err;
+    }
+    if (size < UKE_GLINK_DESC_SIZE || cached != 0U) {
+        return UKE_PIL_ERR_SMEM_CORRUPT;
+    }
+    ctx->Diag.PreviousTxTail = UkePilReadU32(ctx->SmemBase, *descOffset + UKE_GLINK_TX_TAIL);
+    ctx->Diag.PreviousRxHead = UkePilReadU32(ctx->SmemBase, *descOffset + UKE_GLINK_RX_HEAD);
+    UkePilWriteU32(ctx->SmemBase, *descOffset + UKE_GLINK_TX_HEAD, 0U);
+    UkePilWriteU32(ctx->SmemBase, *descOffset + UKE_GLINK_RX_TAIL, 0U);
+    UkePilBarrier();
+    return UKE_PIL_OK;
+}
+
 UINT32 UkePilBoot(
     UKE_PIL_CTX *ctx,
     const UINT8 *mdtData,
@@ -1241,12 +1290,13 @@ UINT32 UkePilBoot(
     UKE_SMC_RESULT smcRes;
     UINT32 err;
     UINT32 bootTimeoutMs;
+    UINT32 glinkDesc = 0U;
     UINT64 fallbackUs = 0ULL;
     UINT64 startUs;
     UINT64 deadlineUs;
     UINT64 readyTimeUs = 0ULL;
 
-    if (ctx == 0 || mdtData == 0 || mdtSize < 52U ||
+    if (ctx == 0 || ctx->FirmwareRunning != 0U || mdtData == 0 || mdtSize < 52U ||
         ctx->Ops.SmcInvoke == 0 ||
         ctx->Ops.AllocMetaBuf == 0 ||
         ctx->Ops.FreeMetaBuf == 0 ||
@@ -1259,6 +1309,7 @@ UINT32 UkePilBoot(
     UkePilZeroMem(&ctx->Diag, (UINT32)sizeof(ctx->Diag));
     ctx->Smp2pInOffset      = 0U;
     ctx->Smp2pNegotiated    = 0U;
+    ctx->Smp2pFeatures      = 0U;
     ctx->PrevSlaveKernelVal = 0U;
     ctx->HandoverDelivered  = 0U;
 
@@ -1268,6 +1319,12 @@ UINT32 UkePilBoot(
         return UkePilFail(ctx, 11U, err);
     }
 
+    err = UkePilPrepareGlink(ctx, &glinkDesc);
+    if (err != UKE_PIL_OK) {
+        return UkePilFail(ctx, 22U, err);
+    }
+
+    ctx->PreparedDesc = glinkDesc;
     /* Step 2: Allocate & initialize outbound SMP2P 0x268 BEFORE WPSS boots */
     err = UkeSmp2pInitOutbound(ctx);
     if (err != UKE_PIL_OK) {
@@ -1399,7 +1456,13 @@ UINT32 UkePilBoot(
             return UkePilFail(ctx, 19U, UKE_PIL_ERR_WDOG_FIRED);
         }
 
-        (void)UkeSmp2pPollInbound(ctx, &inSt);
+        if (ctx->Ops.Cancelled && ctx->Ops.Cancelled(ctx->Ops.UserCtx)) {
+            return UkePilFail(ctx, 24U, UKE_PIL_ERR_CANCELLED);
+        }
+        err = UkeSmp2pPollInbound(ctx, &inSt);
+        if (err != UKE_PIL_OK) {
+            return UkePilFail(ctx, 23U, err);
+        }
 
         if (inSt.Fatal != 0U) {
             (void)UkePilReadCrashReason(
@@ -1412,22 +1475,30 @@ UINT32 UkePilBoot(
             return UkePilFail(ctx, 20U, UKE_PIL_ERR_WPSS_FATAL);
         }
 
-        if (inSt.Handover != 0U && ctx->HandoverDelivered == 0U) {
-            ctx->HandoverDelivered     = 1U;
-            ctx->Diag.HandoverReceived = 1U;
-            if (ctx->Ops.OnHandover != 0) {
-                ctx->Ops.OnHandover(ctx->Ops.UserCtx);
-                ctx->Diag.HandoverCallbackRan = 1U;
+        /* A retained READY + HANDOVER can coexist with the old STOP_ACK.
+         * No TX is pending before VERSION, so a nonzero peer tail still
+         * belongs to the previous boot. Do not replay that FIFO as WLFW. */
+        if (inSt.StopAck != 0U || inSt.ShutdownAck != 0U ||
+            (glinkDesc != 0U && UkePilReadU32(ctx->SmemBase, glinkDesc + UKE_GLINK_TX_TAIL) != 0U)) {
+            ctx->Diag.RestartWaitPolls++;
+        } else {
+            if (inSt.Handover != 0U && ctx->HandoverDelivered == 0U) {
+                ctx->HandoverDelivered     = 1U;
+                ctx->Diag.HandoverReceived = 1U;
+                if (ctx->Ops.OnHandover != 0) {
+                    ctx->Ops.OnHandover(ctx->Ops.UserCtx);
+                    ctx->Diag.HandoverCallbackRan = 1U;
+                }
             }
-        }
 
-        if (inSt.Ready != 0U && ctx->Diag.ReadyReceived == 0U) {
-            ctx->Diag.ReadyReceived = 1U;
-            readyTimeUs = UkePilNowUs(&ctx->Ops, fallbackUs);
-        }
+            if (inSt.Ready != 0U && ctx->Diag.ReadyReceived == 0U) {
+                ctx->Diag.ReadyReceived = 1U;
+                readyTimeUs = UkePilNowUs(&ctx->Ops, fallbackUs);
+            }
 
-        if (ctx->Diag.ReadyReceived != 0U && ctx->Diag.HandoverReceived != 0U) {
-            break;
+            if (ctx->Diag.ReadyReceived != 0U && ctx->Diag.HandoverReceived != 0U) {
+                break;
+            }
         }
 
         nowUs = UkePilNowUs(&ctx->Ops, fallbackUs);

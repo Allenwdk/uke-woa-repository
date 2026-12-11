@@ -2168,6 +2168,11 @@ static void UkeWmiInvokePollTick(const UKE_WMI_CTX *ctx)
     }
 }
 
+static int UkeWmiScanQuiescing(const UKE_WMI_CTX *ctx)
+{
+    return ctx->Ops.ScanQuiescing != 0 && ctx->Ops.ScanQuiescing(ctx->Ops.UserCtx) != 0U;
+}
+
 static UINT32 UkeWmiWaitForFlag(
     UKE_WMI_CTX *ctx,
     const UINT32 *flagPtr,
@@ -2185,6 +2190,9 @@ static UINT32 UkeWmiWaitForFlag(
             return UKE_WMI_OK;
         }
         for (burst = 0U; burst < 16U; ++burst) {
+            if (UkeWmiScanQuiescing(ctx)) {
+                return UKE_WMI_ERR_SCAN_QUIESCED;
+            }
             if (UkeWmiPumpRxOnce(ctx) != UKE_CE_OK) {
                 break;
             }
@@ -2213,6 +2221,9 @@ static void UkeWmiDrainForMs(UKE_WMI_CTX *ctx, UINT32 durationMs)
 
     for (iter = 0U; iter < maxIter; ++iter) {
         UINT32 burst;
+        if (UkeWmiScanQuiescing(ctx)) {
+            return;
+        }
         for (burst = 0U; burst < 16U; ++burst) {
             if (UkeWmiPumpRxOnce(ctx) != UKE_CE_OK) {
                 break;
@@ -2654,10 +2665,6 @@ UINT32 UkeWmiInit(
  * Gate F3 Active / Passive Wi-Fi Scan (Spec 04 Sec.3.4 - 3.7)
  * ========================================================================= */
 
-static int UkeWmiScanQuiescing(const UKE_WMI_CTX *ctx)
-{
-    return ctx->Ops.ScanQuiescing != 0 && ctx->Ops.ScanQuiescing(ctx->Ops.UserCtx) != 0U;
-}
 
 UINT32 UkeWmiRunScan(
     UKE_WMI_CTX *ctx,

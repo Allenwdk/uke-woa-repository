@@ -611,8 +611,16 @@ static void UkeQmiOnQrtrData(
     const UINT8 *tlvBuf;
     UINT32 tlvLen;
 
-    (void)hdr;
-    if (qmi == 0 || payload == 0 || payloadLen < UKE_QMI_HDR_SIZE) {
+    if (qmi == 0 || hdr == 0 || payload == 0 || payloadLen < UKE_QMI_HDR_SIZE) {
+        return;
+    }
+    if (!qmi->Qrtr.WlfwFound || qmi->Qrtr.RemoteByeSeen ||
+        hdr->DstNodeId != qmi->Qrtr.LocalNodeId || hdr->DstPortId != qmi->Qrtr.LocalPortId ||
+        hdr->SrcNodeId != qmi->Qrtr.WlfwNode || hdr->SrcPortId != qmi->Qrtr.WlfwPort) {
+        ++qmi->RejectedEndpoints;
+        qmi->LastRejectedNode = hdr->SrcNodeId;
+        qmi->LastRejectedPort = hdr->SrcPortId;
+        qmi->LastRejectedDst = hdr->DstNodeId;
         return;
     }
 
@@ -657,7 +665,7 @@ static void UkeQmiOnQrtrData(
         return;
     }
 
-    if (qmiType == UKE_QMI_TYPE_RESPONSE &&
+    if (qmiType == UKE_QMI_TYPE_RESPONSE && !qmi->RespReceived && txnId != 0U &&
         msgId == qmi->PendingMsgId &&
         txnId == qmi->PendingTxnId) {
         UINT32 copyLen = (tlvLen > (UINT32)sizeof(qmi->QmiRespBuf))
@@ -710,6 +718,7 @@ static UINT32 UkeQmiTransactSync(
     qmi->Diag.LastTxnId = txnId;
 
     effMs = (qmi->TimeoutMs == 0U) ? UKE_QMI_DEFAULT_TIMEOUT_MS : qmi->TimeoutMs;
+    deadlineUs = UkeGlinkNowUs(&qmi->Glink, fallbackUs) + ((UINT64)effMs * 1000ULL);
     err = UkeQrtrSendData(
         &qmi->Qrtr,
         qmi->Qrtr.WlfwNode,
@@ -718,23 +727,21 @@ static UINT32 UkeQmiTransactSync(
         UKE_QMI_HDR_SIZE + tlvLen,
         effMs
     );
-    if (err != UKE_QMI_OK) {
-        return err;
-    }
-
-    deadlineUs = UkeGlinkNowUs(&qmi->Glink, fallbackUs) + ((UINT64)effMs * 1000ULL);
-    for (;;) {
-        (void)UkeQrtrPoll(&qmi->Qrtr);
-        if (qmi->Qrtr.RemoteByeSeen != 0U) {
-            return UKE_QMI_ERR_REMOTE_BYE;
-        }
-        if (qmi->RespReceived != 0U) {
+    while (err == UKE_QMI_OK) {
+        err = UkeQrtrPoll(&qmi->Qrtr);
+        if (err != UKE_QMI_OK || qmi->RespReceived) {
             break;
         }
         if (UkeGlinkNowUs(&qmi->Glink, fallbackUs) >= deadlineUs) {
-            return UKE_QMI_ERR_RESP_TIMEOUT;
+            err = UKE_QMI_ERR_RESP_TIMEOUT;
+            break;
         }
         UkeGlinkDelayStep(&qmi->Glink, UKE_QMI_POLL_STEP_US, &fallbackUs);
+    }
+    qmi->PendingTxnId = 0U;
+    qmi->PendingMsgId = 0U;
+    if (err != UKE_QMI_OK) {
+        return err;
     }
 
     UkeQmiDecodeRespResult(qmi->QmiRespBuf, qmi->RespLen, &st);
@@ -1002,9 +1009,9 @@ static UINT32 UkeQmiWaitFwInitDone(UKE_QMI_CTX *qmi, UINT32 timeoutMs)
     deadlineUs = UkeGlinkNowUs(&qmi->Glink, fallbackUs) + ((UINT64)effMs * 1000ULL);
 
     for (;;) {
-        (void)UkeQrtrPoll(&qmi->Qrtr);
-        if (qmi->Qrtr.RemoteByeSeen != 0U) {
-            return UkeQmiFail(qmi, 20U, UKE_QMI_ERR_REMOTE_BYE);
+        UINT32 pollError = UkeQrtrPoll(&qmi->Qrtr);
+        if (pollError != UKE_QMI_OK) {
+            return UkeQmiFail(qmi, 20U, pollError);
         }
         if (qmi->Diag.FwInitDoneReceived != 0U || qmi->Diag.FwReadyReceived != 0U) {
             return UKE_QMI_OK;
@@ -1039,9 +1046,9 @@ UINT32 UkeQmiRunColdBootCal(UKE_QMI_CTX *qmi, UINT32 timeoutMs)
     for (;;) {
         UINT64 nowUs;
 
-        (void)UkeQrtrPoll(&qmi->Qrtr);
-        if (qmi->Qrtr.RemoteByeSeen != 0U) {
-            return UkeQmiFail(qmi, 26U, UKE_QMI_ERR_REMOTE_BYE);
+        UINT32 pollError = UkeQrtrPoll(&qmi->Qrtr);
+        if (pollError != UKE_QMI_OK) {
+            return UkeQmiFail(qmi, 26U, pollError);
         }
         if (qmi->Diag.FwReadyReceived != 0U) {
             return UKE_QMI_OK;
@@ -1081,9 +1088,9 @@ UINT32 UkeQmiWaitFwReady(UKE_QMI_CTX *qmi, UINT32 timeoutMs)
     for (;;) {
         UINT64 nowUs;
 
-        (void)UkeQrtrPoll(&qmi->Qrtr);
-        if (qmi->Qrtr.RemoteByeSeen != 0U) {
-            return UkeQmiFail(qmi, 20U, UKE_QMI_ERR_REMOTE_BYE);
+        UINT32 pollError = UkeQrtrPoll(&qmi->Qrtr);
+        if (pollError != UKE_QMI_OK) {
+            return UkeQmiFail(qmi, 20U, pollError);
         }
 
         if (qmi->Diag.FwInitDoneReceived != 0U && qmi->Diag.FwReadyReceived != 0U) {
@@ -1339,9 +1346,11 @@ UINT32 UkeQmiShutdownMission(UKE_QMI_CTX *qmi)
     if (qmi == 0) {
         return UKE_QMI_ERR_INVALID_PARAM;
     }
-    if (qmi->Qrtr.WlfwFound == 0U) {
-        qmi->Diag.MissionModeActive = 0U;
+    if (!qmi->Diag.MissionModeActive) {
         return UKE_QMI_OK;
+    }
+    if (!qmi->Qrtr.WlfwFound || qmi->Qrtr.RemoteByeSeen) {
+        return UKE_QMI_ERR_REMOTE_BYE;
     }
     return UkeQmiSendWlanMode(qmi, UKE_QMI_WLAN_MODE_OFF, 0U);
 }

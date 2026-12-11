@@ -189,16 +189,17 @@ static inline NTSTATUS UkeArbClientConnectWithRetry(
     }
 }
 
-static inline VOID UkeArbClientDisconnect(
+static inline NTSTATUS UkeArbClientDisconnect(
     _Inout_ PUKE_ARB_CLIENT_SESSION Session,
     _In_ BOOLEAN DmaConfirmedStopped
 )
 {
+    NTSTATUS status = STATUS_SUCCESS;
     if (Session == NULL || !Session->Connected) {
-        return;
+        return STATUS_SUCCESS;
     }
     if (Session->If.UnregisterClient != NULL && Session->ClientHandle != UKE_ARB_INVALID_CLIENT) {
-        (VOID)Session->If.UnregisterClient(
+        status = Session->If.UnregisterClient(
             Session->If.InterfaceHeader.Context,
             Session->ClientHandle,
             DmaConfirmedStopped
@@ -211,6 +212,7 @@ static inline VOID UkeArbClientDisconnect(
         ObDereferenceObject(Session->FileObj);
     }
     RtlZeroMemory(Session, sizeof(*Session));
+    return status;
 }
 
 /* ==================== Typed Domain Wrappers ==================== */

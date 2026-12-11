@@ -1,0 +1,78 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+
+/* Caller serializes transitions. A failed start consumes its ticket until
+ * a new D0 or explicit open after a completed close. */
+typedef enum {
+    UkeWifiOff, UkeWifiStarting, UkeWifiOnline, UkeWifiQuiescing,
+    UkeWifiStopPending, UkeWifiRemoved
+} UKE_WIFI_PHASE;
+
+typedef struct {
+    UKE_WIFI_PHASE Phase;
+    unsigned int D0;
+    unsigned int Attempt;
+    unsigned int Ticket;
+    unsigned int InD0;
+    unsigned int Fault;
+} UKE_WIFI_LIFETIME;
+
+static inline int UkeLifeEnter(UKE_WIFI_LIFETIME *life)
+{
+    if (life->Phase != UkeWifiOff || life->InD0) {
+        return 0;
+    }
+    ++life->D0;
+    life->InD0 = 1U;
+    life->Ticket = 1U;
+    return 1;
+}
+
+static inline int UkeLifeStart(UKE_WIFI_LIFETIME *life)
+{
+    if (!life->InD0 || !life->Ticket || life->Phase != UkeWifiOff) {
+        return 0;
+    }
+    life->Ticket = 0U;
+    life->Fault = 0U;
+    ++life->Attempt;
+    life->Phase = UkeWifiStarting;
+    return 1;
+}
+
+static inline int UkeLifePublish(UKE_WIFI_LIFETIME *life, unsigned int attempt)
+{
+    if (!life->InD0 || life->Phase != UkeWifiStarting || attempt != life->Attempt) {
+        return 0;
+    }
+    life->Phase = UkeWifiOnline;
+    return 1;
+}
+
+static inline void UkeLifeQuiesce(UKE_WIFI_LIFETIME *life, int leaveD0, unsigned int fault)
+{
+    if (fault && !life->Fault) {
+        life->Fault = fault;
+    }
+    if (leaveD0) {
+        life->InD0 = 0U;
+        life->Ticket = 0U;
+    }
+    if (life->Phase == UkeWifiOnline || life->Phase == UkeWifiStarting) {
+        life->Phase = UkeWifiQuiescing;
+    }
+}
+
+static inline void UkeLifeStopped(UKE_WIFI_LIFETIME *life, int safe, int closed)
+{
+    if (life->Phase != UkeWifiRemoved) {
+        life->Phase = safe ? UkeWifiOff : UkeWifiStopPending;
+        life->Ticket = (safe && closed && life->InD0) ? 1U : 0U;
+    }
+}
+
+static inline void UkeLifeRemove(UKE_WIFI_LIFETIME *life)
+{
+    UkeLifeQuiesce(life, 1, 0U);
+    life->Phase = UkeWifiRemoved;
+}
