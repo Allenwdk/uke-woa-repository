@@ -31,6 +31,7 @@
 #define UKE_WIFI_DEF_LINK_SPEED_BPS     150000000ULL
 #define UKE_WIFI_INTERNAL_AP_DEAUTH     0xFFFFU
 #define UKE_WIFI_INTERNAL_BOOT          0xFFFEU
+#define UKE_WIFI_INTERNAL_HIBERNATE    0xFFFCU
 #define UKE_WIFI_INTERNAL_CSA_SWITCH    0xFFFDU
 #define UKE_WIFI_BSS_MAX_ENTRIES_PER_IND   8U
 #define UKE_WIFI_BSS_BODY_BUDGET_PER_IND   6144U
@@ -211,6 +212,8 @@ typedef struct _UKE_WIFI_DEV_CTX {
     UKE_WIFI_LOST_LINK  LostLinkOnSuspend;
     volatile LONG       Releasing;       /* ReleaseHardware started; never cleared until a new Prepare */
     volatile LONG       ReleaseFailed;   /* ReleaseHardware failed: cleanup must free nothing */
+    KEVENT              HibernateDone;
+    NTSTATUS            HibernateStatus;
     KEVENT              CmdIdleEvent;    /* signaled when the command work item is not running */
 
     /* Radio / Port / STA connection state */
@@ -872,7 +875,8 @@ static NTSTATUS UkeWifiEnqueueInternal(PUKE_WIFI_DEV_CTX ctx, UKE_WIFI_CMD_NODE 
 {
     KIRQL irql;
     KeAcquireSpinLock(&ctx->CmdListLock, &irql);
-    if (ctx->Suspending || ctx->D0Suspended || ctx->Releasing || ctx->ShutdownQuiesce) {
+    if ((ctx->Suspending && node->MessageId != UKE_WIFI_INTERNAL_HIBERNATE) ||
+        ctx->D0Suspended || ctx->Releasing || ctx->ShutdownQuiesce) {
         KeReleaseSpinLock(&ctx->CmdListLock, irql);
         ExFreePoolWithTag(node, UKE_WIFI_POOL_TAG);
         return STATUS_DEVICE_NOT_READY;
@@ -3372,7 +3376,8 @@ static VOID UkeWifiHandleInternalCsaSwitch(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ W
  * D0Exit, not self-managed suspend, closes this lane and drains every task. */
 static BOOLEAN UkeWifiIsTeardown(UINT16 id)
 {
-    return id == WDI_TASK_DISCONNECT || id == WDI_TASK_DOT11_RESET ||
+    return id == UKE_WIFI_INTERNAL_HIBERNATE ||
+           id == WDI_TASK_DISCONNECT || id == WDI_TASK_DOT11_RESET ||
            id == WDI_TASK_DELETE_PORT || id == WDI_TASK_CLOSE;
 }
 
@@ -3387,6 +3392,9 @@ static VOID UkeWifiRetireCmd(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UKE_WIFI_CMD_NO
         UkeWpssRecord(DevCtx->Device, UkeLogFinish, Node->MessageId, Node->Header.TransactionId);
     }
     KeReleaseSpinLock(&DevCtx->CmdListLock, irql);
+    if (Node->MessageId == UKE_WIFI_INTERNAL_HIBERNATE) {
+        KeSetEvent(&DevCtx->HibernateDone, IO_NO_INCREMENT, FALSE);
+    }
     if (Node->MessageId == WDI_TASK_CLOSE) {
         InterlockedDecrement(&DevCtx->CloseQueued);
     }
@@ -3466,6 +3474,11 @@ static VOID UkeWifiEvtCmdWorkItem(_In_ WDFWORKITEM WorkItem)
 
         if (node->IsTask) {
             switch (node->MessageId) {
+            case UKE_WIFI_INTERNAL_HIBERNATE:
+                devCtx->HibernateStatus = UkeWifiDisconnectIfConnected(devCtx, 3U,
+                    WDI_ASSOC_STATUS_DISASSOCIATE_BY_DEVICE_RESET) == NDIS_STATUS_SUCCESS
+                    ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+                break;
             case UKE_WIFI_INTERNAL_BOOT:
                 (VOID)UkeWifiEnsureStackBooted(devCtx);
                 break;
@@ -3662,6 +3675,18 @@ static BOOLEAN UkeWifiIsAsyncTaskMessageId(_In_ UINT16 MsgId)
     }
 }
 
+/* An unacknowledged task still has a valid WiFiCx command buffer. Reject
+ * it in M3 without turning a normal task cancellation into a transport
+ * failure. A rejected task does not own a subsequent M4 indication. */
+static VOID UkeWifiRejectTask(WIFIREQUEST request)
+{
+    UINT outLen;
+    WDI_MESSAGE_HEADER *header = (WDI_MESSAGE_HEADER *)WifiRequestGetInOutBuffer(request, NULL, &outLen);
+    NT_ASSERT(header && outLen >= sizeof(*header));
+    header->Status = NDIS_STATUS_REQUEST_ABORTED;
+    WifiRequestComplete(request, STATUS_SUCCESS, (UINT)sizeof(*header));
+}
+
 static BOOLEAN UkeWifiMatchesAbort(const UKE_WIFI_CMD_NODE *node,
                                    const WDI_CANCEL_PARAMETERS_STRUCT *cancel)
 {
@@ -3701,7 +3726,7 @@ static NDIS_STATUS UkeWifiAbortTask(PUKE_WIFI_DEV_CTX ctx, const UINT8 *payload,
     UkeWpssRecord(ctx->Device, UkeLogAbort, abortTask.CancelParameters.OriginalTaskOID,
                   abortTask.CancelParameters.OriginalTransactionId);
     if (pending) {
-        WifiRequestComplete(pending->PendingRequest, STATUS_CANCELLED, 0U);
+        UkeWifiRejectTask(pending->PendingRequest);
         UkeWifiRetireCmd(ctx, pending);
     }
     return NDIS_STATUS_SUCCESS;
@@ -3756,7 +3781,11 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
         return;
     }
     if (devCtx->D0Suspended || (devCtx->Suspending && !UkeWifiIsTeardown(msgId))) {
-        WifiRequestComplete(SendRequest, STATUS_DEVICE_NOT_READY, 0U);
+        if (isTask) {
+            UkeWifiRejectTask(SendRequest);
+        } else {
+            WifiRequestComplete(SendRequest, STATUS_DEVICE_NOT_READY, 0U);
+        }
         return;
     }
 
@@ -3857,7 +3886,11 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
         InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) != 0L) {
         KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
         ExFreePoolWithTag(node, UKE_WIFI_POOL_TAG);
-        WifiRequestComplete(SendRequest, STATUS_DEVICE_NOT_READY, 0U);
+        if (isTask && !devCtx->Releasing) {
+            UkeWifiRejectTask(SendRequest);
+        } else {
+            WifiRequestComplete(SendRequest, STATUS_DEVICE_NOT_READY, 0U);
+        }
         return;
     }
     if (msgId == WDI_TASK_CLOSE) {
@@ -4641,7 +4674,11 @@ static VOID UkeWifiDrainPendingCmds(_In_ PUKE_WIFI_DEV_CTX DevCtx, BOOLEAN KeepT
         UKE_WIFI_CMD_NODE *node = CONTAINING_RECORD(link, UKE_WIFI_CMD_NODE, Link);
         UkeWpssRecord(DevCtx->Device, UkeLogCancel, node->MessageId, node->Header.TransactionId);
         if (node->PendingRequest != NULL) {
-            WifiRequestComplete(node->PendingRequest, STATUS_CANCELLED, 0U);
+            if (node->IsTask && !DevCtx->Releasing) {
+                UkeWifiRejectTask(node->PendingRequest);
+            } else {
+                WifiRequestComplete(node->PendingRequest, STATUS_CANCELLED, 0U);
+            }
         }
         UkeWifiRetireCmd(DevCtx, node);
     }
@@ -4734,6 +4771,7 @@ extern "C" NTSTATUS UkeWifiOnDeviceCreated(_In_ WDFDEVICE Device)
     KeInitializeEvent(&devCtx->PollStopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&devCtx->PollWakeEvent, SynchronizationEvent, FALSE);
     /* Signaled while no command work item is running (bounded F2B flush). */
+    KeInitializeEvent(&devCtx->HibernateDone, NotificationEvent, FALSE);
     KeInitializeEvent(&devCtx->CmdIdleEvent, NotificationEvent, TRUE);
 
     devCtx->BssCache = (UKE_WIFI_BSS_CACHE *)ExAllocatePool2(
@@ -4758,6 +4796,7 @@ extern "C" NTSTATUS UkeWifiOnDeviceCreated(_In_ WDFDEVICE Device)
     UkeWifiRxRingReset(devCtx->RxRing);
 
     WDF_WORKITEM_CONFIG_INIT(&wiCfg, UkeWifiEvtCmdWorkItem);
+    wiCfg.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = Device;
     status = WdfWorkItemCreate(&wiCfg, &attrs, &devCtx->CmdWorkItem);
@@ -4850,12 +4889,53 @@ extern "C" NTSTATUS UkeWifiOnD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device)
     return ctx->SuspendDrainStatus;
 }
 
+/* On S4, waiting until WiFiCx stops its packet queues leaves the service
+ * with an associated interface in D3. Retire the peer on the command worker
+ * while indications are still deliverable. No driver lock spans this wait. */
+static NTSTATUS UkeWifiPrepareHibernate(PUKE_WIFI_DEV_CTX ctx)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&ctx->StateLock, &irql);
+    BOOLEAN connected = ctx->Connected;
+    KeReleaseSpinLock(&ctx->StateLock, irql);
+    if (!connected) {
+        return STATUS_SUCCESS;
+    }
+
+    UKE_WIFI_CMD_NODE *node = (UKE_WIFI_CMD_NODE *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*node), UKE_WIFI_POOL_TAG);
+    if (node == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    node->MessageId = UKE_WIFI_INTERNAL_HIBERNATE;
+    node->IsTask = TRUE;
+    ctx->HibernateStatus = STATUS_CANCELLED;
+    KeClearEvent(&ctx->HibernateDone);
+    NTSTATUS status = UkeWifiEnqueueInternal(ctx, node);
+    if (status != STATUS_SUCCESS) {
+        return status;
+    }
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = -((LONGLONG)UKE_WPSS_D0EXIT_QUIESCE_TIMEOUT_MS * 10000LL);
+    status = KeWaitForSingleObject(&ctx->HibernateDone, Executive, KernelMode, FALSE, &timeout);
+    if (status != STATUS_SUCCESS) {
+        return status == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : status;
+    }
+    return ctx->HibernateStatus;
+}
+
 extern "C" NTSTATUS UkeWifiOnSelfManagedIoSuspend(_In_ WDFDEVICE Device)
 {
     PUKE_WIFI_DEV_CTX ctx = UkeWifiGetDevCtx(Device);
     UkeWpssRecord(Device, UkeLogSuspend, (ULONG)ctx->CmdCount, (ULONG)ctx->PollGeneration);
+    POWER_ACTION action = WdfDeviceGetSystemPowerAction(Device);
     UkeWifiDrainPendingCmds(ctx, TRUE);
-    return STATUS_SUCCESS;
+    NTSTATUS status = STATUS_SUCCESS;
+    if (action == PowerActionHibernate && !ctx->Releasing && !ctx->D0Suspended) {
+        status = UkeWifiPrepareHibernate(ctx);
+    }
+    UkeWpssRecord(Device, UkeLogHibernate, (ULONG)action, (ULONG)status);
+    return status;
 }
 
 extern "C" VOID UkeWifiOnSurpriseRemoval(_In_ WDFDEVICE Device)

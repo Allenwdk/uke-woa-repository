@@ -1802,12 +1802,12 @@
     {
       "path": "drivers/uke-wpss/inf/uke_wpss.inf",
       "bytes": 2117,
-      "sha256": "d60d559d32ee3b3b4c42bb8d307ff69dada8fcb0434b33ffe9802d6e0177c1b1"
+      "sha256": "39009f2a69537cb6bfb2006bab522e08adc1aa6f08242755cbecf0d15575f3d7"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss.c",
       "bytes": 225360,
-      "sha256": "a8fc1756a70a2ff718bdda41d1ecc15a714f718b1bf527faee67e1942f46a2bc"
+      "sha256": "6d9644e5a2556619ac9178f55dfc8f36708203f1a7c9be3056443e8b7b58fc27"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_ce.c",
@@ -1851,8 +1851,8 @@
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_internal.h",
-      "bytes": 10421,
-      "sha256": "ad3f4d653c2b6506282ba584f5243a6ed5b8b133b6d80f50142e21472415adbe"
+      "bytes": 10442,
+      "sha256": "932c1b3428b94627938e129415b68aaf35c5174a9965adc44319742abf7e9388"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_lifecycle.h",
@@ -1936,8 +1936,8 @@
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_wificx.cpp",
-      "bytes": 206345,
-      "sha256": "3a8bc7eb5af015823ff5c195fc0ebd69eed624e8f2acd0723b2b1911d7b6a267"
+      "bytes": 209704,
+      "sha256": "9a62921ad4a86b2e41dd6a6ef0d7408016145478e64a4788053745303a3d8d19"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_wmi.c",
