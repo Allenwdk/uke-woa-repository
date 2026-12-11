@@ -118,6 +118,10 @@ struct PenLiveStatus {
 static HANDLE g_logHandle = INVALID_HANDLE_VALUE;
 static std::mutex g_logMtx;
 static std::atomic<bool> g_running{true};
+static std::atomic<bool> g_displayOff{false};
+static HANDLE g_exitEvent = nullptr;
+static HANDLE g_displayEvent = nullptr;
+static HANDLE g_displayOnEvent = nullptr;
 static std::atomic<bool> g_proConnected{false};
 static std::atomic<HWND> g_rawHwnd{nullptr};
 static std::atomic<uint32_t> g_actMapEnabled{1};
@@ -528,8 +532,15 @@ static LRESULT CALLBACK RawInputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             ps->DataLength >= sizeof(DWORD)) {
             DWORD state = 0;
             std::memcpy(&state, ps->Data, sizeof(state));
-            std::vector<uint8_t> cmd61 = {0x61, 0x01, (uint8_t)(state ? 1 : 0)};
-            SendFe11RawNoAck(cmd61, "display_state");
+            const bool off = state == 0;
+            g_displayOff.store(off);
+            if (off) {
+                ResetEvent(g_displayOnEvent);
+            } else {
+                SetEvent(g_displayOnEvent);
+            }
+            SetEvent(g_displayEvent);
+            SendFe11RawNoAck({0x61, 0x01, static_cast<uint8_t>(!off)}, "display_state");
         }
         return TRUE;
     }
@@ -584,6 +595,7 @@ static LRESULT CALLBACK RawInputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     }
     if (msg == WM_CLOSE || msg == WM_ENDSESSION) {
         g_running.store(false);
+        SetEvent(g_exitEvent);
         PostQuitMessage(0);
         return 0;
     }
@@ -627,8 +639,8 @@ static void InputThreadFunc()
 
     MSG msg;
     while (g_running.load()) {
-        DWORD wr = MsgWaitForMultipleObjects(0, nullptr, FALSE, 200, QS_ALLINPUT);
-        if (wr == WAIT_OBJECT_0) {
+        DWORD wr = MsgWaitForMultipleObjects(1, &g_exitEvent, FALSE, INFINITE, QS_ALLINPUT);
+        if (wr == WAIT_OBJECT_0 + 1) {
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) {
                     if (g_dispPowerNotify) { UnregisterPowerSettingNotification(g_dispPowerNotify); g_dispPowerNotify = nullptr; }
@@ -639,6 +651,8 @@ static void InputThreadFunc()
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        } else {
+            break;
         }
     }
     if (g_dispPowerNotify) { UnregisterPowerSettingNotification(g_dispPowerNotify); g_dispPowerNotify = nullptr; }
@@ -1037,12 +1051,16 @@ static void PushBatteryToKernel(uint64_t addr, uint32_t pct, bool charging, bool
 
 static void HapticBridgeThreadFunc()
 {
+    const HANDLE waits[] = {g_exitEvent, g_displayOnEvent};
     while (g_running.load()) {
+        if (WaitForMultipleObjects(ARRAYSIZE(waits), waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) {
+            break;
+        }
         HANDLE h = CreateFileW(UKE_PEN_DEVICE_PATH, GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
-            Sleep(500);
+            (void)WaitForSingleObject(g_exitEvent, 500);
             continue;
         }
         g_hapticPenDev.store(h);
@@ -1064,7 +1082,7 @@ static void HapticBridgeThreadFunc()
         }
         g_hapticPenDev.store(INVALID_HANDLE_VALUE);
         CloseHandle(h);
-        if (g_running.load()) Sleep(250);
+        (void)WaitForSingleObject(g_exitEvent, 250);
     }
 }
 
@@ -1123,6 +1141,7 @@ static uint64_t FindPairedFocusPenPro()
 static BOOL WINAPI CtrlHandler(DWORD)
 {
     g_running.store(false);
+    SetEvent(g_exitEvent);
     HANDLE h = g_hapticPenDev.load();
     if (h != INVALID_HANDLE_VALUE) {
         CancelIoEx(h, nullptr);
@@ -1164,6 +1183,19 @@ int main(int argc, char **argv)
     HANDLE hEvtFind     = CreateEventW(nullptr, FALSE, FALSE, L"Local\\UkePenFindTrigger");
     HANDLE hEvtPreview  = CreateEventW(nullptr, FALSE, FALSE, L"Local\\UkePenHapticPreview");
 
+    winrt::handle exitEvent{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    winrt::handle displayEvent{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    winrt::handle displayOnEvent{CreateEventW(nullptr, TRUE, TRUE, nullptr)};
+    if (!exitEvent || !displayEvent || !displayOnEvent || !hEvtSettings || !hEvtFind || !hEvtPreview) {
+        if (hEvtSettings) CloseHandle(hEvtSettings);
+        if (hEvtFind) CloseHandle(hEvtFind);
+        if (hEvtPreview) CloseHandle(hEvtPreview);
+        if (hMutex) CloseHandle(hMutex);
+        return 1;
+    }
+    g_exitEvent = exitEvent.get();
+    g_displayEvent = displayEvent.get();
+    g_displayOnEvent = displayOnEvent.get();
     SetConsoleCtrlHandler(CtrlHandler, TRUE);
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     LoadPenSettings();
@@ -1190,13 +1222,18 @@ int main(int argc, char **argv)
         hapticThread = std::thread(HapticBridgeThreadFunc);
     }
 
+    HANDLE reconnectWaits[] = {g_exitEvent, g_displayOnEvent};
     while (g_running.load()) {
+        if (!runOnce &&
+            WaitForMultipleObjects(ARRAYSIZE(reconnectWaits), reconnectWaits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) {
+            break;
+        }
         uint64_t addr = targetAddr ? targetAddr : FindPairedFocusPenPro();
         if (addr == 0) {
             PenLiveStatus off;
             PublishPenStatus(off);
             if (runOnce) break;
-            Sleep(3000);
+            (void)WaitForSingleObject(g_exitEvent, 3000);
             continue;
         }
 
@@ -1204,15 +1241,18 @@ int main(int argc, char **argv)
             auto dev = BluetoothLEDevice::FromBluetoothAddressAsync(addr).get();
             if (!dev) {
                 if (runOnce) break;
-                Sleep(3000);
+                (void)WaitForSingleObject(g_exitEvent, 3000);
                 continue;
             }
 
             struct Connection {
                 std::atomic<bool> seenConnected{false};
-                std::atomic<bool> disconnected{false};
+                winrt::handle disconnected{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
             };
             const auto connection = std::make_shared<Connection>();
+            if (!connection->disconnected) {
+                winrt::throw_last_error();
+            }
             connection->seenConnected.store(dev.ConnectionStatus() == BluetoothConnectionStatus::Connected);
             auto connTok = dev.ConnectionStatusChanged(winrt::auto_revoke,
                 [connection](BluetoothLEDevice const &d, winrt::Windows::Foundation::IInspectable const &) {
@@ -1221,7 +1261,7 @@ int main(int argc, char **argv)
                     if (status == BluetoothConnectionStatus::Connected) {
                         connection->seenConnected.store(true);
                     } else if (connection->seenConnected.load()) {
-                        connection->disconnected.store(true);
+                        SetEvent(connection->disconnected.get());
                     }
                 });
 
@@ -1288,12 +1328,20 @@ int main(int argc, char **argv)
                          live.capFlags, live.configAckMask);
 
                     if (!runOnce) {
-                        HANDLE waits[3] = {hEvtSettings, hEvtFind, hEvtPreview};
+                        if (g_displayOff.load()) {
+                            SendFe11RawNoAck({0x61, 0x01, 0x00}, "display_state");
+                        }
+                        HANDLE waits[] = {g_exitEvent, connection->disconnected.get(),
+                                          g_displayEvent, hEvtSettings, hEvtFind, hEvtPreview};
                         uint64_t lastBattPoll = GetTickCount64();
                         uint64_t lastDockPoll = GetTickCount64();
-                        while (g_running.load() && !connection->disconnected.load()) {
-                            DWORD wr = WaitForMultipleObjects(3, waits, FALSE, 500);
-                            if (wr == WAIT_OBJECT_0) {
+                        while (g_running.load()) {
+                            DWORD wr = WaitForMultipleObjects(ARRAYSIZE(waits), waits, FALSE,
+                                                             g_displayOff.load() ? INFINITE : 1000);
+                            if (wr == WAIT_OBJECT_0 || wr == WAIT_OBJECT_0 + 1 || wr == WAIT_FAILED) {
+                                break;
+                            }
+                            if (wr == WAIT_OBJECT_0 + 3) {
                                 curCfg = LoadPenSettings();
                                 live.configAckMask = ApplyOemPenConfig(fe11, fe12, *exchange, curCfg);
                                 PublishPenStatus(live);
@@ -1301,13 +1349,16 @@ int main(int argc, char **argv)
                                      live.configAckMask, curCfg.squeezeEnable, curCfg.squeezeLevel,
                                      curCfg.hapticLevel, curCfg.doubleTapEnable, curCfg.slideEnable,
                                      curCfg.writeTexture, curCfg.writeTextureLevel);
-                            } else if (wr == WAIT_OBJECT_0 + 1) {
+                            } else if (wr == WAIT_OBJECT_0 + 4) {
                                 TriggerFindPenBuzz(fe11);
-                            } else if (wr == WAIT_OBJECT_0 + 2) {
+                            } else if (wr == WAIT_OBJECT_0 + 5) {
                                 LoadPenSettings();
                                 SendHapticTick(3, "preview", HapticDelivery::Preview);
                             }
 
+                            if (g_displayOff.load()) {
+                                continue;
+                            }
                             uint64_t now = GetTickCount64();
                             if (now - lastBattPoll >= 15000ULL) {
                                 lastBattPoll = now;
@@ -1364,9 +1415,11 @@ int main(int argc, char **argv)
         }
 
         if (runOnce) break;
-        Sleep(2000);
+        (void)WaitForSingleObject(g_exitEvent, 2000);
     }
 
+    g_running.store(false);
+    SetEvent(g_exitEvent);
     HANDLE hPen = g_hapticPenDev.load();
     if (hPen != INVALID_HANDLE_VALUE) {
         CancelIoEx(hPen, nullptr);
@@ -1377,6 +1430,7 @@ int main(int argc, char **argv)
     if (inputThread.joinable()) {
         inputThread.join();
     }
+    SetConsoleCtrlHandler(CtrlHandler, FALSE);
     if (hEvtSettings) CloseHandle(hEvtSettings);
     if (hEvtFind) CloseHandle(hEvtFind);
     if (hEvtPreview) CloseHandle(hEvtPreview);
