@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T20:32:37",
+  "generated_at": "2026-12-12T21:11:42",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 418,
@@ -676,8 +676,8 @@
     },
     {
       "path": "drivers/uke-gpio/uke_gpio.inf",
-      "bytes": 1476,
-      "sha256": "452dad684c885932be312f522639cfc447a121eb1388eca7d360c7dd702b68b2"
+      "bytes": 1858,
+      "sha256": "2a1f15cfe3f680430516e5fdc96bdb11359c26483bdf03bd78869e2a7da42880"
     },
     {
       "path": "drivers/uke-gpu/README.md",
