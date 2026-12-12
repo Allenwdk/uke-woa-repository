@@ -736,6 +736,7 @@ typedef struct _MOCK_PIL_ENV {
     int    AuthEbusyLeft;
     int    SuppressStopAck;
     int    FailPasShutdown;
+    UINT32 RejectPasCommand;
     UINT32 WatchdogFired;
     int    PasShutdownCount;
     UINT32 In269Offset;
@@ -831,6 +832,11 @@ static void MockPilSmcInvoker(
     MOCK_PIL_ENV *e = g_MockPilEnv;
     (void)x1; (void)x2; (void)x3; (void)x4; (void)x5;
     memset(out, 0, sizeof(*out));
+    if (e->RejectPasCommand != 0U &&
+        x0 == UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, e->RejectPasCommand)) {
+        out->R1 = 9U;
+        return;
+    }
     if (x0 == UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, UKE_SCM_PIL_PAS_SHUTDOWN)) {
         e->PasShutdownCount++;
         if (e->FailPasShutdown != 0) {
@@ -1156,6 +1162,14 @@ static void TestF2bPil(void)
           "PAS failure after a valid StopAck keeps firmware ownership");
     env.FailPasShutdown = 0;
 
+    env.RejectPasCommand = UKE_SCM_PIL_PAS_SHUTDOWN;
+    pil.Diag.StopAckReceived = 1U;
+    CHECK(UkePilPasShutdown(&pil) == UKE_PIL_ERR_SMC_SHUTDOWN &&
+          pil.Diag.LastSmcResult.R1 == 9U && pil.FirmwareRunning != 0U,
+          "successful transport does not release DMA if PAS rejects shutdown");
+    env.RejectPasCommand = 0U;
+    pil.Diag.StopAckReceived = 0U;
+
     /* A genuine visible 0 -> visible 1 edge after the request is accepted. */
     WriteLe32(env.Smem, env.In269Offset + 0x24U,
               ReadLe32(env.Smem, env.In269Offset + 0x24U) & ~UKE_SMP2P_IN_BIT_STOP_ACK);
@@ -1178,6 +1192,13 @@ static void TestF2bPil(void)
           "auth/reset failure records LastStep=18 / LastError=SMC_AUTH_RESET");
     CHECK(env.PasShutdownCount == 0, "auth/reset failure issues NO PAS_SHUTDOWN cleanup SMC");
     env.AuthEbusyLeft = 0;
+
+    env.RejectPasCommand = UKE_SCM_PIL_PAS_AUTH_AND_RESET;
+    CHECK(UkePilBoot(&pil, mdt, mdtSz) == UKE_PIL_ERR_SMC_AUTH_RESET &&
+          pil.Diag.LastSmcResult.R0 == 0U && pil.Diag.LastSmcResult.R1 == 9U &&
+          !pil.FirmwareRunning && !env.MetaPinned && !env.PilRamMapped &&
+          env.PasShutdownCount == 0, "PAS service rejection cannot publish a running target");
+    env.RejectPasCommand = 0U;
 
     /* A peer that never clears STOP_ACK cannot release boot votes, even
      * when its GLINK cursors are already at zero. */
@@ -6621,6 +6642,13 @@ static void TestPowerTransitions(void)
           !UkeWifiAbortMatches(4U, 0xe4400004U, 22U, 0U, 4U, 23U, 0U) &&
           !UkeWifiAbortMatches(4U, 0xe4400004U, 22U, 0U, 4U, 22U, 1U),
           "wrong OID namespace, transaction or port cannot abort another task");
+    {
+        UKE_WIFI_LIFETIME cold = {0};
+        CHECK(UkeLifeEnter(&cold) && UkeLifeStart(&cold), "initial boot");
+        UkeLifeQuiesce(&cold, 0, 15U);
+        UkeLifeStopped(&cold, 1, 0);
+        CHECK(!UkeLifeClaimRecovery(&cold, cold.Attempt), "never restart failed cold boot");
+    }
     CHECK(!UkeLifeStart(&life), "no boot outside D0");
     for (unsigned int round = 0; round < 4U; ++round) {
         CHECK(UkeLifeEnter(&life) && life.D0 == round + 1U, "new D0");
@@ -6636,10 +6664,19 @@ static void TestPowerTransitions(void)
     UkeLifeQuiesce(&life, 0, 13U);
     UkeLifeQuiesce(&life, 0, 22U);
     UkeLifeStopped(&life, 0, 0);
+    CHECK(!UkeLifeClaimRecovery(&life, life.Attempt), "no restart during incomplete shutdown");
     CHECK(life.Phase == UkeWifiStopPending && !UkeLifeStart(&life) && life.Fault == 13U,
           "unconfirmed stop prevents reuse and preserves first failure");
     UkeLifeStopped(&life, 1, 0);
     CHECK(!UkeLifeStart(&life), "no implicit retries after a failed start");
+    {
+        UKE_WIFI_LIFETIME leaving = life;
+        UkeLifeQuiesce(&leaving, 1, 0U);
+        CHECK(!UkeLifeClaimRecovery(&leaving, leaving.Attempt), "exit owns recovery");
+    }
+    CHECK(!UkeLifeClaimRecovery(&life, life.Attempt - 1U), "stale failure");
+    CHECK(UkeLifeClaimRecovery(&life, life.Attempt), "report rolled back resume failure");
+    CHECK(!UkeLifeClaimRecovery(&life, life.Attempt), "no duplicate restart");
     UkeLifeStopped(&life, 1, 1);
     CHECK(UkeLifeStart(&life), "explicit reopen gets a fresh ticket");
     UkeLifeRemove(&life);

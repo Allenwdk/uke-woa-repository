@@ -1653,6 +1653,10 @@ static BOOLEAN UkeWifiEnsureStackBooted(_In_ PUKE_WIFI_DEV_CTX DevCtx)
             !DevCtx->PollLeaked) {
             NTSTATUS rollback = UkeWpssWifiShutdownStackEx(DevCtx->Device, UKE_WPSS_D0EXIT_SHUTDOWN_BUDGET_MS);
             UkeWpssWifiWriteDiag(L"WifiStartRollback", (ULONG)rollback);
+            if (resume && rollback == STATUS_SUCCESS &&
+                (status == STATUS_DEVICE_HARDWARE_ERROR || status == STATUS_DEVICE_POWER_FAILURE)) {
+                UkeWpssReportResumeFailure(DevCtx->Device, attempt, status);
+            }
         }
     }
     return NT_SUCCESS(status);

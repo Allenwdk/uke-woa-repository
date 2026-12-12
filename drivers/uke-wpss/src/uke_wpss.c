@@ -153,6 +153,19 @@ typedef struct _UKE_IRQ_CTX {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_IRQ_CTX, UkeWpssGetIrqCtx);
 
+/* One immutable set of firmware inputs per resource assignment. No file
+ * system calls between acquiring power votes and releasing them on D0 exit. */
+typedef struct {
+    PUCHAR Mdt;
+    ULONG MdtSize;
+    PUCHAR Regdb;
+    ULONG RegdbSize;
+    PUCHAR Bdf;
+    ULONG BdfSize;
+    UKE_PIL_ELF_PLAN Plan;
+    PUCHAR Blobs[UKE_WPSS_PIL_MAX_SEGMENTS];
+} UKE_WPSS_FIRMWARE;
+
 typedef struct _UKE_WPSS_CTX {
     WDFDEVICE               Device;
     WDFWAITLOCK             Lock;
@@ -284,9 +297,9 @@ typedef struct _UKE_WPSS_CTX {
     UINT64                  HostChunkTotalBytes;
     UINT64                  HostChunkNextIova;
 
+    UKE_WPSS_FIRMWARE       Firmware;
+
     /* Transient per-IOCTL diagnostics */
-    NTSTATUS                LastFwNtStatus;
-    UINT32                  LastFwFailedSeg;
     UINT32                  HandoverProxyDropped;
     UINT32                  LastCprEffectiveMv;
     UINT32                  LastSmpb3Unvoted;
@@ -604,6 +617,24 @@ BOOLEAN UkeWpssClaimBoot(WDFDEVICE Device, ULONG *Attempt)
         UkeWpssRecord(Device, UkeLogStart, *Attempt, 0U);
     }
     return claimed;
+}
+
+VOID UkeWpssReportResumeFailure(WDFDEVICE Device, ULONG Attempt, NTSTATUS Reason)
+{
+    PUKE_WPSS_CTX ctx = UkeWpssGetCtx(Device);
+    KIRQL irql;
+    BOOLEAN claimed;
+    KeAcquireSpinLock(&ctx->LifeLock, &irql);
+    claimed = !ctx->Surprise && !ctx->CancelIo && !ctx->ShutdownIncomplete &&
+              !ctx->ShutdownInProgress && !UkeWifiCommandsQuiescing(Device) &&
+              UkeLifeClaimRecovery(&ctx->Life, Attempt);
+    KeReleaseSpinLock(&ctx->LifeLock, irql);
+    if (claimed) {
+        UkeWpssRecord(Device, UkeLogRecovery, Attempt, (ULONG)Reason);
+        UkeWpssWifiWriteDiag(L"WifiRecoveryAttempt", Attempt);
+        UkeWpssSnapshot(ctx, L"WifiRecoveryHistory");
+        WdfDeviceSetFailed(Device, WdfDeviceFailedAttemptRestart);
+    }
 }
 
 VOID UkeWpssQuiesce(WDFDEVICE Device, NTSTATUS Reason, BOOLEAN Leave)
@@ -1313,8 +1344,9 @@ static NTSTATUS UkeOpenFirmwareFile(
     return lastStatus;
 }
 
-static NTSTATUS UkeReadWholeFirmwareFile(
+static NTSTATUS UkeReadFirmwareFile(
     _In_ PCWSTR FileName,
+    _In_ ULONG RequiredBytes,
     _Out_ PUCHAR *OutBuf,
     _Out_ ULONG *OutSize
 )
@@ -1333,6 +1365,13 @@ static NTSTATUS UkeReadWholeFirmwareFile(
         return st;
     }
 
+    if (RequiredBytes != 0U) {
+        if (fileSize < RequiredBytes) {
+            ZwClose(hFile);
+            return STATUS_FILE_INVALID;
+        }
+        fileSize = RequiredBytes;
+    }
     buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, fileSize, UKE_WPSS_FW_POOL_TAG);
     if (buf == NULL) {
         ZwClose(hFile);
@@ -1363,85 +1402,87 @@ static NTSTATUS UkeReadWholeFirmwareFile(
     return STATUS_SUCCESS;
 }
 
+static VOID UkeWpssReleaseFirmware(UKE_WPSS_FIRMWARE *fw)
+{
+    ULONG i;
+    for (i = 0U; i < ARRAYSIZE(fw->Blobs); ++i) {
+        if (fw->Blobs[i]) {
+            ExFreePoolWithTag(fw->Blobs[i], UKE_WPSS_FW_POOL_TAG);
+        }
+    }
+    if (fw->Bdf) { ExFreePoolWithTag(fw->Bdf, UKE_WPSS_FW_POOL_TAG); }
+    if (fw->Regdb) { ExFreePoolWithTag(fw->Regdb, UKE_WPSS_FW_POOL_TAG); }
+    if (fw->Mdt) { ExFreePoolWithTag(fw->Mdt, UKE_WPSS_FW_POOL_TAG); }
+    RtlZeroMemory(fw, sizeof(*fw));
+}
+
+static NTSTATUS UkeWpssPrepareFirmware(UKE_WPSS_FIRMWARE *fw)
+{
+    ULONG i;
+    ULONG remaining = UKE_WPSS_PIL_MEM_SIZE;
+    NTSTATUS status;
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && fw->Mdt == NULL);
+
+    status = UkeReadFirmwareFile(L"wpss.mdt", 0U, &fw->Mdt, &fw->MdtSize);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (UkePilParseMdt(fw->Mdt, fw->MdtSize, &fw->Plan) != UKE_PIL_OK) {
+        status = STATUS_INVALID_IMAGE_FORMAT;
+        goto fail;
+    }
+    for (i = 0U; i < fw->Plan.LoadableCount; ++i) {
+        const UKE_PIL_ELF_SEGMENT *seg = &fw->Plan.Segments[i];
+        WCHAR name[] = L"wpss.b00";
+        ULONG size;
+        if (!seg->NeedsFile) {
+            continue;
+        }
+        if (seg->Filesz > remaining || seg->Index > 99U) {
+            status = STATUS_INVALID_IMAGE_FORMAT;
+            goto fail;
+        }
+        name[6] = (WCHAR)(L'0' + seg->Index / 10U);
+        name[7] = (WCHAR)(L'0' + seg->Index % 10U);
+        status = UkeReadFirmwareFile(name, seg->Filesz, &fw->Blobs[i], &size);
+        if (!NT_SUCCESS(status)) {
+            UkeWpssWifiWriteDiag(L"WifiFirmwareSegment", seg->Index);
+            goto fail;
+        }
+        remaining -= size;
+    }
+    status = UkeReadFirmwareFile(L"regdb_xiaomi.bin", 0U, &fw->Regdb, &fw->RegdbSize);
+    if (!NT_SUCCESS(status)) {
+        goto fail;
+    }
+    status = UkeReadFirmwareFile(L"bd_o82.elf", 0U, &fw->Bdf, &fw->BdfSize);
+    if (!NT_SUCCESS(status)) {
+        goto fail;
+    }
+    return STATUS_SUCCESS;
+
+fail:
+    UkeWpssReleaseFirmware(fw);
+    return status;
+}
+
 static UINT32 UkeKernelReadPilSegment(
-    _In_opt_ void *UserCtx,
+    _In_ void *UserCtx,
     _In_ UINT32 SegIndex,
     _Out_writes_bytes_(ExpectedBytes) UINT8 *DstBuf,
     _In_ UINT32 ExpectedBytes
 )
 {
-    PUKE_WPSS_CTX ctx = (PUKE_WPSS_CTX)UserCtx;
-    WCHAR fileName[16];
-    HANDLE hFile = NULL;
-    ULONG fileSize = 0U;
-    PUCHAR bounce = NULL;
-    ULONG totalRead = 0U;
-    NTSTATUS st;
-
-    if (DstBuf == NULL || ExpectedBytes == 0U || SegIndex > 99U) {
-        return 1U;
+    const UKE_WPSS_FIRMWARE *fw = &((PUKE_WPSS_CTX)UserCtx)->Firmware;
+    ULONG i;
+    for (i = 0U; i < fw->Plan.LoadableCount; ++i) {
+        const UKE_PIL_ELF_SEGMENT *seg = &fw->Plan.Segments[i];
+        if (seg->Index == SegIndex && seg->Filesz == ExpectedBytes && seg->NeedsFile) {
+            RtlCopyMemory(DstBuf, fw->Blobs[i], ExpectedBytes);
+            return 0U;
+        }
     }
-
-    /* Format "wpss.b%02u" without CRT printf */
-    fileName[0]  = L'w';
-    fileName[1]  = L'p';
-    fileName[2]  = L's';
-    fileName[3]  = L's';
-    fileName[4]  = L'.';
-    fileName[5]  = L'b';
-    fileName[6]  = (WCHAR)(L'0' + (SegIndex / 10U));
-    fileName[7]  = (WCHAR)(L'0' + (SegIndex % 10U));
-    fileName[8]  = L'\0';
-
-    st = UkeOpenFirmwareFile(fileName, &hFile, &fileSize);
-    if (!NT_SUCCESS(st) || fileSize < ExpectedBytes) {
-        if (ctx != NULL) {
-            ctx->LastFwNtStatus  = NT_SUCCESS(st) ? STATUS_FILE_INVALID : st;
-            ctx->LastFwFailedSeg = SegIndex;
-        }
-        if (hFile != NULL) {
-            ZwClose(hFile);
-        }
-        return 1U;
-    }
-
-    /* Read via NonPagedPool bounce buffer so ZwReadFile never builds an MDL over MmMapIoSpace VA */
-    bounce = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, UKE_WPSS_FW_BOUNCE_BYTES, UKE_WPSS_FW_POOL_TAG);
-    if (bounce == NULL) {
-        if (ctx != NULL) {
-            ctx->LastFwNtStatus  = STATUS_INSUFFICIENT_RESOURCES;
-            ctx->LastFwFailedSeg = SegIndex;
-        }
-        ZwClose(hFile);
-        return 1U;
-    }
-
-    while (totalRead < ExpectedBytes) {
-        IO_STATUS_BLOCK iosb;
-        LARGE_INTEGER byteOff;
-        ULONG toRead = ExpectedBytes - totalRead;
-        if (toRead > UKE_WPSS_FW_BOUNCE_BYTES) {
-            toRead = UKE_WPSS_FW_BOUNCE_BYTES;
-        }
-        RtlZeroMemory(&iosb, sizeof(iosb));
-        byteOff.QuadPart = (LONGLONG)totalRead;
-        st = ZwReadFile(hFile, NULL, NULL, NULL, &iosb, bounce, toRead, &byteOff, NULL);
-        if (!NT_SUCCESS(st) || iosb.Information == 0U) {
-            if (ctx != NULL) {
-                ctx->LastFwNtStatus  = NT_SUCCESS(st) ? STATUS_END_OF_FILE : st;
-                ctx->LastFwFailedSeg = SegIndex;
-            }
-            ExFreePoolWithTag(bounce, UKE_WPSS_FW_POOL_TAG);
-            ZwClose(hFile);
-            return 1U;
-        }
-        RtlCopyMemory(DstBuf + totalRead, bounce, (SIZE_T)iosb.Information);
-        totalRead += (ULONG)iosb.Information;
-    }
-
-    ExFreePoolWithTag(bounce, UKE_WPSS_FW_POOL_TAG);
-    ZwClose(hFile);
-    return 0U;
+    return 1U;
 }
 
 static void UkeKernelOnPilHandover(_In_opt_ void *UserCtx)
@@ -2217,9 +2258,7 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
 )
 {
     UKE_PIL_OPS pilOps;
-    PUCHAR mdtBuf = NULL;
-    ULONG mdtSize = 0U;
-    NTSTATUS fileSt;
+    const UKE_WPSS_FIRMWARE *fw = &Ctx->Firmware;
     UINT32 err;
 
     RtlZeroMemory(Report, sizeof(*Report));
@@ -2233,8 +2272,6 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
         return;
     }
 
-    Ctx->LastFwNtStatus       = STATUS_SUCCESS;
-    Ctx->LastFwFailedSeg      = 0xFFFFFFFFU;
     Ctx->HandoverProxyDropped = 0U;
     Ctx->Smp2pActive          = FALSE;
     Ctx->Smp2pWlanSeq         = 0U;
@@ -2250,15 +2287,7 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
 
     UkeWpssConfigureIpccF2bLocked(Ctx, TRUE);
 
-    fileSt = UkeReadWholeFirmwareFile(L"wpss.mdt", &mdtBuf, &mdtSize);
-    if (!NT_SUCCESS(fileSt) || mdtBuf == NULL || mdtSize == 0U) {
-        Report->ErrorCode      = UKE_PIL_ERR_SEG_READ_FAILED;
-        Report->NtFileStatus   = (UINT32)fileSt;
-        Report->FailedSegIndex = 0xFFFFFFFEU;
-        return;
-    }
-
-    Report->MdtFileSize = mdtSize;
+    Report->MdtFileSize = fw->MdtSize;
     Report->Flags |= UKE_F2B_PIL_FLAG_MDT_LOADED;
 
     RtlZeroMemory(&pilOps, sizeof(pilOps));
@@ -2296,8 +2325,13 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
         InterlockedExchange(&Ctx->WdogBootBaseline, baseline);
         UkeWpssWifiWriteDiag(L"WifiBootWdogBaseline", (ULONG)baseline);
     }
-    err = UkePilBoot(&Ctx->PilCtx, mdtBuf, mdtSize);
-    ExFreePoolWithTag(mdtBuf, UKE_WPSS_FW_POOL_TAG);
+    err = UkePilBoot(&Ctx->PilCtx, fw->Mdt, fw->MdtSize);
+    UkeWpssRecord(Ctx->Device, UkeLogPas, (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R0,
+                  (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R1);
+    UkeWpssWifiWriteDiag(L"WifiBootPasR0", (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R0);
+    UkeWpssWifiWriteDiag(L"WifiBootPasR1", (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R1);
+    UkeWpssWifiWriteDiag(L"WifiBootPasStep", Ctx->PilCtx.Diag.LastStep);
+    UkeWpssWifiWriteDiag(L"WifiBootPasBusy", Ctx->PilCtx.Diag.SmcEbusyRetries);
 
     UkeWpssRecord(Ctx->Device, UkeLogPil, Ctx->PilCtx.PrevSlaveKernelVal, err);
     UkeWpssWifiWriteDiag(L"WifiPasRunning", Ctx->PilCtx.FirmwareRunning);
@@ -2317,8 +2351,6 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
 
     Report->ErrorCode            = err;
     Report->LastStep             = Ctx->PilCtx.Diag.LastStep;
-    Report->NtFileStatus         = (UINT32)Ctx->LastFwNtStatus;
-    Report->FailedSegIndex       = Ctx->LastFwFailedSeg;
     Report->SegmentsLoaded       = Ctx->PilCtx.Diag.SegmentsLoaded;
     Report->TotalBytesCopied     = Ctx->PilCtx.Diag.TotalBytesCopied;
     Report->TotalBytesZeroed     = Ctx->PilCtx.Diag.TotalBytesZeroed;
@@ -2662,11 +2694,7 @@ static VOID UkeWpssExecuteF2bQmiMissionLocked(
     UKE_QMI_MISSION_PARAMS params;
     UKE_QMI_MISSION_HOOKS hooks;
     UKE_SMMU_FAULT_INFO fault;
-    PUCHAR regdbBuf = NULL;
-    ULONG regdbSize = 0U;
-    PUCHAR bdfBuf = NULL;
-    ULONG bdfSize = 0U;
-    NTSTATUS fileSt;
+    const UKE_WPSS_FIRMWARE *fw = &Ctx->Firmware;
     UINT32 err;
     ULONG i;
 
@@ -2702,23 +2730,8 @@ static VOID UkeWpssExecuteF2bQmiMissionLocked(
         InterlockedExchange(&Ctx->CeIrqCount[i], 0L);
     }
 
-    /* Load regdb_xiaomi.bin & bd_o82.elf from firmware directory */
-    fileSt = UkeReadWholeFirmwareFile(L"regdb_xiaomi.bin", &regdbBuf, &regdbSize);
-    if (!NT_SUCCESS(fileSt) || regdbBuf == NULL) {
-        Report->ErrorCode    = UKE_QMI_ERR_INVALID_PARAM;
-        Report->NtFileStatus = (UINT32)fileSt;
-        return;
-    }
-    fileSt = UkeReadWholeFirmwareFile(L"bd_o82.elf", &bdfBuf, &bdfSize);
-    if (!NT_SUCCESS(fileSt) || bdfBuf == NULL) {
-        ExFreePoolWithTag(regdbBuf, UKE_WPSS_FW_POOL_TAG);
-        Report->ErrorCode    = UKE_QMI_ERR_INVALID_PARAM;
-        Report->NtFileStatus = (UINT32)fileSt;
-        return;
-    }
-
-    Report->RegdbSize = regdbSize;
-    Report->BdfSize   = bdfSize;
+    Report->RegdbSize = fw->RegdbSize;
+    Report->BdfSize = fw->BdfSize;
 
     UkeWpssConfigureIpccF2bLocked(Ctx, TRUE);
 
@@ -2739,8 +2752,6 @@ static VOID UkeWpssExecuteF2bQmiMissionLocked(
         &glinkOps
     );
     if (err != UKE_QMI_OK) {
-        ExFreePoolWithTag(regdbBuf, UKE_WPSS_FW_POOL_TAG);
-        ExFreePoolWithTag(bdfBuf, UKE_WPSS_FW_POOL_TAG);
         Report->ErrorCode = err;
         return;
     }
@@ -2750,10 +2761,10 @@ static VOID UkeWpssExecuteF2bQmiMissionLocked(
     params.HostIovaSize  = UKE_QMI_DEFAULT_IOVA_SIZE;
     params.MsaStart      = UKE_QMI_DEFAULT_MSA_START;
     params.MsaSize       = UKE_QMI_DEFAULT_MSA_SIZE;
-    params.RegdbData     = regdbBuf;
-    params.RegdbSize     = regdbSize;
-    params.BdfData       = bdfBuf;
-    params.BdfSize       = bdfSize;
+    params.RegdbData     = fw->Regdb;
+    params.RegdbSize     = fw->RegdbSize;
+    params.BdfData       = fw->Bdf;
+    params.BdfSize       = fw->BdfSize;
 
     RtlZeroMemory(&hooks, sizeof(hooks));
     hooks.OnCapReceived    = UkeWpssQmiHookOnCap;
@@ -2789,8 +2800,6 @@ static VOID UkeWpssExecuteF2bQmiMissionLocked(
         UkeWpssWriteDiagDwords(entries, ARRAYSIZE(entries));
     }
 
-    ExFreePoolWithTag(regdbBuf, UKE_WPSS_FW_POOL_TAG);
-    ExFreePoolWithTag(bdfBuf, UKE_WPSS_FW_POOL_TAG);
 
     /* Populate QMI telemetry regardless of later CE status */
     Report->ErrorCode          = err;
@@ -3811,6 +3820,8 @@ static VOID UkeWpssExecuteF2bShutdown(
      * while holding ctx->Lock: the SMC can stall indefinitely inside EL3. */
     if (doPasShutdown && !Ctx->Surprise) {
         Report->PilShutdownError = UkePilPasShutdown(&Ctx->PilCtx);
+        UkeWpssRecord(Ctx->Device, UkeLogPasStop, (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R0,
+                      (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R1);
     } else if (Report->PilShutdownError == UKE_PIL_ERR_STOP_ACK_STALE) {
         /* The stop-ack bit was already 1 before the request: a latched bit is
          * not an acknowledgement. Never issue PAS_SHUTDOWN on a stale ack. */
@@ -4248,6 +4259,13 @@ static NTSTATUS UkeWpssEvtPrepareHardware(
     WdfWaitLockRelease(ctx->Lock);
 
     {
+        NTSTATUS fwStatus = UkeWpssPrepareFirmware(&ctx->Firmware);
+        UkeWpssWifiWriteDiag(L"WifiFirmwareStatus", (ULONG)fwStatus);
+        if (!NT_SUCCESS(fwStatus)) {
+            return fwStatus;
+        }
+    }
+    {
         NTSTATUS arbSt = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_WPSS, "uke-wpss", 5000U);
         if (!NT_SUCCESS(arbSt)) {
             return arbSt;
@@ -4371,6 +4389,7 @@ static NTSTATUS UkeWpssEvtReleaseHardware(
         dmaUnconfirmed = TRUE;
     }
     UkeWpssFreeF2bMappingsAndDmaEx(ctx, dmaUnconfirmed);
+    UkeWpssReleaseFirmware(&ctx->Firmware);
     ctx->SmmuState.Initialized = 0U;
     UkeWpssUnmapCoreResources(ctx);
     ctx->Info.Flags &= ~(UKE_WPSS_INFO_FLAG_IPCC_MAPPED | UKE_WPSS_INFO_FLAG_SMEM_MAPPED);
@@ -4852,6 +4871,7 @@ static VOID UkeWpssEvtDeviceCleanup(_In_ WDFOBJECT DeviceObject)
             return;
         }
         UkeWpssFreeF2bMappingsAndDmaEx(ctx, ctx->PilCtx.FirmwareRunning != 0U);
+        UkeWpssReleaseFirmware(&ctx->Firmware);
         UkeWpssUnmapCoreResources(ctx);
     }
 }
@@ -5080,7 +5100,7 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
 
     {
         const UKE_WPSS_DIAG_DWORD fresh[] = {
-            { L"WifiDriverVer", 0x02002503U },
+            { L"WifiDriverVer", 0x02002504U },
             { L"WifiInstanceLo", (ULONG)ctx->Instance },
             { L"WifiInstanceHi", (ULONG)(ctx->Instance >> 32U) },
             { L"WifiD0Number", ctx->Life.D0 },
@@ -5111,6 +5131,11 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
             { L"WifiBootOk", 0U },
             { L"WifiBootPowerErr", 0U },
             { L"WifiBootPilErr", 0U },
+            { L"WifiPilBootErr", 0U },
+            { L"WifiBootPasR0", 0U },
+            { L"WifiBootPasR1", 0U },
+            { L"WifiBootPasStep", 0U },
+            { L"WifiBootPasBusy", 0U },
             { L"WifiBootSmmuErr", 0U },
             { L"WifiBootWmiErr", 0U },
             { L"WifiBootWasReal", 0U },
@@ -5157,7 +5182,7 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
         UkeWpssExecuteF2bPilBootLocked(ctx, pilRep);
         if (pilRep->ErrorCode != 0U) {
             UkeWpssWifiWriteDiag(L"WifiBootPilErr", pilRep->ErrorCode);
-            status = STATUS_DEVICE_NOT_READY;
+            status = STATUS_DEVICE_HARDWARE_ERROR;
             goto out;
         }
         /* PIL (PAS_AUTH_AND_RESET + firmware load) actually ran: this is the

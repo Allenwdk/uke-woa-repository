@@ -15,6 +15,7 @@ typedef struct {
     unsigned int Ticket;
     unsigned int InD0;
     unsigned int Fault;
+    unsigned int PublishedD0;
 } UKE_WIFI_LIFETIME;
 
 static inline int UkeLifeEnter(UKE_WIFI_LIFETIME *life)
@@ -46,6 +47,7 @@ static inline int UkeLifePublish(UKE_WIFI_LIFETIME *life, unsigned int attempt)
         return 0;
     }
     life->Phase = UkeWifiOnline;
+    life->PublishedD0 = life->D0;
     return 1;
 }
 
@@ -69,6 +71,18 @@ static inline void UkeLifeStopped(UKE_WIFI_LIFETIME *life, int safe, int closed)
         life->Phase = safe ? UkeWifiOff : UkeWifiStopPending;
         life->Ticket = (safe && closed && life->InD0) ? 1U : 0U;
     }
+}
+
+/* A successful publication in a previous D0 permits exactly one framework
+ * recovery. Neither a cold start nor a repeated open can arm this path. */
+static inline int UkeLifeClaimRecovery(UKE_WIFI_LIFETIME *life, unsigned int attempt)
+{
+    if (life->Phase != UkeWifiOff || !life->InD0 || life->Ticket || !life->Fault ||
+        !life->PublishedD0 || life->PublishedD0 == life->D0 || attempt != life->Attempt) {
+        return 0;
+    }
+    life->PublishedD0 = 0U;
+    return 1;
 }
 
 static inline void UkeLifeRemove(UKE_WIFI_LIFETIME *life)

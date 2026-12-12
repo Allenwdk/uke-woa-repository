@@ -1237,7 +1237,8 @@ UINT32 UkePilSmcCall(
         }
 
         if ((INT64)res.R0 != UKE_SCM_V2_EBUSY) {
-            return (res.R0 == 0ULL) ? UKE_PIL_OK : UKE_PIL_ERR_SMC_AUTH_RESET;
+            /* SCM transport and the PAS operation have independent status. */
+            return (res.R0 == 0ULL && res.R1 == 0ULL) ? UKE_PIL_OK : UKE_PIL_ERR_SMC_AUTH_RESET;
         }
 
         if (attempt < UKE_SCM_EBUSY_MAX_RETRIES) {
