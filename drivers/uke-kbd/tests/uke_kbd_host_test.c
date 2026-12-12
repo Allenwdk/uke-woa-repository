@@ -4,6 +4,21 @@
 #include <string.h>
 #include "uke_kbd_proto.h"
 
+static void TestFirmwareRestart(void)
+{
+    assert(UkeKbdFirmwareResult(1U, 0, 1, 1) == UkeKbdFwReset);
+    assert(UkeKbdFirmwareResult(2U, 0, 1, 1) == UkeKbdFwReset);
+    assert(UkeKbdFirmwareResult(3U, 0, 1, 1) == UkeKbdFwStopped);
+    assert(UkeKbdFirmwareResult(3U, 1, 0, 1) == UkeKbdFwRunning);
+    assert(UkeKbdFirmwareResult(1U, 0, 0, 1) == UkeKbdFwStopped);
+    assert(UkeKbdFirmwareResult(1U, 1, 0, 0) == UkeKbdFwStopped);
+    assert(UkeKbdFirmwareResult(1U, 0, 1, 0) == UkeKbdFwStopped);
+    assert(!UkeKbdBootTransferComplete(1U, 2U));
+    assert(UkeKbdBootTransferComplete(2U, 2U));
+    assert(!UkeKbdBootTransferComplete(512U, UKE_KBD_BOOT_DATA_I2C_LEN));
+    assert(UkeKbdBootTransferComplete(513U, UKE_KBD_BOOT_DATA_I2C_LEN));
+}
+
 static void TestInputRelease(void)
 {
     const uke_u8 keyboard[UKE_KBD_REPORT_LEN_KBD] = { UKE_KBD_REPORT_ID_KBD, 0x02U, 0U, 0x04U };
@@ -1020,6 +1035,7 @@ int main(void)
         int extFail = 0;
         TestNanosicAuditExtensions(&extPass, &extFail);
         TestHealthWatchdog(&extPass, &extFail);
+        TestFirmwareRestart();
         TestInputRelease();
         TestSlateModeLogic(&extPass, &extFail);
         TestNativeBacklightProto(&extPass, &extFail);
@@ -1028,7 +1044,7 @@ int main(void)
             printf("UKE_KBD_HOST_TEST=FAIL (extPass=%d extFail=%d)\n", extPass, extFail);
             return 1;
         }
-        printf("UKE_KBD_HOST_TEST=PASS (%d assertions passed)\n", 36 + extPass);
+        printf("UKE_KBD_HOST_TEST=PASS (%d assertions passed)\n", 36 + 11 + extPass);
     }
     return 0;
 }

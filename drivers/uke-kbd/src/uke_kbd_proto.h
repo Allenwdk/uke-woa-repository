@@ -94,6 +94,18 @@ static inline int UkeKbdIrqGuardStep(uke_u32 *remaining, int current, int unheal
 #define UKE_KBD_BOOT_CMD_START      0x09U
 #define UKE_KBD_BOOT_EXPECTED_ID    0xC8U
 
+/* A failed ROM transfer leaves the MCU at an unknown packet boundary. */
+#define UKE_KBD_FW_MAX_ATTEMPTS 3U
+typedef enum _UKE_KBD_FW_PHASE {
+    UkeKbdFwProbe,
+    UkeKbdFwReset,
+    UkeKbdFwRunning,
+    UkeKbdFwStopped
+} UKE_KBD_FW_PHASE;
+
+int UkeKbdBootTransferComplete(uke_u64 transferred, uke_u32 expected);
+UKE_KBD_FW_PHASE UkeKbdFirmwareResult(uke_u32 attempts, int success, int retryable, int inD0);
+
 #define UKE_KBD_FW_SLICE_OFFSET     0x7FC0U
 #define UKE_KBD_FW_HDR_LEN          64U
 #define UKE_KBD_BOOT_HDR_PAYLOAD    65U

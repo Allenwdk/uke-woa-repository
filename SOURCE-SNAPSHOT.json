@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T13:44:24",
+  "generated_at": "2026-12-12T13:56:47",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 418,
@@ -1046,28 +1046,28 @@
     },
     {
       "path": "drivers/uke-kbd/src/uke_kbd.c",
-      "bytes": 147044,
-      "sha256": "5911fd1ae31d31c372fe2d67d2819613099f7062124763018079c416c66e5085"
+      "bytes": 147348,
+      "sha256": "d3d5744768299b605ca9fc13f06e32d65a689bb4fb6ea4626bd6c1c3d9d4f440"
     },
     {
       "path": "drivers/uke-kbd/src/uke_kbd_proto.c",
-      "bytes": 45810,
-      "sha256": "096be6cb4b9cf9f27dade5ecb19cefe8fc5700d9c01b762332ed4db908f66a00"
+      "bytes": 46226,
+      "sha256": "41ce0f9e8916c0e22a842e9c3a50e4b3654efcc7a4fda634c948167593d3c363"
     },
     {
       "path": "drivers/uke-kbd/src/uke_kbd_proto.h",
-      "bytes": 14381,
-      "sha256": "aac765a21bcdacc667e65b6009b4da8c28aa9f3db8ce7cca854aa874340f69bd"
+      "bytes": 14790,
+      "sha256": "299befde3f5e7cba712b054c6903b53a6d264c2a8650762937aad64041b19962"
     },
     {
       "path": "drivers/uke-kbd/tests/uke_kbd_host_test.c",
-      "bytes": 47170,
-      "sha256": "5700532e09f3766e70120617ce88f33473f50f0b2d540a3925299a4a1f6089db"
+      "bytes": 47951,
+      "sha256": "ff87341825d0e750ea39119c51e40093ce8825cebaf7c9abcfdcd53b74e9f11c"
     },
     {
       "path": "drivers/uke-kbd/uke_kbd.inf",
       "bytes": 1981,
-      "sha256": "19e76a338e3c42cfd36bc520bd17d6cd54b4bf8d4b78eab77ed0664b5fa72d60"
+      "sha256": "d914792b07e51abe23d2a44b63594043e8e1d5f03fe10d4b07de909d735f102a"
     },
     {
       "path": "drivers/uke-pen/Install-UkePenPro.ps1",
