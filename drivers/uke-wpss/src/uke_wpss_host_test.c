@@ -6841,6 +6841,19 @@ int main(void)
         CHECK(pending == (UKE_IPCC_LPASS_GLINK | UKE_IPCC_LPASS_SMP2P), "mixed doorbells coalesce LPASS only");
         CHECK(UkeIpccLpassPending(0x00030001U) == 0U, "unknown LPASS signal stays outside subscription");
         CHECK(UKE_IPCC_DRAIN_BUDGET == 32U, "IPCC bounded drain");
+        pending = UkeWpssIpccRoute(UKE_IPCC_LPASS_GLINK_ID, 1);
+        pending |= UkeWpssIpccRoute(UKE_IPCC_LPASS_SMP2P_ID, 1);
+        CHECK(pending == UKE_WPSS_IPCC_LPASS_MASK && !(pending & UKE_WPSS_IPCC_WIFI),
+              "pure DSP activity never wakes Wi-Fi");
+        pending |= UkeWpssIpccRoute((UKE_IPCC_CLIENT_WPSS << 16U) | UKE_IPCC_SIG_WPSS_GLINK, 1);
+        CHECK((pending & UKE_WPSS_IPCC_LPASS_MASK) == UKE_WPSS_IPCC_LPASS_MASK &&
+              (pending & UKE_WPSS_IPCC_WIFI), "coalesced IPCC wakes both consumers");
+        CHECK(UkeWpssIpccRoute(UKE_IPCC_LPASS_GLINK_ID, 0) == 0U &&
+              UkeWpssIpccRoute(UKE_IPCC_LPASS_SMP2P_ID, 0) == 0U,
+              "discard disarmed LPASS without a radio wake");
+        CHECK(UkeWpssIpccRoute((UKE_IPCC_CLIENT_WPSS << 16U) | UKE_IPCC_SIG_WPSS_SMP2P, 0) == UKE_WPSS_IPCC_WIFI &&
+              UkeWpssIpccRoute(0U, 1) == UKE_WPSS_IPCC_WIFI, "WPSS and AOP retain wake");
+
     }
 
     UINT8 *smem = (UINT8 *)malloc(UKE_WPSS_SMEM_SPAN);

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-13T01:16:12",
+  "generated_at": "2026-12-13T01:18:34",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 418,
@@ -1811,8 +1811,8 @@
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss.c",
-      "bytes": 231102,
-      "sha256": "f4fbda50454e838767735eda8ea8a87d141ffa332499f8e6e1324848e2efc973"
+      "bytes": 231720,
+      "sha256": "a41dc849be8596a1fa0c78c77d395d4b832b3f383ae04546407fab46a2c35ed2"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_ce.c",
@@ -1841,8 +1841,8 @@
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_host_test.c",
-      "bytes": 370035,
-      "sha256": "c91056180fa50dce646b5e70e556cca365e5b5296ae7168d54cb0f8ec8865deb"
+      "bytes": 370972,
+      "sha256": "fa257d397f1c0e361b547afd400527760abc413acdf0b666f369ab5d720ef11d"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_hw.c",
@@ -1881,8 +1881,8 @@
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_poll.h",
-      "bytes": 971,
-      "sha256": "acff84a5a941ab73e247c5611812669f53825a8a965b061c6b99ccf18fcb50d2"
+      "bytes": 1522,
+      "sha256": "53717601fcc99698544b63b622fc49ebee265fc99882b970a3df8bd22651c544"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_power.c",

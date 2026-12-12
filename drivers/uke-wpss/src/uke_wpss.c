@@ -7,7 +7,7 @@
 #include <initguid.h>
 #pragma warning(pop)
 
-#include "../../common/include/uke/ipcc_lpass.h"
+#include "uke_wpss_poll.h"
 #include "uke_wpss_hw.h"
 #include "uke_wpss_power.h"
 #include "uke_wpss_pil.h"
@@ -257,9 +257,9 @@ typedef struct _UKE_WPSS_CTX {
     BOOLEAN                 LpassQuiescing;
     BOOLEAN                 LpassArmRequested;
     volatile LONG           LpassArmed;
-    volatile LONG           LpassPending;
+    volatile LONG           IpccPending; /* atomic ISR to DPC destination mask */
     volatile LONG           LpassIrqCount;
-    volatile LONG64         LpassNextPublish;
+    volatile LONG           LpassOnlyDpcs;
     WDFWORKITEM             LpassTelemetry;
     volatile LONG           IrqCount;
     volatile LONG           IpccAopIrqCount;
@@ -1814,6 +1814,7 @@ static VOID UkeWpssLpassTelemetry(WDFWORKITEM WorkItem)
     WdfWaitLockAcquire(ctx->LpassLock, NULL);
     UkeWpssWifiWriteDiag(L"LpassOnline", (ULONG)InterlockedCompareExchange(&ctx->LpassArmed, 0, 0));
     UkeWpssWifiWriteDiag(L"LpassIrqCount", (ULONG)InterlockedCompareExchange(&ctx->LpassIrqCount, 0, 0));
+    UkeWpssWifiWriteDiag(L"LpassOnlyDpcs", (ULONG)InterlockedCompareExchange(&ctx->LpassOnlyDpcs, 0, 0));
     WdfWaitLockRelease(ctx->LpassLock);
 }
 
@@ -1828,7 +1829,8 @@ static BOOLEAN UkeWpssSetLpassSignalSync(WDFINTERRUPT Interrupt, WDFCONTEXT Cont
     WRITE_REGISTER_ULONG((volatile ULONG *)(ctx->IpccVa + offset), UKE_IPCC_LPASS_SMP2P_ID);
     InterlockedExchange(&ctx->LpassArmed, ctx->LpassArmRequested ? 1 : 0);
     if (!ctx->LpassArmRequested) {
-        InterlockedExchange(&ctx->LpassPending, 0);
+        /* A coalesced Wi-Fi signal still belongs to the queued DPC. */
+        InterlockedAnd(&ctx->IpccPending, (LONG)UKE_WPSS_IPCC_WIFI);
     }
     return TRUE;
 }
@@ -4007,6 +4009,7 @@ static BOOLEAN UkeWpssEvtIpccIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG Message
 
     {
         BOOLEAN handled = FALSE;
+        ULONG destinations = 0U;
         ULONG iter;
 
         for (iter = 0U; iter < UKE_IPCC_DRAIN_BUDGET; ++iter) {
@@ -4024,17 +4027,16 @@ static BOOLEAN UkeWpssEvtIpccIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG Message
             } else if (client == UKE_IPCC_CLIENT_WPSS) {
                 InterlockedIncrement(&ctx->IpccWpssIrqCount);
             }
-            if (ctx->LpassArmed != 0) {
-                ULONG signal = UkeIpccLpassPending(id);
-                if (signal != 0U) {
-                    InterlockedIncrement(&ctx->LpassIrqCount);
-                    (void)InterlockedOr(&ctx->LpassPending, (LONG)signal);
-                }
+            ULONG route = UkeWpssIpccRoute(id, ctx->LpassArmed != 0);
+            if ((route & UKE_WPSS_IPCC_LPASS_MASK) != 0U) {
+                InterlockedIncrement(&ctx->LpassIrqCount);
             }
+            destinations |= route;
             handled = TRUE;
         }
 
-        if (handled) {
+        if (destinations != 0U) {
+            (void)InterlockedOr(&ctx->IpccPending, (LONG)destinations);
             (void)WdfInterruptQueueDpcForIsr(Interrupt);
         }
         return handled;
@@ -4106,15 +4108,19 @@ static VOID UkeWpssEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedO
     }
 
     if (irq->Kind == UKE_IRQ_KIND_IPCC) {
-        LONG pending = InterlockedExchange(&ctx->LpassPending, 0);
-        if (pending != 0 && ctx->LpassArmed != 0 && ctx->LpassNotify != NULL) {
-            LONG64 now = (LONG64)KeQueryInterruptTime();
-            LONG64 next = InterlockedCompareExchange64(&ctx->LpassNextPublish, 0, 0);
-            if (now >= next && InterlockedCompareExchange64(&ctx->LpassNextPublish, now + 10000000LL, next) == next) {
-                WdfWorkItemEnqueue(ctx->LpassTelemetry);
-            }
+        ULONG pending = (ULONG)InterlockedExchange(&ctx->IpccPending, 0);
+        ULONG signals = pending & UKE_WPSS_IPCC_LPASS_MASK;
+        if (signals != 0U && ctx->LpassArmed != 0 && ctx->LpassNotify != NULL) {
             ExNotifyCallback(ctx->LpassNotify, (PVOID)(ULONG_PTR)UKE_IPCC_LPASS_ACTIVITY,
-                             (PVOID)(ULONG_PTR)(ULONG)pending);
+                             (PVOID)(ULONG_PTR)signals);
+        }
+        /* A pure DSP event must not reset Wi-Fi's idle timer. Snapshot
+         * the counters at arm/disarm, never on the interrupt stream. */
+        if ((pending & UKE_WPSS_IPCC_WIFI) == 0U) {
+            if (signals != 0U) {
+                InterlockedIncrement(&ctx->LpassOnlyDpcs);
+            }
+            return;
         }
     }
     UkeWifiSignalPoll(device);
@@ -4191,6 +4197,7 @@ static NTSTATUS UkeWpssEvtPrepareHardware(
     InterlockedExchange(&ctx->F2bIpccActive, 0L);
     InterlockedExchange(&ctx->IrqCount, 0L);
     InterlockedExchange(&ctx->IpccAopIrqCount, 0L);
+    InterlockedExchange(&ctx->IpccPending, 0L);
     InterlockedExchange(&ctx->IpccWpssIrqCount, 0L);
     InterlockedExchange(&ctx->TotalCeIrqCount, 0L);
     for (i = 0U; i < UKE_WPSS_F2B_CE_IRQ_SLOTS; ++i) {
@@ -4536,6 +4543,9 @@ static NTSTATUS UkeWpssEvtD0Entry(
     InterlockedExchange(&ctx->D0Exited, 0L);
     KeReleaseSpinLock(&ctx->LifeLock, irql);
     UkeWpssRecord(Device, UkeLogEnter, (ULONG)PreviousState, 0U);
+    if (ctx->Life.D0 > 1U) {
+        UkeWpssSnapshot(ctx, L"WifiResumeHistory");
+    }
 
     /* Retained adapters wait for SelfManagedIoRestart before scheduling boot. */
     UkeWifiOnD0Entry(Device);
@@ -4584,6 +4594,8 @@ static NTSTATUS UkeWpssEvtD0PreInterruptsDisabled(WDFDEVICE Device, WDF_POWER_DE
     NTSTATUS status;
     UkeWpssQuiesce(Device, STATUS_SUCCESS, TRUE);
     UkeWpssRecord(Device, UkeLogExit, (ULONG)TargetState, 0U);
+    /* Preserve the old instance even if a later drain never completes. */
+    UkeWpssSnapshot(ctx, L"WifiQuiesceHistory");
     WdfWaitLockAcquire(ctx->LpassLock, NULL);
     ctx->LpassD0 = FALSE;
     UkeWpssUpdateLpassLocked(ctx, FALSE);
@@ -5413,7 +5425,7 @@ NTSTATUS UkeWpssWifiPublishReady(WDFDEVICE Device, ULONG Attempt)
     KIRQL irql;
     KeAcquireSpinLock(&ctx->LifeLock, &irql);
     if (ctx->CancelIo || ctx->D0Exited || ctx->ShutdownInProgress || ctx->ShutdownIncomplete ||
-        UkeWpssHasNewWatchdog(ctx) || !UkeLifePublish(&ctx->Life, Attempt)) {
+        UkeWifiCommandsQuiescing(Device) || UkeWpssHasNewWatchdog(ctx) || !UkeLifePublish(&ctx->Life, Attempt)) {
         KeReleaseSpinLock(&ctx->LifeLock, irql);
         return STATUS_DEVICE_NOT_READY;
     }
