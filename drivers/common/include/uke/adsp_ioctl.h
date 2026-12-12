@@ -52,6 +52,13 @@ extern "C" {
 #define IOCTL_UKE_ADSP_FASTRPC_ATTACH     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
 #define IOCTL_UKE_ADSP_FASTRPC_INVOKE     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
 
+/* One manual-reset stop event per open, supplied by the owning UMDF worker.
+ * The event handle is resolved in the issuing process and is never retained. */
+#define IOCTL_UKE_ADSP_BIND_STOP_EVENT    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80A, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
+typedef struct _UKE_ADSP_BIND_STOP_EVENT {
+    UINT64 EventHandle;
+} UKE_ADSP_BIND_STOP_EVENT;
+
 #define UKE_FASTRPC_PD_ROOT               0U
 #define UKE_FASTRPC_PD_USER               1U
 #define UKE_FASTRPC_PD_SENSORS            2U

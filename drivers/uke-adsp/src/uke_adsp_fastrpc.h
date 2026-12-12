@@ -100,6 +100,10 @@ int UkeFastRpcDeliverEx(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
                         UKE_FASTRPC_ALLOC_STATS *Stats,
                         int *OutWasAbandoned);
 void UkeFastRpcRelease(UKE_FASTRPC_SLOT *Slot, int Submitted);
+int UkeFastRpcRouteMatches(UINT32 Smr, UINT32 S2cr, UINT32 ExpectedSmr, UINT32 Bank);
+/* Only after a successful RMID_INIT_RELEASE reply for this open and PD. */
+void UkeFastRpcRetireClient(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
+                            UINT32 Client, UINT32 Pd, UINT32 Epoch);
 void UkeFastRpcReleaseEx(UKE_FASTRPC_SLOT *Slot, int Submitted, UINT64 NowMs);
 
 int UkeFastRpcPackInvoke(

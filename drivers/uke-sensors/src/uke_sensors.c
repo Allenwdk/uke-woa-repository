@@ -425,20 +425,34 @@ static VOID SetPropWstr(_Out_ PSENSOR_VALUE_PAIR p, _In_ const PROPERTYKEY *k, _
  * ADSP QRTR Transport & SSC Service 400 Client Worker
  * ========================================================================= */
 
+/* Share the D0 lifetime with the transport. A synchronous receive can
+ * still be inside its dispatch callback when the host begins stopping. */
+static HANDLE OpenAdspChannel(_In_ HANDLE StopEvent)
+{
+    HANDLE channel = CreateFileW(UKE_ADSP_USER_PATH_W, GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, NULL);
+    if (channel != INVALID_HANDLE_VALUE) {
+        UKE_ADSP_BIND_STOP_EVENT bind;
+        DWORD bytes;
+        bind.EventHandle = (UINT64)(ULONG_PTR)StopEvent;
+        if (!DeviceIoControl(channel, IOCTL_UKE_ADSP_BIND_STOP_EVENT,
+                             &bind, sizeof(bind), NULL, 0, &bytes, NULL)) {
+            DWORD error = GetLastError();
+            CloseHandle(channel);
+            SetLastError(error);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    return channel;
+}
+
 static BOOLEAN EnsureAdspOpen(_Inout_ PUKE_DEV_CTX Dev)
 {
     if (Dev->AdspHandle != INVALID_HANDLE_VALUE && Dev->AdspHandle != NULL) {
         return TRUE;
     }
-    Dev->AdspHandle = CreateFileW(
-        UKE_ADSP_USER_PATH_W,
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        NULL,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        NULL
-    );
+    Dev->AdspHandle = OpenAdspChannel(Dev->StopEvent);
     if (Dev->AdspHandle == INVALID_HANDLE_VALUE) {
         Dev->LastError = GetLastError();
         return FALSE;
@@ -1103,10 +1117,7 @@ static DWORD WINAPI TftpWorkerThread(_In_ LPVOID Param)
 
     while (WaitForSingleObject(dev->StopEvent, 0) != WAIT_OBJECT_0) {
         if (dev->TftpAdspHandle == INVALID_HANDLE_VALUE || dev->TftpAdspHandle == NULL) {
-            dev->TftpAdspHandle = CreateFileW(
-                UKE_ADSP_USER_PATH_W, GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL
-            );
+            dev->TftpAdspHandle = OpenAdspChannel(dev->StopEvent);
             if (dev->TftpAdspHandle == INVALID_HANDLE_VALUE) {
                 WaitForSingleObject(dev->StopEvent, 500);
                 continue;
@@ -1552,10 +1563,7 @@ static DWORD WINAPI FastRpcWorkerThread(_In_ LPVOID Param)
 
     while (WaitForSingleObject(dev->StopEvent, 0) != WAIT_OBJECT_0) {
         if (dev->FastRpcAdspHandle == INVALID_HANDLE_VALUE || dev->FastRpcAdspHandle == NULL) {
-            dev->FastRpcAdspHandle = CreateFileW(
-                UKE_ADSP_USER_PATH_W, GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL
-            );
+            dev->FastRpcAdspHandle = OpenAdspChannel(dev->StopEvent);
             if (dev->FastRpcAdspHandle == INVALID_HANDLE_VALUE) {
                 WaitForSingleObject(dev->StopEvent, 1000);
                 continue;

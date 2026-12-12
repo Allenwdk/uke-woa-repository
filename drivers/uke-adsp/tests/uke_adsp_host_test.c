@@ -896,8 +896,36 @@ static void TestGlinkProgressAndFatal(void)
           glink.TxMsgs == txCount, "fatal terminates retries without transmitting more commands");
 }
 
+static void TestFastRpcSuspend(void)
+{
+    UKE_FASTRPC_SLOT slots[UKE_FASTRPC_SLOT_COUNT] = {0};
+    UKE_FASTRPC_SMQ_RSP response = {0};
+    UINT32 i;
+    CHECK(UkeFastRpcRouteMatches(0x80801004U, 11, 0x80801004U, 11), "primary stream owned");
+    CHECK(UkeFastRpcRouteMatches(0x80201044U, 11, 0x80201044U, 11), "secondary stream owned");
+    CHECK(!UkeFastRpcRouteMatches(0U, 11, 0x80801004U, 11), "unreplayed SMR");
+    CHECK(!UkeFastRpcRouteMatches(0x80801004U, 12, 0x80801004U, 11), "foreign context");
+    CHECK(!UkeFastRpcRouteMatches(0x80201044U, 0x2000BU, 0x80201044U, 11), "isolated stream");
+    for (i = 0; i < 6U; ++i) {
+        int idx = UkeFastRpcReserveEx(slots, 4096U, i + 1U, i == 1U ? 1U : 2U,
+                                     i == 2U ? 2U : 1U, i == 3U ? 10U : (i == 4U ? 0U : 9U), 0, 0, NULL);
+        CHECK(idx == (int)i, "outstanding calls do not alias");
+        if (idx < 0) return;
+        if (i < 5U) UkeFastRpcReleaseEx(&slots[i], 1, 100ULL);
+    }
+    response.Ctx = slots[0].Ctx;
+    UkeFastRpcRetireClient(slots, 0U, 2U, 1U);
+    CHECK(slots[4].Abandoned, "internal calls are not client-owned");
+    UkeFastRpcRetireClient(slots, 9U, 2U, 1U);
+    CHECK(slots[0].Ctx == 0 && !slots[0].Abandoned, "confirmed client release retires listener");
+    for (i = 1U; i < 6U; ++i) CHECK(slots[i].Ctx, "preserve other PD, epoch, client and pending slots");
+    CHECK(UkeFastRpcReserveEx(slots, 4096U, 9U, 2U, 1U, 10U, 0, 0, NULL) == 0, "reuse after ack");
+    CHECK(UkeFastRpcDeliverEx(slots, &response, 1U, NULL, NULL) < 0 && !slots[0].Done, "ignore late listener");
+}
+
 int main(void)
 {
+    TestFastRpcSuspend();
     {
         unsigned char battery[] = {0x0a, 0x80, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0};
         const unsigned char ucsi[] = {0x0b, 0x80, 0, 0, 1, 0, 0, 0, 0x13, 0, 0, 0};

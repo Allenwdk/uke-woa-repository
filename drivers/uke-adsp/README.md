@@ -9,6 +9,19 @@
 
 Host tests pass; PnP status 0 (1.0.0.14); GLINK, QRTR, and concurrent FastRPC listener/peer open/close under active audio playback verified on device. Firmware version/hash reporting is still open.
 
+## Power transitions
+
+Version 1.0.0.22 adds an optional per-file stop event for blocking QRTR and
+FastRPC receives. The kernel references the event in the issuing process
+and drops it on file close. Cancellation alone does not free submitted DMA.
+A successful DSP session release retires abandoned slots for that file,
+protection domain and epoch only.
+
+D0 exit drains transport users and invalidates the cached translation state.
+The first subsequent FastRPC request checks both stream routes and the
+retained bank. If translation was lost, it restores the pinned page tables,
+synchronizes the TLB and checks the hardware before submitting work.
+
 ## Limits
 
 Requires the ADSP firmware image set from the user's own device; firmware is not in this repository.
