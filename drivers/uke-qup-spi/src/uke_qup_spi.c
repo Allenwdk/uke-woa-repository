@@ -210,7 +210,7 @@ typedef struct _UKE_SPI_DEV_CTX {
     WDFSPINLOCK     ReqLock;
     WDFTIMER        WatchdogTimer;
     WDFDPC          CompletionDpc;
-    WDFWORKITEM     RecoveryWorkItem;
+    WDFWORKITEM     PassiveCompletionWorkItem;
     WDFWORKITEM     TelemetryWorkItem;
     EX_RUNDOWN_REF  IoRundown;
     volatile LONG   InD0;
@@ -337,7 +337,7 @@ typedef struct _UKE_SPI_DEV_CTX {
      * Only the latter is available to the ISR. Segments are immutable
      * between arming the interrupt and masking it on completion/abort. */
     UKE_SPI_SEQUENCE Sequence;
-    NTSTATUS        RecoveryReason;
+    NTSTATUS        PassiveStatus;
     BOOLEAN         IrqArmed;
     UKE_SPI_DMA_IRQ DmaSources;
     SPBREQUEST      ActiveRequest;
@@ -475,17 +475,6 @@ static __inline VOID UkeDmaCopyIn(_Out_writes_bytes_(Bytes) PVOID Dst, _In_reads
     }
 }
 
-static __inline VOID UkeDmaCopyOut(_Out_writes_bytes_(Bytes) PVOID Dst, _In_reads_bytes_(Bytes) const VOID *Src, _In_ SIZE_T Bytes)
-{
-    uke_u8 *d = (uke_u8 *)Dst;
-    const volatile uke_u8 *s = (const volatile uke_u8 *)Src;
-    SIZE_T i;
-
-    for (i = 0U; i < Bytes; ++i) {
-        d[i] = s[i];
-    }
-}
-
 static NTSTATUS UkeAllocDmaBuf(_Out_ UKE_DMA_BUF *Buf, _In_ SIZE_T Bytes)
 {
     PHYSICAL_ADDRESS low = { 0 };
@@ -494,7 +483,7 @@ static NTSTATUS UkeAllocDmaBuf(_Out_ UKE_DMA_BUF *Buf, _In_ SIZE_T Bytes)
 
     RtlZeroMemory(Buf, sizeof(*Buf));
     /* Non-coherent DMA (SPI4 has no _CCA) + strict <4GB PA with apps_smmu bypass.
-     * On ARM64 Windows, KeFlushIoBuffers is a no-op for MmCached; use MmNonCached with volatile byte copies + DSB SY. */
+     * On ARM64 Windows, KeFlushIoBuffers is a no-op for MmCached; use MmNonCached with volatile accesses + DSB SY. */
     high.QuadPart = 0xFFFFFFFFLL;
     Buf->Va = MmAllocateContiguousMemorySpecifyCache(Bytes, low, high, boundary, MmNonCached);
     if (Buf->Va == NULL) {
@@ -2248,7 +2237,7 @@ static NTSTATUS UkeSpiCopyToMdlChain(PMDL Mdl, const uke_u8 *Src, uke_u32 Length
             chunk = Length - copied;
         }
         if (chunk > 0U) {
-            UkeDmaCopyOut(va, Src + copied, chunk);
+            UkeSpiCopyRx(va, Src + copied, chunk);
             copied += chunk;
         }
         cur = cur->Next;
@@ -2725,26 +2714,34 @@ static VOID UkeSpiFinishDetached(PUKE_SPI_DEV_CTX Ctx, SPBREQUEST Request, NTSTA
     }
 }
 
-static VOID EvtRecoveryWorkItem(_In_ WDFWORKITEM WorkItem)
+static VOID EvtPassiveCompletionWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(WdfWorkItemGetParentObject(WorkItem));
     SPBREQUEST request;
     NTSTATUS reason;
+    BOOLEAN recover;
 
-    /* No new segment can start until the SPB request is returned. */
-    if (ctx->UseSeDma) {
-        NTSTATUS reset = UkeSpiSeDmaRecover(ctx);
-        if (!NT_SUCCESS(reset)) {
-            ctx->DmaResetFailed = TRUE;
-            UkeSpiWriteParamDword(L"SpiSeDmaResetStatus", (ULONG)reset);
-            WdfDeviceSetFailed(ctx->Device, WdfDeviceFailedAttemptRestart);
+    /* The SPB queue remains blocked until we return this request.
+     * Large MDL copies and freeing contiguous allocations stay off DPC. */
+    WdfSpinLockAcquire(ctx->ReqLock);
+    NT_ASSERT(ctx->Sequence.Phase == UkeSpiRecovering ||
+              ctx->Sequence.Phase == UkeSpiFinishing);
+    reason = ctx->PassiveStatus;
+    recover = ctx->Sequence.Phase == UkeSpiRecovering;
+    WdfSpinLockRelease(ctx->ReqLock);
+    if (recover) {
+        if (ctx->UseSeDma) {
+            NTSTATUS reset = UkeSpiSeDmaRecover(ctx);
+            if (!NT_SUCCESS(reset)) {
+                ctx->DmaResetFailed = TRUE;
+                UkeSpiWriteParamDword(L"SpiSeDmaResetStatus", (ULONG)reset);
+                WdfDeviceSetFailed(ctx->Device, WdfDeviceFailedAttemptRestart);
+            }
+        } else {
+            UkeSpiRecoverFifo(ctx);
         }
-    } else {
-        UkeSpiRecoverFifo(ctx);
     }
     WdfSpinLockAcquire(ctx->ReqLock);
-    NT_ASSERT(ctx->Sequence.Phase == UkeSpiRecovering);
-    reason = ctx->RecoveryReason;
     request = UkeSpiDetachLocked(ctx);
     WdfSpinLockRelease(ctx->ReqLock);
     UkeSpiFinishDetached(ctx, request, reason);
@@ -2793,8 +2790,13 @@ static SPBREQUEST UkeSpiEndLocked(PUKE_SPI_DEV_CTX Ctx, NTSTATUS Status, BOOLEAN
                 Ctx->SeDmaErrCount++;
             }
         }
-        Ctx->RecoveryReason = Status;
-        WdfWorkItemEnqueue(Ctx->RecoveryWorkItem);
+    } else if (Ctx->DynRxDma.Va != NULL || Ctx->DynTxDma.Va != NULL ||
+               Ctx->DynRxBuf != NULL || Ctx->DynTxBuf != NULL) {
+        Ctx->Sequence.Phase = UkeSpiFinishing;
+    }
+    if (Ctx->Sequence.Phase != UkeSpiIdle) {
+        Ctx->PassiveStatus = Status;
+        WdfWorkItemEnqueue(Ctx->PassiveCompletionWorkItem);
         return NULL;
     }
     return UkeSpiDetachLocked(Ctx);
@@ -3586,7 +3588,7 @@ static NTSTATUS EvtDeviceD0ExitPreInterruptsDisabled(
     ExWaitForRundownProtectionRelease(&ctx->IoRundown);
     WdfTimerStop(ctx->WatchdogTimer, TRUE);
     WdfDpcCancel(ctx->CompletionDpc, TRUE);
-    WdfWorkItemFlush(ctx->RecoveryWorkItem);
+    WdfWorkItemFlush(ctx->PassiveCompletionWorkItem);
     WdfWorkItemFlush(ctx->TelemetryWorkItem);
     NT_ASSERT(ctx->Sequence.Phase == UkeSpiIdle && !ctx->IrqArmed);
     return STATUS_SUCCESS;
@@ -3630,7 +3632,7 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
 
     WdfTimerStop(ctx->WatchdogTimer, TRUE);
     WdfDpcCancel(ctx->CompletionDpc, TRUE);
-    WdfWorkItemFlush(ctx->RecoveryWorkItem);
+    WdfWorkItemFlush(ctx->PassiveCompletionWorkItem);
     WdfWorkItemFlush(ctx->TelemetryWorkItem);
 
     /* S7: Mask IRQs (interrupt already disconnected) -> halt DMA & release SMMU -> free DMA buffers -> unmap MMIO. */
@@ -3739,9 +3741,9 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
 
     {
         WDF_WORKITEM_CONFIG wiCfg;
-        WDF_WORKITEM_CONFIG_INIT(&wiCfg, EvtRecoveryWorkItem);
+        WDF_WORKITEM_CONFIG_INIT(&wiCfg, EvtPassiveCompletionWorkItem);
         wiCfg.AutomaticSerialization = FALSE;
-        status = WdfWorkItemCreate(&wiCfg, &childAttrs, &ctx->RecoveryWorkItem);
+        status = WdfWorkItemCreate(&wiCfg, &childAttrs, &ctx->PassiveCompletionWorkItem);
         if (!NT_SUCCESS(status)) {
             return status;
         }

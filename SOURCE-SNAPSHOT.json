@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-13T03:10:11",
+  "generated_at": "2026-12-13T03:24:15",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 419,
@@ -1381,8 +1381,8 @@
     },
     {
       "path": "drivers/uke-qup-spi/README.md",
-      "bytes": 889,
-      "sha256": "6c81f6fc21e2637dc0e12502b8323b3ca626461b20596a6ff1b5cf409ecd15bb"
+      "bytes": 2948,
+      "sha256": "7d945565bbacaa4f97ba33c3716c1eaded641266f8997cfc891984855f803997"
     },
     {
       "path": "drivers/uke-qup-spi/build.py",
@@ -1391,28 +1391,28 @@
     },
     {
       "path": "drivers/uke-qup-spi/src/uke_qup_spi.c",
-      "bytes": 141928,
-      "sha256": "3f48f403eea7cfb27dd703f6240d783e00977a26770ff878f6fe33b8da22193e"
+      "bytes": 142258,
+      "sha256": "d13faea861e5bd3104e7f612c61a087779e7c2e06213145800258242fa3e1ba1"
     },
     {
       "path": "drivers/uke-qup-spi/src/uke_qup_spi_hw.c",
-      "bytes": 21031,
-      "sha256": "71a252219622408897f523c412fbcea6ce5ed034f2e57d25fffed7972b0b1af5"
+      "bytes": 22270,
+      "sha256": "f7e7f909b3fc95c9348a0b9fd793b721683b65a4ba569064115fd535f5dc7670"
     },
     {
       "path": "drivers/uke-qup-spi/src/uke_qup_spi_hw.h",
-      "bytes": 23751,
-      "sha256": "8e6c76b8642dc203a6065dcb687b83928f1dd28db9bf87e64523eb50efab331c"
+      "bytes": 23847,
+      "sha256": "5ec779ec93bd61024d248583ca43d1128ea25072be992d30b520e2917edbe4b3"
     },
     {
       "path": "drivers/uke-qup-spi/tests/uke_qup_spi_host_test.c",
-      "bytes": 24043,
-      "sha256": "3aa5d4d15277f0b48ad3a6a55eea4b8ab6bd49ed7b7186fe7d89f9bdecda4fed"
+      "bytes": 25133,
+      "sha256": "c3b5402e09cccb0dcb3ef39c0718ee4a10fe64e4a0843374d2f96448e7dc6d47"
     },
     {
       "path": "drivers/uke-qup-spi/uke_qup_spi.inf",
       "bytes": 1865,
-      "sha256": "d40ddac06fdf7f0e178c7c6cdad330f08caf808be3edce0bfe323cd723809ce2"
+      "sha256": "89ac2f535afeaf0dcfe62f57a31064099957575989c1bddb20112f65aed54dc1"
     },
     {
       "path": "drivers/uke-qup-uart/README.md",

@@ -4,6 +4,36 @@
 #include <string.h>
 #include "uke_qup_spi_hw.h"
 
+static void TestRxCopy(void)
+{
+    uke_u8 src[5456];
+    uke_u8 dst[5456];
+    uke_u32 i, in, out, length;
+
+    for (i = 0U; i < sizeof(src); ++i) {
+        src[i] = (uke_u8)((i * 17U + 31U) & 0xffU);
+    }
+    for (in = 0U; in < 8U; ++in) {
+        for (out = 1U; out <= 8U; ++out) {
+            for (length = 0U; length <= 72U; ++length) {
+                memset(dst, 0xCD, sizeof(dst));
+                UkeSpiCopyRx(dst + out, src + in, length);
+                assert(!memcmp(dst + out, src + in, length));
+                assert(dst[out - 1U] == 0xCDU && dst[out + length] == 0xCDU);
+            }
+            memset(dst, 0xCD, sizeof(dst));
+            UkeSpiCopyRx(dst + out, src + in, 5434U);
+            assert(!memcmp(dst + out, src + in, 5434U));
+            assert(dst[out - 1U] == 0xCDU && dst[out + 5434U] == 0xCDU);
+        }
+    }
+    /* RX segments spanning arbitrary MDL boundaries. */
+    UkeSpiCopyRx(dst, src, 13U);
+    UkeSpiCopyRx(dst + 13, src + 13, 4084U);
+    UkeSpiCopyRx(dst + 4097, src + 4097, 1337U);
+    assert(!memcmp(dst, src, 5434U));
+}
+
 static void TestDmaIrqs(void)
 {
     UKE_SPI_DMA_IRQ irq;
@@ -438,6 +468,7 @@ int main(void)
         assert(UkeGsiEventBatchStep(consumer, activeProducer, UKE_GSI_RING_ELEMS, 109U, 110U) ==
                UKE_GSI_BATCH_COMPLETE);
     }
+    TestRxCopy();
     TestDmaIrqs();
     TestAsyncSequence();
     printf("UKE_QUP_SPI_HOST_TEST=PASS (including DMA IRQ and request lifecycle)\n");

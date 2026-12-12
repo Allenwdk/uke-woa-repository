@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "uke_qup_spi_hw.h"
+#ifndef UKE_KERNEL_BUILD
+#include <string.h>
+#endif
 
 static const UKE_SPI_HW_CONFIG g_UkeSpiInstances[] = {
     /* QUPv3_0 SE4 -> SPI4 @ 0x00A90000 (NT36532 Touch), GPIO 16..19 func 1, 6mA, GSI SE=4 proto=1(SPI) */
@@ -715,6 +718,41 @@ UKE_SPI_DMA_RESULT UkeSpiDmaConsume(UKE_SPI_DMA_IRQ *sources, uke_u32 tx,
     }
     sources->Master = 0U;
     return UkeSpiDmaComplete;
+}
+
+/* The DMA allocation is noncached and can require natural alignment on
+ * ARM64. Each MDL starts at an independent offset. Read each source byte
+ * exactly once, without allowing a library copy to overread device memory.
+ * Only the ordinary RAM destination may be unaligned. */
+void UkeSpiCopyRx(uke_u8 *dst, const volatile uke_u8 *src, uke_u32 bytes)
+{
+    while (bytes && ((uintptr_t)src & (sizeof(uke_u64) - 1U))) {
+        *dst++ = *src++;
+        --bytes;
+    }
+    while (bytes >= 4U * sizeof(uke_u64)) {
+        const volatile uke_u64 *words = (const volatile uke_u64 *)src;
+        uke_u64 block[4];
+        block[0] = words[0];
+        block[1] = words[1];
+        block[2] = words[2];
+        block[3] = words[3];
+        memcpy(dst, block, sizeof(block));
+        src += sizeof(block);
+        dst += sizeof(block);
+        bytes -= (uke_u32)sizeof(block);
+    }
+    while (bytes >= sizeof(uke_u64)) {
+        uke_u64 word = *(const volatile uke_u64 *)src;
+        memcpy(dst, &word, sizeof(word));
+        src += sizeof(word);
+        dst += sizeof(word);
+        bytes -= (uke_u32)sizeof(word);
+    }
+    while (bytes) {
+        *dst++ = *src++;
+        --bytes;
+    }
 }
 
 void UkeSpiSequenceBegin(UKE_SPI_SEQUENCE *sequence, uke_u32 count)

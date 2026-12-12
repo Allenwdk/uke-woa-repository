@@ -352,7 +352,8 @@ typedef enum _UKE_SPI_PHASE {
     UkeSpiDelay,
     UkeSpiRunning,
     UkeSpiCancelPending,
-    UkeSpiRecovering
+    UkeSpiRecovering,
+    UkeSpiFinishing
 } UKE_SPI_PHASE;
 
 typedef struct _UKE_SPI_SEQUENCE {
@@ -370,6 +371,7 @@ typedef enum _UKE_SPI_TIMER_ACTION {
     UkeSpiTimerExpire
 } UKE_SPI_TIMER_ACTION;
 
+void UkeSpiCopyRx(uke_u8 *dst, const volatile uke_u8 *src, uke_u32 bytes);
 void UkeSpiSequenceBegin(UKE_SPI_SEQUENCE *sequence, uke_u32 count);
 void UkeSpiSequenceArm(UKE_SPI_SEQUENCE *sequence, UKE_SPI_PHASE phase,
                        uke_u64 now, uke_u64 interval);
