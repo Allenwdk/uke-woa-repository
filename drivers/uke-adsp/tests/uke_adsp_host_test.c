@@ -370,6 +370,14 @@ static void TestFastRpcSmq(void)
     CHECK(UkeFastRpcUnpackOutbufs(dma, sizeof(dma), &plan, bufOff, ioData, sizeof(ioData)) == 1, "FastRPC unpack succeeds");
     CHECK(Rd32(ioData, 32U) == 0xAABBCCDDU && memcmp(ioData + 48U, "WORLD!", 6U) == 0, "FastRPC outbufs copied back");
 
+    sc = UKE_FASTRPC_SESSION_SCALARS(UKE_FASTRPC_RMID_INIT_RELEASE);
+    CHECK(sc == 0x01010000U, "release requires one client argument");
+    bufLen[0] = 4U;
+    CHECK(UkeFastRpcPackInvoke(dma, baseIova, sizeof(dma), 0, 2348, ctx, UKE_FASTRPC_INIT_HANDLE, sc,
+                               bufLen, bufOff, ioData, 4U, msgWire, &plan), "pack session release");
+    CHECK(Rd32(msgWire, 0U) == 0 && Rd32(msgWire, 20U) == sc && plan.InBufs == 1U &&
+          plan.OutBufs == 0U && Rd32(dma, plan.DmaOff[0]) == 0x11223344U, "release through root with client ID");
+
     /* Response parser + PD exit notification sentinel filter */
     {
         UINT8 rspWire[12];

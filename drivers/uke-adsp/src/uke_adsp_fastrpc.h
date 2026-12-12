@@ -12,6 +12,8 @@ extern "C" {
 #define UKE_FASTRPC_RMID_INIT_ATTACH        0U
 #define UKE_FASTRPC_RMID_INIT_RELEASE       1U
 
+#define UKE_FASTRPC_SESSION_SCALARS(method) UKE_FASTRPC_SCALARS((method), 1U, 0U)
+
 #define UKE_FASTRPC_ALIGN                   128U
 #define UKE_FASTRPC_PAGE_SIZE               4096U
 #define UKE_FASTRPC_MAX_FDLIST              16U

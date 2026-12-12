@@ -70,9 +70,7 @@ typedef struct _UKE_ADSP_QRTR_RX_SLOT {
 typedef struct _UKE_ADSP_FILE_CTX {
     PVOID volatile ClientStop;
     UINT32  ClientHandleId;
-    UINT32  AttachedPdMask;
-    UINT32  AttachedClientId;
-    BOOLEAN FastRpcAttached;
+    volatile LONG AttachedPdMask;
 } UKE_ADSP_FILE_CTX, *PUKE_ADSP_FILE_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_ADSP_FILE_CTX, UkeAdspGetFileCtx);
@@ -2182,6 +2180,20 @@ done:
     return status;
 }
 
+/* Both session methods run on the root service (wire PID zero).
+ * The remote client ID is one 32-bit input, including for RELEASE. */
+static NTSTATUS UkeAdspFastRpcSession(
+    _Inout_ PUKE_ADSP_CTX Ctx, _In_opt_ WDFREQUEST Request, UINT32 Pd,
+    UINT32 Method, UINT32 ClientId, UINT32 TimeoutMs, _Out_ INT32 *DspRet)
+{
+    UINT32 lengths[UKE_FASTRPC_MAX_BUFS] = {sizeof(ClientId)};
+    UINT32 offsets[UKE_FASTRPC_MAX_BUFS] = {0};
+    NT_ASSERT(Method == UKE_FASTRPC_RMID_INIT_ATTACH || Method == UKE_FASTRPC_RMID_INIT_RELEASE);
+    return UkeAdspFastRpcDoInvoke(Ctx, Request, 0, Pd, UKE_FASTRPC_INIT_HANDLE,
+        UKE_FASTRPC_SESSION_SCALARS(Method), TimeoutMs, lengths, offsets,
+        (const UINT8 *)&ClientId, sizeof(ClientId), NULL, 0U, DspRet);
+}
+
 static VOID EvtIoDeviceControl(
     _In_ WDFQUEUE Queue,
     _In_ WDFREQUEST Request,
@@ -2560,43 +2572,21 @@ static VOID EvtIoDeviceControl(
         if (NT_SUCCESS(status)) {
             UINT32 pdType = req->PdType;
             UINT32 tmoMs  = UkeAdspClampTimeoutMs(req->TimeoutMs, 5000U);
-            UINT32 clientId = 1U;
-            INT32  dspRet = -1;
-            UINT32 bufLen[UKE_FASTRPC_MAX_BUFS];
-            UINT32 bufOff[UKE_FASTRPC_MAX_BUFS];
-            UINT8  cidWire[4];
-
-            if (pdType > UKE_FASTRPC_PD_SENSORS) {
+            WDFFILEOBJECT file = WdfRequestGetFileObject(Request);
+            if (pdType > UKE_FASTRPC_PD_SENSORS || file == NULL) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
+                PUKE_ADSP_FILE_CTX fctx = UkeAdspGetFileCtx(file);
+                UINT32 clientId = fctx->ClientHandleId;
+                INT32 dspRet = -1;
                 RtlZeroMemory(rsp, sizeof(*rsp));
-                RtlZeroMemory(bufLen, sizeof(bufLen));
-                RtlZeroMemory(bufOff, sizeof(bufOff));
-                bufLen[0] = 4U;
-                cidWire[0] = (UINT8)(clientId & 0xFFU);
-                cidWire[1] = (UINT8)((clientId >> 8U) & 0xFFU);
-                cidWire[2] = (UINT8)((clientId >> 16U) & 0xFFU);
-                cidWire[3] = (UINT8)((clientId >> 24U) & 0xFFU);
-
-                status = UkeAdspFastRpcDoInvoke(
-                    ctx, Request, 0, pdType, UKE_FASTRPC_INIT_HANDLE,
-                    UKE_FASTRPC_SCALARS(UKE_FASTRPC_RMID_INIT_ATTACH, 1U, 0U),
-                    tmoMs, bufLen, bufOff, cidWire, sizeof(cidWire), NULL, 0U, &dspRet
-                );
-
+                status = UkeAdspFastRpcSession(ctx, Request, pdType, UKE_FASTRPC_RMID_INIT_ATTACH,
+                                                clientId, tmoMs, &dspRet);
                 rsp->DspRetval = dspRet;
                 rsp->ClientId  = clientId;
                 rsp->SmmuOk    = ctx->FastRpcSmmuOk;
-                if (NT_SUCCESS(status)) {
-                    WDFFILEOBJECT fobj = WdfRequestGetFileObject(Request);
-                    if (fobj != NULL) {
-                        PUKE_ADSP_FILE_CTX fctx = UkeAdspGetFileCtx(fobj);
-                        if (fctx != NULL) {
-                            fctx->FastRpcAttached = TRUE;
-                            fctx->AttachedPdMask |= (1U << pdType);
-                            fctx->AttachedClientId = clientId;
-                        }
-                    }
+                if (status == STATUS_SUCCESS && dspRet == 0) {
+                    InterlockedOr(&fctx->AttachedPdMask, (LONG)(1U << pdType));
                 }
                 UKE_TRACE_LIFECYCLE(g_UkeAdspTrace, "FastRpcAttach", status, pdType);
                 info = sizeof(*rsp);
@@ -2612,7 +2602,11 @@ static VOID EvtIoDeviceControl(
             status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*io), (PVOID *)&io, NULL);
         }
         if (NT_SUCCESS(status)) {
-            if (io->PdType > UKE_FASTRPC_PD_SENSORS || io->DataLen > UKE_FASTRPC_MAX_DATA_BYTES) {
+            WDFFILEOBJECT file = WdfRequestGetFileObject(Request);
+            PUKE_ADSP_FILE_CTX fctx = file != NULL ? UkeAdspGetFileCtx(file) : NULL;
+            if (io->PdType > UKE_FASTRPC_PD_SENSORS || io->DataLen > UKE_FASTRPC_MAX_DATA_BYTES ||
+                fctx == NULL || io->ClientId != fctx->ClientHandleId ||
+                (InterlockedCompareExchange(&fctx->AttachedPdMask, 0, 0) & (1U << io->PdType)) == 0U) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 INT32 dspRet = -1;
@@ -2868,7 +2862,7 @@ static VOID EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
     PUKE_ADSP_CTX ctx = (device != NULL) ? UkeAdspGetCtx(device) : NULL;
     PUKE_ADSP_FILE_CTX fctx = UkeAdspGetFileCtx(FileObject);
 
-    if (ctx == NULL || fctx == NULL || !fctx->FastRpcAttached) {
+    if (ctx == NULL || fctx == NULL || InterlockedCompareExchange(&fctx->AttachedPdMask, 0, 0) == 0) {
         return;
     }
     /* ADSP-F4 / Tier 2 Session Recovery: send RMID_INIT_RELEASE when an attached client closes. */
@@ -2880,16 +2874,9 @@ static VOID EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
         KeReleaseSpinLock(&ctx->RingLock, irql);
         for (pd = 0U; pd <= UKE_FASTRPC_PD_SENSORS; ++pd) {
             if ((fctx->AttachedPdMask & (1U << pd)) != 0U && ctx->GlinkStarted != 0U) {
-                UINT32 bufLen[UKE_FASTRPC_MAX_BUFS];
-                UINT32 bufOff[UKE_FASTRPC_MAX_BUFS];
                 INT32 dspRet = -1;
-                RtlZeroMemory(bufLen, sizeof(bufLen));
-                RtlZeroMemory(bufOff, sizeof(bufOff));
-                NTSTATUS release = UkeAdspFastRpcDoInvoke(
-                    ctx, NULL, (INT32)fctx->AttachedClientId, pd, UKE_FASTRPC_INIT_HANDLE,
-                    UKE_FASTRPC_SCALARS(UKE_FASTRPC_RMID_INIT_RELEASE, 0U, 0U),
-                    1000U, bufLen, bufOff, NULL, 0U, NULL, 0U, &dspRet
-                );
+                NTSTATUS release = UkeAdspFastRpcSession(ctx, NULL, pd, UKE_FASTRPC_RMID_INIT_RELEASE,
+                                                          fctx->ClientHandleId, 1000U, &dspRet);
                 if (release == STATUS_SUCCESS && dspRet == 0) {
                     KeAcquireSpinLock(&ctx->RingLock, &irql);
                     UkeFastRpcRetireClient(ctx->FastRpcSlots, fctx->ClientHandleId, pd, ctx->Recovery.DspEpoch);
@@ -2906,8 +2893,7 @@ static VOID EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
         }
         ExReleaseRundownProtection(&ctx->FastRpcRundown);
     }
-    fctx->FastRpcAttached = FALSE;
-    fctx->AttachedPdMask = 0U;
+    InterlockedExchange(&fctx->AttachedPdMask, 0);
 }
 
 static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)

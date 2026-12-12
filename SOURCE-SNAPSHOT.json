@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T18:43:08",
+  "generated_at": "2026-12-12T19:16:46",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 418,
@@ -331,8 +331,8 @@
     },
     {
       "path": "drivers/uke-adsp/README.md",
-      "bytes": 1622,
-      "sha256": "73ca37fdab5f8efff97a8a9446fabe78673933cdb98b6790bb0362135bab42c0"
+      "bytes": 1894,
+      "sha256": "f506f0e8f5d2f72a8215a853c320e118931f744189049c4b7a01f2b33718cdea"
     },
     {
       "path": "drivers/uke-adsp/build.py",
@@ -341,8 +341,8 @@
     },
     {
       "path": "drivers/uke-adsp/src/uke_adsp.c",
-      "bytes": 122248,
-      "sha256": "c3636dea53f1f33039f7e536220267e50d4be44cca76170456af182a7ff3c01a"
+      "bytes": 122121,
+      "sha256": "23b013f42d7e194052aea854adac4873efde0ea8f739407c0dedb1107c36df8a"
     },
     {
       "path": "drivers/uke-adsp/src/uke_adsp_fastrpc.c",
@@ -351,8 +351,8 @@
     },
     {
       "path": "drivers/uke-adsp/src/uke_adsp_fastrpc.h",
-      "bytes": 4327,
-      "sha256": "b1572cd10f6d613663406dbdb1a3a5c7cf2ef9cc55553367e41e7f01d745ed5d"
+      "bytes": 4410,
+      "sha256": "1cb8c38f839a66671c5984c67dcd55e3331e0de807bba731492e250baeb17e9a"
     },
     {
       "path": "drivers/uke-adsp/src/uke_adsp_idle.h",
@@ -386,13 +386,13 @@
     },
     {
       "path": "drivers/uke-adsp/tests/uke_adsp_host_test.c",
-      "bytes": 47932,
-      "sha256": "8431ee30c5671703a2cb141a8e15c3d79766c68428764e70ed5045413c4eb6ac"
+      "bytes": 48494,
+      "sha256": "547622a79567e98f04af9ac0a9c0ed1ac478e0e195d34546a398833c9ca5c7db"
     },
     {
       "path": "drivers/uke-adsp/uke_adsp.inf",
       "bytes": 1326,
-      "sha256": "b5bddd3e5d5e3be7539dcb893459f51b1492782f54ec0ce62dc7b9bbc124c9ee"
+      "sha256": "458d6201665db3d1b941795348efb6a5bd259313a13f995a19c284bc418097ed"
     },
     {
       "path": "drivers/uke-audio/README.md",

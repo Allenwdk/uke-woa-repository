@@ -22,6 +22,11 @@ The first subsequent FastRPC request checks both stream routes and the
 retained bank. If translation was lost, it restores the pinned page tables,
 synchronizes the TLB and checks the hardware before submitting work.
 
+Version 1.0.0.23 sends both attach and release through the root service
+with a single 32-bit client ID argument. Callers must use the ID returned
+by attach on the same open and protection domain. A transport success
+with a nonzero DSP result does not transfer ownership.
+
 ## Limits
 
 Requires the ADSP firmware image set from the user's own device; firmware is not in this repository.
