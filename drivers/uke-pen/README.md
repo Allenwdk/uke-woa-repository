@@ -7,11 +7,12 @@
 
 ## Standby behavior of the resident helpers
 
-The current helper changes have passed offline tests. The physical verification below covers the earlier release.
+Both helpers have passed offline tests. On a Pad 7 with an already paired, docked Focus Pen Pro, AutoPair 1.2.6 verified the native HID collection and stopped scanning. The full pen input checks below cover the earlier release.
 
 - `UkePenProRadio` waits for a display-on or dim notification before starting a BLE session. Display-off invalidates ongoing discovery, reads and haptic work. A Windows connection attempt already in progress can finish later. The helper discards its result and releases its own service and device references. The next display-on starts FE10 initialization, including command `0x61`. The explicit `--once` diagnostic runs without the resident display listener.
 - Discovery uses the paired Focus Pen Pro name, P81 identifier or a live dock identity. Use `--address` for an undocked pen with an unrecognizable name. The helper no longer queries FE10 on unrelated paired devices.
 - With `--require-attach`, `UkePenAutoPair` waits for charger registry notifications when detached. A missing or stale identity blocks BLE resolution. The helper checks the target again when resolution completes.
+- AutoPair 1.2.6 uses one passive advertisement watcher during discovery. The previous persistent address-filtered `DeviceWatcher` kept Windows scanning nearby devices after pairing. The helper now stops scanning on pairing or detach. For a paired pen, timed address lookups resume at the next poll after five minutes for a healthy pen or one minute if qualification failed. A new dock identity resets the deadline. With `--poll-seconds 0`, startup, dock changes and advertisement handling still work, but periodic checks are disabled.
 - `build.py` builds both ARM64 helpers and runs the x64 radio and pairing tests. For a device check, use an already paired pen, turn the display off during discovery and confirm the helper stops issuing requests. Wake the device, verify one fresh initialization, then check writing, haptics, battery reports and a dock transition.
 
 ## Verification

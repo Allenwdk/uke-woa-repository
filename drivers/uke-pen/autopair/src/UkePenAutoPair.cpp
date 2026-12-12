@@ -6,11 +6,11 @@
  * Pairing is automatic and is driven by three sighting sources:
  *   1. a charger attach/presence source (PEN_HALL3/4 + PEN_MAC published by
  *      uke_battery under its service Parameters key, see README);
- *   2. a periodic device poll and a device watcher for the configured BLE
+ *   2. a one-shot lookup on dock changes and a periodic check of the BLE
  *      address (BluetoothLEDevice.FromBluetoothAddressAsync and
  *      DeviceInformation.FindAllAsync), so a docked pen that is not actively
  *      advertising is still found;
- *   3. active BLE advertisements, kept as a fast path only.
+ *   3. passive BLE advertisements, kept as a fast path only.
  *
  * Identity policy (2026-11-30 hardening): a local-name match or an
  * advertisement address match must also carry advertised HID (0x1812) /
@@ -76,6 +76,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -100,17 +101,15 @@ using winrt::Windows::Devices::Bluetooth::Advertisement::
     BluetoothLEScanningMode;
 using winrt::Windows::Devices::Enumeration::DeviceInformation;
 using winrt::Windows::Devices::Enumeration::DeviceInformationCustomPairing;
-using winrt::Windows::Devices::Enumeration::DeviceInformationUpdate;
 using winrt::Windows::Devices::Enumeration::DevicePairingKinds;
 using winrt::Windows::Devices::Enumeration::DevicePairingProtectionLevel;
 using winrt::Windows::Devices::Enumeration::DevicePairingRequestedEventArgs;
 using winrt::Windows::Devices::Enumeration::DevicePairingResultStatus;
-using winrt::Windows::Devices::Enumeration::DeviceWatcher;
 using winrt::Windows::Devices::HumanInterfaceDevice::HidDevice;
 
 namespace {
 
-constexpr char kVersion[] = "1.2.5";
+constexpr char kVersion[] = "1.2.6";
 constexpr wchar_t kDefaultLogPath[] =
     L"UkePenAutoPair.log";
 constexpr std::uint32_t kPairTimeoutMs = 45000;
@@ -387,8 +386,7 @@ private:
  *   PenMac REG_SZ (canonical "70:61:EE:DD:50:32"), or
  *   PenMacHi / PenMacLo REG_DWORD (Hi = bits 47..32, Lo = bits 31..0).
  * Values are read-only.  Until uke_battery publishes them the helper falls
- * back to the address poll/device watcher, and --require-attach hard-fails
- * pairing with a clear remediation log. */
+ * back to address polling unless --require-attach requires a live dock. */
 bool ReadRegDword(HKEY key, const wchar_t* name, std::uint32_t* value) {
     DWORD type = 0;
     DWORD size = sizeof(DWORD);
@@ -556,10 +554,6 @@ struct AppState {
     BluetoothLEAdvertisementWatcher watcher{nullptr};
     winrt::event_token receivedToken{};
     winrt::event_token stoppedToken{};
-    DeviceWatcher deviceWatcher{nullptr};
-    winrt::event_token deviceAddedToken{};
-    winrt::event_token deviceUpdatedToken{};
-    bool deviceWatcherStarted{false};
     std::mutex coreMutex;
     std::mutex attachMutex;
     std::atomic<bool> operationInFlight{false};
@@ -744,7 +738,7 @@ void RefreshChargerState(AppState& app) {
     std::uint64_t previous = 0;
     bool changedTarget = false;
     {
-        // Poll, device notifications and the pairing path all refresh this
+        // Poll, dock notifications and the pairing path all refresh this
         // snapshot. Never publish an older read after a newer dock change.
         std::lock_guard<std::mutex> lock(app.attachMutex);
         state.available = ReadChargerPenState(&state);
@@ -797,13 +791,18 @@ void RefreshChargerState(AppState& app) {
         app.logger.Info(line);
     } else {
         app.logger.Warn(line + (app.options.requireAttach
-            ? " action=wait_for_dock" : " action=address_watch"));
+            ? " action=wait_for_dock" : " action=address_poll"));
     }
 }
 
-bool ShouldScan(AppState& app) {
+// An empty target blocks discovery. Address zero still allows name-based
+// advertisement matching in standalone mode without --require-attach.
+std::optional<std::uint64_t> DiscoveryTarget(AppState& app) {
     std::lock_guard<std::mutex> lock(app.attachMutex);
-    return !app.options.requireAttach || app.charger.MatchesDock(app.options.address);
+    if (app.options.requireAttach && !app.charger.MatchesDock(app.options.address)) {
+        return std::nullopt;
+    }
+    return app.options.address;
 }
 
 /* Returns true when pairing is allowed.  The charger attach gate is enforced
@@ -907,7 +906,6 @@ void FinishVerification(AppState& app,
                         const std::string& errorText);
 void StartVerification(AppState& app, std::uint64_t address,
                        std::uint32_t attempt);
-void RequestPresenceCheck(AppState& app, const char* trigger);
 
 void FinishPair(AppState& app, const std::shared_ptr<OperationGate>& gate,
                 std::uint64_t address, std::uint32_t attempt, bool paired,
@@ -1691,6 +1689,10 @@ winrt::fire_and_forget PresenceCheckAsync(AppState& app,
     RefreshChargerState(app);
     Presence presence;
     presence.timestampMs = NowMs();
+    {
+        std::lock_guard<std::mutex> lock(app.coreMutex);
+        if (app.core.WaitingForRecheck(presence.timestampMs)) co_return;
+    }
     presence.addressResolved = false;
     {
         std::lock_guard<std::mutex> lock(app.attachMutex);
@@ -1853,49 +1855,6 @@ public:
     }
 };
 
-void StartDeviceWatcher(AppState& app) {
-    std::uint64_t target;
-    {
-        std::lock_guard<std::mutex> lock(app.attachMutex);
-        target = app.options.address;
-    }
-    if (!target) return;
-    try {
-        const auto selector =
-            BluetoothLEDevice::GetDeviceSelectorFromBluetoothAddress(
-                target);
-        app.deviceWatcher = DeviceInformation::CreateWatcher(selector);
-        app.deviceAddedToken = app.deviceWatcher.Added(
-            [appPtr = &app](const DeviceWatcher&,
-                            const DeviceInformation& info) {
-                try {
-                    appPtr->logger.Info(
-                        "event=device_watch_added id=" +
-                        Quote(winrt::to_string(info.Id())) +
-                        " name=" + Quote(winrt::to_string(info.Name())));
-                } catch (...) {
-                }
-                RequestPresenceCheck(*appPtr, "device_watcher_added");
-            });
-        app.deviceUpdatedToken = app.deviceWatcher.Updated(
-            [appPtr = &app](const DeviceWatcher&,
-                            const DeviceInformationUpdate&) {
-                RequestPresenceCheck(*appPtr, "device_watcher_updated");
-            });
-        app.deviceWatcher.Start();
-        app.deviceWatcherStarted = true;
-        app.logger.Info(
-            "event=device_watcher_started address=" +
-            FormatBluetoothAddress(target) +
-            " note=\"presence events for the configured BLE address\"");
-    } catch (winrt::hresult_error const& error) {
-        app.logger.Warn("event=device_watcher_start_failed error=" +
-                        Quote(winrt::to_string(error.message())));
-    } catch (...) {
-        app.logger.Warn("event=device_watcher_start_failed error=\"unknown\"");
-    }
-}
-
 BOOL WINAPI ConsoleCtrlHandler(DWORD type) {
     switch (type) {
     case CTRL_C_EVENT:
@@ -2051,6 +2010,10 @@ int main(int argc, char** argv) {
 
     RefreshChargerState(*app);
 
+    // A long-lived DeviceInformation watcher keeps Windows scanning nearby
+    // devices even when filtered by address. Use one discovery subscription
+    // whose lifetime ends on pairing or detach, plus direct address lookups.
+    auto target = DiscoveryTarget(*app);
     std::int64_t watcherRunningSinceMs = 0;
     try {
         app->watcher = BluetoothLEAdvertisementWatcher();
@@ -2080,7 +2043,7 @@ int main(int argc, char** argv) {
                     " error=" +
                     std::to_string(static_cast<int>(args.Error())));
             });
-        if (ShouldScan(*app)) {
+        if (target) {
             app->watcher.Start();
             watcherRunningSinceMs = NowMs();
             app->logger.Info("event=watcher_started scanning=Passive");
@@ -2090,8 +2053,7 @@ int main(int argc, char** argv) {
                           Quote(winrt::to_string(error.message())));
     }
 
-    StartDeviceWatcher(*app);
-    RequestPresenceCheck(*app, "startup");
+    if (target) RequestPresenceCheck(*app, "startup");
     const auto pollMs = static_cast<std::int64_t>(options.pollSeconds) * 1000;
     auto nextPresenceMs = NowMs() + pollMs;
 
@@ -2099,11 +2061,10 @@ int main(int argc, char** argv) {
     std::int64_t nextChargerRefreshMs = NowMs() + kChargerRefreshMs;
     std::uint32_t watcherRestartDelayMs = 1000;
     bool waitFailed = false;
-    bool active = ShouldScan(*app);
     for (;;) {
         // While detached only a dock change, explicit stop or CLI deadline
         // can wake this worker. No detached timer coroutine outlives AppState.
-        const DWORD wait = dock.Wait(active ? std::min<DWORD>(remaining(), 1000) : remaining());
+        const DWORD wait = dock.Wait(target ? std::min<DWORD>(remaining(), 1000) : remaining());
         if (wait == WAIT_OBJECT_0) break;
         if (wait == WAIT_FAILED) {
             app->logger.Error("event=worker_wait_failed error=" + std::to_string(GetLastError()));
@@ -2123,10 +2084,10 @@ int main(int argc, char** argv) {
             RefreshChargerState(*app);
             nextChargerRefreshMs = NowMs() + kChargerRefreshMs;
         }
-        const bool wasActive = active;
-        active = ShouldScan(*app);
-        if (active && (!wasActive || (pollMs && NowMs() >= nextPresenceMs))) {
-            RequestPresenceCheck(*app, wasActive ? "poll" : "dock");
+        const auto previous = target;
+        target = DiscoveryTarget(*app);
+        if (target && (target != previous || (pollMs && NowMs() >= nextPresenceMs))) {
+            RequestPresenceCheck(*app, target != previous ? "dock" : "poll");
             nextPresenceMs = NowMs() + pollMs;
         }
 
@@ -2145,9 +2106,16 @@ int main(int argc, char** argv) {
         } catch (...) {
             status = BluetoothLEAdvertisementWatcherStatus::Aborted;
         }
-        if (penPairedHealthy || !active) {
+        if (penPairedHealthy || !target) {
             if (status == BluetoothLEAdvertisementWatcherStatus::Started) {
-                try { app->watcher.Stop(); } catch (...) {}
+                try {
+                    app->watcher.Stop();
+                } catch (winrt::hresult_error const& error) {
+                    app->logger.Error("event=watcher_stop_failed error=" +
+                                      Quote(winrt::to_string(error.message())));
+                    waitFailed = true;
+                    break;
+                }
                 watcherRunningSinceMs = 0;
             }
             continue;
@@ -2188,14 +2156,6 @@ int main(int argc, char** argv) {
 
     app->shuttingDown.store(true);
     app->logger.Info("event=stop");
-    if (app->deviceWatcherStarted) {
-        try {
-            app->deviceWatcher.Added(app->deviceAddedToken);
-            app->deviceWatcher.Updated(app->deviceUpdatedToken);
-            app->deviceWatcher.Stop();
-        } catch (...) {
-        }
-    }
     try {
         app->watcher.Received(app->receivedToken);
         app->watcher.Stopped(app->stoppedToken);

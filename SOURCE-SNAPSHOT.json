@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-13T03:24:15",
+  "generated_at": "2026-12-13T03:43:36",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 419,
@@ -1076,33 +1076,33 @@
     },
     {
       "path": "drivers/uke-pen/README.md",
-      "bytes": 5677,
-      "sha256": "b59e171b686743944c246e0b9babb3fb50253a70201d4af49c415adadd51c5d8"
+      "bytes": 6327,
+      "sha256": "5eb21b0484807724479bcbf5a5131ef71420e64ed535ab7d834d9b699850736c"
     },
     {
       "path": "drivers/uke-pen/autopair/package/AppxManifest.xml",
       "bytes": 2210,
-      "sha256": "0aeca100f0bee62fe3f360049bee4e7d54dae6994956f3956f49a7f3e2ff6918"
+      "sha256": "0e7e36265566856aba4e0fc561e424d47cee93efb9c55ee79d342a6057011f0b"
     },
     {
       "path": "drivers/uke-pen/autopair/portable/autopair_core.cpp",
-      "bytes": 17372,
-      "sha256": "1ad091877d83834a3c38bf4862175a45ae06b888dcacd96f1686c45e66e7c475"
+      "bytes": 17348,
+      "sha256": "714e4bc1f01b48bd06b7ff349863183ebf7637c4fc53f4c207ed62b0d97ccc13"
     },
     {
       "path": "drivers/uke-pen/autopair/portable/autopair_core.h",
-      "bytes": 10132,
-      "sha256": "9032fd0f07d27085102ef644fd1b8647d6bd6d6c692f8c3ae53a3e6bcc737fc0"
+      "bytes": 10257,
+      "sha256": "176c86b26379456ab646cfd3fc2196dc8bcf3a921b307b53bcac5fade397b20f"
     },
     {
       "path": "drivers/uke-pen/autopair/src/UkePenAutoPair.cpp",
-      "bytes": 91062,
-      "sha256": "d7ea8db5f8b49b3c132c0cfe7121da6f19042e357ecbe99369ab8edf26b97f47"
+      "bytes": 89540,
+      "sha256": "6ff7eeea321c04b12d3a6309b14c2b761aaa87c5cf32574f8622416c5f95c32e"
     },
     {
       "path": "drivers/uke-pen/autopair/tests/autopair_host_test.cpp",
-      "bytes": 42630,
-      "sha256": "727fec6a71f93c234935ff837ba39fa5236f437a4c5ab17964c13f201b5d2506"
+      "bytes": 44011,
+      "sha256": "12ab4628f5d6aa7c14af317411c3936de0d94078849fc23ed6d58683e26476e1"
     },
     {
       "path": "drivers/uke-pen/bridge/UkePanelCapture.c",

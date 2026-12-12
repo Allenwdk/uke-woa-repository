@@ -355,10 +355,8 @@ Decision AutoPairCore::HandleMatch(const MatchResult& match,
         return idle;
 
     case Phase::Paired:
-        if (nowMs >= nextActionAtMs_) {
-            return BeginProbe(nowMs, false, match.kind, match.rotated);
-        }
-        return idle;
+        if (WaitingForRecheck(nowMs)) return idle;
+        return BeginProbe(nowMs, false, match.kind, match.rotated);
 
     case Phase::Exhausted:
         if (nowMs >= nextActionAtMs_) {

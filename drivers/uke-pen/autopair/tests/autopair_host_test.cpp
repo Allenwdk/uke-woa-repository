@@ -522,6 +522,37 @@ void TestInitialSightingAndPairFlow() {
     CHECK(core.phase() == Phase::Paired);
 }
 
+void TestQuietPairedIntervals() {
+    AutoPairCore core(MakeConfig());
+    Presence dock;
+    dock.address = kPenAddress;
+    dock.trustedAttach = dock.attachReported = dock.attached = true;
+    dock.timestampMs = 1000;
+    CHECK(!core.WaitingForRecheck(dock.timestampMs));
+    CHECK(core.OnPresence(dock).action == Action::ProbePairingState);
+    CHECK(core.OnPairingState(true, 1100, true).action == Action::VerifyHid);
+    CHECK(!core.OnHidVerification(true, 1200).degraded);
+    CHECK(core.WaitingForRecheck(11200));
+    CHECK(core.WaitingForRecheck(301199));
+    CHECK(!core.WaitingForRecheck(301200));
+
+    dock.timestampMs = 301200;
+    CHECK(core.OnPresence(dock).action == Action::ProbePairingState);
+    CHECK(core.OnPairingState(true, 301300, true).action == Action::VerifyHid);
+    CHECK(core.OnHidVerification(false, 301400).degraded);
+    CHECK(core.WaitingForRecheck(361399));
+    CHECK(!core.WaitingForRecheck(361400));
+
+    // A different dock identity must not inherit the previous pen's delay.
+    CHECK(!core.SetTargetAddress(kPenAddress));
+    CHECK(core.WaitingForRecheck(310000));
+    CHECK(core.SetTargetAddress(kRotatedAddress));
+    dock.address = kRotatedAddress;
+    dock.timestampMs = 310000;
+    CHECK(!core.WaitingForRecheck(dock.timestampMs));
+    CHECK(core.OnPresence(dock).action == Action::ProbePairingState);
+}
+
 void TestAlreadyPairedAndRecheck() {
     AutoPairCore core(MakeConfig());
 
@@ -1067,6 +1098,7 @@ int main() {
     TestPresenceMatching();
     TestInitialSightingAndPairFlow();
     TestPairedSightingDoesNotStartAnotherPair();
+    TestQuietPairedIntervals();
     TestAlreadyPairedAndRecheck();
     TestRetainedBonds();
     TestProbeFailureAndTimeout();

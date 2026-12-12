@@ -126,8 +126,7 @@ struct MatchResult {
 MatchResult MatchAdvertisement(const PenIdentity& identity,
                                const Advertisement& ad);
 
-/* A presence event is produced by the periodic device poll, the device watcher
- * or the charger pen-property reader; it does not require an advertisement. */
+/* A dock event or an address lookup can find a pen without an advertisement. */
 struct Presence {
     std::uint64_t address{0};
     std::int64_t timestampMs{0};
@@ -227,6 +226,10 @@ public:
     bool SetTargetAddress(std::uint64_t newAddress);
     void Reset();
 
+    // Check before starting WinRT resolution as well as when it completes.
+    bool WaitingForRecheck(std::int64_t nowMs) const {
+        return phase_ == Phase::Paired && nowMs < nextActionAtMs_;
+    }
     Phase phase() const { return phase_; }
     std::uint32_t attempts() const { return attempts_; }
     std::int64_t nextRetryAtMs() const { return nextActionAtMs_; }
