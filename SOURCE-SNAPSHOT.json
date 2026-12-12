@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T19:30:10",
+  "generated_at": "2026-12-12T19:35:14",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 418,
@@ -186,8 +186,8 @@
     },
     {
       "path": "docs/zh-CN/uke-wpss-s4-review.md",
-      "bytes": 30472,
-      "sha256": "e57e1593b8e76e0f6e406615a3303423397fbd18a7d83c9125f29d4dc874d520"
+      "bytes": 31228,
+      "sha256": "a046b79a408a1b4b274844d3e8a817beec140a142ae01c7524e02cb41c143106"
     },
     {
       "path": "drivers/common/build.py",
@@ -1807,12 +1807,12 @@
     {
       "path": "drivers/uke-wpss/inf/uke_wpss.inf",
       "bytes": 2117,
-      "sha256": "35414457628d56680adaa7e7394343b5b360ef041037a7cdb7df02078a5f63d8"
+      "sha256": "ef802161da7cb1bcf31f6c05351af9260dc061d22946d058fed1ad6a41f27b24"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss.c",
-      "bytes": 230160,
-      "sha256": "c295cb1ee90091b7483ef5ebd47d2b5c03f430ae30569790a6dc29f673c42fbd"
+      "bytes": 231102,
+      "sha256": "f96f8f3d9aa77e9e48a5f2f890bd2e34686d95421b0b0bc2734e51d53fa9e660"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_ce.c",
@@ -1856,8 +1856,8 @@
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_internal.h",
-      "bytes": 10582,
-      "sha256": "242dcb06f190c5682721158d157311e964db426c4460c0c25c86f578d050bed7"
+      "bytes": 10601,
+      "sha256": "a8717b7073e41a845423502b85f2eabe481dd1a62df9d2d1a181ca82ce4d4e18"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_lifecycle.h",

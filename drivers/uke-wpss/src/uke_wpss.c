@@ -2702,6 +2702,7 @@ static UINT32 UkeWpssQmiHookOnCap(_In_opt_ void *HookCtx, _In_ const UKE_QMI_CAP
         return 0U;
     }
 
+    UkeWpssRecord(ctx->Device, UkeLogQmiProgress, UKE_QMI_WLFW_CAP, ctx->QmiCtx->Diag.LastTxnId);
     if (ctx->PowerActive) {
         UINT32 rc = UkePowerApplyCprAndUnvoteSmpb3(&ctx->PowerCtx, CapInfo->CprVoltageMv, &effMv);
         ctx->LastCprEffectiveMv = effMv;
@@ -2754,6 +2755,24 @@ static UINT32 UkeWpssQmiHookOnDeviceInfo(_In_opt_ void *HookCtx, _In_ const UKE_
         InterlockedExchange(&ctx->BarMmioDisabled, 1L);
         return 1U;
     }
+    UkeWpssRecord(ctx->Device, UkeLogQmiProgress, UKE_QMI_WLFW_DEVICE_INFO, ctx->QmiCtx->Diag.LastTxnId);
+    return 0U;
+}
+
+/* Record the end of firmware readiness separately from mission mode.
+ * Some firmware signals calibration completion without a separate READY. */
+static UINT32 UkeWpssQmiHookOnFwReady(
+    _In_opt_ void *HookCtx, _In_ const UKE_QMI_CAP_INFO *CapInfo,
+    _In_ const UKE_QMI_DEVICE_INFO *DevInfo)
+{
+    PUKE_WPSS_CTX ctx = (PUKE_WPSS_CTX)HookCtx;
+    UNREFERENCED_PARAMETER(CapInfo);
+    UNREFERENCED_PARAMETER(DevInfo);
+    const UKE_QMI_DIAG *diag = &ctx->QmiCtx->Diag;
+    UkeWpssRecord(ctx->Device, UkeLogQmiProgress,
+        diag->FwReadyReceived ? UKE_QMI_WLFW_FW_READY_IND :
+        (diag->CalDoneReceived ? UKE_QMI_WLFW_CAL_DONE_IND : UKE_QMI_WLFW_FW_INIT_DONE_IND),
+        diag->LastTxnId);
     return 0U;
 }
 
@@ -2841,7 +2860,7 @@ static VOID UkeWpssExecuteF2bQmiMissionLocked(
     RtlZeroMemory(&hooks, sizeof(hooks));
     hooks.OnCapReceived    = UkeWpssQmiHookOnCap;
     hooks.OnDeviceInfo     = UkeWpssQmiHookOnDeviceInfo;
-    hooks.OnFwReady        = NULL;
+    hooks.OnFwReady        = UkeWpssQmiHookOnFwReady;
     hooks.OnPreMissionMode = NULL; /* CE init runs strictly AFTER WLFW_WLAN_MODE(MISSION) (hif_ipci_bus_configure parity) */
     hooks.HookCtx          = Ctx;
 
@@ -5180,7 +5199,7 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
 
     {
         const UKE_WPSS_DIAG_DWORD fresh[] = {
-            { L"WifiDriverVer", 0x02002507U },
+            { L"WifiDriverVer", 0x02002509U },
             { L"WifiInstanceLo", (ULONG)ctx->Instance },
             { L"WifiInstanceHi", (ULONG)(ctx->Instance >> 32U) },
             { L"WifiD0Number", ctx->Life.D0 },
