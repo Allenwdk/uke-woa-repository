@@ -169,6 +169,11 @@ typedef struct {
 typedef struct _UKE_WPSS_CTX {
     WDFDEVICE               Device;
     WDFWAITLOCK             Lock;
+    HANDLE                  PasHandle;
+    PKEVENT                 PasEvent;
+    ULONG                   PasWaitUs;
+    NTSTATUS                PasGateStatus;
+    BOOLEAN                 PasPending;
 
     /* Set while an F2B shutdown owns the stack (ctx->Lock may be dropped across
      * the PAS_SHUTDOWN SMC); BootStack/Poll must not touch a half-torn stack.
@@ -626,7 +631,7 @@ VOID UkeWpssReportResumeFailure(WDFDEVICE Device, ULONG Attempt, NTSTATUS Reason
     BOOLEAN claimed;
     KeAcquireSpinLock(&ctx->LifeLock, &irql);
     claimed = !ctx->Surprise && !ctx->CancelIo && !ctx->ShutdownIncomplete &&
-              !ctx->ShutdownInProgress && !UkeWifiCommandsQuiescing(Device) &&
+              !ctx->PasPending && !ctx->ShutdownInProgress && !UkeWifiCommandsQuiescing(Device) &&
               UkeLifeClaimRecovery(&ctx->Life, Attempt);
     KeReleaseSpinLock(&ctx->LifeLock, irql);
     if (claimed) {
@@ -1161,6 +1166,56 @@ static PVOID UkeAllocContigSpecify(
     return va;
 }
 
+/* Shared with the Adreno 732 ZAP loader. Auto-reset grants one owner.
+ * The secure processor can park a concurrent PAS_INIT_IMAGE with its buffer
+ * still assigned. Cover the complete image transaction, never SMP2P or QMI. */
+static UINT32 UkeKernelAcquirePas(void *UserCtx, UINT32 TimeoutMs)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\KernelObjects\\UkePasImage");
+    PUKE_WPSS_CTX ctx = (PUKE_WPSS_CTX)UserCtx;
+    LARGE_INTEGER timeout;
+    UINT64 start = KeQueryInterruptTime();
+    NTSTATUS status;
+
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !ctx->PasHandle);
+    ctx->PasWaitUs = 0U;
+    ctx->PasGateStatus = STATUS_DEVICE_BUSY;
+    if (ctx->PasPending || ctx->Surprise) {
+        return UKE_PIL_ERR_PAS_GATE;
+    }
+    ctx->PasEvent = IoCreateSynchronizationEvent(&name, &ctx->PasHandle);
+    if (!ctx->PasEvent) {
+        ctx->PasGateStatus = STATUS_INSUFFICIENT_RESOURCES;
+        return UKE_PIL_ERR_PAS_GATE;
+    }
+    timeout.QuadPart = UkeWpssMakeRelativeTimeout(TimeoutMs);
+    status = KeWaitForSingleObject(ctx->PasEvent, Executive, KernelMode, FALSE, &timeout);
+    ctx->PasWaitUs = (ULONG)((KeQueryInterruptTime() - start) / 10ULL);
+    if (status == STATUS_SUCCESS && !ctx->Surprise) {
+        ctx->PasGateStatus = STATUS_SUCCESS;
+        return UKE_PIL_OK;
+    }
+    if (status == STATUS_SUCCESS) {
+        KeSetEvent(ctx->PasEvent, IO_NO_INCREMENT, FALSE);
+        status = STATUS_DEVICE_REMOVED;
+    }
+    ctx->PasGateStatus = status == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : status;
+    ZwClose(ctx->PasHandle);
+    ctx->PasHandle = NULL;
+    ctx->PasEvent = NULL;
+    return UKE_PIL_ERR_PAS_GATE;
+}
+
+static void UkeKernelReleasePas(void *UserCtx)
+{
+    PUKE_WPSS_CTX ctx = (PUKE_WPSS_CTX)UserCtx;
+    NT_ASSERT(ctx->PasHandle && ctx->PasEvent);
+    KeSetEvent(ctx->PasEvent, IO_NO_INCREMENT, FALSE);
+    ZwClose(ctx->PasHandle);
+    ctx->PasHandle = NULL;
+    ctx->PasEvent = NULL;
+}
+
 static UINT32 UkeKernelAllocMetaBuf(
     _In_opt_ void *UserCtx,
     _In_ UINT32 Size,
@@ -1197,9 +1252,15 @@ static void UkeKernelFreeMetaBuf(
 )
 {
     ULONG allocSize = (Size + 4095U) & ~4095U;
-    UNREFERENCED_PARAMETER(UserCtx);
+    PUKE_WPSS_CTX ctx = (PUKE_WPSS_CTX)UserCtx;
     UNREFERENCED_PARAMETER(Pa);
 
+    if (ctx->PilCtx.Diag.SmcPending) {
+        /* Firmware still owns these pages. Like unconfirmed DMA, quarantine
+         * them until reboot instead of returning them to the zero page list. */
+        ctx->PasPending = TRUE;
+        return;
+    }
     if (Va != NULL && allocSize > 0U) {
         MmFreeContiguousMemorySpecifyCache(Va, allocSize, MmNonCached);
     }
@@ -2300,6 +2361,8 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
     pilOps.SmcInvoke      = NULL;
 #endif
     pilOps.DcCivacRange   = UkeKernelDcCivacRange;
+    pilOps.AcquirePas     = UkeKernelAcquirePas;
+    pilOps.ReleasePas     = UkeKernelReleasePas;
     pilOps.AllocMetaBuf   = UkeKernelAllocMetaBuf;
     pilOps.FreeMetaBuf    = UkeKernelFreeMetaBuf;
     pilOps.MapPilRam      = UkeKernelMapPilRam;
@@ -2326,6 +2389,8 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
         UkeWpssWifiWriteDiag(L"WifiBootWdogBaseline", (ULONG)baseline);
     }
     err = UkePilBoot(&Ctx->PilCtx, fw->Mdt, fw->MdtSize);
+    UkeWpssWifiWriteDiag(L"WifiBootPasWaitUs", Ctx->PasWaitUs);
+    UkeWpssWifiWriteDiag(L"WifiBootPasGate", (ULONG)Ctx->PasGateStatus);
     UkeWpssRecord(Ctx->Device, UkeLogPas, (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R0,
                   (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R1);
     UkeWpssWifiWriteDiag(L"WifiBootPasR0", (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R0);
@@ -3821,7 +3886,16 @@ static VOID UkeWpssExecuteF2bShutdown(
     /* 4b. PAS_SHUTDOWN(6) only after a validated 0->1 stop-ack edge, and never
      * while holding ctx->Lock: the SMC can stall indefinitely inside EL3. */
     if (doPasShutdown && !Ctx->Surprise) {
-        Report->PilShutdownError = UkePilPasShutdown(&Ctx->PilCtx);
+        Ctx->PilCtx.PasStopBudgetMs = UkeWpssF2bPhaseMs(Deadline);
+        if (Ctx->PilCtx.PasStopBudgetMs == 0U) {
+            Report->PilShutdownError = UKE_WPSS_ERR_F2B_DEADLINE;
+            Report->Flags |= UKE_F2B_SD_FLAG_DEADLINE;
+        } else {
+            Report->PilShutdownError = UkePilPasShutdown(&Ctx->PilCtx);
+            if (Ctx->PilCtx.Diag.SmcPending) {
+                Ctx->PasPending = TRUE;
+            }
+        }
         UkeWpssRecord(Ctx->Device, UkeLogPasStop, (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R0,
                       (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R1);
     } else if (Report->PilShutdownError == UKE_PIL_ERR_STOP_ACK_STALE) {
@@ -5102,7 +5176,7 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
 
     {
         const UKE_WPSS_DIAG_DWORD fresh[] = {
-            { L"WifiDriverVer", 0x02002505U },
+            { L"WifiDriverVer", 0x02002506U },
             { L"WifiInstanceLo", (ULONG)ctx->Instance },
             { L"WifiInstanceHi", (ULONG)(ctx->Instance >> 32U) },
             { L"WifiD0Number", ctx->Life.D0 },
@@ -5187,7 +5261,9 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
         UkeWpssExecuteF2bPilBootLocked(ctx, pilRep);
         if (pilRep->ErrorCode != 0U) {
             UkeWpssWifiWriteDiag(L"WifiBootPilErr", pilRep->ErrorCode);
-            status = STATUS_DEVICE_HARDWARE_ERROR;
+            status = pilRep->ErrorCode == UKE_PIL_ERR_PAS_GATE ? ctx->PasGateStatus :
+                     pilRep->ErrorCode == UKE_PIL_ERR_CANCELLED ? STATUS_CANCELLED :
+                     STATUS_DEVICE_HARDWARE_ERROR;
             goto out;
         }
         /* PIL (PAS_AUTH_AND_RESET + firmware load) actually ran: this is the

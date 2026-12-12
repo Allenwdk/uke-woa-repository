@@ -74,6 +74,8 @@ extern "C" {
 #define UKE_SCM_PIL_PAS_SHUTDOWN        0x06U
 #define UKE_SCM_SVC_WAITQ              0x24U
 #define UKE_SCM_WAITQ_ACK              0x01U
+#define UKE_SCM_INTERRUPTED            1ULL
+#define UKE_SCM_WAITQ_SLEEP            2ULL
 #define UKE_SCM_WAITQ_WAKE             3ULL
 #define UKE_SCM_MAX_WAKE_ACKS          16U
 #define UKE_SCM_V2_EBUSY                (-12LL)
@@ -117,6 +119,8 @@ extern "C" {
 #define UKE_PIL_ERR_IPCC_NOT_MAPPED     21U
 #define UKE_PIL_ERR_STOP_TIMEOUT        22U
 #define UKE_PIL_ERR_STOP_ACK_STALE      23U /* stop-ack was already 1 before the request; no 0->1 edge */
+#define UKE_PIL_ERR_PAS_GATE           26U
+#define UKE_PIL_PAS_WAIT_MS            2000U
 #define UKE_PIL_ERR_CANCELLED           25U
 #define UKE_PIL_ERR_STOP_ACK_UNKNOWN    24U /* inbound 0x269 not visible before the request; pre-state unknown */
 
@@ -182,6 +186,8 @@ typedef struct _UKE_PIL_OPS {
 
     /* SMC64 invoker (UkeArmSmcccSmc on ARM64 kernel; mock in host test) */
     UKE_SMC_INVOKER_FN SmcInvoke;
+    UINT32 (*AcquirePas)(void *UserCtx, UINT32 TimeoutMs);
+    void   (*ReleasePas)(void *UserCtx);
 
     /* D-cache clean+invalidate to PoC (UkeArmDcCivacRange on ARM64 kernel) */
     void   (*DcCivacRange)(void *UserCtx, void *Va, UINT64 Length);
@@ -221,6 +227,7 @@ typedef struct _UKE_PIL_DIAG {
     UINT32         TotalBytesZeroed;
     UINT32         SmcEbusyRetries;
     UINT32         SmcWakeAcks;
+    UINT32         SmcPending;
     UINT32         LastWakeQueue;
     UINT32         LastWakeFlags;
     UKE_SMC_RESULT LastSmcResult;
@@ -242,6 +249,7 @@ typedef struct _UKE_PIL_CTX {
     UINT32             IpccSize;
 
     UKE_PIL_OPS        Ops;
+    UINT32             PasStopBudgetMs;
     UINT32             BootTimeoutMs;   /* default 5000 ms */
     /* PAS accepted AUTH_AND_RESET and has not confirmed SHUTDOWN. */
     UINT32 FirmwareRunning;

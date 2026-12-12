@@ -1234,6 +1234,9 @@ UINT32 UkePilSmcCall(
 
         ctx->Ops.SmcInvoke(fn64, paramId, arg0, arg1, arg2, 0ULL, &res);
         ctx->Diag.LastSmcResult = res;
+        ctx->Diag.SmcPending = res.R0 == UKE_SCM_INTERRUPTED ||
+            res.R0 == UKE_SCM_WAITQ_SLEEP || res.R0 == UKE_SCM_WAITQ_WAKE ||
+            (wakes && (INT64)res.R0 == UKE_SCM_V2_EBUSY);
         if (outRes != 0) {
             *outRes = res;
         }
@@ -1304,7 +1307,7 @@ static UINT32 UkePilPrepareGlink(UKE_PIL_CTX *ctx, UINT32 *descOffset)
     return UKE_PIL_OK;
 }
 
-UINT32 UkePilBoot(
+static UINT32 UkePilStartImage(
     UKE_PIL_CTX *ctx,
     const UINT8 *mdtData,
     UINT32 mdtSize
@@ -1316,12 +1319,7 @@ UINT32 UkePilBoot(
     volatile UINT8 *pilRamVa = 0;
     UKE_SMC_RESULT smcRes;
     UINT32 err;
-    UINT32 bootTimeoutMs;
     UINT32 glinkDesc = 0U;
-    UINT64 fallbackUs = 0ULL;
-    UINT64 startUs;
-    UINT64 deadlineUs;
-    UINT64 readyTimeUs = 0ULL;
 
     if (ctx == 0 || ctx->FirmwareRunning != 0U || mdtData == 0 || mdtSize < 52U ||
         ctx->Ops.SmcInvoke == 0 ||
@@ -1460,6 +1458,37 @@ UINT32 UkePilBoot(
     }
 
     ctx->FirmwareRunning = 1U;
+
+    return UKE_PIL_OK;
+}
+
+UINT32 UkePilBoot(UKE_PIL_CTX *ctx, const UINT8 *mdtData, UINT32 mdtSize)
+{
+    UINT32 err;
+    UINT32 bootTimeoutMs;
+    UINT32 glinkDesc = 0U;
+    UINT64 fallbackUs = 0ULL;
+    UINT64 startUs;
+    UINT64 deadlineUs;
+    UINT64 readyTimeUs = 0ULL;
+
+    if (!ctx || !ctx->Ops.AcquirePas || !ctx->Ops.ReleasePas || ctx->FirmwareRunning) {
+        return UkePilFail(ctx, 10U, UKE_PIL_ERR_INVALID_PARAM);
+    }
+    err = ctx->Ops.AcquirePas(ctx->Ops.UserCtx, UKE_PIL_PAS_WAIT_MS);
+    if (err != UKE_PIL_OK) {
+        return UkePilFail(ctx, 24U, err);
+    }
+    if (ctx->Ops.Cancelled && ctx->Ops.Cancelled(ctx->Ops.UserCtx)) {
+        ctx->Ops.ReleasePas(ctx->Ops.UserCtx);
+        return UkePilFail(ctx, 24U, UKE_PIL_ERR_CANCELLED);
+    }
+    err = UkePilStartImage(ctx, mdtData, mdtSize);
+    ctx->Ops.ReleasePas(ctx->Ops.UserCtx);
+    if (err != UKE_PIL_OK) {
+        return err;
+    }
+    glinkDesc = ctx->PreparedDesc;
 
     /* Step 10: Wait up to 5000 ms for inbound SMP2P 0x269 "slave-kernel" ready & handover */
     bootTimeoutMs = (ctx->BootTimeoutMs == 0U || ctx->BootTimeoutMs > UKE_PIL_BOOT_TIMEOUT_MS)
@@ -1702,6 +1731,15 @@ UINT32 UkePilPasShutdown(UKE_PIL_CTX *ctx)
         return UkePilFail(ctx, 33U, UKE_PIL_ERR_STOP_TIMEOUT);
     }
 
+    if (!ctx->Ops.AcquirePas || !ctx->Ops.ReleasePas) {
+        return UkePilFail(ctx, 30U, UKE_PIL_ERR_INVALID_PARAM);
+    }
+    err = ctx->Ops.AcquirePas(ctx->Ops.UserCtx,
+        ctx->PasStopBudgetMs && ctx->PasStopBudgetMs < UKE_PIL_PAS_WAIT_MS
+            ? ctx->PasStopBudgetMs : UKE_PIL_PAS_WAIT_MS);
+    if (err != UKE_PIL_OK) {
+        return UkePilFail(ctx, 34U, err);
+    }
     err = UkePilSmcCall(
         ctx,
         UKE_SCM_PIL_PAS_SHUTDOWN,
@@ -1711,6 +1749,7 @@ UINT32 UkePilPasShutdown(UKE_PIL_CTX *ctx)
         0ULL,
         &smcRes
     );
+    ctx->Ops.ReleasePas(ctx->Ops.UserCtx);
     if (err != UKE_PIL_OK) {
         return UkePilFail(ctx, 31U, UKE_PIL_ERR_SMC_SHUTDOWN);
     }

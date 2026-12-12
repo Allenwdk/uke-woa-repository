@@ -736,6 +736,9 @@ typedef struct _MOCK_PIL_ENV {
     int    AuthEbusyLeft;
     int    SuppressStopAck;
     int    FailPasShutdown;
+    UINT32 GateOwned;
+    UINT32 GateBusy;
+    UINT32 GateEntries;
     UINT32 RejectPasCommand;
     UINT32 WakeCommand;
     UINT32 WakeCount;
@@ -828,7 +831,27 @@ static UINT32 MockPilReadSeg(void *ctx, UINT32 segIdx, UINT8 *dst, UINT32 expect
 
 static void MockPilOnHandover(void *ctx)
 {
+    CHECK(!((MOCK_PIL_ENV *)ctx)->GateOwned, "handover never blocks other PAS clients");
     ((MOCK_PIL_ENV *)ctx)->HandoverCallbackRan = 1;
+}
+
+static UINT32 MockAcquirePas(void *user, UINT32 timeoutMs)
+{
+    MOCK_PIL_ENV *env = (MOCK_PIL_ENV *)user;
+    CHECK(!env->GateOwned && timeoutMs && timeoutMs <= UKE_PIL_PAS_WAIT_MS, "bounded PAS exclusion");
+    if (env->GateBusy) {
+        return UKE_PIL_ERR_PAS_GATE;
+    }
+    ++env->GateEntries;
+    env->GateOwned = 1U;
+    return UKE_PIL_OK;
+}
+
+static void MockReleasePas(void *user)
+{
+    MOCK_PIL_ENV *env = (MOCK_PIL_ENV *)user;
+    CHECK(env->GateOwned && !env->MetaPinned && !env->PilRamMapped, "release after metadata retirement");
+    env->GateOwned = 0U;
 }
 
 static void MockPilSmcInvoker(
@@ -1022,6 +1045,8 @@ static void TestF2bPil(void)
     ops.GetTimeUs     = MockPilGetTimeUs;
     ops.IpccKick      = MockPilIpccKick;
     ops.SmcInvoke     = MockPilSmcInvoker;
+    ops.AcquirePas    = MockAcquirePas;
+    ops.ReleasePas    = MockReleasePas;
     ops.DcCivacRange  = MockPilDcCivac;
     ops.AllocMetaBuf  = MockPilAllocMeta;
     ops.FreeMetaBuf   = MockPilFreeMeta;
@@ -1045,7 +1070,12 @@ static void TestF2bPil(void)
     CHECK(plan.Segments[1].Index == 11U && plan.Segments[1].NeedsFile == 0U, "seg 11 marked BSS no-file");
 
     UkePilCtxInit(&pil, smem, UKE_WPSS_SMEM_SPAN, tcsr, 0x1000U, ipcc, 0x1000U, &ops);
+    env.GateBusy = 1U;
+    CHECK(UkePilBoot(&pil, mdt, mdtSz) == UKE_PIL_ERR_PAS_GATE && !env.GateEntries &&
+          !env.MetaPinned && env.AuthEbusyLeft == 2, "busy GPU prevents PAS and metadata allocation");
+    env.GateBusy = 0U;
     err = UkePilBoot(&pil, mdt, mdtSz);
+    CHECK(!env.GateOwned && env.GateEntries == 1U, "one gate per firmware image");
     CHECK(err == UKE_PIL_OK && pil.FirmwareRunning == 1U, "successful PIL boot retains firmware ownership");
     CHECK(env.Seg11Opened == 0, "seg 11 never attempted file open");
     CHECK(env.DcCivacCalledBeforeAuth == 1, "DcCivacRange called before PAS_AUTH_AND_RESET");
@@ -1197,6 +1227,11 @@ static void TestF2bPil(void)
           "PAS failure after a valid StopAck keeps firmware ownership");
     env.FailPasShutdown = 0;
 
+    env.GateBusy = 1U;
+    pil.Diag.StopAckReceived = 1U;
+    CHECK(UkePilPasShutdown(&pil) == UKE_PIL_ERR_PAS_GATE && pil.FirmwareRunning &&
+          !env.GateOwned, "busy gate keeps PAS ownership after stop ack");
+    env.GateBusy = 0U;
     env.RejectPasCommand = UKE_SCM_PIL_PAS_SHUTDOWN;
     pil.Diag.StopAckReceived = 1U;
     CHECK(UkePilPasShutdown(&pil) == UKE_PIL_ERR_SMC_SHUTDOWN &&
@@ -1242,7 +1277,7 @@ static void TestF2bPil(void)
         env.AckBusy = 1U;
         err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
         CHECK(err == UKE_PIL_OK && !result.R0 && !result.R1 &&
-              env.WakeRequests == 1U && env.WakeAcks == 2U && !env.AckBusy,
+              env.WakeRequests == 1U && env.WakeAcks == 2U && !env.AckBusy && !pil.Diag.SmcPending,
               "WAITQ_WAKE chain with busy ACK does not replay PAS");
         env.WakeCount = 1U;
         env.AckRejected = 1U;
@@ -1253,7 +1288,7 @@ static void TestF2bPil(void)
         env.WaitSleep = 1U;
         env.WakeCount = 1U;
         err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
-        CHECK(err != UKE_PIL_OK && result.R0 == 2U && env.WakeAcks == 3U,
+        CHECK(err != UKE_PIL_OK && result.R0 == 2U && pil.Diag.SmcPending && env.WakeAcks == 3U,
               "unsignalled WAITQ_SLEEP never acknowledged as a wake");
         env.WaitSleep = 0U;
         env.WakeCount = 100U;

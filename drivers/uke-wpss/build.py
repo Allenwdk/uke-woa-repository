@@ -471,7 +471,8 @@ def check_release_failsafe_semantics() -> None:
                            "poll thread could not be stopped")
 
     pil_boot = extract_c_function(pil, r"UINT32\s+UkePilBoot\s*\(")
-    if "UKE_SCM_PIL_PAS_SHUTDOWN" in pil_boot:
+    pil_image = extract_c_function(pil, r"UINT32\s+UkePilStartImage\s*\(")
+    if "UKE_SCM_PIL_PAS_SHUTDOWN" in pil_boot + pil_image:
         raise RuntimeError("UkePilBoot must not issue PAS_SHUTDOWN on the auth/reset failure path")
 
     pil_stop = extract_c_function(pil, r"UINT32\s+UkePilStop\s*\(")
