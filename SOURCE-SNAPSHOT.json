@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-13T01:07:54",
+  "generated_at": "2026-12-13T01:16:12",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 418,
@@ -1266,8 +1266,8 @@
     },
     {
       "path": "drivers/uke-ppm-pep/README.md",
-      "bytes": 4020,
-      "sha256": "7f67b9ec32b8770991eb71653416855555064e2deaadf2c3343ac641a9a57c79"
+      "bytes": 5080,
+      "sha256": "7cfad7890b69778df424d4ab5f612fe327d2660a2726565c59f0104407f63b41"
     },
     {
       "path": "drivers/uke-ppm-pep/build.py",
@@ -1286,23 +1286,23 @@
     },
     {
       "path": "drivers/uke-ppm-pep/src/uke_ppm_idle.h",
-      "bytes": 1995,
-      "sha256": "e384bbc929a560db2709eccf3e2db9fc3541589956e6d49f0312198c11e602c1"
+      "bytes": 2561,
+      "sha256": "24799d4832d9e4811adb9a3ce4e54ce36376b30485893f5db8456394745ec7d9"
     },
     {
       "path": "drivers/uke-ppm-pep/src/uke_ppm_pep.c",
-      "bytes": 62795,
-      "sha256": "34dc75923c802a55a557bf20d5350bb31465163f586f1dc5b18e296c38afcfe5"
+      "bytes": 71315,
+      "sha256": "37687aeba96bb7bc971d54fa0eef71dd5d4249e39d47c35ea331bd333328a06a"
     },
     {
       "path": "drivers/uke-ppm-pep/tests/uke_ppm_pep_host_test.c",
-      "bytes": 10458,
-      "sha256": "826a1c1c3c16e03355acfba8a98d955e0cf38263aa7e3ebe55e4de03a423e80a"
+      "bytes": 10940,
+      "sha256": "eeadb6cfc60a04a21fbfe7ea835b513700388f51352bd36e96db16f7a1a3695a"
     },
     {
       "path": "drivers/uke-ppm-pep/uke_ppm_pep.inf",
       "bytes": 14159,
-      "sha256": "062ef6d6eae1b9f9add92d9f697886a1ec7e52bbfe5c5cb815ec7518ad0189a9"
+      "sha256": "530e87f441c3d0812234d6c48164176056e9058971d9dca7393098b300f29d46"
     },
     {
       "path": "drivers/uke-qtee/README.md",

@@ -47,9 +47,13 @@ SM7675 原生 Windows PPM PEP（`PoFxRegisterPlugin`）驱动，直接基于三�
 
 PEP 返回 `OverrideLpiStates=FALSE`。置位该字段需要另行实现 `LPI_PROCESSOR_STATES` 和 `LPI_COORDINATED_STATES` 描述符，常规固件保持 `_LPI` 关闭以使用已实现的 PPM 协议。
 
-配置和诊断位于对应服务的 `Parameters`。低功耗快路径只更新内存计数，工作项在系统电源通知和首次协调 WFI 后发布注册表快照。用 `PlatformStateResidencyUs`、`DripsEntryCount`、`DripsExitCount` 检查 PEP 协调状态活动。Windows 对 SW DRIPS、Directed DRIPS 和 HW DRIPS 的统计以 SleepStudy 为准。
+配置和诊断位于对应服务的 `Parameters`。低功耗快路径只更新内存计数，系统进入通知只记内存计数。恢复时由 CPU0 请求一次被动级快照，解除电池熄屏限制时也会发布快照。用 `PlatformStateResidencyUs`、`DripsEntryCount`、`DripsExitCount` 检查 PEP 协调状态活动。Windows 对 SW DRIPS、Directed DRIPS 和 HW DRIPS 的统计以 SleepStudy 为准。
 
 `CsEnterCount` 和 `CsExitCount` 记录 PEP 收到的 S0 系统目标通知边沿。`SystemEnterCount` 和 `SystemResumeCount` 记录全部系统目标通知。DPM 为已知设备同步确认 D-state 通知。`RequireRtcD3=1` 对已注册的 RTC 增加 D3 条件，`ActiveDeviceVetoMask` 的 bit 2 表示 RTC 仍活跃。EPSS 请求继续由 Windows 性能策略管理。
+
+1.0.0.8 在电池供电且控制台显示器关闭时，通过 PoFx 的 `GUID_PPM_PERF_CONSTRAINT_CHANGE` 请求每个已启动 CPU 重新查询性能限制。仅对有效硬件 LUT 报告 `PERFORMANCE_LIMIT_POWER`，上限取各簇的最低非线性频率。亮屏、屏幕调暗或接通外部电源会撤销该限制。不会直接覆盖实时 EPSS 目标。此条件也包括未进入现代待机的电池熄屏时段。
+
+`BudgetEntries/Exits` 记录该条件的边沿。`ConstraintSent/Failed/Status` 记录发出的刷新请求数、失败数和最近一次错误。`BudgetQueries` 记录在限制期间返回的约束数。`BudgetReadbackMask` 为最近一次限制期间读回达到该频率或更低的簇位图，`BudgetWrites` 为这类写入的累计次数。快照只记录发布当时的计数。`PlatformQueries/Tests/Vetoes/Prepares/Rejected` 分别记录平台状态查询、测试、测试否决、准备和执行路径拒绝次数。上述计数均不表示已进入硬件深睡。
 
 Pad 7 DTB 的 `0x40000003`、`0x40000004` 和簇状态 `0x41000044`、`0x41001344`、`0x4100B344` 均为 PSCI 扩展格式的 power-down。CPU 状态带 `local-timer-stop`。为这些状态接入 Windows HAL 恢复入口、GIC／定时器恢复和已验证的 PDC 唤醒链后，才可发布深态。当前 `PsciCpuIdleAvailable=0`。
 

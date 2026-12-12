@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 #pragma warning(push)
 #pragma warning(disable: 4068 4201 4214 4324)
+#include <initguid.h>
 #include <ntddk.h>
 #include <pepfx.h>
 #pragma warning(pop)
 
 #include "uke_ppm_idle.h"
 #include "../../uke-soc-arb/src/uke_soc_arb_sleep_if.h"
-#include <initguid.h>
 #include "../../common/include/uke/soc_arb_if.h"
 
 #ifndef PNP_DEVICE_NOT_DISABLEABLE
@@ -20,6 +20,8 @@
 typedef struct _UKE_PPM_DEVICE_EXT {
     PDEVICE_OBJECT Self;
     PDEVICE_OBJECT LowerDevice;
+    PVOID DisplayRegistration;
+    PVOID SourceRegistration;
 } UKE_PPM_DEVICE_EXT, *PUKE_PPM_DEVICE_EXT;
 
 typedef struct _UKE_PPM_DOMAIN {
@@ -93,7 +95,11 @@ typedef struct _UKE_PPM_STATE {
 
     WORK_QUEUE_ITEM       TelemetryWorkItem;
     KDPC                  TelemetryDpc;
-    volatile LONG         FirstPlatformExitFlushed;
+    volatile LONG         PlatformQueries;
+    volatile LONG         PlatformTests;
+    volatile LONG         PlatformVetoes;
+    volatile LONG         PlatformRejected;
+    volatile LONG         PlatformPrepares;
     ULONG                 EnableWfiIdle;
     ULONG                 RequireRtcD3;
     ULONG                 EnableRpmhSleepSet;
@@ -128,6 +134,16 @@ typedef struct _UKE_PPM_STATE {
     volatile LONG         PerfSetCount;
     volatile LONG         PerfSetStateCount;
     volatile LONG         PerfCheckCount;
+    volatile LONG         BudgetFlags;
+    volatile LONG         BudgetEntries;
+    volatile LONG         BudgetExits;
+    volatile LONG         ConstraintPending;
+    volatile LONG         ConstraintSent;
+    volatile LONG         ConstraintFailed;
+    volatile LONG         ConstraintStatus;
+    volatile LONG         BudgetQueries;
+    volatile LONG         BudgetWrites;
+    volatile LONG         BudgetReadbackMask;
 } UKE_PPM_STATE;
 
 static UKE_PPM_STATE g_UkePpm;
@@ -422,6 +438,12 @@ static VOID UkePpmFlushRuntimeTelemetry(VOID)
     (void)ZwSetValueKey(paramsKey, &residencyName, 0, REG_QWORD, &residencyUs, sizeof(residencyUs));
     UkePpmWriteParamDword(paramsKey, L"TrackedDeviceMask", trackedMask);
     UkePpmWriteParamDword(paramsKey, L"ActiveDeviceVetoMask", UkePpmDeviceVetoes());
+    UkePpmWriteParamDword(paramsKey, L"PlatformQueries", (ULONG)g_UkePpm.PlatformQueries);
+    UkePpmWriteParamDword(paramsKey, L"PlatformTests", (ULONG)g_UkePpm.PlatformTests);
+    UkePpmWriteParamDword(paramsKey, L"PlatformVetoes", (ULONG)g_UkePpm.PlatformVetoes);
+    UkePpmWriteParamDword(paramsKey, L"PlatformRejected", (ULONG)g_UkePpm.PlatformRejected);
+    UkePpmWriteParamDword(paramsKey, L"PlatformPrepares", (ULONG)g_UkePpm.PlatformPrepares);
+    /* Legacy keys count coordinated WFI only. No hardware residency is inferred. */
     UkePpmWriteParamDword(paramsKey, L"DripsEntryCount", (ULONG)g_UkePpm.PlatformEntries);
     UkePpmWriteParamDword(paramsKey, L"DripsExitCount", (ULONG)g_UkePpm.PlatformExits);
     UkePpmWriteParamDword(paramsKey, L"CsEnterCount", (ULONG)g_UkePpm.CsEntries);
@@ -444,6 +466,15 @@ static VOID UkePpmFlushRuntimeTelemetry(VOID)
     UkePpmWriteParamDword(paramsKey, L"PerfSetCnt", (ULONG)g_UkePpm.PerfSetCount);
     UkePpmWriteParamDword(paramsKey, L"PerfSetStateCnt", (ULONG)g_UkePpm.PerfSetStateCount);
     UkePpmWriteParamDword(paramsKey, L"PerfCheckCnt", (ULONG)g_UkePpm.PerfCheckCount);
+    UkePpmWriteParamDword(paramsKey, L"BudgetFlags", (ULONG)g_UkePpm.BudgetFlags);
+    UkePpmWriteParamDword(paramsKey, L"BudgetEntries", (ULONG)g_UkePpm.BudgetEntries);
+    UkePpmWriteParamDword(paramsKey, L"BudgetExits", (ULONG)g_UkePpm.BudgetExits);
+    UkePpmWriteParamDword(paramsKey, L"ConstraintSent", (ULONG)g_UkePpm.ConstraintSent);
+    UkePpmWriteParamDword(paramsKey, L"ConstraintFailed", (ULONG)g_UkePpm.ConstraintFailed);
+    UkePpmWriteParamDword(paramsKey, L"ConstraintStatus", (ULONG)g_UkePpm.ConstraintStatus);
+    UkePpmWriteParamDword(paramsKey, L"BudgetQueries", (ULONG)g_UkePpm.BudgetQueries);
+    UkePpmWriteParamDword(paramsKey, L"BudgetReadbackMask", (ULONG)g_UkePpm.BudgetReadbackMask);
+    UkePpmWriteParamDword(paramsKey, L"BudgetWrites", (ULONG)g_UkePpm.BudgetWrites);
 
     for (d = 0U; d < UKE_EPSS_DOMAIN_COUNT; ++d) {
         UKE_PPM_DOMAIN *dom = &g_UkePpm.Domains[d];
@@ -767,6 +798,11 @@ static VOID UkePpmApplyTargetIndex(
         UkePpmAtomicUpdateMin(&Dom->MinHwFreqMhz, readbackFreq);
         UkePpmAtomicUpdateMax(&Dom->MaxHwFreqMhz, readbackFreq);
         InterlockedIncrement(&Dom->WriteCount);
+        if (UkePpmBudgetActive((ULONG)g_UkePpm.BudgetFlags) &&
+            readbackFreq != 0U && readbackFreq <= Dom->Hw.LowestNonlinearFreqMhz) {
+            InterlockedIncrement(&g_UkePpm.BudgetWrites);
+            InterlockedOr(&g_UkePpm.BudgetReadbackMask, (LONG)(1U << Dom->DomainId));
+        }
     } else {
         InterlockedIncrement(&Dom->ReadOnlySkipCount);
     }
@@ -805,6 +841,117 @@ static UKE_PPM_TRACKED_DEVICE *UkePpmDeviceFromHandle(PEPHANDLE Handle)
         }
     }
     return NULL;
+}
+
+/* Let PoFx recalculate performance for every member of each SW_ALL
+ * domain. A pending bit means "query the latest policy", never "write a
+ * saved OPP". A rapid wake can therefore coalesce with a queued entry. */
+static VOID UkePpmRefreshConstraints(LONG mask)
+{
+    if (mask != 0 && InterlockedOr(&g_UkePpm.ConstraintPending, mask) == 0) {
+        g_UkePpm.KernelInfo.RequestWorker(g_UkePpm.KernelInfo.Plugin);
+    }
+}
+
+static VOID UkePpmSetBudgetFlag(LONG bit, BOOLEAN enabled)
+{
+    LONG old = enabled ? InterlockedOr(&g_UkePpm.BudgetFlags, bit) :
+                         InterlockedAnd(&g_UkePpm.BudgetFlags, ~bit);
+    ULONG updated = (ULONG)(enabled ? old | bit : old & ~bit);
+    if (UkePpmBudgetActive((ULONG)old) == UkePpmBudgetActive(updated)) {
+        return;
+    }
+    if (UkePpmBudgetActive(updated)) {
+        InterlockedExchange(&g_UkePpm.BudgetReadbackMask, 0L);
+        InterlockedIncrement(&g_UkePpm.BudgetEntries);
+    } else {
+        InterlockedIncrement(&g_UkePpm.BudgetExits);
+    }
+    UkePpmRefreshConstraints(InterlockedCompareExchange(&g_UkePpm.StartedCpuMask, 0, 0));
+    if (!UkePpmBudgetActive(updated)) {
+        UkePpmScheduleTelemetryFlush();
+    }
+}
+
+static POWER_SETTING_CALLBACK UkePpmSettingChanged;
+static NTSTATUS UkePpmSettingChanged(LPCGUID Setting, PVOID Value, ULONG Length, PVOID Context)
+{
+    ULONG value;
+    UNREFERENCED_PARAMETER(Context);
+    if (Value == NULL || Length != sizeof(value)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlCopyMemory(&value, Value, sizeof(value));
+    if (IsEqualGUID(Setting, &GUID_CONSOLE_DISPLAY_STATE)) {
+        UkePpmSetBudgetFlag(UKE_PPM_DISPLAY_OFF, value == PowerMonitorOff);
+    } else if (IsEqualGUID(Setting, &GUID_ACDC_POWER_SOURCE)) {
+        UkePpmSetBudgetFlag(UKE_PPM_ON_BATTERY, value == PoDc);
+    } else {
+        return STATUS_NOT_SUPPORTED;
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID UkePpmUnregisterSettings(PUKE_PPM_DEVICE_EXT ext)
+{
+    if (ext->DisplayRegistration != NULL) {
+        PoUnregisterPowerSettingCallback(ext->DisplayRegistration);
+        ext->DisplayRegistration = NULL;
+    }
+    if (ext->SourceRegistration != NULL) {
+        PoUnregisterPowerSettingCallback(ext->SourceRegistration);
+        ext->SourceRegistration = NULL;
+    }
+    UkePpmSetBudgetFlag(UKE_PPM_DISPLAY_OFF | UKE_PPM_ON_BATTERY, FALSE);
+}
+
+static NTSTATUS UkePpmRegisterSettings(PUKE_PPM_DEVICE_EXT ext)
+{
+    NTSTATUS status;
+    if (ext->DisplayRegistration != NULL) {
+        return STATUS_SUCCESS;
+    }
+    if (g_UkePpm.KernelInfo.RequestWorker == NULL) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    status = PoRegisterPowerSettingCallback(ext->Self, &GUID_ACDC_POWER_SOURCE,
+        UkePpmSettingChanged, ext, &ext->SourceRegistration);
+    if (NT_SUCCESS(status)) {
+        status = PoRegisterPowerSettingCallback(ext->Self, &GUID_CONSOLE_DISPLAY_STATE,
+            UkePpmSettingChanged, ext, &ext->DisplayRegistration);
+    }
+    if (!NT_SUCCESS(status)) {
+        UkePpmUnregisterSettings(ext);
+    }
+    return status;
+}
+
+static VOID UkePpmConstraintWork(PPEP_WORK work)
+{
+    PPEP_WORK_INFORMATION info = work->WorkInformation;
+    work->NeedWork = FALSE;
+    for (ULONG i = 0U; i < UKE_EPSS_CPU_COUNT; ++i) {
+        LONG bit = (LONG)(1U << i);
+        POHANDLE handle;
+        if ((InterlockedAnd(&g_UkePpm.ConstraintPending, ~bit) & bit) == 0) {
+            continue;
+        }
+        handle = (POHANDLE)InterlockedCompareExchangePointer(&g_UkePpm.Cpus[i].KernelHandle, NULL, NULL);
+        if (handle == NULL || (g_UkePpm.StartedCpuMask & bit) == 0) {
+            continue;
+        }
+        RtlZeroMemory(info, sizeof(*info));
+        info->WorkType = PepWorkRequestPowerControl;
+        info->PowerControl.DeviceHandle = handle;
+        info->PowerControl.PowerControlCode = &GUID_PPM_PERF_CONSTRAINT_CHANGE;
+        info->PowerControl.RequestContext = &g_UkePpm.Cpus[i];
+        work->NeedWork = TRUE;
+        InterlockedIncrement(&g_UkePpm.ConstraintSent);
+        break;
+    }
+    if (InterlockedCompareExchange(&g_UkePpm.ConstraintPending, 0, 0) != 0) {
+        g_UkePpm.KernelInfo.RequestWorker(g_UkePpm.KernelInfo.Plugin);
+    }
 }
 
 static PEPCALLBACKNOTIFYDPM UkePepAcceptDeviceNotification;
@@ -880,6 +1027,7 @@ static BOOLEAN UkePepAcceptDeviceNotification(
         if (cpu != NULL) {
             LONG mask = (LONG)~(1U << cpu->CpuIndex);
             InterlockedAnd(&g_UkePpm.StartedCpuMask, mask);
+            InterlockedAnd(&g_UkePpm.ConstraintPending, mask);
             InterlockedAnd(&g_UkePpm.RegisteredCpuMask, mask);
             cpu->Registered = FALSE;
             cpu->Started = FALSE;
@@ -902,6 +1050,9 @@ static BOOLEAN UkePepAcceptDeviceNotification(
             LONG bit = (LONG)(1U << cpu->CpuIndex);
             LONG prev = InterlockedOr(&g_UkePpm.StartedCpuMask, bit);
             cpu->Started = TRUE;
+            if (UkePpmBudgetActive((ULONG)g_UkePpm.BudgetFlags)) {
+                UkePpmRefreshConstraints(bit);
+            }
             if (((prev | bit) == 0xFFL) &&
                 InterlockedCompareExchange(&g_UkePpm.BootTelemetryFlushed, 1L, 0L) == 0L) {
                 UkePpmScheduleTelemetryFlush();
@@ -974,9 +1125,21 @@ static BOOLEAN UkePepAcceptDeviceNotification(
         /* No debug transport, dump callback, or latency override is owned here. */
         return FALSE;
 
-    case PEP_DPM_WORK: {
-        PPEP_WORK req = (PPEP_WORK)Data;
-        req->NeedWork = FALSE;
+    case PEP_DPM_WORK:
+        UkePpmConstraintWork((PPEP_WORK)Data);
+        return TRUE;
+
+    case PEP_DPM_POWER_CONTROL_COMPLETE: {
+        PPEP_POWER_CONTROL_COMPLETE done = (PPEP_POWER_CONTROL_COMPLETE)Data;
+        if (done->RequestContext != done->DeviceHandle ||
+            UkePpmCpuFromHandle(done->DeviceHandle) == NULL ||
+            !IsEqualGUID(done->PowerControlCode, &GUID_PPM_PERF_CONSTRAINT_CHANGE)) {
+            return FALSE;
+        }
+        if (!NT_SUCCESS(done->Status)) {
+            InterlockedExchange(&g_UkePpm.ConstraintStatus, done->Status);
+            InterlockedIncrement(&g_UkePpm.ConstraintFailed);
+        }
         return TRUE;
     }
 
@@ -1062,7 +1225,11 @@ static BOOLEAN UkePpmNotifyIdle(PUKE_PPM_CPU Cpu, ULONG Notification, PVOID Data
                 InterlockedIncrement(&g_UkePpm.CsExits);
             }
         }
-        UkePpmScheduleTelemetryFlush();
+        /* ENTER runs with all CPUs at DISPATCH_LEVEL. PoFx forbids
+         * queuing work or DPCs here. Publish once on the resume side. */
+        if (!entering && (Cpu == NULL || Cpu->CpuIndex == UKE_PPM_INITIATOR)) {
+            UkePpmScheduleTelemetryFlush();
+        }
         return TRUE;
     }
     }
@@ -1118,6 +1285,7 @@ static BOOLEAN UkePpmNotifyIdle(PUKE_PPM_CPU Cpu, ULONG Notification, PVOID Data
             }
         }
         state->DependencyArrayUsed = used;
+        InterlockedIncrement(&g_UkePpm.PlatformQueries);
         return TRUE;
     }
 
@@ -1143,6 +1311,7 @@ static BOOLEAN UkePpmNotifyIdle(PUKE_PPM_CPU Cpu, ULONG Notification, PVOID Data
         req->States[0].BreakEvenDuration = 10U;
         req->States[0].DependencyCount = UKE_EPSS_CPU_COUNT;
         req->States[0].MaximumDependencySize = 1U;
+        InterlockedIncrement(&g_UkePpm.PlatformQueries);
         return TRUE;
     }
 
@@ -1198,6 +1367,12 @@ static BOOLEAN UkePpmNotifyIdle(PUKE_PPM_CPU Cpu, ULONG Notification, PVOID Data
         }
         req->VetoReason = UkePpmWfiVeto(req->PlatformState, (ULONG)g_UkePpm.RegisteredCpuMask,
                                        UkePpmDeviceVetoes());
+        if (req->PlatformState == UKE_PPM_PLATFORM_WFI) {
+            InterlockedIncrement(&g_UkePpm.PlatformTests);
+            if (req->VetoReason != 0U) {
+                InterlockedIncrement(&g_UkePpm.PlatformVetoes);
+            }
+        }
         return TRUE;
     }
 
@@ -1218,11 +1393,15 @@ static BOOLEAN UkePpmNotifyIdle(PUKE_PPM_CPU Cpu, ULONG Notification, PVOID Data
         if (coordinated &&
             UkePpmWfiVeto(platform, (ULONG)g_UkePpm.RegisteredCpuMask,
                           UkePpmDeviceVetoes()) != 0U) {
+            InterlockedIncrement(&g_UkePpm.PlatformRejected);
             req->Status = STATUS_DEVICE_BUSY;
             return TRUE;
         }
         req->Status = STATUS_SUCCESS;
         if (prepare) {
+            if (coordinated) {
+                InterlockedIncrement(&g_UkePpm.PlatformPrepares);
+            }
             return TRUE;
         }
         if (coordinated) {
@@ -1413,9 +1592,14 @@ static BOOLEAN UkePepAcceptProcessorNotification(
             limReg = UkePpmReadReg32(dom, UKE_EPSS_REG_INTR_CLR);
             dom->LastPerfLimitedReg = limReg;
         }
-        pc->GuaranteedPerformanceLimit = dom->Hw.HighestFreqMhz;
-        /* +0x308 REG_INTR_CLR reads 0x0F at normal unthrottled boot; do not misreport thermal limit */
+        pc->GuaranteedPerformanceLimit = UkePpmBudgetLimit(&dom->Hw,
+            (ULONG)InterlockedCompareExchange(&g_UkePpm.BudgetFlags, 0, 0));
+        /* REG_INTR_CLR is not a thermal limit register. */
         pc->LimitReasons = 0U;
+        if (pc->GuaranteedPerformanceLimit < dom->Hw.HighestFreqMhz) {
+            pc->LimitReasons = PERFORMANCE_LIMIT_POWER;
+            InterlockedIncrement(&g_UkePpm.BudgetQueries);
+        }
         InterlockedIncrement(&g_UkePpm.PerfConstraintsCount);
         return TRUE;
     }
@@ -1554,6 +1738,9 @@ static NTSTATUS UkePpmDispatchPnp(
     switch (sp->MinorFunction) {
     case IRP_MN_START_DEVICE:
         status = UkePpmForwardIrpSync(ext->LowerDevice, Irp);
+        if (NT_SUCCESS(status)) {
+            status = UkePpmRegisterSettings(ext);
+        }
         Irp->IoStatus.Status = status;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         UkePpmScheduleTelemetryFlush();
@@ -1585,7 +1772,14 @@ static NTSTATUS UkePpmDispatchPnp(
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return STATUS_UNSUCCESSFUL;
 
+    case IRP_MN_SURPRISE_REMOVAL:
+    case IRP_MN_STOP_DEVICE:
+        UkePpmUnregisterSettings(ext);
+        IoSkipCurrentIrpStackLocation(Irp);
+        return IoCallDriver(ext->LowerDevice, Irp);
+
     case IRP_MN_REMOVE_DEVICE:
+        UkePpmUnregisterSettings(ext);
         IoSkipCurrentIrpStackLocation(Irp);
         status = IoCallDriver(ext->LowerDevice, Irp);
         IoDetachDevice(ext->LowerDevice);
