@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-12T13:17:25",
+  "generated_at": "2026-12-12T13:40:23",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
-  "file_count": 417,
+  "file_count": 418,
   "files": [
     {
       "path": ".gitattributes",
@@ -531,8 +531,8 @@
     },
     {
       "path": "drivers/uke-bt/README.md",
-      "bytes": 1304,
-      "sha256": "c5fdab661c35b3bb5e518cf5bb8ae83656125949d339b860e9fd9c2cb038ee98"
+      "bytes": 2761,
+      "sha256": "ec677ccc0f45869c5bf04bf8aa49b3c7885cd0388970da142f28f848fb78005d"
     },
     {
       "path": "drivers/uke-bt/build.py",
@@ -553,6 +553,11 @@
       "path": "drivers/uke-bt/src/uke_bt_proto.h",
       "bytes": 8311,
       "sha256": "ca0f8e2e2d8a7757dcc4cc2c33eea9fd7f9d74d364e2b5981c98173015b21022"
+    },
+    {
+      "path": "drivers/uke-bt/tests/Test-UkeBleMouse.ps1",
+      "bytes": 4121,
+      "sha256": "a3cd24aa8053c9f1501ffad89c1641c7125480f83eabd81473591b3fc9e2fb3f"
     },
     {
       "path": "drivers/uke-bt/tests/uke_bt_host_test.c",

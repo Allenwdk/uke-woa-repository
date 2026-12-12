@@ -16,6 +16,36 @@ with RX pending and no ISR entry. Host tests exercise both paths with simulated
 GENI registers. The service Parameters key records ISR entries and rejects,
 the active fallback state, and the register snapshot from the transition.
 
+### BLE mouse check on the Pad
+
+In Windows PowerShell 5.1, wake the paired mouse and run the following from
+this directory at boot and again after S4. Use the mouse's exact display name.
+
+```powershell
+.\tests\Test-UkeBleMouse.ps1 -Name G309
+```
+
+The check requires a powered radio with BLE central support, a paired
+endpoint, a successful uncached GATT query including HID service 0x1812,
+and a present, healthy `mouhid` node in the same device container. It reports
+the connection state before the query because the query can initiate a
+connection. Confirm pointer movement separately. The test leaves bonding
+and radio settings unchanged.
+
+On 1.0.0.24 the G309 remained paired during an incident where Windows
+reported classic support but no BLE central role. LE scanning failed with
+`TransportNotSupported` and both ACL counters stayed at zero despite HCI
+command completions. A normal restart restored BLE and the original pairing
+worked across S4. An awake mouse is needed to interpret `Unreachable` when
+the adapter still supports BLE.
+
+If BLE disappears again, capture the adapter capabilities and the
+`uke_bt\Parameters` counters before restarting. Compare the first boot
+sample with each D0 entry. To isolate controller initialization from host
+policy, instrument `UkeBtOnH4Packet` in `src/uke_bt.c` for command completion
+opcodes, status and the LE feature bit during BthMini startup. Keep device
+addresses and data payloads out of diagnostics.
+
 ## Limits
 
 Requires msbtfw12 and msnv12 firmware from the user's own device; firmware is not in this repository.
