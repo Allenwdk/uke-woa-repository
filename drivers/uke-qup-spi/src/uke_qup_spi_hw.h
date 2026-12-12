@@ -43,6 +43,7 @@ typedef uint64_t uke_u64;
 #define UKE_SE_DMA_TX_IRQ_CLR               0x0C44U
 #define UKE_SE_DMA_TX_IRQ_EN                0x0C48U
 #define UKE_SE_DMA_TX_IRQ_EN_SET            0x0C4CU
+#define UKE_SE_DMA_TX_IRQ_EN_CLR            0x0C50U
 #define UKE_SE_DMA_TX_LEN_IN                0x0C54U
 #define UKE_SE_DMA_TX_FSM_RST               0x0C58U
 #define UKE_SE_DMA_RX_PTR_L                 0x0D30U
@@ -53,6 +54,7 @@ typedef uint64_t uke_u64;
 #define UKE_SE_DMA_RX_IRQ_CLR               0x0D44U
 #define UKE_SE_DMA_RX_IRQ_EN                0x0D48U
 #define UKE_SE_DMA_RX_IRQ_EN_SET            0x0D4CU
+#define UKE_SE_DMA_RX_IRQ_EN_CLR            0x0D50U
 #define UKE_SE_DMA_RX_LEN_IN                0x0D54U
 #define UKE_SE_DMA_RX_FSM_RST               0x0D58U
 #define UKE_SE_DMA_GENERAL_CFG              0x0E30U
@@ -310,20 +312,69 @@ typedef uint64_t uke_u64;
 #define UKE_GENI_M_CMD_CANCEL               (1U << 2)
 
 #define UKE_M_IRQ_CMD_DONE                  (1U << 0)
-#define UKE_M_IRQ_CMD_OVERRUN               (1U << 3)
-#define UKE_M_IRQ_ILLEGAL_CMD               (1U << 4)
-#define UKE_M_IRQ_CMD_FAILURE               (1U << 5)
-#define UKE_M_IRQ_CMD_CANCEL                (1U << 11)
-#define UKE_M_IRQ_CMD_ABORT                 (1U << 12)
+#define UKE_M_IRQ_CMD_OVERRUN               (1U << 1)
+#define UKE_M_IRQ_ILLEGAL_CMD               (1U << 2)
+#define UKE_M_IRQ_CMD_FAILURE               (1U << 3)
+#define UKE_M_IRQ_CMD_CANCEL                (1U << 4)
+#define UKE_M_IRQ_CMD_ABORT                 (1U << 5)
 #define UKE_M_IRQ_RX_FIFO_WM                (1U << 26)
 #define UKE_M_IRQ_RX_FIFO_LAST              (1U << 27)
 #define UKE_M_IRQ_TX_FIFO_WM                (1U << 30)
 
 #define UKE_SPI_M_IRQ_ERROR_MASK            (UKE_M_IRQ_CMD_OVERRUN | UKE_M_IRQ_ILLEGAL_CMD | UKE_M_IRQ_CMD_FAILURE)
-#define UKE_SPI_M_IRQ_ENABLE_ALL            (UKE_M_IRQ_CMD_DONE | UKE_SPI_M_IRQ_ERROR_MASK | \
-                                             UKE_M_IRQ_CMD_CANCEL | UKE_M_IRQ_CMD_ABORT | \
-                                             UKE_M_IRQ_RX_FIFO_WM | UKE_M_IRQ_RX_FIFO_LAST | \
-                                             UKE_M_IRQ_TX_FIFO_WM)
+#define UKE_SE_IRQ_DMA_RX                   (1U << 0)
+#define UKE_SE_IRQ_DMA_TX                   (1U << 1)
+#define UKE_SE_IRQ_MASTER                   (1U << 2)
+#define UKE_SPI_DMA_IRQ_MASK                (UKE_SE_DMA_DONE | UKE_SE_DMA_AHB_ERR)
+
+/* Only outstanding sources are routed. A TX-only transfer must also drain
+ * the shift engine before the next segment can change CS. */
+typedef struct _UKE_SPI_DMA_IRQ {
+    uke_u32 Tx;
+    uke_u32 Rx;
+    uke_u32 Master;
+} UKE_SPI_DMA_IRQ;
+
+typedef enum _UKE_SPI_DMA_RESULT {
+    UkeSpiDmaNoSource,
+    UkeSpiDmaProgress,
+    UkeSpiDmaComplete,
+    UkeSpiDmaError
+} UKE_SPI_DMA_RESULT;
+
+UKE_SPI_DMA_IRQ UkeSpiDmaSources(uke_u8 mode);
+uke_u32 UkeSpiDmaRoutes(const UKE_SPI_DMA_IRQ *sources);
+UKE_SPI_DMA_RESULT UkeSpiDmaConsume(UKE_SPI_DMA_IRQ *sources, uke_u32 tx,
+                                    uke_u32 rx, uke_u32 master);
+
+typedef enum _UKE_SPI_PHASE {
+    UkeSpiIdle,
+    UkeSpiDelay,
+    UkeSpiRunning,
+    UkeSpiCancelPending,
+    UkeSpiRecovering
+} UKE_SPI_PHASE;
+
+typedef struct _UKE_SPI_SEQUENCE {
+    UKE_SPI_PHASE Phase;
+    uke_u32 CurSegment;
+    uke_u32 NumSegments;
+    uke_u64 Deadline;
+    int TransferStarted;
+} UKE_SPI_SEQUENCE;
+
+typedef enum _UKE_SPI_TIMER_ACTION {
+    UkeSpiTimerIgnore,
+    UkeSpiTimerRearm,
+    UkeSpiTimerLaunch,
+    UkeSpiTimerExpire
+} UKE_SPI_TIMER_ACTION;
+
+void UkeSpiSequenceBegin(UKE_SPI_SEQUENCE *sequence, uke_u32 count);
+void UkeSpiSequenceArm(UKE_SPI_SEQUENCE *sequence, UKE_SPI_PHASE phase,
+                       uke_u64 now, uke_u64 interval);
+UKE_SPI_TIMER_ACTION UkeSpiSequenceTimer(const UKE_SPI_SEQUENCE *sequence, uke_u64 now);
+void UkeSpiSequenceEnd(UKE_SPI_SEQUENCE *sequence, int cancelPending, int failed);
 
 /* Packing Constants for 8-bit 4 words/FIFO MSB-first (verified in SPIDxe/I2CDxe) */
 #define UKE_PACKING_8BIT_CFG0               0x0007F8FEU

@@ -666,3 +666,95 @@ int UkeSmmuDecodeGeometry(
     }
     return 1;
 }
+
+UKE_SPI_DMA_IRQ UkeSpiDmaSources(uke_u8 mode)
+{
+    UKE_SPI_DMA_IRQ sources = {0U, 0U, UKE_SPI_M_IRQ_ERROR_MASK};
+
+    if (mode != UKE_SPI_M_CMD_RX_ONLY) {
+        sources.Tx = UKE_SPI_DMA_IRQ_MASK;
+    }
+    if (mode != UKE_SPI_M_CMD_TX_ONLY) {
+        sources.Rx = UKE_SPI_DMA_IRQ_MASK;
+    } else {
+        sources.Master |= UKE_M_IRQ_CMD_DONE;
+    }
+    return sources;
+}
+
+uke_u32 UkeSpiDmaRoutes(const UKE_SPI_DMA_IRQ *sources)
+{
+    return (sources->Tx ? UKE_SE_IRQ_DMA_TX : 0U) |
+           (sources->Rx ? UKE_SE_IRQ_DMA_RX : 0U) |
+           (sources->Master ? UKE_SE_IRQ_MASTER : 0U);
+}
+
+UKE_SPI_DMA_RESULT UkeSpiDmaConsume(UKE_SPI_DMA_IRQ *sources, uke_u32 tx,
+                                    uke_u32 rx, uke_u32 master)
+{
+    tx &= sources->Tx;
+    rx &= sources->Rx;
+    master &= sources->Master;
+    if ((tx | rx | master) == 0U) {
+        return UkeSpiDmaNoSource;
+    }
+    if (((tx | rx) & UKE_SE_DMA_AHB_ERR) || (master & UKE_SPI_M_IRQ_ERROR_MASK)) {
+        sources->Tx = sources->Rx = sources->Master = 0U;
+        return UkeSpiDmaError;
+    }
+
+    if (tx & UKE_SE_DMA_DONE) {
+        sources->Tx = 0U;
+    }
+    if (rx & UKE_SE_DMA_DONE) {
+        sources->Rx = 0U;
+    }
+    sources->Master &= ~(master & UKE_M_IRQ_CMD_DONE);
+    if (sources->Tx || sources->Rx || (sources->Master & UKE_M_IRQ_CMD_DONE)) {
+        return UkeSpiDmaProgress;
+    }
+    sources->Master = 0U;
+    return UkeSpiDmaComplete;
+}
+
+void UkeSpiSequenceBegin(UKE_SPI_SEQUENCE *sequence, uke_u32 count)
+{
+    sequence->Phase = UkeSpiIdle;
+    sequence->CurSegment = 0U;
+    sequence->NumSegments = count;
+    sequence->Deadline = 0U;
+    sequence->TransferStarted = 0;
+}
+
+void UkeSpiSequenceArm(UKE_SPI_SEQUENCE *sequence, UKE_SPI_PHASE phase,
+                       uke_u64 now, uke_u64 interval)
+{
+    sequence->Phase = phase;
+    sequence->Deadline = now + interval;
+    if (phase == UkeSpiRunning) {
+        sequence->TransferStarted = 1;
+    }
+}
+
+UKE_SPI_TIMER_ACTION UkeSpiSequenceTimer(const UKE_SPI_SEQUENCE *sequence, uke_u64 now)
+{
+    if (sequence->Phase != UkeSpiRunning && sequence->Phase != UkeSpiDelay) {
+        return UkeSpiTimerIgnore;
+    }
+    if (now < sequence->Deadline) {
+        return UkeSpiTimerRearm;
+    }
+    return sequence->Phase == UkeSpiDelay ? UkeSpiTimerLaunch : UkeSpiTimerExpire;
+}
+
+void UkeSpiSequenceEnd(UKE_SPI_SEQUENCE *sequence, int cancelPending, int failed)
+{
+    if (cancelPending) {
+        sequence->Phase = UkeSpiCancelPending;
+    } else if (failed && sequence->TransferStarted) {
+        /* Even between segments the previous command can be holding CS. */
+        sequence->Phase = UkeSpiRecovering;
+    } else {
+        sequence->Phase = UkeSpiIdle;
+    }
+}

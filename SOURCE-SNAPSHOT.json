@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-13T02:34:11",
+  "generated_at": "2026-12-13T03:10:11",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 419,
@@ -1391,28 +1391,28 @@
     },
     {
       "path": "drivers/uke-qup-spi/src/uke_qup_spi.c",
-      "bytes": 136553,
-      "sha256": "dd23a60bad23c2631eba3f56a14ef9e93206d4439d379916606f58e130cfbd4d"
+      "bytes": 141928,
+      "sha256": "3f48f403eea7cfb27dd703f6240d783e00977a26770ff878f6fe33b8da22193e"
     },
     {
       "path": "drivers/uke-qup-spi/src/uke_qup_spi_hw.c",
-      "bytes": 18324,
-      "sha256": "c052551bd4a969c5a83e94cf9d2903957bfce3c9ec694ef59a54a4ab33b2f053"
+      "bytes": 21031,
+      "sha256": "71a252219622408897f523c412fbcea6ce5ed034f2e57d25fffed7972b0b1af5"
     },
     {
       "path": "drivers/uke-qup-spi/src/uke_qup_spi_hw.h",
-      "bytes": 22276,
-      "sha256": "27c0d903dbf4662d5f65d08203f970b0994a4132cd9f5ad3817aac2c573eb67c"
+      "bytes": 23751,
+      "sha256": "8e6c76b8642dc203a6065dcb687b83928f1dd28db9bf87e64523eb50efab331c"
     },
     {
       "path": "drivers/uke-qup-spi/tests/uke_qup_spi_host_test.c",
-      "bytes": 19412,
-      "sha256": "c1ee5a9764548868c53fe1af53f5d6798e63c9f65f0460925019eb45a1116701"
+      "bytes": 24043,
+      "sha256": "3aa5d4d15277f0b48ad3a6a55eea4b8ab6bd49ed7b7186fe7d89f9bdecda4fed"
     },
     {
       "path": "drivers/uke-qup-spi/uke_qup_spi.inf",
       "bytes": 1865,
-      "sha256": "5749daef389d27e99e51222ec362c842bce7d7d6e72e64fd8b85fa6576c9f7e6"
+      "sha256": "d40ddac06fdf7f0e178c7c6cdad330f08caf808be3edce0bfe323cd723809ce2"
     },
     {
       "path": "drivers/uke-qup-uart/README.md",

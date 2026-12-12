@@ -4,6 +4,108 @@
 #include <string.h>
 #include "uke_qup_spi_hw.h"
 
+static void TestDmaIrqs(void)
+{
+    UKE_SPI_DMA_IRQ irq;
+    uke_u32 bit;
+
+    /* Hardware positions are independent of the symbolic masks under test. */
+    assert(UKE_SPI_M_IRQ_ERROR_MASK == 0x0EU);
+    assert(UKE_M_IRQ_CMD_CANCEL == 0x10U && UKE_M_IRQ_CMD_ABORT == 0x20U);
+    assert(UKE_SPI_DMA_IRQ_MASK == 5U);
+    assert(UKE_SE_DMA_TX_IRQ_EN_CLR == 0xC50U && UKE_SE_DMA_RX_IRQ_EN_CLR == 0xD50U);
+
+    irq = UkeSpiDmaSources(UKE_SPI_M_CMD_TX_AND_RX);
+    assert(UkeSpiDmaRoutes(&irq) == 7U && irq.Master == 0x0EU);
+    assert(UkeSpiDmaConsume(&irq, 2U, 2U, 1U) == UkeSpiDmaNoSource);
+    assert(UkeSpiDmaConsume(&irq, 1U, 0U, 0U) == UkeSpiDmaProgress);
+    assert(UkeSpiDmaRoutes(&irq) == 5U);
+    assert(UkeSpiDmaConsume(&irq, 1U, 0U, 0U) == UkeSpiDmaNoSource);
+    assert(UkeSpiDmaConsume(&irq, 0U, 3U, 0U) == UkeSpiDmaComplete);
+    assert(UkeSpiDmaRoutes(&irq) == 0U);
+    assert(UkeSpiDmaConsume(&irq, 1U, 1U, 0U) == UkeSpiDmaNoSource);
+
+    irq = UkeSpiDmaSources(UKE_SPI_M_CMD_TX_AND_RX);
+    assert(UkeSpiDmaConsume(&irq, 0U, 1U, 1U) == UkeSpiDmaProgress);
+    assert(UkeSpiDmaRoutes(&irq) == 6U);
+    assert(UkeSpiDmaConsume(&irq, 1U, 0U, 0U) == UkeSpiDmaComplete);
+    irq = UkeSpiDmaSources(UKE_SPI_M_CMD_TX_AND_RX);
+    assert(UkeSpiDmaConsume(&irq, 3U, 3U, 1U) == UkeSpiDmaComplete);
+
+    irq = UkeSpiDmaSources(UKE_SPI_M_CMD_TX_ONLY);
+    assert(UkeSpiDmaRoutes(&irq) == 6U && irq.Master == 0x0FU);
+    assert(UkeSpiDmaConsume(&irq, 1U, 4U, 0U) == UkeSpiDmaProgress);
+    assert(UkeSpiDmaRoutes(&irq) == 4U);
+    assert(UkeSpiDmaConsume(&irq, 0U, 0U, 1U) == UkeSpiDmaComplete);
+    irq = UkeSpiDmaSources(UKE_SPI_M_CMD_TX_ONLY);
+    assert(UkeSpiDmaConsume(&irq, 0U, 0U, 1U) == UkeSpiDmaProgress);
+    assert(irq.Master == UKE_SPI_M_IRQ_ERROR_MASK);
+    assert(UkeSpiDmaConsume(&irq, 1U, 0U, 0U) == UkeSpiDmaComplete);
+
+    irq = UkeSpiDmaSources(UKE_SPI_M_CMD_RX_ONLY);
+    assert(UkeSpiDmaRoutes(&irq) == 5U && irq.Tx == 0U);
+    assert(UkeSpiDmaConsume(&irq, 4U, 1U, 0U) == UkeSpiDmaComplete);
+    irq = UkeSpiDmaSources(UKE_SPI_M_CMD_TX_AND_RX);
+    assert(UkeSpiDmaConsume(&irq, 5U, 1U, 0U) == UkeSpiDmaError);
+    assert(UkeSpiDmaRoutes(&irq) == 0U);
+    irq = UkeSpiDmaSources(UKE_SPI_M_CMD_TX_AND_RX);
+    assert(UkeSpiDmaConsume(&irq, 1U, 0U, 0U) == UkeSpiDmaProgress);
+    assert(UkeSpiDmaConsume(&irq, 0U, 4U, 0U) == UkeSpiDmaError);
+    for (bit = 2U; bit <= 8U; bit <<= 1) {
+        irq = UkeSpiDmaSources(UKE_SPI_M_CMD_TX_ONLY);
+        assert(UkeSpiDmaConsume(&irq, 1U, 0U, bit | 1U) == UkeSpiDmaError);
+        assert(UkeSpiDmaRoutes(&irq) == 0U);
+    }
+}
+
+static void TestAsyncSequence(void)
+{
+    UKE_SPI_SEQUENCE seq;
+
+    UkeSpiSequenceBegin(&seq, 2U);
+    assert(UkeSpiSequenceTimer(&seq, 0U) == UkeSpiTimerIgnore);
+    UkeSpiSequenceArm(&seq, UkeSpiDelay, 100U, 25U);
+    assert(UkeSpiSequenceTimer(&seq, 124U) == UkeSpiTimerRearm);
+    assert(UkeSpiSequenceTimer(&seq, 125U) == UkeSpiTimerLaunch);
+    UkeSpiSequenceArm(&seq, UkeSpiRunning, 125U, 500U);
+    seq.CurSegment++;
+    UkeSpiSequenceArm(&seq, UkeSpiRunning, 500U, 500U);
+    /* First segment's queued timeout cannot abort the second segment. */
+    assert(UkeSpiSequenceTimer(&seq, 625U) == UkeSpiTimerRearm);
+    assert(UkeSpiSequenceTimer(&seq, 1000U) == UkeSpiTimerExpire);
+    UkeSpiSequenceEnd(&seq, 0, 1);
+    assert(seq.Phase == UkeSpiRecovering);
+    assert(UkeSpiSequenceTimer(&seq, 1001U) == UkeSpiTimerIgnore);
+
+    UkeSpiSequenceBegin(&seq, 1U);
+    assert(!seq.TransferStarted && seq.CurSegment == 0U && seq.NumSegments == 1U);
+    UkeSpiSequenceArm(&seq, UkeSpiDelay, 2000U, 10U);
+    UkeSpiSequenceEnd(&seq, 0, 1);
+    assert(seq.Phase == UkeSpiIdle);
+    assert(UkeSpiSequenceTimer(&seq, 2010U) == UkeSpiTimerIgnore);
+
+    UkeSpiSequenceBegin(&seq, 2U);
+    UkeSpiSequenceArm(&seq, UkeSpiRunning, 3000U, 500U);
+    UkeSpiSequenceArm(&seq, UkeSpiDelay, 3010U, 30U);
+    /* D0 exit between fragments must release CS. */
+    UkeSpiSequenceEnd(&seq, 0, 1);
+    assert(seq.Phase == UkeSpiRecovering);
+
+    UkeSpiSequenceBegin(&seq, 1U);
+    UkeSpiSequenceArm(&seq, UkeSpiRunning, 4000U, 500U);
+    UkeSpiSequenceEnd(&seq, 1, 0);
+    assert(seq.Phase == UkeSpiCancelPending);
+    assert(UkeSpiSequenceTimer(&seq, 4501U) == UkeSpiTimerIgnore);
+    UkeSpiSequenceEnd(&seq, 0, 1);
+    assert(seq.Phase == UkeSpiRecovering);
+
+    UkeSpiSequenceBegin(&seq, 1U);
+    UkeSpiSequenceArm(&seq, UkeSpiRunning, 5000U, 500U);
+    UkeSpiSequenceEnd(&seq, 0, 0);
+    assert(seq.Phase == UkeSpiIdle);
+    assert(UkeSpiSequenceTimer(&seq, 5500U) == UkeSpiTimerIgnore);
+}
+
 int main(void)
 {
     UKE_SPI_HW_CONFIG hw;
@@ -336,6 +438,8 @@ int main(void)
         assert(UkeGsiEventBatchStep(consumer, activeProducer, UKE_GSI_RING_ELEMS, 109U, 110U) ==
                UKE_GSI_BATCH_COMPLETE);
     }
-    printf("UKE_QUP_SPI_HOST_TEST=PASS (182 assertions passed)\n");
+    TestDmaIrqs();
+    TestAsyncSequence();
+    printf("UKE_QUP_SPI_HOST_TEST=PASS (including DMA IRQ and request lifecycle)\n");
     return 0;
 }
