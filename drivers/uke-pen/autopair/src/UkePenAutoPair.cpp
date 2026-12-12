@@ -389,22 +389,6 @@ private:
  * Values are read-only.  Until uke_battery publishes them the helper falls
  * back to the address poll/device watcher, and --require-attach hard-fails
  * pairing with a clear remediation log. */
-struct ChargerPenState {
-    bool available{false};
-    bool attachKnown{false};
-    bool attached{false};
-    bool macValid{false};
-    std::uint64_t mac{0};
-    bool hall3Known{false};
-    bool hall4Known{false};
-    std::uint32_t hall3{0};
-    std::uint32_t hall4{0};
-    bool chargeConnectKnown{false};
-    std::uint32_t chargeConnect{0};
-    bool socKnown{false};
-    std::uint32_t soc{0};
-};
-
 bool ReadRegDword(HKEY key, const wchar_t* name, std::uint32_t* value) {
     DWORD type = 0;
     DWORD size = sizeof(DWORD);
@@ -757,33 +741,37 @@ void StopIfOnce(AppState& app) {
 /* Refresh the optional charger pen-property source and log transitions. */
 void RefreshChargerState(AppState& app) {
     ChargerPenState state;
-    const bool available = ReadChargerPenState(&state);
-    state.available = available;
-
+    std::uint64_t previous = 0;
+    bool changedTarget = false;
     {
+        // Poll, device notifications and the pairing path all refresh this
+        // snapshot. Never publish an older read after a newer dock change.
         std::lock_guard<std::mutex> lock(app.attachMutex);
+        state.available = ReadChargerPenState(&state);
         const bool changed =
             !app.chargerLogged || state.available != app.charger.available ||
             state.attachKnown != app.charger.attachKnown ||
             state.attached != app.charger.attached ||
             state.macValid != app.charger.macValid ||
-            state.mac != app.charger.mac;
+            state.mac != app.charger.mac ||
+            state.HasDockIdentity() != app.charger.HasDockIdentity();
         app.charger = state;
         if (!changed) return;
         app.chargerLogged = true;
-    }
-
-    if (!app.options.explicitAddress && state.available && state.attached &&
-        state.macValid && state.mac != app.options.address) {
-        const std::uint64_t prevAddr = app.options.address;
-        app.options.address = state.mac;
-        {
+        if (!app.options.explicitAddress && state.available && state.attached &&
+            state.macValid && (!app.options.requireAttach || state.HasDockIdentity()) &&
+            state.mac != app.options.address) {
             std::lock_guard<std::mutex> coreLock(app.coreMutex);
+            previous = app.options.address;
+            app.options.address = state.mac;
             (void)app.core.SetTargetAddress(state.mac);
+            app.hidVerified.store(false);
+            changedTarget = true;
         }
-        app.hidVerified.store(false);
+    }
+    if (changedTarget) {
         app.logger.Info("event=dock_mac_updated old=" +
-                        FormatBluetoothAddress(prevAddr) + " new=" +
+                        FormatBluetoothAddress(previous) + " new=" +
                         FormatBluetoothAddress(state.mac));
     }
 
@@ -808,11 +796,14 @@ void RefreshChargerState(AppState& app) {
     if (state.available) {
         app.logger.Info(line);
     } else {
-        app.logger.Warn(line +
-                        " note=\"uke_battery does not publish PEN_MAC/PEN_HALL3/4 "
-                        "yet (HANDOVER-PEN-2026-11-30 section 6); using address "
-                        "poll + device watcher\"");
+        app.logger.Warn(line + (app.options.requireAttach
+            ? " action=wait_for_dock" : " action=address_watch"));
     }
+}
+
+bool ShouldScan(AppState& app) {
+    std::lock_guard<std::mutex> lock(app.attachMutex);
+    return !app.options.requireAttach || app.charger.MatchesDock(app.options.address);
 }
 
 /* Returns true when pairing is allowed.  The charger attach gate is enforced
@@ -826,9 +817,7 @@ bool AttachGateAllowsPair(AppState& app, std::uint64_t candidate, const char* tr
             reason = "probe_address_mismatch";
         } else if (app.options.requireAttach && !state.available) {
             reason = "attach_source_missing";
-        } else if (app.options.requireAttach &&
-                   (!state.hall3Known || !state.hall4Known || state.hall3 != 0 ||
-                    state.hall4 != 1 || !state.macValid)) {
+        } else if (app.options.requireAttach && !state.HasDockIdentity()) {
             reason = "dock_identity_incomplete";
         } else if (state.available && state.attachKnown && !state.attached) {
             reason = "pen_not_attached";
@@ -1008,6 +997,8 @@ UnpairConflictingFocusPensAsync(AppState& app, std::uint64_t targetAddress) {
                 continue;
             }
             if (otherAddr == 0 || otherAddr == targetAddress) continue;
+            RefreshChargerState(app);
+            if (!AttachGateAllowsPair(app, targetAddress, "conflict_resolution")) break;
             app.logger.Warn(
                 "event=irk_conflict_unpair target=" +
                 FormatBluetoothAddress(targetAddress) +
@@ -1112,9 +1103,15 @@ winrt::fire_and_forget PairDeviceAsync(AppState& app, DeviceInformation info,
         auto result = co_await operation;
         if (result.Status() == DevicePairingResultStatus::Failed &&
             !gate->finished.load()) {
+            RefreshChargerState(app);
+            if (!AttachGateAllowsPair(app, address, "conflict_check"))
+                throw winrt::hresult_canceled();
             const std::uint32_t cleared =
                 co_await UnpairConflictingFocusPensAsync(app, address);
             if (cleared > 0 && !gate->finished.load()) {
+                RefreshChargerState(app);
+                if (!AttachGateAllowsPair(app, address, "conflict_retry"))
+                    throw winrt::hresult_canceled();
                 app.logger.Info(
                     "event=pair_retry_after_irk_clear address=" +
                     FormatBluetoothAddress(address) +
@@ -1648,6 +1645,7 @@ void OnAdvertisementReceived(
 
     if (decision.action == Action::None) return;
 
+    RefreshChargerState(app);
     if ((decision.action == Action::Pair ||
          decision.action == Action::ProbePairingState) &&
         !AttachGateAllowsPair(app, address, "advertisement")) {
@@ -1691,56 +1689,25 @@ winrt::fire_and_forget PresenceCheckAsync(AppState& app,
     if (app.shuttingDown.load()) co_return;
 
     RefreshChargerState(app);
-    if (app.options.address == 0) {
-        co_return;
-    }
-
     Presence presence;
-    presence.address = app.options.address;
     presence.timestampMs = NowMs();
     presence.addressResolved = false;
-
     {
         std::lock_guard<std::mutex> lock(app.attachMutex);
+        presence.address = app.options.address;
         presence.attachReported = app.charger.available && app.charger.attachKnown;
         presence.attached = app.charger.attached;
-        if (app.charger.available && app.charger.attachKnown &&
-            app.charger.attached && app.charger.macValid &&
-            app.charger.mac == app.options.address) {
-            presence.trustedAttach = true;
-        }
+        presence.trustedAttach = app.charger.MatchesDock(presence.address);
     }
-
-    if (presence.attachReported && !presence.attached) {
-        if (NowMs() - app.lastPresenceLogMs.load() >= 30000) {
-            app.lastPresenceLogMs.store(NowMs());
-            app.logger.Info("event=presence_skipped reason=pen_not_attached"
-                            " trigger=" + trigger);
-        }
+    // Resolving is itself a BLE operation. An expired dock snapshot must
+    // stop it before Windows is asked to look up the old device.
+    if (!presence.address || !AttachGateAllowsPair(app, presence.address, "before_resolve"))
         co_return;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(app.attachMutex);
-        if (app.charger.available && app.charger.macValid &&
-            app.charger.mac != app.options.address) {
-            if (NowMs() - app.lastAttachBlockLogMs.load() >= 30000) {
-                app.lastAttachBlockLogMs.store(NowMs());
-                app.logger.Error(
-                    "event=attach_mac_mismatch charger_mac=" +
-                    FormatBluetoothAddress(app.charger.mac) +
-                    " configured=" +
-                    FormatBluetoothAddress(app.options.address) +
-                    " action=refuse_pairing trigger=" + trigger);
-            }
-            co_return;
-        }
-    }
 
     DeviceInformation info{nullptr};
     try {
         info = co_await ResolveDeviceInfoAsync(
-            app.options.address, BluetoothAddressType::Unspecified);
+            presence.address, BluetoothAddressType::Unspecified);
     } catch (winrt::hresult_error const& error) {
         app.logger.Warn("event=presence_resolve_failed error=" +
                         Quote(winrt::to_string(error.message())));
@@ -1753,11 +1720,14 @@ winrt::fire_and_forget PresenceCheckAsync(AppState& app,
             app.lastPresenceLogMs.store(NowMs());
             app.logger.Info(
                 "event=presence_missing address=" +
-                FormatBluetoothAddress(app.options.address) +
+                FormatBluetoothAddress(presence.address) +
                 " trigger=" + trigger);
         }
         co_return;
     }
+    if (app.shuttingDown.load()) co_return;
+    RefreshChargerState(app);
+    if (!AttachGateAllowsPair(app, presence.address, "after_resolve")) co_return;
     presence.addressResolved = true;
 
     if (!AcquireOperationSlot(app, 0)) {
@@ -1779,7 +1749,7 @@ winrt::fire_and_forget PresenceCheckAsync(AppState& app,
         app.lastPresenceLogMs.store(NowMs());
         app.logger.Info(
             "event=presence trigger=" + trigger +
-            " address=" + FormatBluetoothAddress(app.options.address) +
+            " address=" + FormatBluetoothAddress(presence.address) +
             " resolved=1 trusted_attach=" +
             (presence.trustedAttach ? "1" : "0") +
             " attach_reported=" + (presence.attachReported ? "1" : "0") +
@@ -1806,7 +1776,7 @@ winrt::fire_and_forget PresenceCheckAsync(AppState& app,
 
     switch (decision.action) {
     case Action::ProbePairingState:
-        ProbeWithInfo(app, nullptr, info, app.options.address,
+        ProbeWithInfo(app, nullptr, info, presence.address,
                       BluetoothAddressType::Unspecified, decision.attempt);
         co_return;
     case Action::Pair:
@@ -1821,10 +1791,10 @@ winrt::fire_and_forget PresenceCheckAsync(AppState& app,
             ReleaseOperationSlot(app);
             co_return;
         }
-        PairDeviceAsync(app, info, app.options.address, decision.attempt);
+        PairDeviceAsync(app, info, presence.address, decision.attempt);
         co_return;
     case Action::VerifyHid:
-        LaunchVerification(app, app.options.address, decision.attempt);
+        LaunchVerification(app, presence.address, decision.attempt);
         co_return;
     case Action::None:
         break;
@@ -1842,24 +1812,58 @@ void RequestPresenceCheck(AppState& app, const char* trigger) {
     }
 }
 
-winrt::fire_and_forget PresencePollLoop(AppState& app) {
-    const std::uint32_t seconds = app.options.pollSeconds;
-    if (seconds == 0) co_return;
-    for (;;) {
-        co_await winrt::resume_after(std::chrono::seconds(seconds));
-        if (app.shuttingDown.load()) co_return;
-        RequestPresenceCheck(app, "poll");
+// One registration is outstanding at a time. Re-arm before sampling so a
+// detach or replacement during the read cannot disappear between waits.
+class DockChanges {
+    HKEY key = nullptr;
+    winrt::handle changed;
+
+public:
+    DockChanges() = default;
+    DockChanges(const DockChanges&) = delete;
+    DockChanges& operator=(const DockChanges&) = delete;
+    ~DockChanges() {
+        if (key) RegCloseKey(key);
     }
-}
+
+    LSTATUS Arm() {
+        if (key) {
+            RegCloseKey(key);
+            key = nullptr;
+        }
+        changed.attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        if (!changed) return static_cast<LSTATUS>(GetLastError());
+        // The volatile snapshot subkey may not have been created yet.
+        for (auto path : {
+                L"SYSTEM\\CurrentControlSet\\Services\\uke_battery\\Parameters\\PenDockLive",
+                L"SYSTEM\\CurrentControlSet\\Services\\uke_battery\\Parameters",
+                L"SYSTEM\\CurrentControlSet\\Services\\uke_battery"}) {
+            auto status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_NOTIFY, &key);
+            if (status == ERROR_FILE_NOT_FOUND) continue;
+            if (status != ERROR_SUCCESS) return status;
+            return RegNotifyChangeKeyValue(key, TRUE, REG_NOTIFY_CHANGE_NAME |
+                                           REG_NOTIFY_CHANGE_LAST_SET, changed.get(), TRUE);
+        }
+        return ERROR_FILE_NOT_FOUND;
+    }
+
+    DWORD Wait(DWORD timeout) const {
+        HANDLE events[] = {g_stopEvent, changed.get()};
+        return WaitForMultipleObjects(changed ? 2 : 1, events, FALSE, timeout);
+    }
+};
 
 void StartDeviceWatcher(AppState& app) {
-    if (app.options.address == 0) {
-        return;
+    std::uint64_t target;
+    {
+        std::lock_guard<std::mutex> lock(app.attachMutex);
+        target = app.options.address;
     }
+    if (!target) return;
     try {
         const auto selector =
             BluetoothLEDevice::GetDeviceSelectorFromBluetoothAddress(
-                app.options.address);
+                target);
         app.deviceWatcher = DeviceInformation::CreateWatcher(selector);
         app.deviceAddedToken = app.deviceWatcher.Added(
             [appPtr = &app](const DeviceWatcher&,
@@ -1882,7 +1886,7 @@ void StartDeviceWatcher(AppState& app) {
         app.deviceWatcherStarted = true;
         app.logger.Info(
             "event=device_watcher_started address=" +
-            FormatBluetoothAddress(app.options.address) +
+            FormatBluetoothAddress(target) +
             " note=\"presence events for the configured BLE address\"");
     } catch (winrt::hresult_error const& error) {
         app.logger.Warn("event=device_watcher_start_failed error=" +
@@ -1935,8 +1939,12 @@ int main(int argc, char** argv) {
     if (packaged) {
         options.requireAttach = !options.probeAddressTest;
         if (options.logPath == kDefaultLogPath) {
-            const wchar_t* local = _wgetenv(L"LOCALAPPDATA");
-            if (!local) return 3;
+            const DWORD size = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+            if (!size) return 3;
+            std::wstring local(size, L'\0');
+            const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local.data(), size);
+            if (!length || length >= size) return 3;
+            local.resize(length);
             options.logPath = (std::filesystem::path(local) / L"UkePen" / L"AutoPair.log").wstring();
         }
     }
@@ -1988,13 +1996,24 @@ int main(int argc, char** argv) {
     }
 
     const std::int64_t startedAtMs = NowMs();
+    auto remaining = [&]() -> DWORD {
+        if (!options.durationSeconds) return INFINITE;
+        const auto deadline = startedAtMs + static_cast<std::int64_t>(options.durationSeconds) * 1000;
+        return static_cast<DWORD>(std::clamp<std::int64_t>(deadline - NowMs(), 0, INFINITE - 1));
+    };
+    DockChanges dock;
+    auto armDock = [&]() {
+        const LSTATUS status = dock.Arm();
+        if (status == ERROR_SUCCESS) return true;
+        app->logger.Error("event=dock_notification_failed error=" + std::to_string(status));
+        return false;
+    };
+    if (options.requireAttach && !armDock()) return 3;
     if (options.requireAttach && !options.explicitAddress) {
         app->logger.Info("event=waiting_for_charger_identity");
         for (;;) {
             ChargerPenState pen;
-            if (ReadChargerPenState(&pen) && pen.hall3Known && pen.hall4Known &&
-                pen.hall3 == 0 && pen.hall4 == 1 && pen.macValid &&
-                (!pen.chargeConnectKnown || pen.chargeConnect != 0)) {
+            if (ReadChargerPenState(&pen) && pen.HasDockIdentity()) {
                 // Pin this interactive run to the pen identified by the charger.
                 // The attempt gate rechecks both the dock and this address.
                 options.address = pen.mac;
@@ -2002,12 +2021,16 @@ int main(int argc, char** argv) {
                 app->core = AutoPairCore(MakeCoreConfig(options));
                 break;
             }
-            const bool expired = options.durationSeconds &&
-                NowMs() - startedAtMs >= static_cast<std::int64_t>(options.durationSeconds) * 1000;
-            if (expired || WaitForSingleObject(g_stopEvent, 1000) == WAIT_OBJECT_0) {
+            const DWORD wait = dock.Wait(remaining());
+            if (wait == WAIT_FAILED) {
+                app->logger.Error("event=dock_wait_failed error=" + std::to_string(GetLastError()));
+                return 3;
+            }
+            if (wait == WAIT_OBJECT_0 || (wait == WAIT_TIMEOUT && !remaining())) {
                 app->logger.Info("event=stop_without_docked_pen");
                 return options.once && !options.dryRun ? 5 : 0;
             }
+            if (wait == WAIT_OBJECT_0 + 1 && !armDock()) return 3;
         }
     }
     app->logger.Info(std::string("event=start version=") + kVersion +
@@ -2057,43 +2080,54 @@ int main(int argc, char** argv) {
                     " error=" +
                     std::to_string(static_cast<int>(args.Error())));
             });
-        app->watcher.Start();
-        watcherRunningSinceMs = NowMs();
-        app->logger.Info("event=watcher_started scanning=Active");
+        if (ShouldScan(*app)) {
+            app->watcher.Start();
+            watcherRunningSinceMs = NowMs();
+            app->logger.Info("event=watcher_started scanning=Passive");
+        }
     } catch (winrt::hresult_error const& error) {
         app->logger.Error("event=watcher_start_failed error=" +
                           Quote(winrt::to_string(error.message())));
     }
 
     StartDeviceWatcher(*app);
-    /* Fast presence sample at startup, then the periodic poll loop. */
     RequestPresenceCheck(*app, "startup");
-    PresencePollLoop(*app);
+    const auto pollMs = static_cast<std::int64_t>(options.pollSeconds) * 1000;
+    auto nextPresenceMs = NowMs() + pollMs;
 
     std::int64_t nextWatcherStartMs = 0;
     std::int64_t nextChargerRefreshMs = NowMs() + kChargerRefreshMs;
     std::uint32_t watcherRestartDelayMs = 1000;
-    bool durationLogged = false;
-
+    bool waitFailed = false;
+    bool active = ShouldScan(*app);
     for (;;) {
-        const DWORD wait = WaitForSingleObject(g_stopEvent, 1000);
+        // While detached only a dock change, explicit stop or CLI deadline
+        // can wake this worker. No detached timer coroutine outlives AppState.
+        const DWORD wait = dock.Wait(active ? std::min<DWORD>(remaining(), 1000) : remaining());
         if (wait == WAIT_OBJECT_0) break;
-
-        if (NowMs() >= nextChargerRefreshMs) {
+        if (wait == WAIT_FAILED) {
+            app->logger.Error("event=worker_wait_failed error=" + std::to_string(GetLastError()));
+            waitFailed = true;
+            break;
+        }
+        if (!remaining()) {
+            app->logger.Info("event=duration_elapsed seconds=" +
+                             std::to_string(options.durationSeconds));
+            break;
+        }
+        if (wait == WAIT_OBJECT_0 + 1 && !armDock()) {
+            waitFailed = true;
+            break;
+        }
+        if (wait == WAIT_OBJECT_0 + 1 || NowMs() >= nextChargerRefreshMs) {
             RefreshChargerState(*app);
             nextChargerRefreshMs = NowMs() + kChargerRefreshMs;
         }
-
-        if (options.durationSeconds != 0 && !durationLogged) {
-            const std::int64_t elapsedSeconds =
-                (NowMs() - startedAtMs) / 1000;
-            if (elapsedSeconds >=
-                static_cast<std::int64_t>(options.durationSeconds)) {
-                app->logger.Info("event=duration_elapsed seconds=" +
-                                 std::to_string(options.durationSeconds));
-                durationLogged = true;
-                break;
-            }
+        const bool wasActive = active;
+        active = ShouldScan(*app);
+        if (active && (!wasActive || (pollMs && NowMs() >= nextPresenceMs))) {
+            RequestPresenceCheck(*app, wasActive ? "poll" : "dock");
+            nextPresenceMs = NowMs() + pollMs;
         }
 
         /* Pause continuous BLE advertisement scanning while the pen is already
@@ -2111,7 +2145,7 @@ int main(int argc, char** argv) {
         } catch (...) {
             status = BluetoothLEAdvertisementWatcherStatus::Aborted;
         }
-        if (penPairedHealthy) {
+        if (penPairedHealthy || !active) {
             if (status == BluetoothLEAdvertisementWatcherStatus::Started) {
                 try { app->watcher.Stop(); } catch (...) {}
                 watcherRunningSinceMs = 0;
@@ -2213,5 +2247,5 @@ int main(int argc, char** argv) {
     /* The process is about to exit; leak the WinRT state rather than risk a
      * late threadpool callback racing destruction. */
     (void)app.release();
-    return exitCode;
+    return waitFailed ? 3 : exitCode;
 }

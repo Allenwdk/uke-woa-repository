@@ -237,6 +237,39 @@ def build_panel_capture(output_root: Path = OUT) -> None:
                   "/link", "setupapi.lib"], out, env, out / "panel-capture-build.log")
 
 
+def build_pen_helpers() -> dict:
+    flags = ["/nologo", "/TP", "/std:c++20", "/EHsc", "/W4", "/WX", "/O2", "/MT", "/Brepro"]
+    core = ROOT / "autopair/portable/autopair_core.cpp"
+    results = {}
+    for name, sources, marker in (
+        ("uke_pen_radio_test", [ROOT / "pro-radio/tests/uke_pen_radio_test.cpp"], "UKE_PEN_RADIO_TEST=PASS"),
+        ("autopair_host_test", [ROOT / "autopair/tests/autopair_host_test.cpp", core], "UkePenAutoPair_HOST_TEST=PASS"),
+    ):
+        exe = OUT_X64 / (name + ".exe")
+        run_step([str(VC / "bin/Hostx64/x64/cl.exe"), *flags, *map(str, sources), "/Fe" + str(exe)],
+                 OUT_X64, env_x64(), OUT_X64 / (name + "-build.log"))
+        output = run_step([str(exe)], OUT_X64, env_x64(), OUT_X64 / (name + ".log")).strip()
+        print(output)
+        if marker not in output:
+            raise RuntimeError(f"{name} did not report success")
+        results[name] = output
+
+    for name, sources in (
+        ("UkePenProRadio", [ROOT / "pro-radio/UkePenProRadio.cpp"]),
+        ("UkePenAutoPair", [ROOT / "autopair/src/UkePenAutoPair.cpp", core]),
+    ):
+        exe = OUT_ARM64 / (name + ".exe")
+        run_step([str(VC / "bin/Hostx64/arm64/cl.exe"), *flags, "/bigobj",
+                  "/I" + str(SDK / f"Include/{VERSION}/cppwinrt"),
+                  "/I" + str(core.parent), "/I" + str(ROOT / "src"),
+                  *map(str, sources), "/Fe" + str(exe), "/link",
+                  "windowsapp.lib", "cfgmgr32.lib", "setupapi.lib", "hid.lib",
+                  "user32.lib", "advapi32.lib", "ole32.lib", "shell32.lib", "/Brepro"],
+                 OUT_ARM64, env_arm64_user(), OUT_ARM64 / (name + "-build.log"))
+        results[name + "_sha256"] = sha(exe)
+    return results
+
+
 def main() -> None:
     e64 = env_x64()
     test_exe = OUT_X64 / "uke_pen_host_test.exe"
@@ -282,6 +315,7 @@ def main() -> None:
                           OUT_X64 / "hidfix-test.log").strip()
     print(hidfix_out)
 
+    helpers = build_pen_helpers()
     bridge = build_bridge()
     build_panel_capture()
     driver = build_arm64_driver()
@@ -326,6 +360,7 @@ def main() -> None:
     manifest = {
         "status": "OFFLINE BUILT & VERIFIED; PHYSICAL TEST DEFERRED",
         "physical_verified": False,
+        "helpers": helpers,
         "x64_unit_test_passed": "UKE_PEN_HOST_TEST=PASS" in test_out,
         "x64_unit_test_output": test_out,
         "x64_hand_test_passed": "UKE_PEN_HAND_TEST=PASS" in hand_out,

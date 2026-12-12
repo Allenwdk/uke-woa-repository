@@ -1034,7 +1034,33 @@ void TestFocusPenProDefaultAndDynamicSwap() {
 
 }  // namespace
 
+static void TestDockIdentity() {
+    ChargerPenState dock;
+    CHECK(!dock.MatchesDock(1));
+    dock.available = dock.attachKnown = dock.attached = true;
+    dock.macValid = true;
+    dock.mac = 1;
+    CHECK(!dock.MatchesDock(1));
+    dock.hall3Known = dock.hall4Known = true;
+    dock.hall4 = 1;
+    CHECK(dock.MatchesDock(1));
+    CHECK(!dock.MatchesDock(2));
+    dock.chargeConnectKnown = true;
+    CHECK(!dock.MatchesDock(1));
+    dock.chargeConnect = 1;
+    CHECK(dock.MatchesDock(1));
+    dock.hall3 = 1;
+    CHECK(!dock.MatchesDock(1));
+    dock.hall3 = 0;
+    dock.attached = false;
+    CHECK(!dock.MatchesDock(1));
+    dock.attached = true;
+    dock.available = false;
+    CHECK(!dock.MatchesDock(1));
+}
+
 int main() {
+    TestDockIdentity();
     TestAddressParsing();
     TestNameNormalization();
     TestAdvertisementMatchingEvidence();

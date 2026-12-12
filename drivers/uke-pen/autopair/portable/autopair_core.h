@@ -56,6 +56,32 @@ std::string FormatBluetoothAddress(std::uint64_t address);
 std::string NormalizeName(std::string_view name);
 bool EqualsCaseInsensitiveAscii(std::string_view lhs, std::string_view rhs);
 
+struct ChargerPenState {
+    bool available{false};
+    bool attachKnown{false};
+    bool attached{false};
+    bool macValid{false};
+    std::uint64_t mac{0};
+    bool hall3Known{false};
+    bool hall4Known{false};
+    std::uint32_t hall3{0};
+    std::uint32_t hall4{0};
+    bool chargeConnectKnown{false};
+    std::uint32_t chargeConnect{0};
+    bool socKnown{false};
+    std::uint32_t soc{0};
+
+    bool HasDockIdentity() const {
+        return available && attachKnown && attached && hall3Known && hall4Known &&
+               hall3 == 0 && hall4 == 1 && macValid && mac != 0 &&
+               (!chargeConnectKnown || chargeConnect != 0);
+    }
+
+    bool MatchesDock(std::uint64_t target) const {
+        return HasDockIdentity() && mac == target;
+    }
+};
+
 struct PenIdentity {
     std::string name{kDefaultPenName};
     std::string secondaryName{kDefaultPenProName};

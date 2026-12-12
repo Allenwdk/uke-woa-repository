@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-13T01:18:34",
+  "generated_at": "2026-12-13T02:34:11",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
-  "file_count": 418,
+  "file_count": 419,
   "files": [
     {
       "path": ".gitattributes",
@@ -1076,8 +1076,8 @@
     },
     {
       "path": "drivers/uke-pen/README.md",
-      "bytes": 4296,
-      "sha256": "79d90f059bee6035a147d7fb63a63e3485d1344885ebd87e7483623d08b22ebe"
+      "bytes": 5677,
+      "sha256": "b59e171b686743944c246e0b9babb3fb50253a70201d4af49c415adadd51c5d8"
     },
     {
       "path": "drivers/uke-pen/autopair/package/AppxManifest.xml",
@@ -1091,18 +1091,18 @@
     },
     {
       "path": "drivers/uke-pen/autopair/portable/autopair_core.h",
-      "bytes": 9372,
-      "sha256": "fab983d85d388af6615feced35be65ac99b055f2cbe09df93076bc5d6fc5a649"
+      "bytes": 10132,
+      "sha256": "9032fd0f07d27085102ef644fd1b8647d6bd6d6c692f8c3ae53a3e6bcc737fc0"
     },
     {
       "path": "drivers/uke-pen/autopair/src/UkePenAutoPair.cpp",
-      "bytes": 88651,
-      "sha256": "2fd7b9bab4267ad85a0fdb28b9958be624b7a93f1c0ca5c748df5d4f433c188f"
+      "bytes": 91062,
+      "sha256": "d7ea8db5f8b49b3c132c0cfe7121da6f19042e357ecbe99369ab8edf26b97f47"
     },
     {
       "path": "drivers/uke-pen/autopair/tests/autopair_host_test.cpp",
-      "bytes": 41892,
-      "sha256": "76e11b604266061eaae7a538297e4b4f580708599ec542c3e1dce340b35422b4"
+      "bytes": 42630,
+      "sha256": "727fec6a71f93c234935ff837ba39fa5236f437a4c5ab17964c13f201b5d2506"
     },
     {
       "path": "drivers/uke-pen/bridge/UkePanelCapture.c",
@@ -1136,8 +1136,8 @@
     },
     {
       "path": "drivers/uke-pen/build.py",
-      "bytes": 14635,
-      "sha256": "0a3ed0dcd8aa585e7e055eae0ca2886bd2093d877e67ef1d4c1f12e5936d0857"
+      "bytes": 16438,
+      "sha256": "0c507c2cedff1028e33c1dc20154a4b3321a884bdf0522d22c9622c10a8272c2"
     },
     {
       "path": "drivers/uke-pen/hidfix/uke_pen_hidfix.c",
@@ -1161,13 +1161,18 @@
     },
     {
       "path": "drivers/uke-pen/pro-radio/UkePenProRadio.cpp",
-      "bytes": 60096,
-      "sha256": "79fe88b191a78df8a9e9959ec626b3ee1127fd7fdf554768a9625f391e971a5a"
+      "bytes": 63353,
+      "sha256": "1f83d64297bb58701da213535e791b225c229dc08f63720688e77a9cfe4a70e8"
     },
     {
       "path": "drivers/uke-pen/pro-radio/tests/uke_pen_radio_test.cpp",
-      "bytes": 1638,
-      "sha256": "8dd41519038dedb7f7654cd22bae2e5f2c7ca670a2c6bdc09db2746b8b8c57e3"
+      "bytes": 3564,
+      "sha256": "c65033c47b0b58f20612cadd0018c379b8bc9d04f683ccc8a326e7b8e2c6499b"
+    },
+    {
+      "path": "drivers/uke-pen/pro-radio/uke_pen_radio_power.h",
+      "bytes": 1469,
+      "sha256": "cabb6deb932ff6d40db5214a0b25211ed457ca87d1bd8d8a32b8d6ec2c02c72b"
     },
     {
       "path": "drivers/uke-pen/pro-radio/uke_pen_radio_proto.h",

@@ -5,6 +5,15 @@
 **Role:** Integrated native Windows 11 stylus digitizer (Focus Pen Pro P81c `0022:5081` & Focus Pen M80p `0022:4D80`)  
 **Device IDs:** `ACPI\UKEP0001`, `BTHLEDEVICE\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&010022_PID&5081`
 
+## Standby behavior of the resident helpers
+
+The current helper changes have passed offline tests. The physical verification below covers the earlier release.
+
+- `UkePenProRadio` waits for a display-on or dim notification before starting a BLE session. Display-off invalidates ongoing discovery, reads and haptic work. A Windows connection attempt already in progress can finish later. The helper discards its result and releases its own service and device references. The next display-on starts FE10 initialization, including command `0x61`. The explicit `--once` diagnostic runs without the resident display listener.
+- Discovery uses the paired Focus Pen Pro name, P81 identifier or a live dock identity. Use `--address` for an undocked pen with an unrecognizable name. The helper no longer queries FE10 on unrelated paired devices.
+- With `--require-attach`, `UkePenAutoPair` waits for charger registry notifications when detached. A missing or stale identity blocks BLE resolution. The helper checks the target again when resolution completes.
+- `build.py` builds both ARM64 helpers and runs the x64 radio and pairing tests. For a device check, use an already paired pen, turn the display off during discovery and confirm the helper stops issuing requests. Wake the device, verify one fresh initialization, then check writing, haptics, battery reports and a dock transition.
+
 ## Verification
 
 - Host tests pass under MSVC `/W4 /WX` (0 failures):
