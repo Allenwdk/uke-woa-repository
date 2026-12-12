@@ -38,9 +38,20 @@ Xiaomi Pad 7 在 Windows ARM64 上使用 **uke-wpss 2.0.37.7**（`3f255c1`）和
 3. 两个驱动通过[命名同步事件](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatesynchronizationevent) `\KernelObjects\UkePasImage` 互斥访问共享服务。仅保护 PAS 加载与停机仍有遗漏，最终版还覆盖 GPU_INIT_REGS 和 CP_SMMU_APERTURE。等待有界，WPSS 在等待 SMP2P 和 QMI 前已释放事件。待处理的安全调用不能直接重发或释放其元数据。只有确认匹配的唤醒才可继续。无有效唤醒时保留故障状态并隔离有关页至重启。最终三轮均无 WAITQ_SLEEP，异常分支另由主机测试覆盖。
 4. Wi-Fi 固件输入在 PrepareHardware 读取，ReleaseHardware 释放。常规恢复不在启动锁内读盘。当前代错误、PAS 结果、门锁等待与 WDI 生命周期可分别从诊断项和 ETW 追溯。Wi-Fi 主机测试通过 2385 项断言，Adreno 的 13 个主机测试程序通过。设备端验证两套 SYS 和 CAT 签名有效。
 
+### 休眠后自行开机
+
+上述自动 S4 轮次验证了驱动恢复。设备能否保持关机需要单独验收。[PwrTest 的睡眠测试](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pwrtest-sleep-scenario)在平台不支持休眠唤醒定时器时，会在写完休眠文件后立即重启。此时即使系统 BootId 不变、休眠文件成功读回，也无法证明设备保持过关机状态。
+
+本机在测试中断并重启后发现 `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager` 下的 `PowerPolicySimulate` 为 DWORD `0x1000`。本版 ARM64 内核在每次电源转换时读取该值。置位时，`PopSaveHiberContext` 写完休眠镜像后调用 `HalReturnToFirmware(3)` 重启。启用[快速启动](https://learn.microsoft.com/en-us/windows/win32/power/system-power-states)的菜单关机也使用休眠文件。
+
+实机两次菜单休眠都在无人按键时恢复。备份并清除该位后，保留快速启动和唤醒策略，菜单休眠保持关机，手动开机后恢复原会话。BootId 保持 227，Kernel-Boot 27 的 BootType 为 2，休眠写入 324578 页，Wi-Fi 自动连接且网关响应 3/3。此次仅确认 S4 不再自动开机。首次按键后画面是否短暂消失未确认，菜单关机、完整关机及登录稳定性仍需单独验证。
+
 ### 复测方法
 
-在本地保留跨休眠日志并开启 WPSS ETW，记录当前 BootId、设备实例、WifiAttempt、WifiD0Number、蓝牙计数和网关。先用 PwrTest 的 `/cs /c:1 /d:8 /p:25` 验证 S0，再分别在上述三种状态执行 `/sleep /c:1 /s:4 /d:8 /p:60 /e:120`。扫描场景先调用 WlanScan 并将延迟改为 `/d:1`，用 ETW 确认 Suspend 时任务仍在途。每轮对照电源事件、驱动代数、固件结果和图形日志，重新触发扫描并检查 WifiFreshScan、WifiFreshBss 和网关。遇到重启、额外设备启动、无响应或未确认停机立即停止，保留首次故障，禁止把手动重启算入通过轮次。
+1. 测试前记录该值是否存在、类型及原值。运行电源测试工具后、异常重启后和交付前均复查。若发现测试位，暂停测试，确认工具已退出并备份当前值。仅撤销确认由测试引入的位，保留其他位并读回核验。不要整键删除或禁用系统休眠。
+2. 本地保留跨休眠日志并开启 WPSS ETW，记录 BootId、设备实例、WifiAttempt、WifiD0Number、蓝牙计数和网关。分别在已连接、无关联和扫描中通过开始菜单或 `shutdown.exe /h` 发起 S4，不设置自动唤醒。扫描场景在 WlanScan 后立即休眠，用 ETW 确认 Suspend 时任务仍在途。
+3. 用独立时钟从黑屏起观察至少 90 秒，确认未自行出现启动画面，再按电源键。检查 42、107 的状态、休眠文件读写、BootId 和设备代数。重新扫描并检查 WifiFreshScan、WifiFreshBss、网关和图形日志。遇到自动开机、异常重启、额外设备启动、无响应或未确认停机立即停止，保留首次故障日志。
+4. 分别验证开始菜单关机和完整关机（保存工作后运行 `shutdown.exe /s /t 0`），重复黑屏观察和手动开机。核对 Kernel-Boot 27 的引导类型，并确认可登录且未发生二次重启。
 
 另有一次 ADSP SSC Sensor Hub 用户态驱动异常，最终设备状态正常。抽取的磁盘事件 51 均为受保护地址范围内的 WRITE(10) 被拒绝，未改变写保护。
 
