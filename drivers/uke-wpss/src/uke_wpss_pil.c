@@ -1208,6 +1208,24 @@ UINT32 UkePilLoadSegments(
  * TZ PAS SMC64 Sequence & Full WPSS Boot / Shutdown (Spec 01 Sec 3 & 4.4)
  * ========================================================================= */
 
+/* No SCM interrupt resource is assigned to WPSS. Consume an already
+ * pending wake only for the queue named by this sleeping transaction.
+ * A missing or foreign wake cannot authorize WAITQ_RESUME. */
+static int UkePilWakePending(UKE_PIL_CTX *ctx, UINT32 queue)
+{
+    UKE_SMC_RESULT wake;
+    UkePilZeroMem(&wake, (UINT32)sizeof(wake));
+    wake.R0 = UKE_SMC_NOT_SUPPORTED;
+    ctx->Ops.SmcInvoke(UKE_SCM_WAITQ_GET_CONTEXT, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, &wake);
+    ctx->Diag.WakeQueryStatus = (UINT32)wake.R0;
+    if (wake.R0 || wake.R1 != queue ||
+        (wake.R2 != UKE_SCM_WAKE_ONE && wake.R2 != UKE_SCM_WAKE_ALL)) {
+        return 0;
+    }
+    ctx->Diag.LastWakeFlags = (UINT32)wake.R2;
+    return 1;
+}
+
 UINT32 UkePilSmcCall(
     UKE_PIL_CTX *ctx,
     UINT32 cmdId,
@@ -1219,7 +1237,7 @@ UINT32 UkePilSmcCall(
 )
 {
     UINT64 fn64 = UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, cmdId);
-    UINT32 wakes = 0U;
+    UINT32 continuations = 0U;
     UKE_SMC_RESULT res;
     UINT32 attempt;
 
@@ -1236,25 +1254,34 @@ UINT32 UkePilSmcCall(
         ctx->Diag.LastSmcResult = res;
         ctx->Diag.SmcPending = res.R0 == UKE_SCM_INTERRUPTED ||
             res.R0 == UKE_SCM_WAITQ_SLEEP || res.R0 == UKE_SCM_WAITQ_WAKE ||
-            (wakes && (INT64)res.R0 == UKE_SCM_V2_EBUSY);
+            (continuations && (INT64)res.R0 == UKE_SCM_V2_EBUSY);
         if (outRes != 0) {
             *outRes = res;
         }
 
-        /* WAITQ_WAKE suspends the caller until it acknowledges the wake.
-         * X1 is a queue ID here, not the PAS result. X2 identifies this
-         * invocation. Keep the original metadata pinned across continuations.
-         * This driver has one serialized PAS owner and no local sleeping peer.
-         * Never resume another client's sleeping call or replay AUTH_RESET. */
-        if (res.R0 == UKE_SCM_WAITQ_WAKE) {
+        /* X1 identifies the queue, X2 identifies the suspended call.
+         * Continue that call under the same gate with metadata still pinned.
+         * Only a terminal return carries a PAS result in X1. */
+        if (res.R0 == UKE_SCM_WAITQ_WAKE || res.R0 == UKE_SCM_WAITQ_SLEEP) {
+            UINT32 command;
             ctx->Diag.LastWakeQueue = (UINT32)res.R1;
-            ctx->Diag.LastWakeFlags = (UINT32)res.R3;
-            if (wakes == UKE_SCM_MAX_WAKE_ACKS) {
+            if (continuations == UKE_SCM_MAX_CONTINUATIONS) {
                 break;
             }
-            ++wakes;
-            ++ctx->Diag.SmcWakeAcks;
-            fn64 = UkeSmcMakeFnId64(UKE_SCM_SVC_WAITQ, UKE_SCM_WAITQ_ACK);
+            ++continuations;
+            if (res.R0 == UKE_SCM_WAITQ_SLEEP) {
+                ++ctx->Diag.SmcSleeps;
+                if (!UkePilWakePending(ctx, (UINT32)res.R1)) {
+                    break;
+                }
+                ++ctx->Diag.SmcResumes;
+                command = UKE_SCM_WAITQ_RESUME;
+            } else {
+                ctx->Diag.LastWakeFlags = (UINT32)res.R3;
+                ++ctx->Diag.SmcWakeAcks;
+                command = UKE_SCM_WAITQ_ACK;
+            }
+            fn64 = UkeSmcMakeFnId64(UKE_SCM_SVC_WAITQ, command);
             paramId = UkeSmcMakeParamId(1U, UKE_SCM_ARG_VAL, 0U, 0U, 0U);
             arg0 = (UINT32)res.R2;
             arg1 = 0ULL;

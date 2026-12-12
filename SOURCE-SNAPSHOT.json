@@ -1802,12 +1802,12 @@
     {
       "path": "drivers/uke-wpss/inf/uke_wpss.inf",
       "bytes": 2117,
-      "sha256": "98f02974a7f29049c7a959052488d89fd5c393eefeb8b8ae5bead84ec120be06"
+      "sha256": "35414457628d56680adaa7e7394343b5b360ef041037a7cdb7df02078a5f63d8"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss.c",
-      "bytes": 229875,
-      "sha256": "0a4f8d01fd1a8b0a0067044753fb15bfb527e85fa7af34f1b97184b0a0617ff8"
+      "bytes": 230160,
+      "sha256": "c295cb1ee90091b7483ef5ebd47d2b5c03f430ae30569790a6dc29f673c42fbd"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_ce.c",
@@ -1836,8 +1836,8 @@
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_host_test.c",
-      "bytes": 367901,
-      "sha256": "c2bdb15da7d9b4ebd98e42addc71940d35c6359894d31c49c492aad38c3abaf0"
+      "bytes": 368985,
+      "sha256": "db24ec5770ae3fa23346e18b9d82db277971b7b6c250a771c456544dfaab7699"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_hw.c",
@@ -1866,13 +1866,13 @@
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_pil.c",
-      "bytes": 58595,
-      "sha256": "3449243493395fa3d19b1115a2271229c30373e9cf0cfa9d28c7c5690696dbd9"
+      "bytes": 59593,
+      "sha256": "fe5af0190d38689820697477b678678bdd3bcfdf67f99e787af9a23772308feb"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_pil.h",
-      "bytes": 15486,
-      "sha256": "ba72ee31d16329ace924545749b58ab1414e1cfff8e1c360b671e4734dc71543"
+      "bytes": 15769,
+      "sha256": "7e4ded12e8dc355bbe831757c08fe2c8aa85789698548f9ba77a7f7ecc8ef476"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_poll.h",

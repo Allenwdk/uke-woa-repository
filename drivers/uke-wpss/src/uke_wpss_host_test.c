@@ -747,6 +747,9 @@ typedef struct _MOCK_PIL_ENV {
     UINT32 AckBusy;
     UINT32 AckRejected;
     UINT32 WaitSleep;
+    UINT32 SignalQueue;
+    UINT32 SignalFlags;
+    UINT32 Resumed;
     UINT32 WatchdogFired;
     int    PasShutdownCount;
     UINT32 In269Offset;
@@ -862,6 +865,18 @@ static void MockPilSmcInvoker(
     MOCK_PIL_ENV *e = g_MockPilEnv;
     (void)x1; (void)x2; (void)x3; (void)x4; (void)x5;
     memset(out, 0, sizeof(*out));
+    if (x0 == 0xC2002403ULL) {
+        CHECK(!x1 && !x2 && !x3 && !x4 && !x5, "FAST wake query has no arguments");
+        out->R1 = e->SignalQueue;
+        out->R2 = e->SignalFlags;
+        return;
+    }
+    if (x0 == 0x42002402ULL) {
+        CHECK(x1 == 1U && x2 == 0x153U + e->WakeAcks && !x3 && !x4 && !x5,
+              "resume uses the sleeping call context");
+        ++e->Resumed;
+        return;
+    }
     if (x0 == 0x42002401ULL) {
         CHECK(x1 == 1U && x2 == 0x153U + e->WakeAcks && x3 == 0U && x4 == 0U && x5 == 0U,
               "WAITQ_ACK passes only the current SCM call context");
@@ -1290,11 +1305,21 @@ static void TestF2bPil(void)
         err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
         CHECK(err != UKE_PIL_OK && result.R0 == 2U && pil.Diag.SmcPending && env.WakeAcks == 3U,
               "unsignalled WAITQ_SLEEP never acknowledged as a wake");
+        env.SignalQueue = 2U;
+        env.SignalFlags = 1U;
+        env.WakeCount = 1U;
+        err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
+        CHECK(err != UKE_PIL_OK && pil.Diag.SmcPending && !env.Resumed, "foreign wake ignored");
+        env.SignalQueue = 1U;
+        env.WakeCount = 1U;
+        err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
+        CHECK(!err && !pil.Diag.SmcPending && env.Resumed == 1U && env.WakeAcks == 3U &&
+              env.WakeRequests == 5U, "matching wake resumes exactly once without new PAS");
         env.WaitSleep = 0U;
         env.WakeCount = 100U;
         err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
         CHECK(err != UKE_PIL_OK && result.R0 == 3U && env.WakeCount > 0U &&
-              env.WakeRequests == 4U && env.WakeAcks > 3U, "bounded wake continuation chain");
+              env.WakeRequests == 6U && env.WakeAcks > 3U, "bounded wake continuation chain");
         env.WakeCommand = 0U;
     }
 

@@ -74,10 +74,14 @@ extern "C" {
 #define UKE_SCM_PIL_PAS_SHUTDOWN        0x06U
 #define UKE_SCM_SVC_WAITQ              0x24U
 #define UKE_SCM_WAITQ_ACK              0x01U
+#define UKE_SCM_WAITQ_RESUME           0x02U
+#define UKE_SCM_WAITQ_GET_CONTEXT      0xC2002403ULL
+#define UKE_SCM_WAKE_ONE               1U
+#define UKE_SCM_WAKE_ALL               2U
 #define UKE_SCM_INTERRUPTED            1ULL
 #define UKE_SCM_WAITQ_SLEEP            2ULL
 #define UKE_SCM_WAITQ_WAKE             3ULL
-#define UKE_SCM_MAX_WAKE_ACKS          16U
+#define UKE_SCM_MAX_CONTINUATIONS          16U
 #define UKE_SCM_V2_EBUSY                (-12LL)
 #define UKE_SCM_EBUSY_MAX_RETRIES       21U
 #define UKE_SCM_EBUSY_DELAY_MS          30U
@@ -227,6 +231,9 @@ typedef struct _UKE_PIL_DIAG {
     UINT32         TotalBytesZeroed;
     UINT32         SmcEbusyRetries;
     UINT32         SmcWakeAcks;
+    UINT32         SmcSleeps;
+    UINT32         SmcResumes;
+    UINT32         WakeQueryStatus;
     UINT32         SmcPending;
     UINT32         LastWakeQueue;
     UINT32         LastWakeFlags;

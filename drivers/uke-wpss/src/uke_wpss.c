@@ -1174,7 +1174,8 @@ static UINT32 UkeKernelAcquirePas(void *UserCtx, UINT32 TimeoutMs)
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\KernelObjects\\UkePasImage");
     PUKE_WPSS_CTX ctx = (PUKE_WPSS_CTX)UserCtx;
     LARGE_INTEGER timeout;
-    UINT64 start = KeQueryInterruptTime();
+    UINT64 counter;
+    UINT64 start = KeQueryInterruptTimePrecise(&counter);
     NTSTATUS status;
 
     NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !ctx->PasHandle);
@@ -1190,7 +1191,7 @@ static UINT32 UkeKernelAcquirePas(void *UserCtx, UINT32 TimeoutMs)
     }
     timeout.QuadPart = UkeWpssMakeRelativeTimeout(TimeoutMs);
     status = KeWaitForSingleObject(ctx->PasEvent, Executive, KernelMode, FALSE, &timeout);
-    ctx->PasWaitUs = (ULONG)((KeQueryInterruptTime() - start) / 10ULL);
+    ctx->PasWaitUs = (ULONG)((KeQueryInterruptTimePrecise(&counter) - start) / 10ULL);
     if (status == STATUS_SUCCESS && !ctx->Surprise) {
         ctx->PasGateStatus = STATUS_SUCCESS;
         return UKE_PIL_OK;
@@ -2397,6 +2398,9 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
     UkeWpssWifiWriteDiag(L"WifiBootPasR1", (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R1);
     UkeWpssWifiWriteDiag(L"WifiBootPasStep", Ctx->PilCtx.Diag.LastStep);
     UkeWpssWifiWriteDiag(L"WifiBootPasBusy", Ctx->PilCtx.Diag.SmcEbusyRetries);
+    UkeWpssWifiWriteDiag(L"WifiBootPasSleeps", Ctx->PilCtx.Diag.SmcSleeps);
+    UkeWpssWifiWriteDiag(L"WifiBootPasResumes", Ctx->PilCtx.Diag.SmcResumes);
+    UkeWpssWifiWriteDiag(L"WifiBootPasQuery", Ctx->PilCtx.Diag.WakeQueryStatus);
     UkeWpssWifiWriteDiag(L"WifiBootPasAcks", Ctx->PilCtx.Diag.SmcWakeAcks);
     UkeWpssWifiWriteDiag(L"WifiBootPasQueue", Ctx->PilCtx.Diag.LastWakeQueue);
     UkeWpssWifiWriteDiag(L"WifiBootPasFlags", Ctx->PilCtx.Diag.LastWakeFlags);
@@ -5176,7 +5180,7 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
 
     {
         const UKE_WPSS_DIAG_DWORD fresh[] = {
-            { L"WifiDriverVer", 0x02002506U },
+            { L"WifiDriverVer", 0x02002507U },
             { L"WifiInstanceLo", (ULONG)ctx->Instance },
             { L"WifiInstanceHi", (ULONG)(ctx->Instance >> 32U) },
             { L"WifiD0Number", ctx->Life.D0 },
