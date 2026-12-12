@@ -147,6 +147,27 @@ static void test_intr_encoding(void)
     assert(((cfg & UKE_TLMM_INTR_DET_MASK) >> UKE_TLMM_INTR_DET_SHIFT) == UKE_TLMM_INTR_DET_DUAL_EDGE);
 }
 
+static void test_irq_transition(void)
+{
+    const uke_u32 wake = UKE_TLMM_INTR_WAKEUP_PRESENT_BIT | UKE_TLMM_INTR_WAKEUP_ENABLE_BIT;
+    const uke_u32 rising = UkeGpioBuildIntrCfgValue(wake, UKE_TRIG_EDGE, UKE_POL_HIGH_OR_RISING, 1U);
+    const uke_u32 masked = UkeGpioMaskIntrCfgValue(rising);
+    const uke_u32 falling = UkeGpioReconfigureIntrCfgValue(masked, UKE_TRIG_EDGE, UKE_POL_LOW_OR_FALLING);
+    const uke_u32 level = UkeGpioReconfigureIntrCfgValue(falling, UKE_TRIG_LEVEL, UKE_POL_HIGH_OR_RISING);
+
+    assert((rising & ~UKE_TLMM_INTR_WAKEUP_ENABLE_BIT) == 0x357U);
+    assert(masked == (rising & ~UKE_TLMM_INTR_ENABLE_BIT));
+    assert(UkeGpioReconfigureIntrCfgValue(masked, UKE_TRIG_EDGE, UKE_POL_HIGH_OR_RISING) == masked);
+    assert((falling & UKE_TLMM_INTR_ENABLE_BIT) == 0U);
+    assert((falling & UKE_TLMM_INTR_RAW_STATUS_BIT) != 0U);
+    assert((falling & wake) == wake);
+    assert((level & (UKE_TLMM_INTR_ENABLE_BIT | UKE_TLMM_INTR_RAW_STATUS_BIT)) == 0U);
+    assert((level & wake) == wake);
+    assert(UkeGpioReconfigureIntrCfgValue(level, UKE_TRIG_EDGE, UKE_POL_HIGH_OR_RISING) == masked);
+    assert(UkeGpioReconfigureIntrCfgValue(rising, UKE_TRIG_EDGE, UKE_POL_HIGH_OR_RISING) == rising);
+    assert(UkeGpioUnmaskIntrCfgValue(masked, UKE_TRIG_EDGE, UKE_POL_HIGH_OR_RISING) == rising);
+}
+
 static void test_restore_context(void)
 {
     const uke_u32 vendor = 1U << 31U;
@@ -174,6 +195,7 @@ int main(void)
     test_window_and_banks();
     test_ctl_encoding();
     test_intr_encoding();
+    test_irq_transition();
     test_restore_context();
     printf("UKE GPIO TLMM register encoding unit tests PASSED.\n");
     return 0;

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T20:20:02",
+  "generated_at": "2026-12-12T20:25:18",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 418,
@@ -656,28 +656,28 @@
     },
     {
       "path": "drivers/uke-gpio/src/uke_gpio.c",
-      "bytes": 37789,
-      "sha256": "b89d6d6eb066ef44171734d857a0e24b8149851e060d3263d05215722c1d1d03"
+      "bytes": 38507,
+      "sha256": "5e592117d1744375f9851cc137d61e64b8d3fdf426266362362c3799be4f656b"
     },
     {
       "path": "drivers/uke-gpio/src/uke_gpio_hw.c",
-      "bytes": 7073,
-      "sha256": "5a48d00da1a2d1be6cff3c669129a3a9c124d855809af8a163a6479318a34796"
+      "bytes": 7480,
+      "sha256": "12397b173b4b1ecf1700fbfcce21b1e79efce920ef6a105cbd6336298b08fd11"
     },
     {
       "path": "drivers/uke-gpio/src/uke_gpio_hw.h",
-      "bytes": 5125,
-      "sha256": "a5c4177792072cf8cdb49a02693dbf4289b4178ab3fdadc9feff44737534a0ee"
+      "bytes": 5223,
+      "sha256": "8bfa99bd09effc4dfaf45bdab571108a8cf55088e188a9f172037e9fb1702b17"
     },
     {
       "path": "drivers/uke-gpio/tests/uke_gpio_host_test.c",
-      "bytes": 8083,
-      "sha256": "da3b9349873fffda686e665f9821467be2f6b45d5c2a8d108695364e432b81d1"
+      "bytes": 9425,
+      "sha256": "496aa19dd2c1b78368602b45ce2e15b265b64c891f3bb93352a00632a8a61469"
     },
     {
       "path": "drivers/uke-gpio/uke_gpio.inf",
       "bytes": 1476,
-      "sha256": "66c3de88e6a3137a9c766903a4c5435d9b1ae77db6a47cffb8f4d0774386ff5e"
+      "sha256": "452dad684c885932be312f522639cfc447a121eb1388eca7d360c7dd702b68b2"
     },
     {
       "path": "drivers/uke-gpu/README.md",

@@ -150,8 +150,6 @@ static VOID UkeGpioDumpHwDiag(_In_ PUKE_GPIO_CONTEXT ctx)
                     if (firstStsPin == 0xFFFFFFFFU) {
                         firstStsPin = pin;
                     }
-                    /* Clear any stale KPSS interrupt latched prior to controller start */
-                    UkeGpioWriteReg(ctx, stsOff, 0U);
                 }
             }
         }
@@ -437,6 +435,32 @@ static NTSTATUS UkeGpioQuerySetControllerInformation(
     return STATUS_NOT_SUPPORTED;
 }
 
+/* Caller holds the GPIO bank lock. TLMM RAW_STATUS arms the edge
+ * detector independently of delivery to the shared parent interrupt.
+ * Flush configuration before acknowledging stale state, then open the
+ * gate without another W0C. A fresh edge after the clear must survive. */
+static VOID UkeGpioArmInterrupt(
+    _In_ PUKE_GPIO_CONTEXT ctx,
+    _In_ ULONG cfgOff,
+    _In_ ULONG statusOff,
+    _In_ ULONG cfg,
+    _In_ BOOLEAN clearStale
+)
+{
+    if (clearStale) {
+        ULONG masked = UkeGpioMaskIntrCfgValue(cfg);
+        UkeGpioWriteReg(ctx, cfgOff, masked);
+        (void)UkeGpioReadReg(ctx, cfgOff);
+        UkeGpioWriteReg(ctx, statusOff, 0U);
+        (void)UkeGpioReadReg(ctx, statusOff);
+        if (masked == cfg) {
+            return;
+        }
+    }
+    UkeGpioWriteReg(ctx, cfgOff, cfg);
+    (void)UkeGpioReadReg(ctx, cfgOff);
+}
+
 static NTSTATUS UkeGpioEnableInterrupt(
     _In_ PVOID Context,
     _In_ PGPIO_ENABLE_INTERRUPT_PARAMETERS EnableParameters
@@ -446,6 +470,8 @@ static NTSTATUS UkeGpioEnableInterrupt(
     uke_u32 cfgOff;
     uke_u32 statusOff;
     ULONG cfg;
+    ULONG64 pinMask;
+    ULONG64 *tracked;
     KIRQL oldIrql;
 
     if (EnableParameters == NULL || ctx->MmioBase == NULL) {
@@ -488,14 +514,12 @@ static NTSTATUS UkeGpioEnableInterrupt(
         UkeGpioTranslatePolarity(EnableParameters->Polarity),
         1U
     );
-    UkeGpioWriteReg(ctx, cfgOff, cfg);
-    /* Clear any latched phantom interrupt on initial enable (pinctrl-msm.c L1186) */
-    UkeGpioWriteReg(ctx, statusOff, 0U);
-    (void)UkeGpioReadReg(ctx, statusOff);
-    if (EnableParameters->BankId < UKE_TLMM_TOTAL_BANKS &&
-        EnableParameters->PinNumber < UKE_TLMM_PINS_PER_BANK) {
-        ctx->TrackedIntrMask[EnableParameters->BankId] |= (1ULL << EnableParameters->PinNumber);
-    }
+    /* PinOffset has already validated the bank and pin. Re-enabling a
+     * tracked line must not consume a pending edge from the masked interval. */
+    pinMask = 1ULL << EnableParameters->PinNumber;
+    tracked = &ctx->TrackedIntrMask[EnableParameters->BankId];
+    UkeGpioArmInterrupt(ctx, cfgOff, statusOff, cfg, (*tracked & pinMask) == 0ULL);
+    *tracked |= pinMask;
 
     GPIO_CLX_ReleaseInterruptLock(ctx, EnableParameters->BankId);
     return STATUS_SUCCESS;
@@ -535,12 +559,10 @@ static NTSTATUS UkeGpioDisableInterrupt(
     cfg = UkeGpioReadReg(ctx, cfgOff);
     cfg &= ~(UKE_TLMM_INTR_ENABLE_BIT | UKE_TLMM_INTR_RAW_STATUS_BIT | UKE_TLMM_INTR_WAKEUP_ENABLE_BIT);
     UkeGpioWriteReg(ctx, cfgOff, cfg);
+    (void)UkeGpioReadReg(ctx, cfgOff);
     UkeGpioWriteReg(ctx, statusOff, 0U);
     (void)UkeGpioReadReg(ctx, statusOff);
-    if (DisableParameters->BankId < UKE_TLMM_TOTAL_BANKS &&
-        DisableParameters->PinNumber < UKE_TLMM_PINS_PER_BANK) {
-        ctx->TrackedIntrMask[DisableParameters->BankId] &= ~(1ULL << DisableParameters->PinNumber);
-    }
+    ctx->TrackedIntrMask[DisableParameters->BankId] &= ~(1ULL << DisableParameters->PinNumber);
 
     GPIO_CLX_ReleaseInterruptLock(ctx, DisableParameters->BankId);
     return STATUS_SUCCESS;
@@ -760,16 +782,16 @@ static NTSTATUS UkeGpioReconfigureInterrupt(
     }
 
     oldCfg = UkeGpioReadReg(ctx, cfgOff);
-    newCfg = UkeGpioBuildIntrCfgValue(
+    newCfg = UkeGpioReconfigureIntrCfgValue(
         oldCfg,
         UkeGpioTranslateTrigger(ReconfigureParameters->InterruptMode),
-        UkeGpioTranslatePolarity(ReconfigureParameters->Polarity),
-        (oldCfg & UKE_TLMM_INTR_ENABLE_BIT) ? 1U : 0U
+        UkeGpioTranslatePolarity(ReconfigureParameters->Polarity)
     );
     if (newCfg != oldCfg) {
-        UkeGpioWriteReg(ctx, cfgOff, newCfg);
-        UkeGpioWriteReg(ctx, statusOff, 0U);
-        (void)UkeGpioReadReg(ctx, statusOff);
+        /* A route-only change leaves the existing latch valid. */
+        const ULONG detector = UKE_TLMM_INTR_DET_MASK | UKE_TLMM_INTR_POLARITY_BIT |
+                               UKE_TLMM_INTR_RAW_STATUS_BIT;
+        UkeGpioArmInterrupt(ctx, cfgOff, statusOff, newCfg, ((oldCfg ^ newCfg) & detector) != 0U);
     }
 
     return STATUS_SUCCESS;

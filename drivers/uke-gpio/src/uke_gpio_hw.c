@@ -245,6 +245,14 @@ uke_u32 UkeGpioBuildIntrCfgValue(
     return cfg;
 }
 
+/* Reconfiguration is not a disconnect. In particular, masked edge
+ * inputs still latch RAW_STATUS and retain their wake route. */
+uke_u32 UkeGpioReconfigureIntrCfgValue(uke_u32 oldCfg, uke_u8 triggerMode, uke_u8 polarityMode)
+{
+    uke_u32 armed = UkeGpioBuildIntrCfgValue(oldCfg, triggerMode, polarityMode, 1U);
+    return (oldCfg & UKE_TLMM_INTR_ENABLE_BIT) ? armed : UkeGpioMaskIntrCfgValue(armed);
+}
+
 uke_u32 UkeGpioRestoreCtlValue(uke_u32 current, uke_u32 saved)
 {
     uke_u32 mask = UKE_TLMM_CTL_PULL_MASK | UKE_TLMM_CTL_MUX_MASK |
