@@ -5199,7 +5199,7 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
 
     {
         const UKE_WPSS_DIAG_DWORD fresh[] = {
-            { L"WifiDriverVer", 0x02002509U },
+            { L"WifiDriverVer", 0x0200250AU },
             { L"WifiInstanceLo", (ULONG)ctx->Instance },
             { L"WifiInstanceHi", (ULONG)(ctx->Instance >> 32U) },
             { L"WifiD0Number", ctx->Life.D0 },

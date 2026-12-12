@@ -168,11 +168,6 @@ typedef struct _UKE_WIFI_SAE_INBOX {
     UINT8                Confirm[128];
 } UKE_WIFI_SAE_INBOX;
 
-typedef struct _UKE_WIFI_LOST_LINK {
-    BOOLEAN Connected;
-    WDI_PORT_ID PortId;
-    UINT8 Bssid[6];
-} UKE_WIFI_LOST_LINK;
 
 typedef struct _UKE_WIFI_DEV_CTX {
     WDFDEVICE           Device;
@@ -209,7 +204,7 @@ typedef struct _UKE_WIFI_DEV_CTX {
     volatile LONG       D0Suspended;     /* Device is in D0Exit / D3 / S0ix */
     volatile LONG       ResumeBootNeeded;/* Stack/adapter was active before D0Exit; rebuild in D0Entry */
     NTSTATUS            SuspendDrainStatus;
-    UKE_WIFI_LOST_LINK  LostLinkOnSuspend;
+    UKE_WIFI_PENDING_LOSS PendingLoss; /* protected by RxRingLock */
     volatile LONG       Releasing;       /* ReleaseHardware started; never cleared until a new Prepare */
     volatile LONG       ReleaseFailed;   /* ReleaseHardware failed: cleanup must free nothing */
     KEVENT              HibernateDone;
@@ -223,7 +218,6 @@ typedef struct _UKE_WIFI_DEV_CTX {
     volatile LONG       Suspending;
     volatile LONG       TeardownActive;
     volatile LONG       AdapterGeneration;
-    LONG                LostAdapterGeneration;
     BOOLEAN             PortCreated;
     WDI_PORT_ID         StaPortId;
     BOOLEAN             SoftwareRadioOn;
@@ -444,18 +438,14 @@ static NETADAPTER UkeWifiReferenceAdapter(PUKE_WIFI_DEV_CTX DevCtx)
     return adapter;
 }
 
-static VOID UkeWifiUpdateAdapterLinkState(
-    _In_ PUKE_WIFI_DEV_CTX DevCtx,
+static VOID UkeWifiSetAdapterLinkState(
+    _In_ NETADAPTER adapter,
     _In_ BOOLEAN Connected,
     _In_ ULONG64 LinkSpeedBps
 )
 {
     NET_ADAPTER_LINK_STATE linkState;
 
-    NETADAPTER adapter = UkeWifiReferenceAdapter(DevCtx);
-    if (adapter == NULL) {
-        return;
-    }
     if (Connected) {
         NET_ADAPTER_LINK_STATE_INIT(
             &linkState,
@@ -469,7 +459,19 @@ static VOID UkeWifiUpdateAdapterLinkState(
         NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&linkState);
     }
     NetAdapterSetLinkState(adapter, &linkState);
-    WdfObjectDereference(adapter);
+}
+
+static VOID UkeWifiUpdateAdapterLinkState(
+    _In_ PUKE_WIFI_DEV_CTX DevCtx,
+    _In_ BOOLEAN Connected,
+    _In_ ULONG64 LinkSpeedBps
+)
+{
+    NETADAPTER adapter = UkeWifiReferenceAdapter(DevCtx);
+    if (adapter != NULL) {
+        UkeWifiSetAdapterLinkState(adapter, Connected, LinkSpeedBps);
+        WdfObjectDereference(adapter);
+    }
 }
 
 static NDIS_STATUS UkeWifiIndicateDisassociation(
@@ -568,6 +570,61 @@ static VOID UkeWifiPublishLinkLoss(
     UkeWifiUpdateAdapterLinkState(DevCtx, FALSE, 0ULL);
     if (LostLink->Connected) {
         UkeWifiIndicateDisassociation(DevCtx, LostLink->PortId, LostLink->Bssid, WDI_ASSOC_STATUS_UNREACHABLE);
+    }
+}
+
+static VOID UkeWifiDiscardPendingLoss(PUKE_WIFI_DEV_CTX ctx)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&ctx->RxRingLock, &irql);
+    UkeWifiForgetLoss(&ctx->PendingLoss);
+    KeReleaseSpinLock(&ctx->RxRingLock, irql);
+}
+
+/* The command worker and poll thread have stopped. Never reassign an old
+ * peer to an adapter that replaced it during the connection teardown. */
+static VOID UkeWifiSuspendLink(PUKE_WIFI_DEV_CTX ctx, WDF_POWER_DEVICE_STATE target)
+{
+    UKE_WIFI_LOST_LINK lost;
+    KIRQL irql;
+    LONG generation = InterlockedCompareExchange(&ctx->AdapterGeneration, 0L, 0L);
+    UkeWifiClearConnectionState(ctx, &lost);
+    KeAcquireSpinLock(&ctx->RxRingLock, &irql);
+    BOOLEAN resume = ctx->StaAdapter != NULL && !ctx->Releasing && target != WdfPowerDeviceD3Final;
+    InterlockedExchange(&ctx->ResumeBootNeeded, resume ? 1L : 0L);
+    if (resume && generation == ctx->AdapterGeneration) {
+        UkeWifiSaveLoss(&ctx->PendingLoss, (ULONG)generation, &lost);
+    } else {
+        UkeWifiForgetLoss(&ctx->PendingLoss);
+    }
+    KeReleaseSpinLock(&ctx->RxRingLock, irql);
+}
+
+static VOID UkeWifiPublishResumeLink(PUKE_WIFI_DEV_CTX ctx)
+{
+    KIRQL irql;
+    UKE_WIFI_LOST_LINK lost;
+    NETADAPTER adapter = NULL;
+    int indicate = 0;
+
+    KeAcquireSpinLock(&ctx->RxRingLock, &irql);
+    if (!ctx->Suspending && !ctx->D0Suspended && !ctx->Releasing &&
+        ctx->StaAdapter != NULL && InterlockedExchange(&ctx->ResumeBootNeeded, 0L)) {
+        adapter = ctx->StaAdapter;
+        WdfObjectReference(adapter);
+        indicate = UkeWifiTakeLoss(&ctx->PendingLoss, (ULONG)ctx->AdapterGeneration, &lost);
+    }
+    KeReleaseSpinLock(&ctx->RxRingLock, irql);
+
+    if (adapter != NULL) {
+        UkeWifiSetAdapterLinkState(adapter, FALSE, 0ULL);
+        if (indicate) {
+            NDIS_STATUS status = UkeWifiIndicateDisassociation(ctx, lost.PortId, lost.Bssid,
+                WDI_ASSOC_STATUS_UNREACHABLE);
+            UkeWpssWifiWriteDiag(L"WifiD0DisassocStatus", (ULONG)status);
+        }
+        WdfObjectDereference(adapter);
+        UkeWpssWifiWriteDiag(L"WifiD0LinkLossPublished", indicate ? 2U : 1U);
     }
 }
 
@@ -1620,11 +1677,7 @@ static NTSTATUS UkeWifiBootStack(_In_ PUKE_WIFI_DEV_CTX DevCtx, ULONG Attempt)
             return status;
         }
         UkeWifiSignalPoll(DevCtx->Device);
-        if (InterlockedExchange(&DevCtx->ResumeBootNeeded, 0L) != 0L &&
-            DevCtx->LostAdapterGeneration == DevCtx->AdapterGeneration) {
-            UkeWifiPublishLinkLoss(DevCtx, &DevCtx->LostLinkOnSuspend);
-            UkeWpssWifiWriteDiag(L"WifiD0LinkLossPublished", DevCtx->LostLinkOnSuspend.Connected ? 2U : 1U);
-        }
+        UkeWifiPublishResumeLink(DevCtx);
         UkeWifiIndicateRadioStatus(DevCtx);
         UkeWifiDumpDiag(DevCtx, "BOOT_OK", Attempt, DevCtx->AdapterGeneration);
         return STATUS_SUCCESS;
@@ -1684,6 +1737,7 @@ static VOID UkeWifiHandleTaskClose(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const UKE
     UkeWpssWifiWriteDiag(L"DiagStep", UKE_WPSS_DIAG_STEP_CLOSE_ENTER);
 
     stopStatus = UkeWifiStopPollThread(DevCtx);
+    UkeWifiDiscardPendingLoss(DevCtx);
 
     KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
     DevCtx->Connected = FALSE;
@@ -1789,6 +1843,7 @@ static VOID UkeWifiHandleTaskCreatePort(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ cons
 
 static VOID UkeWifiHandleTaskDeletePort(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ const UKE_WIFI_CMD_NODE *Node)
 {
+    UkeWifiDiscardPendingLoss(DevCtx);
     DevCtx->PortCreated = FALSE;
     UkeWifiSendEmptyTaskComplete(
         DevCtx->Device,
@@ -3221,14 +3276,6 @@ static VOID UkeWifiHandlePropertySync(_In_ PUKE_WIFI_DEV_CTX DevCtx, _In_ UKE_WI
         wdiStatus = NDIS_STATUS_SUCCESS;
         break;
 
-    case WDI_GET_STATISTICS:
-        /* The full TLV statistics response crashed the WDI framework on the
-         * Control Center Wi-Fi flyout even after zero-initializing the
-         * parameter block. Return NOT_SUPPORTED for now; the UI treats it as
-         * "statistics unavailable" and the adapter stays usable. */
-        wdiStatus = NDIS_STATUS_NOT_SUPPORTED;
-        break;
-
     case WDI_GET_BSS_ENTRY_LIST:
         UkeWifiIndicateBssCache(DevCtx, Node->Header.PortId);
         wdiStatus = NDIS_STATUS_SUCCESS;
@@ -3778,6 +3825,14 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
         }
         return;
     }
+    /* Statistics have no firmware implementation. Finish the property
+     * with the same WDI status even while a resume boot owns the worker. */
+    if (msgId == WDI_GET_STATISTICS) {
+        WDI_MESSAGE_HEADER *hdr = (WDI_MESSAGE_HEADER *)buf;
+        hdr->Status = NDIS_STATUS_NOT_SUPPORTED;
+        WifiRequestComplete(SendRequest, STATUS_SUCCESS, (UINT)sizeof(*hdr));
+        return;
+    }
     /* Power and abort must not wait behind the task they are stopping. */
     if (msgId == WDI_SET_POWER_STATE || msgId == WDI_ABORT_TASK) {
         WDI_MESSAGE_HEADER *hdr = (WDI_MESSAGE_HEADER *)buf;
@@ -4225,6 +4280,7 @@ static VOID NTAPI UkeWifiEvtAdapterCleanup(_In_ WDFOBJECT AdapterObject)
             adapCtx->RxQueue = NULL;
             if (devCtx->StaAdapter == (NETADAPTER)AdapterObject) {
                 devCtx->StaAdapter = NULL;
+                UkeWifiForgetLoss(&devCtx->PendingLoss);
                 InterlockedIncrement(&devCtx->AdapterGeneration);
             }
             KeReleaseSpinLock(&devCtx->RxRingLock, oldIrql);
@@ -4428,6 +4484,7 @@ static NTSTATUS NTAPI UkeWifiEvtCreateAdapter(
     {
         KIRQL irql;
         KeAcquireSpinLock(&devCtx->RxRingLock, &irql);
+        UkeWifiForgetLoss(&devCtx->PendingLoss);
         devCtx->StaAdapter = adapter;
         InterlockedIncrement(&devCtx->AdapterGeneration);
         KeReleaseSpinLock(&devCtx->RxRingLock, irql);
@@ -4437,7 +4494,11 @@ static NTSTATUS NTAPI UkeWifiEvtCreateAdapter(
     if (!NT_SUCCESS(status)) {
         KIRQL irql;
         KeAcquireSpinLock(&devCtx->RxRingLock, &irql);
-        devCtx->StaAdapter = NULL;
+        if (devCtx->StaAdapter == adapter) {
+            devCtx->StaAdapter = NULL;
+            UkeWifiForgetLoss(&devCtx->PendingLoss);
+            InterlockedIncrement(&devCtx->AdapterGeneration);
+        }
         KeReleaseSpinLock(&devCtx->RxRingLock, irql);
         return status;
     }
@@ -4862,7 +4923,7 @@ extern "C" NTSTATUS UkeWifiOnPrepareHardware(_In_ WDFDEVICE Device)
         InterlockedExchange(&devCtx->D0Suspended, 0L);
         InterlockedExchange(&devCtx->ResumeBootNeeded, 0L);
         devCtx->SuspendDrainStatus = STATUS_SUCCESS;
-        RtlZeroMemory(&devCtx->LostLinkOnSuspend, sizeof(devCtx->LostLinkOnSuspend));
+        UkeWifiDiscardPendingLoss(devCtx);
         InterlockedExchange(&devCtx->TaskAbortRequested, 0L);
         InterlockedExchange(&devCtx->Releasing, 0L);
         InterlockedExchange(&devCtx->ReleaseFailed, 0L);
@@ -4986,7 +5047,6 @@ extern "C" NTSTATUS UkeWifiOnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Tar
 {
     PUKE_WIFI_DEV_CTX ctx = UkeWifiGetDevCtx(Device);
     const UINT64 deadline = KeQueryInterruptTime() + UKE_WPSS_D0EXIT_SHUTDOWN_BUDGET_MS * 10000ULL;
-    NETADAPTER adapter;
     KIRQL irql;
     NTSTATUS status;
     InterlockedExchange(&ctx->D0Suspended, 1L);
@@ -5004,14 +5064,7 @@ extern "C" NTSTATUS UkeWifiOnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Tar
         UkeWpssWifiWriteDiag(L"WifiD0ExitDegraded", (ULONG)status);
         return status;
     }
-    adapter = UkeWifiReferenceAdapter(ctx);
-    ctx->LostAdapterGeneration = ctx->AdapterGeneration;
-    InterlockedExchange(&ctx->ResumeBootNeeded,
-        adapter && !ctx->Releasing && Target != WdfPowerDeviceD3Final ? 1L : 0L);
-    if (adapter) {
-        WdfObjectDereference(adapter);
-    }
-    UkeWifiClearConnectionState(ctx, &ctx->LostLinkOnSuspend);
+    UkeWifiSuspendLink(ctx, Target);
     KeAcquireSpinLock(&ctx->BssLock, &irql);
     UkeWifiBssCacheReset(ctx->BssCache);
     KeReleaseSpinLock(&ctx->BssLock, irql);

@@ -1,6 +1,45 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
+/* The adapter lock serializes this slot with publication/replacement of
+ * the STA adapter. A second exit can precede the first successful boot. */
+typedef struct {
+    unsigned char Connected;
+    unsigned short PortId;
+    unsigned char Bssid[6];
+} UKE_WIFI_LOST_LINK;
+
+typedef struct {
+    UKE_WIFI_LOST_LINK Link;
+    unsigned int Generation;
+} UKE_WIFI_PENDING_LOSS;
+
+static inline void UkeWifiForgetLoss(UKE_WIFI_PENDING_LOSS *slot)
+{
+    const UKE_WIFI_PENDING_LOSS empty = {{0, 0, {0}}, 0};
+    *slot = empty;
+}
+
+static inline void UkeWifiSaveLoss(UKE_WIFI_PENDING_LOSS *slot,
+    unsigned int generation, const UKE_WIFI_LOST_LINK *lost)
+{
+    if (lost->Connected || generation != slot->Generation) {
+        slot->Link = *lost;
+        slot->Generation = generation;
+    }
+}
+
+static inline int UkeWifiTakeLoss(UKE_WIFI_PENDING_LOSS *slot,
+    unsigned int generation, UKE_WIFI_LOST_LINK *lost)
+{
+    int valid = slot->Generation == generation && slot->Link.Connected;
+    if (valid) {
+        *lost = slot->Link;
+    }
+    UkeWifiForgetLoss(slot);
+    return valid;
+}
+
 /* Caller serializes transitions. A failed start consumes its ticket until
  * a new D0 or explicit open after a completed close. */
 typedef enum {

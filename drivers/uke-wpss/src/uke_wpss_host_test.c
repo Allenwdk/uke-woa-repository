@@ -6772,6 +6772,25 @@ static void TestPowerTransitions(void)
         UkeLifeStopped(&cold, 1, 0);
         CHECK(!UkeLifeClaimRecovery(&cold, cold.Attempt), "never restart failed cold boot");
     }
+    {
+        UKE_WIFI_PENDING_LOSS pending = {0};
+        UKE_WIFI_LOST_LINK peer = {1, 0x1234, {2, 1, 2, 3, 4, 5}};
+        UKE_WIFI_LOST_LINK empty = {0}, out = {0};
+        UkeWifiSaveLoss(&pending, 7U, &peer);
+        UkeWifiSaveLoss(&pending, 7U, &empty);
+        UkeWifiSaveLoss(&pending, 7U, &empty);
+        CHECK(UkeWifiTakeLoss(&pending, 7U, &out) && out.PortId == peer.PortId &&
+              !memcmp(out.Bssid, peer.Bssid, sizeof(peer.Bssid)),
+              "interrupted S0 idle to S4 retains original peer");
+        CHECK(!UkeWifiTakeLoss(&pending, 7U, &out), "loss consumed only once");
+        UkeWifiSaveLoss(&pending, 7U, &peer);
+        CHECK(!UkeWifiTakeLoss(&pending, 8U, &out), "adapter replacement discards old loss");
+        UkeWifiSaveLoss(&pending, 8U, &peer);
+        UkeWifiForgetLoss(&pending);
+        CHECK(!UkeWifiTakeLoss(&pending, 8U, &out), "close cancels pending loss");
+        UkeWifiSaveLoss(&pending, 8U, &empty);
+        CHECK(!UkeWifiTakeLoss(&pending, 8U, &out), "hibernate already notified peer");
+    }
     CHECK(!UkeLifeStart(&life), "no boot outside D0");
     for (unsigned int round = 0; round < 4U; ++round) {
         CHECK(UkeLifeEnter(&life) && life.D0 == round + 1U, "new D0");
