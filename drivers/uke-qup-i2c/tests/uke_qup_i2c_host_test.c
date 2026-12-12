@@ -41,6 +41,13 @@ int main(void)
     assert(UkeI2cLookupHardwareConfig(0x0088C000ULL, &hw) == 1 && hw.VoteRegOffset == 0x52010U && hw.Pins[0].Pin == 44U);
     assert(UkeI2cLookupHardwareConfig(0x00890000ULL, &hw) == 1 && hw.VoteRegOffset == 0x52010U && hw.Pins[0].Pin == 176U);
 
+    /* A lost TX watermark on the keyboard must never replay an SPB request. */
+    assert(!UkeI2cCanRetryPolled(0x00A8C000ULL, 17U, 17U, UKE_M_IRQ_TX_FIFO_WM));
+    assert(!UkeI2cCanRetryPolled(0x00A8C000ULL, 0U, 0U, UKE_M_IRQ_CMD_DONE));
+    assert(UkeI2cCanRetryPolled(0x00880000ULL, 17U, 17U, UKE_M_IRQ_TX_FIFO_WM));
+    assert(!UkeI2cCanRetryPolled(0x00880000ULL, 17U, 18U, UKE_M_IRQ_TX_FIFO_WM));
+    assert(!UkeI2cCanRetryPolled(0x00880000ULL, 17U, 17U, 0U));
+
     /* Verify GENI .rodata I2C timing table */
     UkeI2cSelectTiming(100000U, &ts);
     assert(UkeI2cBuildSerClkCfg(&ts) == 0x71U);
@@ -191,6 +198,6 @@ int main(void)
     assert(UKE_SE_DMA_IRQ_EOT == 2U && UKE_SE_DMA_IRQ_SBE == 4U && UKE_SE_DMA_IRQ_RESET_DONE == 8U);
     assert(UKE_SE_DMA_TX_IRQ_ERR_MASK == 4U && UKE_GENI_STATUS_M_ACTIVE == 1U);
 
-    printf("UKE_QUP_I2C_HOST_TEST=PASS (105 assertions passed)\n");
+    printf("UKE_QUP_I2C_HOST_TEST=PASS (110 assertions passed)\n");
     return 0;
 }

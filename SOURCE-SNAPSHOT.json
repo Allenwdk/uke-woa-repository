@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T21:11:42",
+  "generated_at": "2026-12-12T21:18:51",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 418,
@@ -1351,28 +1351,28 @@
     },
     {
       "path": "drivers/uke-qup-i2c/src/uke_qup_i2c.c",
-      "bytes": 76402,
-      "sha256": "8eda9d12e9d1b3d8f4577804b0f6d2d9598df109ba05f0e70069a21d6636e9fa"
+      "bytes": 75640,
+      "sha256": "1ba87cb2a16707a3e0c930772b17d5580abe84193c93f9ae00937a1c2789e542"
     },
     {
       "path": "drivers/uke-qup-i2c/src/uke_qup_i2c_hw.c",
-      "bytes": 9550,
-      "sha256": "717c40a4bb254c235dd7dc878f4285399a770c5b5252a4df4740a326935f1882"
+      "bytes": 9936,
+      "sha256": "ea915a7f06451d3b7a2f42028d1eb775c931972a66c2f97bed8069e95b263ac5"
     },
     {
       "path": "drivers/uke-qup-i2c/src/uke_qup_i2c_hw.h",
-      "bytes": 9759,
-      "sha256": "e1f3db9b07ac52346563b747e5e5a284c682949d3c47044af58e564b0d043c84"
+      "bytes": 9918,
+      "sha256": "e2aa4ee4833c6d0965efcf9af19f8b9afbc363c46bd4c6d2888e9b6d57f89e3c"
     },
     {
       "path": "drivers/uke-qup-i2c/tests/uke_qup_i2c_host_test.c",
-      "bytes": 10540,
-      "sha256": "0eb1e28e940c2d001d22c305a1eec1413a6a1d976fcbe3aba7f1717ad2a2bd40"
+      "bytes": 11008,
+      "sha256": "94f7d00043294ac254b24bf13dd4194942713aaa81e14a2a8743aca89e9aac62"
     },
     {
       "path": "drivers/uke-qup-i2c/uke_qup_i2c.inf",
-      "bytes": 2096,
-      "sha256": "96570633aa279e244fea22ec2c99425a55ff6e765121575419cf0ab671858983"
+      "bytes": 2753,
+      "sha256": "c582d2bd45a80b0fb56d47b56e37f9831867be29130530454d43b2534e3b3833"
     },
     {
       "path": "drivers/uke-qup-spi/README.md",

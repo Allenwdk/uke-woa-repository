@@ -158,12 +158,6 @@ typedef struct _UKE_I2C_DEV_CTX {
     volatile ULONG  KickStartIsrTotal;
     volatile ULONG  PollFallbackCount;
     volatile ULONG  PollXferCount;
-    volatile ULONG  GicdGrp;
-    volatile ULONG  GicdEn;
-    volatile ULONG  GicdPend;
-    volatile ULONG  GicdAct;
-    volatile ULONG  GicdRoute388;
-    volatile ULONG  GicdRoute385;
     volatile ULONG  IsrFalseCount;
     volatile ULONG  DpcCount;
     volatile ULONG  TmoCount;
@@ -343,7 +337,7 @@ static NTSTATUS UkeI2cEnableClocksAndPins(PUKE_I2C_DEV_CTX Ctx)
             }
             KeStallExecutionProcessor(50U);
         }
-        if ((uke_u64)cfg.SePhysBase == 0x00A8C000ULL) {
+        if ((uke_u64)cfg.SePhysBase == UKE_I2C_POGO_BASE) {
             UkeI2cWriteParamDword(L"I2c3ClkDfsCtrl", dfsCtrl);
             UkeI2cWriteParamDword(L"I2c3ClkVoteBefore", voteBefore);
             UkeI2cWriteParamDword(L"I2c3ClkVoteAfter", voteAfter);
@@ -373,7 +367,7 @@ static NTSTATUS UkeI2cEnableClocksAndPins(PUKE_I2C_DEV_CTX Ctx)
                 return status;
             }
         }
-        if ((uke_u64)cfg.SePhysBase == 0x00A8C000ULL) {
+        if ((uke_u64)cfg.SePhysBase == UKE_I2C_POGO_BASE) {
             (void)UkeMapReadPage32(ctlAddr, &newCtl);
             UkeI2cWriteParamDword((tries == 0U) ? L"I2c3PrepPin0" : L"I2c3PrepPin1", newCtl);
         }
@@ -765,29 +759,20 @@ static VOID UkeI2cCompleteRequest(PUKE_I2C_DEV_CTX Ctx, NTSTATUS FinalStatus)
         return;
     }
 
-    ExReleaseRundownProtection(&Ctx->IoRundown);
-
     if (NT_SUCCESS(FinalStatus)) {
         WdfRequestSetInformation((WDFREQUEST)req, totalBytes);
     }
     Ctx->LastFinalStatus = (ULONG)FinalStatus;
-    /*
-     * Only flush diagnostic registry telemetry on the initial bring-up transfers or on error;
-     * flushing 35 ZwSetValueKey calls on every steady-state 125 Hz touchpad I2C3 read starves
-     * the system worker pool and causes severe touchpad latency.
-     */
-    if ((uke_u64)Ctx->SePhysBase.QuadPart == 0x00A8C000ULL &&
+    /* Count complete requests. A two-segment keyboard read can skip every
+     * even segment boundary after a single-segment control write. */
+    if ((uke_u64)Ctx->SePhysBase.QuadPart == UKE_I2C_POGO_BASE &&
         Ctx->TelemetryWorkItem != NULL &&
-        (!NT_SUCCESS(FinalStatus) || Ctx->KickCount <= 4U || Ctx->PollXferCount <= 4U)) {
+        (!NT_SUCCESS(FinalStatus) || Ctx->RequestCounter <= 4U || (Ctx->RequestCounter % 512U) == 0U)) {
         WdfWorkItemEnqueue(Ctx->TelemetryWorkItem);
     }
+    /* D0Exit drains this work item after waiting for the I/O rundown. */
+    ExReleaseRundownProtection(&Ctx->IoRundown);
     SpbRequestComplete(req, FinalStatus);
-}
-
-static VOID UkeI2cSnapshotGicdDiag(_In_ PUKE_I2C_DEV_CTX Ctx)
-{
-    /* Avoid raw GICD MMIO mapping (0x17100000) from a peripheral driver. */
-    UNREFERENCED_PARAMETER(Ctx);
 }
 
 static VOID UkeI2cExecutePolled(_In_ PUKE_I2C_DEV_CTX ctx)
@@ -800,10 +785,7 @@ static VOID UkeI2cExecutePolled(_In_ PUKE_I2C_DEV_CTX ctx)
         return;
     }
 
-    if ((uke_u64)ctx->SePhysBase.QuadPart == 0x00A8C000ULL && ctx->PollXferCount == 0U) {
-        UkeI2cSnapshotGicdDiag(ctx);
-    }
-
+    NT_ASSERT((uke_u64)ctx->SePhysBase.QuadPart != UKE_I2C_POGO_BASE);
     for (segIdx = 0U; segIdx < ctx->NumSegments; ++segIdx) {
         const UKE_I2C_SEGMENT *seg = &ctx->Segments[segIdx];
         UKE_I2C_TIMING_SPEC timing;
@@ -986,12 +968,6 @@ static VOID EvtTelemetryWorkItem(_In_ WDFWORKITEM WorkItem)
     UkeI2cWriteParamDword(L"I2c3DbgUsePolled", ctx->UsePolledMode ? 1U : 0U);
     UkeI2cWriteParamDword(L"I2c3DbgPollFallback", ctx->PollFallbackCount);
     UkeI2cWriteParamDword(L"I2c3DbgPollXferCount", ctx->PollXferCount);
-    UkeI2cWriteParamDword(L"I2c3DbgGicdGrp", ctx->GicdGrp);
-    UkeI2cWriteParamDword(L"I2c3DbgGicdEn", ctx->GicdEn);
-    UkeI2cWriteParamDword(L"I2c3DbgGicdPend", ctx->GicdPend);
-    UkeI2cWriteParamDword(L"I2c3DbgGicdAct", ctx->GicdAct);
-    UkeI2cWriteParamDword(L"I2c3DbgGicdRoute388", ctx->GicdRoute388);
-    UkeI2cWriteParamDword(L"I2c3DbgGicdRoute385", ctx->GicdRoute385);
 }
 
 static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
@@ -1175,9 +1151,9 @@ static VOID EvtWatchdogTimer(_In_ WDFTIMER Timer)
             ctx->LastTmoDmaTx = UkeRead32(ctx, UKE_SE_DMA_TX_IRQ_STAT);
             ctx->LastTmoDmaRx = UkeRead32(ctx, UKE_SE_DMA_RX_IRQ_STAT);
             ctx->LastTmoDmaLenIn = UkeRead32(ctx, curIsWrite ? UKE_SE_DMA_TX_LEN_IN : UKE_SE_DMA_RX_LEN_IN);
-            if (ctx->IsrTotal == ctx->KickStartIsrTotal &&
-                (ctx->LastTmoMStat & UkeI2cSelectMIrqMask(0)) != 0U &&
-                ctx->PollWorkItem != NULL) {
+            if (ctx->PollWorkItem != NULL &&
+                UkeI2cCanRetryPolled(ctx->HwCfg.SePhysBase, ctx->KickStartIsrTotal,
+                                     ctx->IsrTotal, ctx->LastTmoMStat)) {
                 canPollFallback = TRUE;
             }
         }
@@ -1703,6 +1679,7 @@ static NTSTATUS EvtDevicePrepareHardware(
     ctx->ClocksReady = FALSE;
     ctx->EngineUsable = FALSE;
     ctx->HasEnteredD0 = FALSE;
+    ctx->UsePolledMode = FALSE;
 
     for (i = 0U; i < count; ++i) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
@@ -1753,7 +1730,7 @@ static NTSTATUS EvtDevicePrepareHardware(
 
         ctx->HwProto = (fwRevisionRo >> 8) & 0xFFU;
         if (UkeI2cIsEngineUsable(fwRevisionRo, dmaIfEnRo) == 0) {
-            if ((uke_u64)ctx->SePhysBase.QuadPart == 0x00A8C000ULL) {
+            if ((uke_u64)ctx->SePhysBase.QuadPart == UKE_I2C_POGO_BASE) {
                 UkeI2cWriteParamDword(L"I2c3HwProto", ctx->HwProto);
                 UkeI2cWriteParamDword(L"I2c3PrepDmaIfEn", dmaIfEnRo);
             }
@@ -1774,7 +1751,7 @@ static NTSTATUS EvtDevicePrepareHardware(
         UkeI2cProgramSeRegisters(ctx);
     }
 
-    if ((uke_u64)ctx->SePhysBase.QuadPart == 0x00A8C000ULL) {
+    if ((uke_u64)ctx->SePhysBase.QuadPart == UKE_I2C_POGO_BASE) {
         UkeI2cWriteParamDword(L"I2c3HwProto", ctx->HwProto);
         UkeI2cWriteParamDword(L"I2c3TxFifoDepth", ctx->TxFifoDepth);
         UkeI2cWriteParamDword(L"I2c3PrepGeniStat", UkeRead32(ctx, UKE_GENI_STATUS));
