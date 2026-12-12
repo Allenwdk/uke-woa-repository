@@ -3769,7 +3769,13 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
         return;
     }
     if (devCtx->Releasing) {
-        WifiRequestComplete(SendRequest, STATUS_DEVICE_REMOVED, 0U);
+        /* WiFiCx can send a final DOT11_RESET after surprise removal. Give
+         * tasks a terminal WDI response without touching a removed device. */
+        if (isTask) {
+            UkeWifiRejectTask(SendRequest);
+        } else {
+            WifiRequestComplete(SendRequest, STATUS_DEVICE_REMOVED, 0U);
+        }
         return;
     }
     /* Power and abort must not wait behind the task they are stopping. */
@@ -3890,7 +3896,7 @@ static VOID NTAPI UkeWifiEvtSendCommand(_In_ WDFDEVICE Device, _In_ WIFIREQUEST 
         InterlockedCompareExchange(&devCtx->Releasing, 0L, 0L) != 0L) {
         KeReleaseSpinLock(&devCtx->CmdListLock, oldIrql);
         ExFreePoolWithTag(node, UKE_WIFI_POOL_TAG);
-        if (isTask && !devCtx->Releasing) {
+        if (isTask) {
             UkeWifiRejectTask(SendRequest);
         } else {
             WifiRequestComplete(SendRequest, STATUS_DEVICE_NOT_READY, 0U);
@@ -4678,7 +4684,7 @@ static VOID UkeWifiDrainPendingCmds(_In_ PUKE_WIFI_DEV_CTX DevCtx, BOOLEAN KeepT
         UKE_WIFI_CMD_NODE *node = CONTAINING_RECORD(link, UKE_WIFI_CMD_NODE, Link);
         UkeWpssRecord(DevCtx->Device, UkeLogCancel, node->MessageId, node->Header.TransactionId);
         if (node->PendingRequest != NULL) {
-            if (node->IsTask && !DevCtx->Releasing) {
+            if (node->IsTask) {
                 UkeWifiRejectTask(node->PendingRequest);
             } else {
                 WifiRequestComplete(node->PendingRequest, STATUS_CANCELLED, 0U);

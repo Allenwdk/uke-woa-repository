@@ -2332,6 +2332,9 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
     UkeWpssWifiWriteDiag(L"WifiBootPasR1", (ULONG)Ctx->PilCtx.Diag.LastSmcResult.R1);
     UkeWpssWifiWriteDiag(L"WifiBootPasStep", Ctx->PilCtx.Diag.LastStep);
     UkeWpssWifiWriteDiag(L"WifiBootPasBusy", Ctx->PilCtx.Diag.SmcEbusyRetries);
+    UkeWpssWifiWriteDiag(L"WifiBootPasAcks", Ctx->PilCtx.Diag.SmcWakeAcks);
+    UkeWpssWifiWriteDiag(L"WifiBootPasQueue", Ctx->PilCtx.Diag.LastWakeQueue);
+    UkeWpssWifiWriteDiag(L"WifiBootPasFlags", Ctx->PilCtx.Diag.LastWakeFlags);
 
     UkeWpssRecord(Ctx->Device, UkeLogPil, Ctx->PilCtx.PrevSlaveKernelVal, err);
     UkeWpssWifiWriteDiag(L"WifiPasRunning", Ctx->PilCtx.FirmwareRunning);
@@ -2799,7 +2802,6 @@ static VOID UkeWpssExecuteF2bQmiMissionLocked(
         };
         UkeWpssWriteDiagDwords(entries, ARRAYSIZE(entries));
     }
-
 
     /* Populate QMI telemetry regardless of later CE status */
     Report->ErrorCode          = err;
@@ -5100,7 +5102,7 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
 
     {
         const UKE_WPSS_DIAG_DWORD fresh[] = {
-            { L"WifiDriverVer", 0x02002504U },
+            { L"WifiDriverVer", 0x02002505U },
             { L"WifiInstanceLo", (ULONG)ctx->Instance },
             { L"WifiInstanceHi", (ULONG)(ctx->Instance >> 32U) },
             { L"WifiD0Number", ctx->Life.D0 },
@@ -5136,6 +5138,9 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
             { L"WifiBootPasR1", 0U },
             { L"WifiBootPasStep", 0U },
             { L"WifiBootPasBusy", 0U },
+            { L"WifiBootPasAcks", 0U },
+            { L"WifiBootPasQueue", 0U },
+            { L"WifiBootPasFlags", 0U },
             { L"WifiBootSmmuErr", 0U },
             { L"WifiBootWmiErr", 0U },
             { L"WifiBootWasReal", 0U },

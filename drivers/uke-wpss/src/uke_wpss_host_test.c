@@ -737,6 +737,13 @@ typedef struct _MOCK_PIL_ENV {
     int    SuppressStopAck;
     int    FailPasShutdown;
     UINT32 RejectPasCommand;
+    UINT32 WakeCommand;
+    UINT32 WakeCount;
+    UINT32 WakeAcks;
+    UINT32 WakeRequests;
+    UINT32 AckBusy;
+    UINT32 AckRejected;
+    UINT32 WaitSleep;
     UINT32 WatchdogFired;
     int    PasShutdownCount;
     UINT32 In269Offset;
@@ -832,6 +839,34 @@ static void MockPilSmcInvoker(
     MOCK_PIL_ENV *e = g_MockPilEnv;
     (void)x1; (void)x2; (void)x3; (void)x4; (void)x5;
     memset(out, 0, sizeof(*out));
+    if (x0 == 0x42002401ULL) {
+        CHECK(x1 == 1U && x2 == 0x153U + e->WakeAcks && x3 == 0U && x4 == 0U && x5 == 0U,
+              "WAITQ_ACK passes only the current SCM call context");
+        if (e->AckBusy) {
+            --e->AckBusy;
+            out->R0 = (UINT64)(INT64)UKE_SCM_V2_EBUSY;
+            return;
+        }
+        ++e->WakeAcks;
+        if (e->AckRejected) {
+            out->R1 = 7U;
+            return;
+        }
+    } else if (e->WakeCommand && x0 == UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, e->WakeCommand)) {
+        ++e->WakeRequests;
+    } else {
+        goto normal;
+    }
+    if (e->WakeCount) {
+        --e->WakeCount;
+        out->R0 = e->WaitSleep ? 2U : 3U;
+        out->R1 = 1U;
+        out->R2 = 0x153U + e->WakeAcks;
+        out->R3 = 1U;
+    }
+    return;
+
+normal:
     if (e->RejectPasCommand != 0U &&
         x0 == UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, e->RejectPasCommand)) {
         out->R1 = 9U;
@@ -1199,6 +1234,34 @@ static void TestF2bPil(void)
           !pil.FirmwareRunning && !env.MetaPinned && !env.PilRamMapped &&
           env.PasShutdownCount == 0, "PAS service rejection cannot publish a running target");
     env.RejectPasCommand = 0U;
+
+    {
+        UKE_SMC_RESULT result;
+        env.WakeCommand = UKE_SCM_PIL_PAS_AUTH_AND_RESET;
+        env.WakeCount = 2U;
+        env.AckBusy = 1U;
+        err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
+        CHECK(err == UKE_PIL_OK && !result.R0 && !result.R1 &&
+              env.WakeRequests == 1U && env.WakeAcks == 2U && !env.AckBusy,
+              "WAITQ_WAKE chain with busy ACK does not replay PAS");
+        env.WakeCount = 1U;
+        env.AckRejected = 1U;
+        err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
+        CHECK(err != UKE_PIL_OK && result.R1 == 7U && env.WakeRequests == 2U &&
+              env.WakeAcks == 3U, "ACK carries final PAS result");
+        env.AckRejected = 0U;
+        env.WaitSleep = 1U;
+        env.WakeCount = 1U;
+        err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
+        CHECK(err != UKE_PIL_OK && result.R0 == 2U && env.WakeAcks == 3U,
+              "unsignalled WAITQ_SLEEP never acknowledged as a wake");
+        env.WaitSleep = 0U;
+        env.WakeCount = 100U;
+        err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
+        CHECK(err != UKE_PIL_OK && result.R0 == 3U && env.WakeCount > 0U &&
+              env.WakeRequests == 4U && env.WakeAcks > 3U, "bounded wake continuation chain");
+        env.WakeCommand = 0U;
+    }
 
     /* A peer that never clears STOP_ACK cannot release boot votes, even
      * when its GLINK cursors are already at zero. */

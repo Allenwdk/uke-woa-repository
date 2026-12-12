@@ -1219,6 +1219,7 @@ UINT32 UkePilSmcCall(
 )
 {
     UINT64 fn64 = UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, cmdId);
+    UINT32 wakes = 0U;
     UKE_SMC_RESULT res;
     UINT32 attempt;
 
@@ -1226,7 +1227,8 @@ UINT32 UkePilSmcCall(
         return UKE_PIL_ERR_INVALID_PARAM;
     }
 
-    for (attempt = 0U; attempt <= UKE_SCM_EBUSY_MAX_RETRIES; ++attempt) {
+    attempt = 0U;
+    for (;;) {
         UkePilZeroMem(&res, (UINT32)sizeof(res));
         res.R0 = UKE_SMC_NOT_SUPPORTED;
 
@@ -1236,12 +1238,36 @@ UINT32 UkePilSmcCall(
             *outRes = res;
         }
 
+        /* WAITQ_WAKE suspends the caller until it acknowledges the wake.
+         * X1 is a queue ID here, not the PAS result. X2 identifies this
+         * invocation. Keep the original metadata pinned across continuations.
+         * This driver has one serialized PAS owner and no local sleeping peer.
+         * Never resume another client's sleeping call or replay AUTH_RESET. */
+        if (res.R0 == UKE_SCM_WAITQ_WAKE) {
+            ctx->Diag.LastWakeQueue = (UINT32)res.R1;
+            ctx->Diag.LastWakeFlags = (UINT32)res.R3;
+            if (wakes == UKE_SCM_MAX_WAKE_ACKS) {
+                break;
+            }
+            ++wakes;
+            ++ctx->Diag.SmcWakeAcks;
+            fn64 = UkeSmcMakeFnId64(UKE_SCM_SVC_WAITQ, UKE_SCM_WAITQ_ACK);
+            paramId = UkeSmcMakeParamId(1U, UKE_SCM_ARG_VAL, 0U, 0U, 0U);
+            arg0 = (UINT32)res.R2;
+            arg1 = 0ULL;
+            arg2 = 0ULL;
+            continue;
+        }
         if ((INT64)res.R0 != UKE_SCM_V2_EBUSY) {
             /* SCM transport and the PAS operation have independent status. */
             return (res.R0 == 0ULL && res.R1 == 0ULL) ? UKE_PIL_OK : UKE_PIL_ERR_SMC_AUTH_RESET;
         }
 
-        if (attempt < UKE_SCM_EBUSY_MAX_RETRIES) {
+        if (attempt == UKE_SCM_EBUSY_MAX_RETRIES) {
+            break;
+        }
+        ++attempt;
+        {
             UINT64 dummyUs = 0ULL;
             ctx->Diag.SmcEbusyRetries++;
             UkePilDelayStep(&ctx->Ops, UKE_SCM_EBUSY_DELAY_MS * 1000U, &dummyUs);
