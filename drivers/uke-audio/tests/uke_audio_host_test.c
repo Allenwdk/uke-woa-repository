@@ -1067,6 +1067,18 @@ int main(void)
     UINT8 pkt[512];
     UINT32 n;
 
+    {
+        const UINT32 primary = 0x80801001U, extra = 0x80001061U;
+        CHECK(UkeAudioRoutesMatch(primary, 6U, extra, 6U, 6U), "both audio SIDs owned");
+        CHECK(UkeAudioRoutesMatch(primary, 0x80000006U, extra, 6U, 6U), "ignore unrelated route bits");
+        CHECK(!UkeAudioRoutesMatch(primary, 6U, extra ^ 0x80000000U, 6U, 6U), "extra invalid");
+        CHECK(!UkeAudioRoutesMatch(primary ^ 0x00800000U, 6U, extra, 6U, 6U), "changed SID mask");
+        CHECK(!UkeAudioRoutesMatch(primary, 7U, extra, 6U, 6U), "primary reassigned");
+        CHECK(!UkeAudioRoutesMatch(primary, 6U, extra, 7U, 6U), "extra reassigned");
+        CHECK(!UkeAudioRoutesMatch(primary, 0x10006U, extra, 6U, 6U), "bypass route");
+        CHECK(!UkeAudioRoutesMatch(primary, 6U, extra, 0x20006U, 6U), "fault route");
+        CHECK(!UkeAudioRoutesMatch(primary, 0x10006U, extra, 0x10006U, 0x10006U), "invalid bank");
+    }
     CheckPcmChunkStats();
     CheckMicMapSelection();
     CheckMicBiasWrites();

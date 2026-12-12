@@ -9,6 +9,12 @@
 
 UKE_TRACE_DECLARE_PROVIDER(g_UkeAudioTrace);
 
+enum {
+    UkeAudioActive = 0,
+    UkeAudioSuspended,
+    UkeAudioQuiescing
+};
+
 static const GUID UKE_GUID_TARGET_DEV_QUERY_REMOVE = {
     0xCB3A4005U, 0x46F0U, 0x11D0U, { 0xB0U, 0x8FU, 0x00U, 0x60U, 0x97U, 0x13U, 0x05U, 0x3FU }
 };
@@ -45,8 +51,6 @@ extern VOID UkeArmDcCivacRange(PVOID Va, SIZE_T Len);
 #define UKE_AUDIO_SWR_TX_PHYS       0x06D30000ULL
 #define UKE_AUDIO_SWR_TX_SPAN       0x00010000U
 #define UKE_AUDIO_APPS_SMMU_PHYS    0x15000000ULL
-#define UKE_AUDIO_SMMU_SMR_VAL0     0x80801001U /* VALID=1 | MASK=0x0080 | SID=0x1001 */
-#define UKE_AUDIO_SMMU_SMR_VAL1     0x80001061U /* VALID=1 | MASK=0x0000 | SID=0x1061 */
 #define UKE_AUDIO_SMMU_PT_BYTES     (16U * UKE_SMMU_PAGE_SIZE)
 #define UKE_AUDIO_IOVA_PLAY         0x10000000ULL
 #define UKE_AUDIO_IOVA_CAP          0x10020000ULL
@@ -323,11 +327,13 @@ VOID UkeAudioHwFlushTelemetry(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     UkeAudioWriteParamDword(Ctx, L"SwrDiagTlmmWake", Ctx->SwrDiagTlmmWake);
     UkeAudioWriteParamDword(Ctx, L"SwrDiagGpio12", Ctx->SwrDiagGpio12);
     UkeAudioWriteParamDword(Ctx, L"SmmuAudioSmr0", Ctx->SmmuAudioSmr0);
-    if (Ctx->SmmuCbBase != NULL) {
+    if (Ctx->SmmuAudioOk != 0U) {
         Ctx->SmmuFsr   = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_FSR));
         Ctx->SmmuFarLo = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_FAR_LO));
     }
     UkeAudioWriteParamDword(Ctx, L"AudioSmmuOk", Ctx->SmmuAudioOk);
+    UkeAudioWriteParamDword(Ctx, L"AudioSmmuReplays", Ctx->SmmuReplays);
+    UkeAudioWriteParamDword(Ctx, L"AudioSmmuStatus", (ULONG)Ctx->SmmuStatus);
     UkeAudioWriteParamDword(Ctx, L"AudioSmmuSmrIdx0", Ctx->SmmuSmrIdx0);
     UkeAudioWriteParamDword(Ctx, L"AudioSmmuSmrIdx1", Ctx->SmmuSmrIdx1);
     UkeAudioWriteParamDword(Ctx, L"AudioSmmuCbIdx", Ctx->SmmuCbIdx);
@@ -444,16 +450,31 @@ static NTSTATUS UkeAudioInitI2c9(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     }
 
     /* Ensure GCC clocks & wrap1 clocks are enabled (idempotent with uke-qup-i2c) */
-    (void)MapRead32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + 0x14ULL, &dfsCtrl);
+    st = MapRead32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + 0x14ULL, &dfsCtrl);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
     if ((dfsCtrl & 1U) == 0U) {
-        (void)MapModify32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + 4ULL, 0xFFFFFFFFU, 0U);
-        (void)MapModify32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset, 0U, 1U);
+        st = MapModify32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + 4ULL, 0xFFFFFFFFU, 0U);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        st = MapModify32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset, 0U, 1U);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
         for (tries = 0U; tries < 40U; ++tries) {
-            (void)MapRead32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset, &cmd);
+            st = MapRead32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset, &cmd);
+            if (!NT_SUCCESS(st)) {
+                return st;
+            }
             if ((cmd & 1U) == 0U) {
                 break;
             }
             KeStallExecutionProcessor(25U);
+        }
+        if ((cmd & 1U) != 0U) {
+            return STATUS_IO_TIMEOUT;
         }
     }
     st = UkeArbClkVoteByGccOffset(&Ctx->Arb, cfg.VoteRegOffset, cfg.VoteMask, TRUE);
@@ -461,11 +482,26 @@ static NTSTATUS UkeAudioInitI2c9(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         return st;
     }
     for (tries = 0U; tries < 200U; ++tries) {
-        (void)MapRead32(UKE_SM7675_GCC_BASE + cfg.HaltRegOffset, &cbcr);
-        (void)MapRead32(UKE_SM7675_GCC_BASE + wrap.CoreCbcrOffset, &core);
-        (void)MapRead32(UKE_SM7675_GCC_BASE + wrap.Core2xCbcrOffset, &core2x);
-        (void)MapRead32(UKE_SM7675_GCC_BASE + wrap.MAhbCbcrOffset, &mahb);
-        (void)MapRead32(UKE_SM7675_GCC_BASE + wrap.SAhbCbcrOffset, &sahb);
+        st = MapRead32(UKE_SM7675_GCC_BASE + cfg.HaltRegOffset, &cbcr);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        st = MapRead32(UKE_SM7675_GCC_BASE + wrap.CoreCbcrOffset, &core);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        st = MapRead32(UKE_SM7675_GCC_BASE + wrap.Core2xCbcrOffset, &core2x);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        st = MapRead32(UKE_SM7675_GCC_BASE + wrap.MAhbCbcrOffset, &mahb);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        st = MapRead32(UKE_SM7675_GCC_BASE + wrap.SAhbCbcrOffset, &sahb);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
         if (UkeI2cIsBranchClockReady(cbcr, 0) &&
             UkeI2cIsBranchClockReady(core, 0) &&
             UkeI2cIsBranchClockReady(core2x, 0) &&
@@ -484,18 +520,25 @@ static NTSTATUS UkeAudioInitI2c9(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     for (tries = 0U; tries < 2U; ++tries) {
         UINT64 addr = UKE_SM7675_TLMM_BASE + ((UINT64)cfg.Pins[tries].Pin * UKE_TLMM_PIN_STRIDE);
         UINT32 oldCtl = 0U, newCtl;
-        if (NT_SUCCESS(MapRead32(addr, &oldCtl))) {
-            newCtl = UkeI2cBuildTlmmCtl(oldCtl, &cfg.Pins[tries]);
-            if (newCtl != oldCtl) {
-                (void)MapModify32(addr, 0xFFFFFFFFU, newCtl);
+        st = MapRead32(addr, &oldCtl);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        newCtl = UkeI2cBuildTlmmCtl(oldCtl, &cfg.Pins[tries]);
+        if (newCtl != oldCtl) {
+            st = MapModify32(addr, 0xFFFFFFFFU, newCtl);
+            if (!NT_SUCCESS(st)) {
+                return st;
             }
         }
     }
 
-    pa.QuadPart = (LONGLONG)UKE_AUDIO_I2C9_PHYS;
-    Ctx->I2c9Base = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_GENI_SE_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
     if (Ctx->I2c9Base == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        pa.QuadPart = (LONGLONG)UKE_AUDIO_I2C9_PHYS;
+        Ctx->I2c9Base = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_GENI_SE_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
+        if (Ctx->I2c9Base == NULL) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
     }
 
     /* Verify GENI engine reports I2C protocol and not GPI-DMA locked */
@@ -1200,12 +1243,10 @@ static NTSTATUS UkeAudioEnsureAdspConnected(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 
     RtlZeroMemory(stBuf, sizeof(*stBuf));
     st = UkeAudioCallAdspIoctl(Ctx, IOCTL_UKE_ADSP_GET_STATUS, NULL, 0U, stBuf, sizeof(*stBuf));
-    if (NT_SUCCESS(st) && stBuf->ApmSpfReady != 0U) {
-        Ctx->AdspReady = TRUE;
-    } else {
-        Ctx->AdspReady = FALSE;
+    if (NT_SUCCESS(st) && stBuf->ApmSpfReady == 0U) {
         st = STATUS_DEVICE_NOT_READY;
     }
+    Ctx->AdspReady = NT_SUCCESS(st);
     return st;
 }
 
@@ -1244,8 +1285,11 @@ static NTSTATUS UkeAudioSendArCmd(
     st = UkeAudioCallAdspIoctl(Ctx, IOCTL_UKE_ADSP_GPR_XCHG, req, sizeof(*req), rsp, sizeof(*rsp));
     if (NT_SUCCESS(st) && OutAns != NULL) {
         /* Rebuild 24-byte GPR header + payload for UkeArParseAnswer */
+        if (rsp->RxPayloadLen > sizeof(wireRsp) - 24U || rsp->RxPayloadLen > sizeof(rsp->RxPayload)) {
+            return STATUS_INVALID_BUFFER_SIZE;
+        }
         wireLen = 24U + rsp->RxPayloadLen;
-        if (wireLen <= sizeof(wireRsp)) {
+        {
             UINT32 hdr0 = 0U | (6U << 4U) | (wireLen << 8U);
             UINT32 hdr1 = 4U | (rsp->SrcDomain << 8U);
             RtlCopyMemory(wireRsp + 0U, &hdr0, 4U);
@@ -1257,7 +1301,9 @@ static NTSTATUS UkeAudioSendArCmd(
             if (rsp->RxPayloadLen > 0U) {
                 RtlCopyMemory(wireRsp + 24U, rsp->RxPayload, rsp->RxPayloadLen);
             }
-            (void)UkeArParseAnswer(wireRsp, wireLen, OutAns);
+            if (UkeArParseAnswer(wireRsp, wireLen, OutAns) <= 0) {
+                return STATUS_DEVICE_PROTOCOL_ERROR;
+            }
             Ctx->LastArStatus = OutAns->Status;
         }
     }
@@ -1307,6 +1353,8 @@ static NTSTATUS UkeAudioRecvRawGpr(
  * PRM Votes + LPASS LPI Pin Muxing (ONLY after PRM HW_MACRO + HW_DCODEC!)
  * ========================================================================= */
 
+static NTSTATUS UkeAudioProgramBank(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOLEAN Resume);
+
 static NTSTATUS UkeAudioEnsurePrmAndLpi(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOLEAN NeedTdm, _In_ BOOLEAN NeedSwr)
 {
     UINT8 pkt[UKE_AR_MAX_PKT];
@@ -1314,9 +1362,29 @@ static NTSTATUS UkeAudioEnsurePrmAndLpi(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOL
     UINT32 len;
     NTSTATUS st;
 
+    if (Ctx->GraphCloseFailed) {
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
     st = UkeAudioEnsureAdspConnected(Ctx);
     if (!NT_SUCCESS(st)) {
         return st;
+    }
+    if (!Ctx->SmmuAudioOk) {
+        NT_ASSERT(!Ctx->PlayGraphOpen && !Ctx->CapGraphOpen);
+        Ctx->SmmuStatus = UkeAudioProgramBank(Ctx, TRUE);
+        UKE_TRACE_LIFECYCLE(g_UkeAudioTrace, "AudioBank", Ctx->SmmuStatus, Ctx->SmmuReplays);
+        if (!NT_SUCCESS(Ctx->SmmuStatus)) {
+            return Ctx->SmmuStatus;
+        }
+        Ctx->SmmuAudioOk = 1U;
+    }
+    if (NeedTdm && !Ctx->SpeakerBusReady) {
+        st = UkeAudioInitI2c9(Ctx);
+        UKE_TRACE_LIFECYCLE(g_UkeAudioTrace, "AudioI2c", st, Ctx->AmpFoundMask);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        Ctx->SpeakerBusReady = TRUE;
     }
 
     if (!Ctx->PrmVoted) {
@@ -1325,13 +1393,13 @@ static NTSTATUS UkeAudioEnsurePrmAndLpi(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOL
         UINT32 stTx = 0xFFFFU;
         len = UkeArPrmVote(pkt, sizeof(pkt), UKE_AUDIO_GPR_PORT_PRM, ++Ctx->NextGprToken, UKE_AR_HW_MACRO, 1U);
         st = UkeAudioSendArCmd(Ctx, pkt, len, &ans);
-        if (!NT_SUCCESS(st)) {
-            return st;
+        if (!NT_SUCCESS(st) || ans.Status != 0U) {
+            return NT_SUCCESS(st) ? STATUS_IO_DEVICE_ERROR : st;
         }
         len = UkeArPrmVote(pkt, sizeof(pkt), UKE_AUDIO_GPR_PORT_PRM, ++Ctx->NextGprToken, UKE_AR_HW_DCODEC, 1U);
         st = UkeAudioSendArCmd(Ctx, pkt, len, &ans);
-        if (!NT_SUCCESS(st)) {
-            return st;
+        if (!NT_SUCCESS(st) || ans.Status != 0U) {
+            return NT_SUCCESS(st) ? STATUS_IO_DEVICE_ERROR : st;
         }
         /* OS4 lpass_cdc_clk_rsc_request_clock / lpass_cdc_va_macro_tx_va_mclk_enable:
          * VA_CORE_CLK (0x307) and TX_CORE_CLK (0x30C) are mutually exclusive on the
@@ -1349,6 +1417,9 @@ static NTSTATUS UkeAudioEnsurePrmAndLpi(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOL
         }
 
         Ctx->MicPrmClkSts = (stTx & 0xFFFFU) << 16U;
+        if (stTx != 0U) {
+            return NT_SUCCESS(st) ? STATUS_IO_DEVICE_ERROR : st;
+        }
         Ctx->PrmVoted = TRUE;
     }
 
@@ -1358,8 +1429,11 @@ static NTSTATUS UkeAudioEnsurePrmAndLpi(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOL
         Ctx->LpiTlmmBase = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_AUDIO_LPI_TLMM_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
     }
 
+    if (Ctx->LpiTlmmBase == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     /* Configure LPI GPIO 6..9 (VA TDM1: SCK, WS, SD0, SD1) -> func2, 8mA */
-    if (NeedTdm && !Ctx->LpiTdmConfigured && Ctx->LpiTlmmBase != NULL) {
+    if (NeedTdm && !Ctx->LpiTdmConfigured) {
         UINT32 pin;
         for (pin = 6U; pin <= 9U; ++pin) {
             volatile ULONG *cfgReg = (volatile ULONG *)(Ctx->LpiTlmmBase + ((SIZE_T)pin * 0x1000U));
@@ -1374,7 +1448,7 @@ static NTSTATUS UkeAudioEnsurePrmAndLpi(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOL
     }
 
     /* Configure LPI GPIO 0,1,2,14 (SWR TX) & probe SWR TX HW version (never read unclocked SWR_RX!) */
-    if (NeedSwr && !Ctx->LpiSwrConfigured && Ctx->LpiTlmmBase != NULL) {
+    if (NeedSwr && !Ctx->LpiSwrConfigured) {
         static const UINT32 swrPins[4] = { 0U, 1U, 2U, 14U };
         UINT32 k;
         for (k = 0U; k < 4U; ++k) {
@@ -1391,9 +1465,10 @@ static NTSTATUS UkeAudioEnsurePrmAndLpi(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOL
             pa.QuadPart = (LONGLONG)UKE_AUDIO_SWR_TX_PHYS;
             Ctx->SwrTxBase = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_AUDIO_SWR_TX_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
         }
-        if (Ctx->SwrTxBase != NULL) {
-            Ctx->SwrTxHwVer = READ_REGISTER_ULONG((volatile ULONG *)Ctx->SwrTxBase);
+        if (Ctx->SwrTxBase == NULL) {
+            return STATUS_INSUFFICIENT_RESOURCES;
         }
+        Ctx->SwrTxHwVer = READ_REGISTER_ULONG((volatile ULONG *)Ctx->SwrTxBase);
         Ctx->LpiSwrConfigured = TRUE;
     }
 
@@ -1404,17 +1479,82 @@ static NTSTATUS UkeAudioEnsurePrmAndLpi(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOL
  * EL2-Safe QSMMUv500 Stage-1 LPAE Setup for Audio DMA (SID 0x1001 & 0x1061)
  * ========================================================================= */
 
-static VOID UkeAudioSmmuPollTlbSync(_In_ volatile UINT8 *CbVa)
+static NTSTATUS UkeAudioInvalidateBank(_In_ volatile UINT8 *Cb)
 {
-    UINT32 i;
     KeMemoryBarrier();
-    WRITE_REGISTER_ULONG((volatile ULONG *)(CbVa + UKE_SMMU_CB_TLBSYNC), 0U);
-    for (i = 0U; i < UKE_SMMU_TLBSYNC_MAX_POLLS; ++i) {
-        if ((READ_REGISTER_ULONG((volatile ULONG *)(CbVa + UKE_SMMU_CB_TLBSTATUS)) & UKE_SMMU_TLBSTATUS_SACTIVE) == 0U) {
-            break;
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Cb + UKE_SMMU_CB_TLBIALL), 0U);
+    KeMemoryBarrier();
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Cb + UKE_SMMU_CB_TLBSYNC), 0U);
+    for (UINT32 i = 0U; i < UKE_SMMU_TLBSYNC_MAX_POLLS; ++i) {
+        if ((READ_REGISTER_ULONG((volatile ULONG *)(Cb + UKE_SMMU_CB_TLBSTATUS)) & UKE_SMMU_TLBSTATUS_SACTIVE) == 0U) {
+            KeMemoryBarrier();
+            return STATUS_SUCCESS;
         }
     }
+    return STATUS_IO_TIMEOUT;
+}
+
+static BOOLEAN UkeAudioOwnsBank(_In_ PUKE_AUDIO_HW_CTX Ctx)
+{
+    volatile ULONG *smr = (volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_SMR_BASE);
+    volatile ULONG *s2cr = (volatile ULONG *)(Ctx->SmmuGrBase + UKE_SMMU_GR0_S2CR_BASE);
+    return UkeAudioRoutesMatch(READ_REGISTER_ULONG(smr + Ctx->SmmuSmrIdx0),
+                               READ_REGISTER_ULONG(s2cr + Ctx->SmmuSmrIdx0),
+                               READ_REGISTER_ULONG(smr + Ctx->SmmuSmrIdx1),
+                               READ_REGISTER_ULONG(s2cr + Ctx->SmmuSmrIdx1), Ctx->SmmuCbIdx) != 0;
+}
+
+static BOOLEAN UkeAudioBankMatches(_In_ PUKE_AUDIO_HW_CTX Ctx)
+{
+    volatile UINT8 *cb = Ctx->SmmuCbBase;
+    ULONG low = READ_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_TTBR0_LO));
+    ULONG high = READ_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_TTBR0_HI));
+    return (READ_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_SCTLR)) & UKE_SMMU_SCTLR_M) != 0U &&
+           (((UINT64)high << 32U) | low) == Ctx->SmmuRoot &&
+           READ_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_TCR)) == UKE_SMMU_TCR_36BIT_4K &&
+           READ_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_MAIR0)) == UKE_SMMU_MAIR0_DEFAULT;
+}
+
+/* HwMutex held, no streams submitted. The arbiter restores routes, while
+ * the audio client owns the translation registers and pinned tables. */
+static NTSTATUS UkeAudioProgramBank(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOLEAN Resume)
+{
+    volatile UINT8 *cb = Ctx->SmmuCbBase;
+    NTSTATUS status;
+    if (Ctx->SmmuHandle == UKE_ARB_INVALID_SMMU || !UkeAudioOwnsBank(Ctx)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (UkeAudioBankMatches(Ctx)) {
+        return UkeAudioInvalidateBank(cb);
+    }
+    UkeArmDcCivacRange(Ctx->SmmuPtVa, UKE_AUDIO_SMMU_PT_BYTES);
     KeMemoryBarrier();
+    WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_SCTLR), 0U);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_FSR), UKE_SMMU_CB_FSR_FAULT_MASK);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_TTBR0_LO), (UINT32)Ctx->SmmuRoot);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_TTBR0_HI), (UINT32)(Ctx->SmmuRoot >> 32U));
+    WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_TTBR1_LO), 0U);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_TTBR1_HI), 0U);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_TCR2), Ctx->SmmuTcr2);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_TCR), UKE_SMMU_TCR_36BIT_4K);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_MAIR0), UKE_SMMU_MAIR0_DEFAULT);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_MAIR1), 0U);
+    status = UkeAudioInvalidateBank(cb);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_SCTLR), UKE_SMMU_SCTLR_ENABLE);
+    status = UkeAudioInvalidateBank(cb);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (!UkeAudioBankMatches(Ctx)) {
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    if (Resume) {
+        Ctx->SmmuReplays++;
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS UkeAudioInitSmmuAndDma(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
@@ -1423,7 +1563,7 @@ static NTSTATUS UkeAudioInitSmmuAndDma(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     UKE_WPSS_SMMU_RO_REPORT ro;
     UKE_SMMU_PT_POOL ptPool;
     UINT32 smr0 = UKE_SMMU_INVALID_IDX, smr1 = UKE_SMMU_INVALID_IDX, cbIdx;
-    UINT32 i, exidEn, s2crVal, tcr2Val, rc;
+    UINT32 rc;
 
     Ctx->SmmuSmrIdx0 = UKE_SMMU_INVALID_IDX;
     Ctx->SmmuSmrIdx1 = UKE_SMMU_INVALID_IDX;
@@ -1547,42 +1687,18 @@ static NTSTATUS UkeAudioInitSmmuAndDma(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         (void)UkeSmmuPtMapRange(&ptPool, (UINT64)Ctx->CapDmaPa.QuadPart, (UINT64)Ctx->CapDmaPa.QuadPart,
                                 UKE_AUDIO_DMA_MAP_BYTES, UKE_SMMU_PTE_ATTR_NORMAL_WBWA);
 
-        UkeArmDcCivacRange(Ctx->SmmuPtVa, UKE_AUDIO_SMMU_PT_BYTES);
-        KeMemoryBarrier();
-        tcr2Val = (ro.Oas & 0x7U) | UKE_SMMU_TCR2_SEP_UPSTREAM;
-        (void)i;
-        (void)exidEn;
-        (void)s2crVal;
+        Ctx->SmmuRoot = ptPool.L1Pa;
+        Ctx->SmmuTcr2 = (ro.Oas & 0x7U) | UKE_SMMU_TCR2_SEP_UPSTREAM;
     }
-
-    /* Program Context Bank CB[cbIdx] */
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_SCTLR), 0U);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_FSR), UKE_SMMU_CB_FSR_FAULT_MASK);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_TTBR0_LO), (UINT32)(ptPool.L1Pa & 0xFFFFFFFFULL));
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_TTBR0_HI), (UINT32)(ptPool.L1Pa >> 32U));
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_TTBR1_LO), 0U);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_TTBR1_HI), 0U);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_TCR2), tcr2Val);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_TCR), UKE_SMMU_TCR_36BIT_4K);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_MAIR0), UKE_SMMU_MAIR0_DEFAULT);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_MAIR1), 0U);
-    KeMemoryBarrier();
-
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_TLBIALL), 0U);
-    UkeAudioSmmuPollTlbSync(Ctx->SmmuCbBase);
-
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_SCTLR), UKE_SMMU_SCTLR_ENABLE);
-    KeMemoryBarrier();
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_TLBIALL), 0U);
-    UkeAudioSmmuPollTlbSync(Ctx->SmmuCbBase);
 
     Ctx->SmmuSmrIdx0 = smr0;
     Ctx->SmmuSmrIdx1 = smr1;
     Ctx->SmmuCbIdx   = cbIdx;
     Ctx->PlayDspAddr = UKE_AUDIO_SMMU_SID_PREFIX | UKE_AUDIO_IOVA_PLAY;
     Ctx->CapDspAddr  = UKE_AUDIO_SMMU_SID_PREFIX | UKE_AUDIO_IOVA_CAP;
-    Ctx->SmmuAudioOk = 1U;
-    return STATUS_SUCCESS;
+    Ctx->SmmuStatus = UkeAudioProgramBank(Ctx, FALSE);
+    Ctx->SmmuAudioOk = NT_SUCCESS(Ctx->SmmuStatus);
+    return Ctx->SmmuStatus;
 }
 
 static VOID UkeAudioTeardownSmmu(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
@@ -1592,6 +1708,19 @@ static VOID UkeAudioTeardownSmmu(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
      * active ADSP graph failed to close cleanly; faulting an active ADSP SPF DMA stream
      * wedges ADSP audio until full reboot.
      */
+    if (!Ctx->GraphCloseFailed && Ctx->SmmuHandle != UKE_ARB_INVALID_SMMU && UkeAudioOwnsBank(Ctx)) {
+        volatile UINT8 *cb = Ctx->SmmuCbBase;
+        WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_SCTLR), 0U);
+        Ctx->SmmuStatus = UkeAudioInvalidateBank(cb);
+        if (NT_SUCCESS(Ctx->SmmuStatus)) {
+            WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_TTBR0_LO), 0U);
+            WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_TTBR0_HI), 0U);
+            WRITE_REGISTER_ULONG((volatile ULONG *)(cb + UKE_SMMU_CB_FSR), UKE_SMMU_CB_FSR_FAULT_MASK);
+        } else {
+            UKE_TRACE_LIFECYCLE(g_UkeAudioTrace, "AudioTlbTimeout", Ctx->SmmuStatus, Ctx->SmmuCbIdx);
+            Ctx->GraphCloseFailed = TRUE;
+        }
+    }
     if (Ctx->GraphCloseFailed) {
         if (Ctx->SmmuHandle != UKE_ARB_INVALID_SMMU) {
             (VOID)UkeArbSmmuRelease(
@@ -1613,22 +1742,11 @@ static VOID UkeAudioTeardownSmmu(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         return;
     }
 
-    if (Ctx->SmmuAudioOk != 0U) {
-        if (Ctx->SmmuCbBase != NULL) {
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_SCTLR), 0U);
-            KeMemoryBarrier();
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_TLBIALL), 0U);
-            UkeAudioSmmuPollTlbSync(Ctx->SmmuCbBase);
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_TTBR0_LO), 0U);
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_TTBR0_HI), 0U);
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SmmuCbBase + UKE_SMMU_CB_FSR), UKE_SMMU_CB_FSR_FAULT_MASK);
-        }
-        if (Ctx->SmmuHandle != UKE_ARB_INVALID_SMMU) {
-            (VOID)UkeArbSmmuRelease(&Ctx->Arb, Ctx->SmmuHandle, TRUE, 0ULL);
-            Ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
-        }
-        Ctx->SmmuAudioOk = 0U;
+    if (Ctx->SmmuHandle != UKE_ARB_INVALID_SMMU) {
+        (VOID)UkeArbSmmuRelease(&Ctx->Arb, Ctx->SmmuHandle, TRUE, 0ULL);
+        Ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
     }
+    Ctx->SmmuAudioOk = 0U;
     if (Ctx->SmmuCbBase != NULL) {
         MmUnmapIoSpace((PVOID)Ctx->SmmuCbBase, UKE_SMMU_PAGE_SIZE);
         Ctx->SmmuCbBase = NULL;
@@ -2013,7 +2131,8 @@ static VOID UkeAudioFlushMicSnapshot(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ UINT32 
     }
     (void)KeWaitForSingleObject(&Ctx->MicSnapMutex, Executive, KernelMode, FALSE, NULL);
     if (Phase == UKE_AUDIO_SNAP_PHASE_P2 &&
-        InterlockedCompareExchange(&Ctx->Capture.Running, 0, 0) == 0) {
+        (InterlockedCompareExchange(&Ctx->PowerState, 0, 0) != 0 ||
+         InterlockedCompareExchange(&Ctx->Capture.Running, 0, 0) == 0)) {
         /* P3 may have run while this P2 was waiting for the mutex; never
          * overwrite a stopped-capture snapshot with P2 data. */
         (void)KeReleaseMutex(&Ctx->MicSnapMutex, FALSE);
@@ -3191,7 +3310,7 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
     UINT32 playChunk = 0U, capSubmitChunk = 0U;
     ULONGLONG playIdleSince = 0ULL;
     BOOLEAN playIdle = FALSE;
-    BOOLEAN wasPlaying = FALSE, wasCapturing = FALSE;
+    BOOLEAN wasPlaying = FALSE;
 
     /* Connect to uke-soc-arb & finish SMMU/I2C9/amp bringup off the PnP ROOT start thread
      * so ROOT\MEDIA\0000 never deadlocks waiting for ROOT\UKE_SOC_ARB\0000 during cold boot. */
@@ -3213,6 +3332,7 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
             ctx->HwInitStage = 3U;
             sst = UkeAudioInitI2c9(ctx);
             if (NT_SUCCESS(sst)) {
+                ctx->SpeakerBusReady = TRUE;
                 ctx->HwInitStage = 4U;
                 (void)Fs19xxProbeAll(ctx);
                 ctx->HwInitStage = 5U;
@@ -3230,18 +3350,30 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
     (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
     while (InterlockedCompareExchange(&ctx->Stopping, 0, 0) == 0) {
-        BOOLEAN suspended, wantPlay, wantCap;
+        BOOLEAN suspended, wantPlay, wantCap, pumping;
         LONGLONG warmRemaining = 0;
 
         (void)KeWaitForSingleObject(&ctx->HwMutex, Executive, KernelMode, FALSE, NULL);
-        suspended = InterlockedCompareExchange(&ctx->PowerSuspended, 0, 0) != 0;
-        wantPlay = !suspended && InterlockedCompareExchange(&ctx->Render.Running, 0, 0) != 0;
-        wantCap = !suspended && InterlockedCompareExchange(&ctx->Capture.Running, 0, 0) != 0;
+        suspended = InterlockedCompareExchange(&ctx->PowerState, 0, 0) != 0;
+        /* A warm stream still pumps silence. Block the entire worker,
+         * including volume MMIO, while PortCls owns the power transition. */
+        if (suspended) {
+            (void)KeReleaseMutex(&ctx->HwMutex, FALSE);
+            (void)KeWaitForSingleObject(&ctx->WorkerWakeEvent, Executive, KernelMode, FALSE, NULL);
+            continue;
+        }
+        wantPlay = InterlockedCompareExchange(&ctx->Render.Running, 0, 0) != 0;
+        wantCap = InterlockedCompareExchange(&ctx->Capture.Running, 0, 0) != 0;
+        if ((wantPlay && !ctx->PlayGraphOpen) || (wantCap && !ctx->CapGraphOpen)) {
+            UKE_TRACE_LIFECYCLE(g_UkeAudioTrace, "AudioRequest", STATUS_SUCCESS,
+                                (wantPlay ? 1U : 0U) | (wantCap ? 2U : 0U));
+        }
 
         if (wantPlay) {
             playIdle = FALSE;
             if (!ctx->PlayGraphOpen) {
                 NTSTATUS ost = UkeAudioOpenPlaybackGraph(ctx);
+                UKE_TRACE_LIFECYCLE(g_UkeAudioTrace, "AudioRender", ost, ctx->PlayGraphStarts);
                 if (!NT_SUCCESS(ost)) {
                     ctx->LastError = (UINT32)ost;
                     UkeAudioHwFlushTelemetry(ctx);
@@ -3273,19 +3405,18 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
         }
         wasPlaying = wantPlay && ctx->PlayGraphOpen;
 
-        if (wantCap && !wasCapturing) {
+        if (wantCap && !ctx->CapGraphOpen) {
             NTSTATUS ost = UkeAudioOpenCaptureGraph(ctx);
+            UKE_TRACE_LIFECYCLE(g_UkeAudioTrace, "AudioCapture", ost, ctx->CapGraphOpen);
             if (NT_SUCCESS(ost) && ctx->CapGraphOpen) {
                 capSubmitChunk = 0U;
-                wasCapturing = TRUE;
             } else {
                 ctx->LastError = (UINT32)ost;
             }
             UkeAudioHwFlushTelemetry(ctx);
-        } else if (!wantCap && wasCapturing) {
+        } else if (!wantCap && ctx->CapGraphOpen) {
             UkeAudioCloseCaptureGraph(ctx);
             UkeAudioHwFlushTelemetry(ctx);
-            wasCapturing = FALSE;
         }
 
         if (ctx->PlayGraphOpen) {
@@ -3341,10 +3472,11 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
 
         }
 
+        pumping = (ctx->PlayGraphOpen && (wantPlay || ctx->PlayInFlight != 0U)) ||
+                  (wantCap && ctx->CapGraphOpen);
         (void)KeReleaseMutex(&ctx->HwMutex, FALSE);
 
-        if ((ctx->PlayGraphOpen && (wantPlay || ctx->PlayInFlight != 0U)) ||
-            (wantCap && ctx->CapGraphOpen)) {
+        if (pumping) {
             /* DSP completions pace the active path. */
         } else if (wantPlay || wantCap) {
             UkeAudioSleepMs(10U);
@@ -3458,25 +3590,46 @@ VOID UkeAudioHwSetPowerState(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOLEAN PowerOn
     if (Ctx == NULL) {
         return;
     }
-    if (!PowerOn) {
-        InterlockedExchange(&Ctx->PowerSuspended, 1L);
-        KeSetEvent(&Ctx->WorkerWakeEvent, IO_NO_INCREMENT, FALSE);
+    if (PowerOn) {
+        /* A failed rundown cannot be undone by a D0 notification. */
+        LONG previous = InterlockedCompareExchange(&Ctx->PowerState, UkeAudioActive, UkeAudioSuspended);
+        if (previous == UkeAudioSuspended) {
+            KeSetEvent(&Ctx->WorkerWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
+        UKE_TRACE_POWER(g_UkeAudioTrace, "PowerD0", 1U,
+                        previous == UkeAudioQuiescing ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_SUCCESS);
+    } else {
+        LARGE_INTEGER waitTo;
+        NTSTATUS status = STATUS_INVALID_DEVICE_STATE;
+        if (InterlockedCompareExchange(&Ctx->PowerState, UkeAudioQuiescing, UkeAudioActive) != UkeAudioActive) {
+            return;
+        }
         if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-            LARGE_INTEGER waitTo;
-            waitTo.QuadPart = -50000000LL; /* 5 s bounded wait */
-            if (KeWaitForSingleObject(&Ctx->HwMutex, Executive, KernelMode, FALSE, &waitTo) == STATUS_SUCCESS) {
+            waitTo.QuadPart = -50000000LL;
+            status = KeWaitForSingleObject(&Ctx->HwMutex, Executive, KernelMode, FALSE, &waitTo);
+            if (status == STATUS_SUCCESS) {
                 UkeAudioClosePlaybackGraph(Ctx);
                 UkeAudioCloseCaptureGraph(Ctx);
-                Fs19xxStopAll(Ctx);
+                UkeAudioCloseAdspTarget(Ctx);
+                Ctx->SmmuAudioOk = 0U;
+                Ctx->PrmVoted = FALSE;
+                Ctx->SpeakerBusReady = FALSE;
+                Ctx->LpiTdmConfigured = FALSE;
+                Ctx->LpiSwrConfigured = FALSE;
+                Ctx->MicCodecReady = FALSE;
+                Ctx->MicBias1OrderApplied = 0U;
+                if (Ctx->GraphCloseFailed) {
+                    status = STATUS_DEVICE_HARDWARE_ERROR;
+                } else {
+                    InterlockedExchange(&Ctx->PowerState, UkeAudioSuspended);
+                }
                 (void)KeReleaseMutex(&Ctx->HwMutex, FALSE);
+            } else if (status == STATUS_TIMEOUT) {
+                status = STATUS_IO_TIMEOUT;
             }
-            UkeAudioCloseAdspTarget(Ctx);
         }
-    } else {
-        InterlockedExchange(&Ctx->PowerSuspended, 0L);
-        KeSetEvent(&Ctx->WorkerWakeEvent, IO_NO_INCREMENT, FALSE);
+        UKE_TRACE_POWER(g_UkeAudioTrace, "PowerD3", 4U, status);
     }
-    UKE_TRACE_POWER(g_UkeAudioTrace, PowerOn ? "PowerD0" : "PowerD3", PowerOn ? 1U : 4U, STATUS_SUCCESS);
 }
 
 VOID UkeAudioHwCleanup(_Inout_ PUKE_AUDIO_HW_CTX Ctx)

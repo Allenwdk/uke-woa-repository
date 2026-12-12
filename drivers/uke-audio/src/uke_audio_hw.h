@@ -76,6 +76,11 @@ typedef struct _UKE_AUDIO_HW_CTX {
     UINT8                  *SmmuPtVa;
     PHYSICAL_ADDRESS        SmmuPtPa;
     UINT32                  SmmuAudioOk;
+    UINT64                  SmmuRoot;
+    UINT32                  SmmuTcr2;
+    UINT32                  SmmuReplays;
+    NTSTATUS                SmmuStatus;
+    BOOLEAN                 SpeakerBusReady;
     UINT32                  SmmuSmrIdx0;
     UINT32                  SmmuSmrIdx1;
     UINT32                  SmmuCbIdx;
@@ -91,7 +96,7 @@ typedef struct _UKE_AUDIO_HW_CTX {
     PDEVICE_OBJECT  AdspDevObj;
     PVOID           AdspPnpNotify;
     volatile LONG   AdspTargetRemoved;
-    volatile LONG   PowerSuspended;
+    volatile LONG   PowerState;
     UKE_DMA_QUARANTINE_LEDGER DmaQuarantine;
 
     /* FS19xx firmware & probe state */

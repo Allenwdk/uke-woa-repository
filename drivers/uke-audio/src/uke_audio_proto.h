@@ -29,6 +29,11 @@ extern "C" {
  * Reset GPIOs (active-low): TL=30, TR=149, BL=124, BR=123
  * ========================================================================= */
 
+#define UKE_AUDIO_SMMU_SMR_VAL0     0x80801001U /* VALID=1 | MASK=0x0080 | SID=0x1001 */
+#define UKE_AUDIO_SMMU_SMR_VAL1     0x80001061U /* VALID=1 | MASK=0x0000 | SID=0x1061 */
+
+int UkeAudioRoutesMatch(UINT32 Smr0, UINT32 S2cr0, UINT32 Smr1, UINT32 S2cr1, UINT32 Bank);
+
 #define UKE_FS19XX_AMP_COUNT            4U
 #define UKE_FS19XX_ADDR_TL              0x34U
 #define UKE_FS19XX_ADDR_TR              0x35U

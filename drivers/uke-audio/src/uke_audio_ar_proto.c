@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include "uke_audio_proto.h"
 
+/* Both AudioReach stream IDs must translate through our exclusive bank.
+ * Preserve implementation-defined S2CR bits outside TYPE and CBNDX. */
+int UkeAudioRoutesMatch(UINT32 Smr0, UINT32 S2cr0, UINT32 Smr1, UINT32 S2cr1, UINT32 Bank)
+{
+    const UINT32 bankMask = 0xffU;
+    const UINT32 routeMask = (3U << 16U) | bankMask;
+    return Bank <= bankMask && Smr0 == UKE_AUDIO_SMMU_SMR_VAL0 &&
+           Smr1 == UKE_AUDIO_SMMU_SMR_VAL1 &&
+           (S2cr0 & routeMask) == Bank && (S2cr1 & routeMask) == Bank;
+}
+
 static UINT32 RdLe32(const UINT8 *p)
 {
     return ((UINT32)p[0]) | (((UINT32)p[1]) << 8U) |
