@@ -49,6 +49,9 @@ typedef struct _UKE_QTEE_DEV_CTX {
     WDFDEVICE        Device;
     KMUTEX           SmcLock;
     EX_RUNDOWN_REF   HwRundown;
+    ULONG            D0Count;
+    ULONG            SessionStarts;
+    ULONG            SessionStops;
 
     /* Physically contiguous DMA buffers for SMCInvoke wire & TA loading */
     UINT8           *WireInVa;
@@ -932,6 +935,7 @@ static NTSTATUS UkeQteeEnsureSessionLocked(_Inout_ PUKE_QTEE_DEV_CTX Ctx)
             }
         }
         Ctx->ListenersReady = TRUE;
+        UkeQteeWriteDiagDword(L"QteeSessionStarts", ++Ctx->SessionStarts);
     }
 
     return STATUS_SUCCESS;
@@ -1481,24 +1485,35 @@ static NTSTATUS EvtPrepareHardware(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     RtlZeroMemory(ctx->MemFs, sizeof(UKE_QTEE_MEMFS));
-    ExReInitializeRundownProtection(&ctx->HwRundown);
+    return STATUS_SUCCESS;
+}
 
+/* Both the kernel interface and the non-power-managed IOCTL queue acquire
+ * HwRundown. Keep it closed from D0Exit through the next D0Entry. A restored
+ * Windows image has valid DMA allocations but no corresponding secure objects. */
+static NTSTATUS EvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PUKE_QTEE_DEV_CTX ctx = UkeQteeGetCtx(Device);
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    NT_ASSERT(!ctx->ClientEnvReady && !ctx->AppLoaderReady && !ctx->ListenersReady);
+    NT_ASSERT(!ctx->UseShmBridge && ctx->WireInShmHandle == 0ULL);
+    UkeQteeWriteDiagDword(L"QteeD0Count", ++ctx->D0Count);
+    ExReInitializeRundownProtection(&ctx->HwRundown);
     UkeQteeWriteDiagDword(L"QteeReady", 1U);
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS EvtReleaseHardware(
-    _In_ WDFDEVICE Device,
-    _In_ WDFCMRESLIST ResourcesTranslated
-)
+static NTSTATUS EvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     PUKE_QTEE_DEV_CTX ctx = UkeQteeGetCtx(Device);
     ULONG i;
+    UNREFERENCED_PARAMETER(TargetState);
 
-    UNREFERENCED_PARAMETER(ResourcesTranslated);
-
+    /* Do not hold SmcLock while draining a caller waiting for that lock.
+     * Release the TA before its listeners and destroy mappings last, while
+     * the old secure world is still present. No SMC is issued on D0Entry. */
     ExWaitForRundownProtectionRelease(&ctx->HwRundown);
-
     KeWaitForSingleObject(&ctx->SmcLock, Executive, KernelMode, FALSE, NULL);
     for (i = 0U; i < UKE_QTEE_MAX_LOADED_TAS; ++i) {
         if (ctx->TaSlots[i].Active) {
@@ -1548,6 +1563,28 @@ static NTSTATUS EvtReleaseHardware(
     ctx->WireOutShmHandle = 0ULL;
     ctx->WireInShmHandle = 0ULL;
 
+    ctx->UseShmBridge = FALSE;
+    ctx->UseSmc32Fallback = FALSE;
+    ctx->TaElfActiveBytes = 0ULL;
+    ctx->RpmbInfoValid = FALSE;
+    RtlZeroMemory(ctx->TaSlots, sizeof(ctx->TaSlots));
+    UkeQteeMemFsCloseSession(ctx->MemFs);
+    KeReleaseMutex(&ctx->SmcLock, FALSE);
+    UkeQteeWriteDiagDword(L"QteeSessionStops", ++ctx->SessionStops);
+    UkeQteeWriteDiagDword(L"QteeReady", 0U);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS EvtReleaseHardware(
+    _In_ WDFDEVICE Device,
+    _In_ WDFCMRESLIST ResourcesTranslated
+)
+{
+    PUKE_QTEE_DEV_CTX ctx = UkeQteeGetCtx(Device);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    /* D0Exit drained callers, or PrepareHardware failed before publication. */
+    NT_ASSERT(!ctx->ClientEnvReady && !ctx->ListenersReady);
     if (ctx->MemFs != NULL) {
         ExFreePoolWithTag(ctx->MemFs, UKE_QTEE_POOL_TAG);
         ctx->MemFs = NULL;
@@ -1572,8 +1609,6 @@ static NTSTATUS EvtReleaseHardware(
         MmFreeContiguousMemorySpecifyCache(ctx->WireInVa, UKE_QTEE_WIRE_IN_BYTES, MmCached);
         ctx->WireInVa = NULL;
     }
-    KeReleaseMutex(&ctx->SmcLock, FALSE);
-    UkeQteeWriteDiagDword(L"QteeReady", 0U);
     return STATUS_SUCCESS;
 }
 
@@ -1610,6 +1645,8 @@ static NTSTATUS EvtDeviceAdd(
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = EvtPrepareHardware;
     pnp.EvtDeviceReleaseHardware = EvtReleaseHardware;
+    pnp.EvtDeviceD0Entry = EvtD0Entry;
+    pnp.EvtDeviceD0Exit = EvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, UKE_QTEE_DEV_CTX);

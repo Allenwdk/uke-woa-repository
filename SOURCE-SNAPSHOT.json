@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T13:56:47",
+  "generated_at": "2026-12-12T14:01:55",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 418,
@@ -1317,27 +1317,27 @@
     {
       "path": "drivers/uke-qtee/inf/uke_qtee.inf",
       "bytes": 1644,
-      "sha256": "3347876902bc5e4bd15a5c10f7b256e60cebaa9efe7dbd2d51c28f4f7cc7d00a"
+      "sha256": "20183ae87235f1802b2b197a3d1279782ebeaf9a46cb67cf8b670aac5c22d3c8"
     },
     {
       "path": "drivers/uke-qtee/src/uke_qtee.c",
-      "bytes": 60070,
-      "sha256": "6272b69cac88e0e775501ade111efcd83caae535722f6fd61be5476fee9b1028"
+      "bytes": 61868,
+      "sha256": "268dd52a60b0d3dd8f8a39637894847df399242c873df59582ea6751dfdd75a5"
     },
     {
       "path": "drivers/uke-qtee/src/uke_qtee_proto.c",
-      "bytes": 19835,
-      "sha256": "332dfece3e51a1bfd98ac67b3729b53b6809ff268953d47b39847937d290fa63"
+      "bytes": 20054,
+      "sha256": "abf20d8b9f62e6861af2e554e812c68b0b63547d86ac0db4bb0ebff7cebe12c8"
     },
     {
       "path": "drivers/uke-qtee/src/uke_qtee_proto.h",
-      "bytes": 10203,
-      "sha256": "11e31291e338bcf1438b00b57c548d7367e3ccc1107942ce706c99464ca9316e"
+      "bytes": 10336,
+      "sha256": "8574710a038ca7455199a091d4bee047cf39943a84b50b2528644576607c266a"
     },
     {
       "path": "drivers/uke-qtee/test/uke_qtee_host_test.c",
-      "bytes": 12725,
-      "sha256": "7f10d6aafd1416a661c020e7f683e2b5b7cb1cbb6a0a9167e98a34eb5dc6aaa1"
+      "bytes": 13639,
+      "sha256": "d046c251e0e69ca9a3882e91934bf74dfb516d8a27b77d736c954e03b45570f5"
     },
     {
       "path": "drivers/uke-qup-i2c/README.md",
