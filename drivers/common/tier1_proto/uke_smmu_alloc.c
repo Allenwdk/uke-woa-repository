@@ -9,7 +9,7 @@ static void SmmuBarrier(const UKE_SMMU_ALLOC *alloc)
     }
 }
 
-static void SmmuTlbiAndSync(UKE_SMMU_ALLOC *alloc, uke_u32 cbIdx)
+static UKE_STATUS SmmuTlbiAndSync(UKE_SMMU_ALLOC *alloc, uke_u32 cbIdx)
 {
     uke_u32 spin;
     alloc->Ops.WriteCb(alloc->Ops.Ctx, cbIdx, UKE_SMMU_CB_TLBIALL, 0U);
@@ -18,8 +18,43 @@ static void SmmuTlbiAndSync(UKE_SMMU_ALLOC *alloc, uke_u32 cbIdx)
     SmmuBarrier(alloc);
     for (spin = 0U; spin < 1000U; ++spin) {
         if ((alloc->Ops.ReadCb(alloc->Ops.Ctx, cbIdx, UKE_SMMU_CB_TLBSTATUS) & 1U) == 0U) {
-            break;
+            SmmuBarrier(alloc);
+            return UKE_STATUS_OK;
         }
+    }
+    return UKE_STATUS_TIMEOUT;
+}
+
+static uke_u32 StreamMatch(uke_u16 sid, uke_u16 mask)
+{
+    return UKE_SMMU_SMR_VALID | ((uke_u32)(mask & 0x7FFFU) << 16) | (sid & 0x7FFFU);
+}
+
+/* A masked SID aliases another stream when all bits significant to both
+ * match. Consult the software ledger even after S4 has cleared GR0. */
+static uke_bool StreamQuarantined(const UKE_SMMU_ALLOC *alloc, uke_u32 smr)
+{
+    uke_u32 i;
+    for (i = 0U; i < alloc->NumSmrs; ++i) {
+        uke_u32 saved = alloc->QuarantinedSmr[i];
+        if (saved != 0U && ((smr ^ saved) & ~((smr | saved) >> 16) & 0x7FFFU) == 0U) {
+            return UKE_TRUE;
+        }
+    }
+    return UKE_FALSE;
+}
+
+static void QuarantineStreams(UKE_SMMU_ALLOC *alloc, const UKE_SMMU_HANDLE_REC *h, uke_u64 bytes)
+{
+    uke_u32 i;
+    if (alloc->CbQuarantined[h->CbIdx] == 0U) {
+        alloc->CbQuarantined[h->CbIdx] = 1U;
+        alloc->QuarantinedRegions++;
+    }
+    alloc->QuarantinedBytes += bytes;
+    alloc->QuarantinedSmr[h->SmrIdx] = StreamMatch(h->Sid, h->SidMask);
+    for (i = 0U; i < h->ExtraSmrCount; ++i) {
+        alloc->QuarantinedSmr[h->ExtraSmrIdx[i]] = h->ExtraSmrVal[i];
     }
 }
 
@@ -127,6 +162,7 @@ static uke_bool IsCbPhysicallyBusy(const UKE_SMMU_ALLOC *alloc, uke_u32 cbIdx)
         return UKE_TRUE;
     }
     if (alloc->CbReservedHw[cbIdx] != 0U ||
+        alloc->CbExternalOwned[cbIdx] != 0U ||
         alloc->CbQuarantined[cbIdx] != 0U ||
         alloc->CbRefCount[cbIdx] != 0U) {
         return UKE_TRUE;
@@ -184,7 +220,7 @@ static uke_u32 PickFreeSmr(const UKE_SMMU_ALLOC *alloc)
 {
     uke_u32 s;
     for (s = 0U; s < alloc->NumSmrs; ++s) {
-        if (alloc->SmrRefCount[s] != 0U) {
+        if (alloc->SmrRefCount[s] != 0U || alloc->QuarantinedSmr[s] != 0U) {
             continue;
         }
         if ((alloc->Ops.ReadGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_SMR(s)) & UKE_SMMU_SMR_VALID) == 0U) {
@@ -216,6 +252,11 @@ UKE_STATUS UkeSmmuAcquire(
         return UKE_STATUS_INVALID_PARAM;
     }
 
+    smrVal = StreamMatch(req->Sid, req->SidMask);
+    if (StreamQuarantined(alloc, smrVal)) {
+        return UKE_STATUS_QUARANTINED;
+    }
+
     /* Reserve a free handle slot first. */
     for (i = 0U; i < UKE_SMMU_MAX_HANDLES; ++i) {
         if (alloc->Handles[i].Active == 0U) {
@@ -232,6 +273,10 @@ UKE_STATUS UkeSmmuAcquire(
         const UKE_SMMU_HANDLE_REC *h = &alloc->Handles[i];
         if (h->Active == 0U) {
             continue;
+        }
+        /* A driver-added secondary match is never a firmware route. */
+        for (uke_u32 k = 0U; k < h->ExtraSmrCount; ++k) {
+            if (h->ExtraSmrVal[k] == smrVal) return UKE_STATUS_BUSY;
         }
         if (h->Sid == req->Sid && h->SidMask == req->SidMask) {
             if (req->AllowShare == 0U || alloc->CbQuarantined[h->CbIdx] != 0U) {
@@ -250,17 +295,17 @@ UKE_STATUS UkeSmmuAcquire(
 
     /* Optionally adopt a pre-existing UEFI SMR/CB matching exact (Sid, SidMask) without disturbing HW. */
     if (shared == 0U && req->AllowReuseExisting != 0U) {
-        uke_u32 wantSmr = UKE_SMMU_SMR_VALID |
-                          (((uke_u32)(req->SidMask & 0x7FFFU)) << 16) |
-                          ((uke_u32)(req->Sid & 0x7FFFU));
         for (i = 0U; i < alloc->NumSmrs; ++i) {
             uke_u32 curSmr = alloc->Ops.ReadGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_SMR(i));
-            if (curSmr == wantSmr) {
+            if (curSmr == smrVal) {
                 uke_u32 curS2cr = alloc->Ops.ReadGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_S2CR(i));
                 uke_u32 curCb = curS2cr & UKE_SMMU_S2CR_CBNDX_MASK;
+                if (alloc->QuarantinedSmr[i] != 0U ||
+                    (curCb < alloc->NumCbs && alloc->CbQuarantined[curCb] != 0U)) {
+                    return UKE_STATUS_QUARANTINED;
+                }
                 if ((curS2cr & UKE_SMMU_S2CR_TYPE_MASK) == UKE_SMMU_S2CR_TYPE_TRANS &&
-                    curCb < alloc->NumCbs &&
-                    alloc->CbQuarantined[curCb] == 0U) {
+                    curCb < alloc->NumCbs && alloc->CbReservedHw[curCb] == 0U) {
                     smrIdx = i;
                     cbIdx = curCb;
                     shared = 1U;
@@ -268,6 +313,7 @@ UKE_STATUS UkeSmmuAcquire(
                     alloc->CbExternalOwned[curCb] = 1U;
                     break;
                 }
+                return UKE_STATUS_BUSY;
             }
         }
     }
@@ -301,9 +347,6 @@ UKE_STATUS UkeSmmuAcquire(
         );
         SmmuBarrier(alloc);
 
-        smrVal = UKE_SMMU_SMR_VALID |
-                 (((uke_u32)(req->SidMask & 0x7FFFU)) << 16) |
-                 ((uke_u32)(req->Sid & 0x7FFFU));
         alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_SMR(smrIdx), smrVal);
         SmmuBarrier(alloc);
     }
@@ -367,13 +410,23 @@ UKE_STATUS UkeSmmuBindExtraSid(
     if (h == NULL) {
         return UKE_STATUS_NOT_FOUND;
     }
-    if (h->ExtraSmrCount >= 4U || alloc->CbQuarantined[h->CbIdx] != 0U) {
+    smrVal = StreamMatch(extraSid, extraSidMask);
+    if (alloc->CbQuarantined[h->CbIdx] != 0U || StreamQuarantined(alloc, smrVal)) {
+        return UKE_STATUS_QUARANTINED;
+    }
+    if (smrVal == StreamMatch(h->Sid, h->SidMask)) {
+        *outExtraSmrIdx = h->SmrIdx;
+        return UKE_STATUS_OK;
+    }
+    for (i = 0U; i < h->ExtraSmrCount; ++i) {
+        if (h->ExtraSmrVal[i] == smrVal) {
+            *outExtraSmrIdx = h->ExtraSmrIdx[i];
+            return UKE_STATUS_OK;
+        }
+    }
+    if (h->ExtraSmrCount >= 4U) {
         return UKE_STATUS_NO_RESOURCES;
     }
-
-    smrVal = UKE_SMMU_SMR_VALID |
-             (((uke_u32)(extraSidMask & 0x7FFFU)) << 16) |
-             ((uke_u32)(extraSid & 0x7FFFU));
 
     /* Reuse exact matching SMR only if already targeting this CB and not HW-reserved */
     smrIdx = UKE_SMMU_INVALID_IDX;
@@ -381,8 +434,12 @@ UKE_STATUS UkeSmmuBindExtraSid(
         if (alloc->Ops.ReadGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_SMR(i)) == smrVal) {
             uke_u32 curS2cr = alloc->Ops.ReadGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_S2CR(i));
             uke_u32 curCb = curS2cr & UKE_SMMU_S2CR_CBNDX_MASK;
-            if ((curS2cr & UKE_SMMU_S2CR_TYPE_MASK) == UKE_SMMU_S2CR_TYPE_TRANS &&
-                (curCb != h->CbIdx || alloc->CbReservedHw[curCb] != 0U)) {
+            if (alloc->QuarantinedSmr[i] != 0U) {
+                return UKE_STATUS_QUARANTINED;
+            }
+            if (alloc->SmrRefCount[i] == 0U ||
+                (curS2cr & UKE_SMMU_S2CR_TYPE_MASK) != UKE_SMMU_S2CR_TYPE_TRANS ||
+                curCb != h->CbIdx || alloc->CbReservedHw[curCb] != 0U) {
                 return UKE_STATUS_BUSY;
             }
             smrIdx = i;
@@ -455,79 +512,56 @@ UKE_STATUS UkeSmmuRelease(
         alloc->CbRefCount[cbIdx]--;
     }
 
-    if (h->ExternalOwned != 0U || alloc->CbExternalOwned[cbIdx] != 0U) {
-        /* Release any driver-added extra SMRs, but never tear down adopted UEFI CB/primary SMR. */
-        for (i = 0U; i < h->ExtraSmrCount; ++i) {
-            uke_u32 es = h->ExtraSmrIdx[i];
-            if (alloc->SmrRefCount[es] > 0U) {
-                alloc->SmrRefCount[es]--;
-            }
-            if (alloc->SmrRefCount[es] == 0U) {
-                alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_S2CR(es), UKE_SMMU_S2CR_TYPE_FAULT);
-                SmmuBarrier(alloc);
+    if (!dmaConfirmedStopped) {
+        QuarantineStreams(alloc, h, quarantinedBytesIfUnstopped);
+    }
+
+    /* Drop only the exiting handle's extra mappings. A quarantined match
+     * stays reserved and points to FAULT once its last reference leaves. */
+    for (i = 0U; i < h->ExtraSmrCount; ++i) {
+        uke_u32 es = h->ExtraSmrIdx[i];
+        if (--alloc->SmrRefCount[es] == 0U) {
+            alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_S2CR(es), UKE_SMMU_S2CR_TYPE_FAULT);
+            SmmuBarrier(alloc);
+            if (alloc->QuarantinedSmr[es] == 0U) {
                 alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_SMR(es), 0U);
                 SmmuBarrier(alloc);
             }
         }
-        return UKE_STATUS_OK;
     }
 
-    if (dmaConfirmedStopped == UKE_FALSE) {
-        /*
-         * ADR-005 Mandatory DMA Quarantine:
-         * Force S2CR=FAULT on unreferenced primary/extra SMRs, TLBIALL+TLBSYNC, lock CB out.
-         */
-        if (alloc->SmrRefCount[smrIdx] == 0U) {
-            alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_S2CR(smrIdx), UKE_SMMU_S2CR_TYPE_FAULT);
-        }
-        for (i = 0U; i < h->ExtraSmrCount; ++i) {
-            uke_u32 es = h->ExtraSmrIdx[i];
-            if (alloc->SmrRefCount[es] > 0U) {
-                alloc->SmrRefCount[es]--;
-            }
-            if (alloc->SmrRefCount[es] == 0U) {
-                alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_S2CR(es), UKE_SMMU_S2CR_TYPE_FAULT);
-            }
-        }
-        SmmuBarrier(alloc);
-        SmmuTlbiAndSync(alloc, cbIdx);
-        if (alloc->CbQuarantined[cbIdx] == 0U) {
-            alloc->CbQuarantined[cbIdx] = 1U;
-            alloc->QuarantinedRegions++;
-        }
-        alloc->QuarantinedBytes += quarantinedBytesIfUnstopped;
-        return UKE_STATUS_QUARANTINED;
+    /* Never change the primary route or touch CB registers owned by
+     * firmware. Its unconfirmed stop still reserves the stream in software. */
+    if (h->ExternalOwned != 0U || alloc->CbExternalOwned[cbIdx] != 0U ||
+        alloc->CbRefCount[cbIdx] != 0U) {
+        return dmaConfirmedStopped ? UKE_STATUS_OK : UKE_STATUS_QUARANTINED;
     }
 
-    /* Release this handle's extra SMRs even if other handles still share the CB. */
-    for (i = 0U; i < h->ExtraSmrCount; ++i) {
-        uke_u32 es = h->ExtraSmrIdx[i];
-        if (alloc->SmrRefCount[es] > 0U) {
-            alloc->SmrRefCount[es]--;
-        }
-        if (alloc->SmrRefCount[es] == 0U) {
-            alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_S2CR(es), UKE_SMMU_S2CR_TYPE_FAULT);
-            SmmuBarrier(alloc);
-            alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_SMR(es), 0U);
-            SmmuBarrier(alloc);
-        }
-    }
-
-    /* Clean EL2-safe teardown only when last handle on CB & SMR releases cleanly. */
-    if (alloc->CbRefCount[cbIdx] == 0U && alloc->CbQuarantined[cbIdx] == 0U) {
-        alloc->Ops.WriteCb(alloc->Ops.Ctx, cbIdx, UKE_SMMU_CB_SCTLR, 0U);
-        SmmuBarrier(alloc);
-        SmmuTlbiAndSync(alloc, cbIdx);
+    if (alloc->CbQuarantined[cbIdx] != 0U) {
+        UKE_STATUS st;
         alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_S2CR(smrIdx), UKE_SMMU_S2CR_TYPE_FAULT);
         SmmuBarrier(alloc);
-        if (alloc->SmrRefCount[smrIdx] == 0U) {
-            alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_SMR(smrIdx), 0U);
-            SmmuBarrier(alloc);
-        }
-        alloc->Ops.WriteGr1(alloc->Ops.Ctx, UKE_SMMU_GR1_CBA2R(cbIdx), 0U);
-        SmmuBarrier(alloc);
+        st = SmmuTlbiAndSync(alloc, cbIdx);
+        if (st != UKE_STATUS_OK) return st;
+        return dmaConfirmedStopped ? UKE_STATUS_OK : UKE_STATUS_QUARANTINED;
     }
 
+    /* Reclaim the bank only after hardware acknowledges the invalidation. */
+    alloc->Ops.WriteCb(alloc->Ops.Ctx, cbIdx, UKE_SMMU_CB_SCTLR, 0U);
+    SmmuBarrier(alloc);
+    {
+        UKE_STATUS st = SmmuTlbiAndSync(alloc, cbIdx);
+        alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_S2CR(smrIdx), UKE_SMMU_S2CR_TYPE_FAULT);
+        SmmuBarrier(alloc);
+        if (st != UKE_STATUS_OK) {
+            QuarantineStreams(alloc, h, 0ULL);
+            return st;
+        }
+    }
+    alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_SMR(smrIdx), 0U);
+    SmmuBarrier(alloc);
+    alloc->Ops.WriteGr1(alloc->Ops.Ctx, UKE_SMMU_GR1_CBA2R(cbIdx), 0U);
+    SmmuBarrier(alloc);
     return UKE_STATUS_OK;
 }
 
@@ -541,8 +575,7 @@ UKE_STATUS UkeSmmuTlbiSync(UKE_SMMU_ALLOC *alloc, uke_u32 clientId, uke_u32 hand
         if (alloc->Handles[i].Active != 0U &&
             alloc->Handles[i].HandleId == handleId &&
             alloc->Handles[i].ClientId == clientId) {
-            SmmuTlbiAndSync(alloc, alloc->Handles[i].CbIdx);
-            return UKE_STATUS_OK;
+            return SmmuTlbiAndSync(alloc, alloc->Handles[i].CbIdx);
         }
     }
     return UKE_STATUS_NOT_FOUND;
@@ -568,8 +601,8 @@ UKE_STATUS UkeSmmuReleaseClient(
                 dmaConfirmedStopped,
                 alloc->Handles[i].IovaSize
             );
-            if (st == UKE_STATUS_QUARANTINED) {
-                finalStatus = UKE_STATUS_QUARANTINED;
+            if (st != UKE_STATUS_OK && finalStatus == UKE_STATUS_OK) {
+                finalStatus = st;
             }
         }
     }
@@ -627,9 +660,7 @@ UKE_STATUS UkeSmmuReplay(UKE_SMMU_ALLOC *alloc)
             );
             SmmuBarrier(alloc);
 
-            smrVal = UKE_SMMU_SMR_VALID |
-                     (((uke_u32)(h->SidMask & 0x7FFFU)) << 16) |
-                     ((uke_u32)(h->Sid & 0x7FFFU));
+            smrVal = StreamMatch(h->Sid, h->SidMask);
             alloc->Ops.WriteGr0(alloc->Ops.Ctx, UKE_SMMU_GR0_SMR(smrIdx), smrVal);
             SmmuBarrier(alloc);
         }

@@ -118,6 +118,7 @@ typedef struct _UKE_SMMU_ALLOC {
     uke_u8              CbQuarantined[UKE_SMMU_MAX_CBS];
     uke_u8              CbRefCount[UKE_SMMU_MAX_CBS];
     uke_u8              SmrRefCount[UKE_SMMU_MAX_SMRS];
+    uke_u32             QuarantinedSmr[UKE_SMMU_MAX_SMRS]; /* SID and mask survive S4 register loss */
     UKE_SMMU_HANDLE_REC Handles[UKE_SMMU_MAX_HANDLES];
     uke_u32             ActiveHandleCount;
     uke_u32             QuarantinedRegions;

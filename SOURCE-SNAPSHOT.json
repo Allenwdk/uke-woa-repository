@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T02:12:27",
+  "generated_at": "2026-12-14T02:19:29",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 419,
@@ -231,8 +231,8 @@
     },
     {
       "path": "drivers/common/test/uke_common_host_test.c",
-      "bytes": 19580,
-      "sha256": "d2eb3e4744262f82f7641e094c34dc86962205fc63e819b79dd3def44a6f60a5"
+      "bytes": 23851,
+      "sha256": "80e2bdd60d9f58074b7e7c0513d516b070335ca41484c5b387e247d036c0904a"
     },
     {
       "path": "drivers/common/tier0_hdr/uke_barrier.h",
@@ -296,13 +296,13 @@
     },
     {
       "path": "drivers/common/tier1_proto/uke_smmu_alloc.c",
-      "bytes": 22250,
-      "sha256": "49b3e22d18bb3dce663c67592f5dcdb0888fc8bb87bad9694a98b11688ea3da5"
+      "bytes": 23155,
+      "sha256": "9fb01f8b702303571d36d072dba14006d2fb264138835c275bf83e0fd0ed67af"
     },
     {
       "path": "drivers/common/tier1_proto/uke_smmu_alloc.h",
-      "bytes": 5972,
-      "sha256": "7a07b38f7a0691023107140786dbc55aa66a8b91dc50d2626b1a4a421d6aa4dd"
+      "bytes": 6075,
+      "sha256": "b0770d270aa3fc467caa93bca05d57d770fd72e90c79e66c0475621b90c856d5"
     },
     {
       "path": "drivers/common/tier2_arch/uke_arm64_smc.asm",
