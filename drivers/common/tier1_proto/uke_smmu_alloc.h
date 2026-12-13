@@ -68,6 +68,7 @@ typedef struct _UKE_SMMU_HW_OPS {
     uke_u32 (*ReadCb)(void *ctx, uke_u32 cbIdx, uke_u32 off);
     void    (*WriteCb)(void *ctx, uke_u32 cbIdx, uke_u32 off, uke_u32 val);
     void    (*Barrier)(void *ctx);
+    UKE_STATUS (*MapCb)(void *ctx, uke_u32 cbIdx); /* Map only, before the first register write. */
 } UKE_SMMU_HW_OPS;
 
 typedef struct _UKE_SMMU_ALLOC_REQ {

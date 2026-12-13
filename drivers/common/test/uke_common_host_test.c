@@ -190,6 +190,7 @@ typedef struct _MOCK_SMMU {
     uke_u32 Cb[128][0x400];
     uke_u32 WriteSeq[64];
     uke_u32 WriteSeqCnt;
+    UKE_STATUS MapStatus;
 } MOCK_SMMU;
 
 static uke_u32 MockReadGr0(void *ctx, uke_u32 off) { return ((MOCK_SMMU *)ctx)->Gr0[off / 4U]; }
@@ -209,6 +210,11 @@ static void MockWriteGr1(void *ctx, uke_u32 off, uke_u32 val)
     if (m->WriteSeqCnt < 64U) {
         m->WriteSeq[m->WriteSeqCnt++] = 0x20000000U | off;
     }
+}
+static UKE_STATUS MockMapCb(void *ctx, uke_u32 cb)
+{
+    (void)cb;
+    return ((MOCK_SMMU *)ctx)->MapStatus;
 }
 static uke_u32 MockReadCb(void *ctx, uke_u32 cb, uke_u32 off) { return ((MOCK_SMMU *)ctx)->Cb[cb][off / 4U]; }
 static void MockWriteCb(void *ctx, uke_u32 cb, uke_u32 off, uke_u32 val)
@@ -249,6 +255,7 @@ static void TestSmmuAllocator(void)
     ops.WriteGr0 = MockWriteGr0;
     ops.ReadGr1 = MockReadGr1;
     ops.WriteGr1 = MockWriteGr1;
+    ops.MapCb = MockMapCb;
     ops.ReadCb = MockReadCb;
     ops.WriteCb = MockWriteCb;
     ops.Barrier = MockBarrier;
@@ -271,6 +278,11 @@ static void TestSmmuAllocator(void)
     req.PreferCbHint = 3U;
 
     hw.WriteSeqCnt = 0U;
+    hw.MapStatus = UKE_STATUS_NO_RESOURCES;
+    CHECK(UkeSmmuAcquire(&alloc, &req, &h1, &smr1, &cb1, &sh1) == UKE_STATUS_NO_RESOURCES,
+          "Failed CB mapping is reported before hardware programming");
+    CHECK(hw.WriteSeqCnt == 0U && alloc.ActiveHandleCount == 0U, "No partial grant after mapping failure");
+    hw.MapStatus = UKE_STATUS_OK;
     CHECK(UkeSmmuAcquire(&alloc, &req, &h1, &smr1, &cb1, &sh1) == UKE_STATUS_OK, "Acquire h1");
     CHECK(cb1 != 0U && cb1 != 3U && sh1 == 0U, "CB 0 & CB 3 untouched; EL2 sticky CB reclaimed");
     for (i = 0U; i < hw.WriteSeqCnt; ++i) {
@@ -367,6 +379,8 @@ static void TestSmmuAllocator(void)
         hw.WriteSeqCnt = 0U;
         CHECK(UkeSmmuAcquire(&alloc, &usbReq, &hUsb, &smrUsb, &cbUsb, &shUsb) == UKE_STATUS_OK,
               "AllowReuseExisting adopts pre-existing UEFI SMR/CB");
+        CHECK(UkeSmmuTlbiSync(&alloc, 4U, hUsb) == UKE_STATUS_ACCESS_DENIED,
+              "No invalidation of an externally owned bank");
         CHECK(smrUsb == 0U && cbUsb == 3U && hw.WriteSeqCnt == 0U,
               "Adopted UEFI SMR 0 / CB 3 with zero HW mutations");
         {

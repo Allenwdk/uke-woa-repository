@@ -123,7 +123,7 @@ UKE_STATUS UkeSmmuAllocInit(UKE_SMMU_ALLOC *alloc, const UKE_SMMU_HW_OPS *ops, u
     if (alloc == NULL || ops == NULL ||
         ops->ReadGr0 == NULL || ops->WriteGr0 == NULL ||
         ops->ReadGr1 == NULL || ops->WriteGr1 == NULL ||
-        ops->ReadCb == NULL || ops->WriteCb == NULL) {
+        ops->ReadCb == NULL || ops->WriteCb == NULL || ops->MapCb == NULL) {
         return UKE_STATUS_INVALID_PARAM;
     }
 
@@ -326,6 +326,13 @@ UKE_STATUS UkeSmmuAcquire(
         smrIdx = PickFreeSmr(alloc);
         if (smrIdx == UKE_SMMU_INVALID_IDX) {
             return UKE_STATUS_NO_RESOURCES;
+        }
+
+        /* Claiming the bank is irreversible until teardown. Require its
+         * mapping before publishing any route, including stage-1 clients. */
+        {
+            UKE_STATUS st = alloc->Ops.MapCb(alloc->Ops.Ctx, cbIdx);
+            if (st != UKE_STATUS_OK) return st;
         }
 
         /* Program CBA2R before CBAR (claims CB for NS-EL1 under hyp.img), then clear
@@ -575,6 +582,7 @@ UKE_STATUS UkeSmmuTlbiSync(UKE_SMMU_ALLOC *alloc, uke_u32 clientId, uke_u32 hand
         if (alloc->Handles[i].Active != 0U &&
             alloc->Handles[i].HandleId == handleId &&
             alloc->Handles[i].ClientId == clientId) {
+            if (alloc->Handles[i].ExternalOwned != 0U) return UKE_STATUS_ACCESS_DENIED;
             return SmmuTlbiAndSync(alloc, alloc->Handles[i].CbIdx);
         }
     }

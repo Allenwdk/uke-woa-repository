@@ -202,45 +202,37 @@ static void ArbSmmuWriteGr1(void *ctx, uke_u32 off, uke_u32 val)
     KmWrite32((void *)dev->SmmuVa, dev->SmmuPageSize + off, val);
 }
 
-static volatile UINT8 *ArbSmmuGetCbVa(PUKE_ARB_DEV_CTX dev, uke_u32 cbIdx)
+/* SmmuLock serializes bank selection. The VA remains valid through S4
+ * until ReleaseHardware drains all clients and unmaps every bank. */
+static UKE_STATUS ArbSmmuMapCb(void *ctx, uke_u32 cbIdx)
 {
+    PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)ctx;
     PHYSICAL_ADDRESS pa;
-    if (dev == NULL || cbIdx >= UKE_SMMU_MAX_CBS || cbIdx >= dev->SmmuAlloc.NumCbs) {
-        return NULL;
+    NT_ASSERT(cbIdx < dev->SmmuAlloc.NumCbs);
+    if (dev->SmmuCbVa[cbIdx] == NULL) {
+        pa.QuadPart = (LONGLONG)(UKE_ARB_SMMU_PHYS + (UINT64)dev->SmmuCbBaseOff +
+                                 ((UINT64)cbIdx * (UINT64)dev->SmmuPageSize));
+        dev->SmmuCbVa[cbIdx] = (volatile UINT8 *)MmMapIoSpaceEx(
+            pa, dev->SmmuPageSize, PAGE_READWRITE | PAGE_NOCACHE);
+        if (dev->SmmuCbVa[cbIdx] == NULL) return UKE_STATUS_NO_RESOURCES;
     }
-    if (dev->SmmuCbVa[cbIdx] != NULL) {
-        return dev->SmmuCbVa[cbIdx];
-    }
-    pa.QuadPart = (LONGLONG)(UKE_ARB_SMMU_PHYS + (UINT64)dev->SmmuCbBaseOff +
-                             ((UINT64)cbIdx * (UINT64)dev->SmmuPageSize));
-    dev->SmmuCbVa[cbIdx] = (volatile UINT8 *)MmMapIoSpaceEx(pa, dev->SmmuPageSize, PAGE_READWRITE | PAGE_NOCACHE);
-    return dev->SmmuCbVa[cbIdx];
+    return UKE_STATUS_OK;
 }
 
 static uke_u32 ArbSmmuReadCb(void *ctx, uke_u32 cbIdx, uke_u32 off)
 {
     PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)ctx;
-    volatile UINT8 *va;
-
-    if (dev == NULL || cbIdx >= dev->SmmuAlloc.NumCbs || (off + 4U) > dev->SmmuPageSize) {
-        return 0U;
-    }
-    va = ArbSmmuGetCbVa(dev, cbIdx);
-    return (va != NULL) ? KmRead32((void *)va, off) : 0U;
+    NT_ASSERT(cbIdx < dev->SmmuAlloc.NumCbs && dev->SmmuCbVa[cbIdx] != NULL);
+    NT_ASSERT(off + 4U <= dev->SmmuPageSize);
+    return KmRead32((void *)dev->SmmuCbVa[cbIdx], off);
 }
 
 static void ArbSmmuWriteCb(void *ctx, uke_u32 cbIdx, uke_u32 off, uke_u32 val)
 {
     PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)ctx;
-    volatile UINT8 *va;
-
-    if (dev == NULL || cbIdx >= dev->SmmuAlloc.NumCbs || (off + 4U) > dev->SmmuPageSize) {
-        return;
-    }
-    va = ArbSmmuGetCbVa(dev, cbIdx);
-    if (va != NULL) {
-        KmWrite32((void *)va, off, val);
-    }
+    NT_ASSERT(cbIdx < dev->SmmuAlloc.NumCbs && dev->SmmuCbVa[cbIdx] != NULL);
+    NT_ASSERT(off + 4U <= dev->SmmuPageSize);
+    KmWrite32((void *)dev->SmmuCbVa[cbIdx], off, val);
 }
 
 static uke_u32 ArbClkOffset(uke_u32 regIdx)
@@ -1122,6 +1114,7 @@ static NTSTATUS EvtPrepareHardware(
     smmuOps.WriteGr0 = ArbSmmuWriteGr0;
     smmuOps.ReadGr1 = ArbSmmuReadGr1;
     smmuOps.WriteGr1 = ArbSmmuWriteGr1;
+    smmuOps.MapCb = ArbSmmuMapCb;
     smmuOps.ReadCb = ArbSmmuReadCb;
     smmuOps.WriteCb = ArbSmmuWriteCb;
     smmuOps.Barrier = KmBarrier;

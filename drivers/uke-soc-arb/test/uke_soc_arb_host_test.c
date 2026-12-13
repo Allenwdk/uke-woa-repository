@@ -273,6 +273,12 @@ static uke_u32 MockSmmuRdGr0(void *ctx, uke_u32 off) { return ((MOCK_SMMU_HW *)c
 static void MockSmmuWrGr0(void *ctx, uke_u32 off, uke_u32 val) { ((MOCK_SMMU_HW *)ctx)->Gr0[off / 4U] = val; }
 static uke_u32 MockSmmuRdGr1(void *ctx, uke_u32 off) { return ((MOCK_SMMU_HW *)ctx)->Gr1[off / 4U]; }
 static void MockSmmuWrGr1(void *ctx, uke_u32 off, uke_u32 val) { ((MOCK_SMMU_HW *)ctx)->Gr1[off / 4U] = val; }
+static UKE_STATUS MockSmmuMapCb(void *ctx, uke_u32 cb)
+{
+    (void)ctx;
+    (void)cb;
+    return UKE_STATUS_OK;
+}
 static uke_u32 MockSmmuRdCb(void *ctx, uke_u32 cb, uke_u32 off)
 {
     MOCK_SMMU_HW *m = (MOCK_SMMU_HW *)ctx;
@@ -296,7 +302,7 @@ static void TestS4ColdResumeReplay(void)
     UKE_RPMH_HW_OPS rpmhOps = { &rpmhHw, MockRpmhEmit };
     UKE_RPMH_AGG rpmhAgg;
     static MOCK_SMMU_HW smmuHw;
-    UKE_SMMU_HW_OPS smmuOps = { &smmuHw, MockSmmuRdGr0, MockSmmuWrGr0, MockSmmuRdGr1, MockSmmuWrGr1, MockSmmuRdCb, MockSmmuWrCb, MockBar };
+    UKE_SMMU_HW_OPS smmuOps = { &smmuHw, MockSmmuRdGr0, MockSmmuWrGr0, MockSmmuRdGr1, MockSmmuWrGr1, MockSmmuRdCb, MockSmmuWrCb, MockBar, MockSmmuMapCb };
     UKE_SMMU_ALLOC smmuAlloc;
     UKE_SMMU_ALLOC_REQ req;
     uke_u32 clientId = 0U, handleId = 0U, smrIdx = 0U, cbIdx = 0U, extraSmr = 0U;
