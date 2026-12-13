@@ -136,6 +136,7 @@ EVT_WDF_DEVICE_D0_ENTRY UkeUartEvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT UkeUartEvtD0Exit;
 EVT_WDF_INTERRUPT_ISR UkeUartEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC UkeUartEvtInterruptDpc;
+EVT_WDF_INTERRUPT_ENABLE UkeUartEvtInterruptEnable;
 EVT_WDF_INTERRUPT_DISABLE UkeUartEvtInterruptDisable;
 EVT_WDF_DPC UkeUartEvtNotifyDpc;
 EVT_WDF_WORKITEM UkeUartEvtTelemetryWorkItem;
@@ -833,6 +834,23 @@ static VOID UkeUartPollCtsLocked(_In_ PUKE_UART_DEV_CTX Ctx)
     }
 }
 
+/* KMDF has connected the interrupt and holds its lock. Keep the source
+ * masked during D0Entry, including when a port is open across S4. */
+NTSTATUS UkeUartEvtInterruptEnable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE AssociatedDevice)
+{
+    PUKE_UART_DEV_CTX ctx = UkeUartGetCtx(AssociatedDevice);
+    UNREFERENCED_PARAMETER(Interrupt);
+    NT_ASSERT(ctx->SeBase != NULL && ctx->ClocksReady);
+
+    ctx->InD0 = TRUE;
+    UkeUartApplyHardwareRegsLocked(ctx);
+    UkeUartEnableIrqsLocked(ctx);
+    if (ctx->FileOpen) {
+        UkeUartStartRxLocked(ctx);
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS UkeUartEvtInterruptDisable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE AssociatedDevice)
 {
     PUKE_UART_DEV_CTX ctx = UkeUartGetCtx(AssociatedDevice);
@@ -1353,14 +1371,6 @@ NTSTATUS UkeUartEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Pr
 
     UkeUartStopCommands(ctx);
 
-    WdfInterruptAcquireLock(ctx->Interrupt);
-    ctx->InD0 = TRUE;
-    UkeUartApplyHardwareRegsLocked(ctx);
-    UkeUartEnableIrqsLocked(ctx);
-    if (ctx->FileOpen) {
-        UkeUartStartRxLocked(ctx);
-    }
-    WdfInterruptReleaseLock(ctx->Interrupt);
     ctx->HasEnteredD0 = TRUE;
     ExReInitializeRundownProtection(&ctx->IoRundown);
 
@@ -2231,6 +2241,7 @@ NTSTATUS UkeUartEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Devi
     UkeUartGetPioCtx(ctx->PioTransmit)->Dev = ctx;
 
     WDF_INTERRUPT_CONFIG_INIT(&irqCfg, UkeUartEvtInterruptIsr, UkeUartEvtInterruptDpc);
+    irqCfg.EvtInterruptEnable = UkeUartEvtInterruptEnable;
     irqCfg.EvtInterruptDisable = UkeUartEvtInterruptDisable;
     status = WdfInterruptCreate(device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
     if (!NT_SUCCESS(status)) {

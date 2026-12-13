@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T02:33:42",
+  "generated_at": "2026-12-14T02:35:47",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 421,
@@ -1431,8 +1431,8 @@
     },
     {
       "path": "drivers/uke-qup-uart/src/uke_qup_uart.c",
-      "bytes": 77596,
-      "sha256": "21f4e6d511ea3c7e5dbc97ca07d4d37daf1a4639848eebc418a553146f6aabb2"
+      "bytes": 78045,
+      "sha256": "47ec55737e2a288a6f74a3ca5a9d5b8a2f1b0c2385a621ff72e033f4f7d45050"
     },
     {
       "path": "drivers/uke-qup-uart/src/uke_qup_uart_clock.h",
@@ -1457,7 +1457,7 @@
     {
       "path": "drivers/uke-qup-uart/uke_qup_uart.inf",
       "bytes": 1282,
-      "sha256": "38e6ab939b7e31dbcd58bff6ef9b3301c8406d226b39aedc74497c8619381211"
+      "sha256": "7513711ccb515142c011678c6b02028ffc68541ad221329aee8428f917fa3516"
     },
     {
       "path": "drivers/uke-sensors/README.md",
