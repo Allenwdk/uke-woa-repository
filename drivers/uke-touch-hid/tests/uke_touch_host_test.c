@@ -245,6 +245,21 @@ int main(void)
     CHECK(UkeTouchCheckWatchdog(&state, wdBuf, sizeof(wdBuf), &resetCode) == 1);
     CHECK(resetCode == 0xFEU && state.WatchdogCount == 0U);
 
+    /* A reset frame has no touch subtype. A normal pen frame interrupts
+     * the run of watchdog bytes, even when touch reports are suppressed. */
+    {
+        uke_u8 packet[UKE_TOUCH_THP_FRAME_SIZE];
+        memset(packet, 0xFDU, sizeof(packet));
+        CHECK(UkeTouchFrameIsTouch(packet, sizeof(packet)) == 0);
+        CHECK(UkeTouchCheckWatchdog(&state, packet, sizeof(packet), &resetCode) == 1);
+        CHECK(state.WatchdogCount == 1U && resetCode == 0U);
+        memset(packet, 0, sizeof(packet));
+        packet[UKE_TOUCH_PEN_FRAME_SUBTYPE_OFFSET] = 0x1DU;
+        CHECK(UkeTouchFrameIsTouch(packet, sizeof(packet)) == 0);
+        CHECK(UkeTouchCheckWatchdog(&state, packet, sizeof(packet), &resetCode) == 0);
+        CHECK(state.WatchdogCount == 0U && resetCode == 0U);
+    }
+
     /* 6. Point packet 65-byte two's complement checksum */
     for (i = 0U; i < 64U; ++i) {
         ptPkt[i] = (uke_u8)(i + 1U);

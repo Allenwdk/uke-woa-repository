@@ -9,6 +9,23 @@
 
 v1.0.0.15: Host tests pass (375 assertions); PnP status 0; multi-touch input, 0x1D hand-frame capture IOCTL for integrated pen handoff, and hardened SPI transfer pacing verified on device.
 
+## Resume diagnostics
+
+Version 1.0.0.24 publishes `ScanReady` only after the LCD GPIO, chip ID,
+memory map, firmware reset acknowledgement, scan commands and SPI event
+page are valid. A failed probe keeps the read path closed. A transient bus
+failure outside the firmware loader can cause one complete retry. The
+loader retains its own three-attempt limit. A display-on transition or a
+new D0 session can start a fresh probe after failure.
+
+Check the device parameters for `D0Generation`, `ProbeAttempts`,
+`LastProbeStatus`, `ScanReady`, `LastSpiFailureD0` and `LastSpiFailure`.
+Service parameters `ProbeFailStep` and `ProbeLastError` retain the last
+failed stage even after a successful retry. Stages 10, 11 and 12 cover
+firmware, scanning and restoring the event page. `FwScanning` alone
+does not verify the page. Compare `ThpFramesValid` over time, then
+`ContactsTotal` and `HidReportsSent` during an actual touch.
+
 ## Limits
 
 Requires the panel firmware from the user's own device; firmware is not in this repository. Pen/hover is not part of this driver.
