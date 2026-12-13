@@ -64,6 +64,8 @@ typedef struct _UKE_BKLT_CTX {
     BOOLEAN       EnablePowerSave;
     ULONG         BiasDisabledMask;
     BOOLEAN       BlEnabled;
+    BOOLEAN       RestorePending;
+    BOOLEAN       UserLevelKnown;
 
     ULONG         DisplayState;
     ULONG         DisplayOffCount;
@@ -306,6 +308,7 @@ static NTSTATUS UkeBkltReadReg(_In_ WDFIOTARGET Target, _In_ uke_u8 Reg, _Out_ u
     UkeBkltInitTimeoutOpts(&reqOpts);
     status = WdfIoTargetSendIoctlSynchronously(Target, NULL, IOCTL_SPB_EXECUTE_SEQUENCE, &inDesc, NULL, &reqOpts, &bytesDone);
     if (NT_SUCCESS(status)) {
+        if (bytesDone != sizeof(regAddr) + sizeof(rxVal)) return STATUS_DEVICE_DATA_ERROR;
         *OutVal = rxVal;
     }
     return status;
@@ -318,6 +321,7 @@ static NTSTATUS UkeBkltWriteReg(_In_ WDFIOTARGET Target, _In_ uke_u8 Reg, _In_ u
     WDF_REQUEST_SEND_OPTIONS reqOpts;
     UCHAR buf[2];
     ULONG_PTR written = 0;
+    NTSTATUS status;
 
     if (Target == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
@@ -327,7 +331,9 @@ static NTSTATUS UkeBkltWriteReg(_In_ WDFIOTARGET Target, _In_ uke_u8 Reg, _In_ u
     buf[1] = Val;
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&writeDesc, buf, sizeof(buf));
     UkeBkltInitTimeoutOpts(&reqOpts);
-    return WdfIoTargetSendWriteSynchronously(Target, NULL, &writeDesc, NULL, &reqOpts, &written);
+    status = WdfIoTargetSendWriteSynchronously(Target, NULL, &writeDesc, NULL, &reqOpts, &written);
+    if (NT_SUCCESS(status) && written != sizeof(buf)) return STATUS_DEVICE_DATA_ERROR;
+    return status;
 }
 
 static NTSTATUS UkeBkltProbeBus(
@@ -358,6 +364,41 @@ static NTSTATUS UkeBkltProbeBus(
     return firstErr;
 }
 
+static VOID UkeBkltRememberLevel(_Inout_ PUKE_BKLT_CTX Ctx, _In_ uke_u8 Lsb, _In_ uke_u8 Msb)
+{
+    Ctx->CurrentRawLevel = Ktz8866DecodeBrightness(Lsb, Msb);
+    Ctx->CurrentPercent = Ktz8866RawToPercent(Ctx->CurrentRawLevel);
+    Ctx->UserRawLevel = Ctx->CurrentRawLevel;
+    Ctx->UserPercent = Ctx->CurrentPercent;
+    Ctx->UserLevelKnown = TRUE;
+}
+
+/* Read either controller when the primary is unavailable. Never replace
+ * the user's setting with an off, dimmed or half-restored hardware value. */
+static NTSTATUS UkeBkltReadUserLevelLocked(_Inout_ PUKE_BKLT_CTX Ctx)
+{
+    NTSTATUS status = STATUS_DEVICE_NOT_CONNECTED;
+    uke_u32 i;
+
+    if (Ctx->UserLevelKnown && (Ctx->RestorePending || Ctx->DisplayState != KTZ8866_DISPLAY_ON ||
+        InterlockedCompareExchange(&Ctx->PendingDisplayState, 0, 0) != KTZ8866_DISPLAY_ON)) {
+        return STATUS_SUCCESS;
+    }
+    for (i = 0U; i < Ctx->BusCount; ++i) {
+        uke_u8 lsb, msb;
+        WDFIOTARGET target = Ctx->SpbTargets[i];
+        if (target == NULL) continue;
+        status = UkeBkltReadReg(target, KTZ8866_REG_BL_LSB, &lsb);
+        if (!NT_SUCCESS(status)) continue;
+        status = UkeBkltReadReg(target, KTZ8866_REG_BL_MSB, &msb);
+        if (NT_SUCCESS(status)) {
+            UkeBkltRememberLevel(Ctx, lsb, msb);
+            return STATUS_SUCCESS;
+        }
+    }
+    return Ctx->UserLevelKnown ? STATUS_SUCCESS : status;
+}
+
 /* Non-destructively sample registers 0x02..0x15 on I2C0 and I2CA at startup without altering UEFI state. */
 static VOID UkeBkltProbeAllBuses(_Inout_ PUKE_BKLT_CTX Ctx)
 {
@@ -365,17 +406,15 @@ static VOID UkeBkltProbeAllBuses(_Inout_ PUKE_BKLT_CTX Ctx)
     uke_u8 regs1[KTZ8866_PROBE_REG_LAST + 1U];
     ULONG mask0 = 0U;
     ULONG mask1 = 0U;
+    const ULONG levelMask = (1UL << (KTZ8866_REG_BL_LSB - KTZ8866_PROBE_REG_FIRST)) |
+                            (1UL << (KTZ8866_REG_BL_MSB - KTZ8866_PROBE_REG_FIRST));
     NTSTATUS st0 = STATUS_NOT_FOUND;
     NTSTATUS st1 = STATUS_NOT_FOUND;
 
     if (Ctx->BusCount >= 1U && Ctx->SpbTargets[0] != NULL) {
         st0 = UkeBkltProbeBus(Ctx->SpbTargets[0], regs0, &mask0);
-        if ((mask0 & (1UL << (KTZ8866_REG_BL_LSB - KTZ8866_PROBE_REG_FIRST))) != 0U &&
-            (mask0 & (1UL << (KTZ8866_REG_BL_MSB - KTZ8866_PROBE_REG_FIRST))) != 0U) {
-            Ctx->CurrentRawLevel = Ktz8866DecodeBrightness(regs0[KTZ8866_REG_BL_LSB], regs0[KTZ8866_REG_BL_MSB]);
-            Ctx->CurrentPercent = Ktz8866RawToPercent(Ctx->CurrentRawLevel);
-            Ctx->UserRawLevel = Ctx->CurrentRawLevel;
-            Ctx->UserPercent = Ctx->CurrentPercent;
+        if ((mask0 & levelMask) == levelMask) {
+            UkeBkltRememberLevel(Ctx, regs0[KTZ8866_REG_BL_LSB], regs0[KTZ8866_REG_BL_MSB]);
         }
         Ctx->SavedReg08[0] = regs0[KTZ8866_REG_BL_EN];
         Ctx->SavedReg09[0] = regs0[KTZ8866_REG_BL_PWR];
@@ -398,6 +437,9 @@ static VOID UkeBkltProbeAllBuses(_Inout_ PUKE_BKLT_CTX Ctx)
 
     if (Ctx->BusCount >= 2U && Ctx->SpbTargets[1] != NULL) {
         st1 = UkeBkltProbeBus(Ctx->SpbTargets[1], regs1, &mask1);
+        if (!Ctx->UserLevelKnown && (mask1 & levelMask) == levelMask) {
+            UkeBkltRememberLevel(Ctx, regs1[KTZ8866_REG_BL_LSB], regs1[KTZ8866_REG_BL_MSB]);
+        }
         Ctx->SavedReg08[1] = regs1[KTZ8866_REG_BL_EN];
         Ctx->SavedReg09[1] = regs1[KTZ8866_REG_BL_PWR];
 
@@ -421,7 +463,6 @@ static NTSTATUS UkeBkltApplyLevelLocked(_Inout_ PUKE_BKLT_CTX Ctx, _In_ uke_u16 
     BOOLEAN wantOn = (clamped > 0U);
     NTSTATUS firstErr = STATUS_SUCCESS;
     BOOLEAN anyTarget = FALSE;
-    BOOLEAN anyOk = FALSE;
     uke_u32 i;
 
     Ktz8866EncodeBrightness(clamped, &reg04, &reg05);
@@ -473,19 +514,43 @@ static NTSTATUS UkeBkltApplyLevelLocked(_Inout_ PUKE_BKLT_CTX Ctx, _In_ uke_u16 
             }
             Ctx->SavedReg08[i] = offVal;
         }
-        anyOk = TRUE;
     }
 
-    if (!anyTarget) {
-        return STATUS_DEVICE_NOT_CONNECTED;
+    if (!anyTarget) firstErr = STATUS_DEVICE_NOT_CONNECTED;
+    Ctx->RestorePending = !NT_SUCCESS(firstErr);
+    if (Ctx->RestorePending) {
+        /* A timed-out write may have reached either chip. Force BL_EN on
+         * the next nonzero apply, regardless of the cached enable bits. */
+        Ctx->BlEnabled = FALSE;
+        return firstErr;
     }
-    if (anyOk) {
-        Ctx->CurrentRawLevel = clamped;
-        Ctx->CurrentPercent = Ktz8866RawToPercent(clamped);
-        Ctx->BlEnabled = wantOn;
-        return STATUS_SUCCESS;
+    Ctx->CurrentRawLevel = clamped;
+    Ctx->CurrentPercent = Ktz8866RawToPercent(clamped);
+    Ctx->BlEnabled = wantOn;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS UkeBkltApplyDisplayLocked(_Inout_ PUKE_BKLT_CTX Ctx, _In_ ULONG Target)
+{
+    NTSTATUS status;
+    uke_u16 raw;
+
+    if (!Ctx->UserLevelKnown) {
+        status = UkeBkltReadUserLevelLocked(Ctx);
+        if (!NT_SUCCESS(status)) {
+            Ctx->RestorePending = TRUE;
+            return status;
+        }
     }
-    return firstErr;
+    raw = Ktz8866ComputeDisplayTargetLevel(Ctx->UserRawLevel, Target);
+    status = UkeBkltApplyLevelLocked(Ctx, raw);
+    if (NT_SUCCESS(status) && Target != Ctx->DisplayState) {
+        Ctx->DisplayState = Target;
+        if (Target == KTZ8866_DISPLAY_OFF) Ctx->DisplayOffCount++;
+        else if (Target == KTZ8866_DISPLAY_DIM) Ctx->DisplayDimCount++;
+        else Ctx->DisplayOnCount++;
+    }
+    return status;
 }
 
 static NTSTATUS UkeBkltTogglePowerReg09Locked(_Inout_ PUKE_BKLT_CTX Ctx, _In_ BOOLEAN Enable)
@@ -534,7 +599,7 @@ static NTSTATUS UkeBkltSetPercentSync(_Inout_ PUKE_BKLT_CTX Ctx, _In_ uke_u8 Per
 {
     uke_u8 clampedPct = (Percent > 100U) ? 100U : Percent;
     uke_u16 targetRaw = Ktz8866PercentToRaw(clampedPct);
-    uke_u16 effectiveRaw;
+    ULONG targetState;
     uke_u8 appliedPct;
     NTSTATUS status;
 
@@ -549,12 +614,13 @@ static NTSTATUS UkeBkltSetPercentSync(_Inout_ PUKE_BKLT_CTX Ctx, _In_ uke_u8 Per
     }
     Ctx->UserRawLevel = targetRaw;
     Ctx->UserPercent = clampedPct;
-    effectiveRaw = Ktz8866ComputeDisplayTargetLevel(Ctx->UserRawLevel, Ctx->DisplayState);
-    if (Ctx->DisplayState == KTZ8866_DISPLAY_OFF) {
-        /* Keep LEDs off while display is blanked; UserRawLevel will be restored on wake. */
+    Ctx->UserLevelKnown = TRUE;
+    targetState = (ULONG)InterlockedCompareExchange(&Ctx->PendingDisplayState, 0, 0);
+    if (targetState == KTZ8866_DISPLAY_OFF && targetState == Ctx->DisplayState && !Ctx->RestorePending) {
+        /* While blanked, only change the saved level. */
         status = STATUS_SUCCESS;
     } else {
-        status = UkeBkltApplyLevelLocked(Ctx, effectiveRaw);
+        status = UkeBkltApplyDisplayLocked(Ctx, targetState);
     }
     appliedPct = Ctx->UserPercent;
     WdfWaitLockRelease(Ctx->IoLock);
@@ -578,9 +644,8 @@ static NTSTATUS EvtWmiQueryBrightness(
     PUKE_BKLT_CTX ctx = UkeBkltGetCtx(WdfWmiInstanceGetDevice(WmiInstance));
     ULONG needed = (ULONG)(FIELD_OFFSET(WmiMonitorBrightness, Level) + KTZ8866_SUPPORTED_LEVEL_COUNT);
     PWmiMonitorBrightness out;
-    uke_u8 reg04 = 0U;
-    uke_u8 reg05 = 0U;
     uke_u8 pct;
+    NTSTATUS status;
     uke_u32 levelCount = 0U;
 
     *BufferUsed = 0U;
@@ -601,17 +666,10 @@ static NTSTATUS EvtWmiQueryBrightness(
         UkeBkltProbeAllBuses(ctx);
         ctx->ProbedOnce = TRUE;
     }
-    if (ctx->DisplayState == KTZ8866_DISPLAY_ON &&
-        ctx->BusCount >= 1U && ctx->SpbTargets[0] != NULL &&
-        NT_SUCCESS(UkeBkltReadReg(ctx->SpbTargets[0], KTZ8866_REG_BL_LSB, &reg04)) &&
-        NT_SUCCESS(UkeBkltReadReg(ctx->SpbTargets[0], KTZ8866_REG_BL_MSB, &reg05))) {
-        ctx->CurrentRawLevel = Ktz8866DecodeBrightness(reg04, reg05);
-        ctx->CurrentPercent = Ktz8866RawToPercent(ctx->CurrentRawLevel);
-        ctx->UserRawLevel = ctx->CurrentRawLevel;
-        ctx->UserPercent = ctx->CurrentPercent;
-    }
+    status = UkeBkltReadUserLevelLocked(ctx);
     pct = ctx->UserPercent;
     WdfWaitLockRelease(ctx->IoLock);
+    if (!NT_SUCCESS(status)) return status;
 
     RtlZeroMemory(OutBuffer, needed);
     out = (PWmiMonitorBrightness)OutBuffer;
@@ -759,8 +817,6 @@ static VOID EvtIoDeviceControl(
     case IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS:
     {
         PDISPLAY_BRIGHTNESS outDb = NULL;
-        uke_u8 reg04 = 0U;
-        uke_u8 reg05 = 0U;
         uke_u8 pct;
 
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(DISPLAY_BRIGHTNESS), (PVOID *)&outDb, NULL);
@@ -778,17 +834,10 @@ static VOID EvtIoDeviceControl(
             UkeBkltProbeAllBuses(ctx);
             ctx->ProbedOnce = TRUE;
         }
-        if (ctx->DisplayState == KTZ8866_DISPLAY_ON &&
-            ctx->BusCount >= 1U && ctx->SpbTargets[0] != NULL &&
-            NT_SUCCESS(UkeBkltReadReg(ctx->SpbTargets[0], KTZ8866_REG_BL_LSB, &reg04)) &&
-            NT_SUCCESS(UkeBkltReadReg(ctx->SpbTargets[0], KTZ8866_REG_BL_MSB, &reg05))) {
-            ctx->CurrentRawLevel = Ktz8866DecodeBrightness(reg04, reg05);
-            ctx->CurrentPercent = Ktz8866RawToPercent(ctx->CurrentRawLevel);
-            ctx->UserRawLevel = ctx->CurrentRawLevel;
-            ctx->UserPercent = ctx->CurrentPercent;
-        }
+        status = UkeBkltReadUserLevelLocked(ctx);
         pct = ctx->UserPercent;
         WdfWaitLockRelease(ctx->IoLock);
+        if (!NT_SUCCESS(status)) break;
 
         outDb->ucDisplayPolicy = DISPLAYPOLICY_BOTH;
         outDb->ucACBrightness = pct;
@@ -855,70 +904,51 @@ static VOID EvtProbeWorkItem(_In_ WDFWORKITEM WorkItem)
 static VOID EvtPowerWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_BKLT_CTX ctx = UkeBkltGetCtx(WdfWorkItemGetParentObject(WorkItem));
-    ULONG appliedState = KTZ8866_DISPLAY_ON;
-    uke_u16 appliedRaw = 0U;
+    ULONG targetState = KTZ8866_DISPLAY_ON;
     NTSTATUS status = STATUS_SUCCESS;
-    BOOLEAN didApply = FALSE;
-    ULONG offCnt = 0U;
-    ULONG dimCnt = 0U;
-    ULONG onCnt = 0U;
     ULONG iter;
-
-    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
-        return;
-    }
+    ULONG state, raw, offCount, dimCount, onCount;
+    BOOLEAN pending;
+    BOOLEAN retry = TRUE;
+    BOOLEAN again;
 
     WdfWaitLockAcquire(ctx->IoLock, NULL);
     for (iter = 0U; iter < 4U; ++iter) {
-        ULONG targetState;
-        uke_u16 targetRaw;
-
-        if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
-            break;
-        }
+        if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) break;
         if (!ctx->ProbedOnce) {
             UkeBkltProbeAllBuses(ctx);
             ctx->ProbedOnce = TRUE;
         }
-
         targetState = (ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0);
-        if (targetState == ctx->DisplayState) {
-            break;
-        }
+        if (targetState == ctx->DisplayState && !ctx->RestorePending) break;
 
-        ctx->DisplayState = targetState;
-        if (targetState == KTZ8866_DISPLAY_OFF) {
-            ctx->DisplayOffCount++;
-        } else if (targetState == KTZ8866_DISPLAY_DIM) {
-            ctx->DisplayDimCount++;
-        } else {
-            ctx->DisplayOnCount++;
+        status = UkeBkltApplyDisplayLocked(ctx, targetState);
+        if (!NT_SUCCESS(status)) {
+            if (!retry) break;
+            retry = FALSE;
         }
-
-        targetRaw = Ktz8866ComputeDisplayTargetLevel(ctx->UserRawLevel, targetState);
-        status = UkeBkltApplyLevelLocked(ctx, targetRaw);
-        appliedState = targetState;
-        appliedRaw = targetRaw;
-        offCnt = ctx->DisplayOffCount;
-        dimCnt = ctx->DisplayDimCount;
-        onCnt = ctx->DisplayOnCount;
-        didApply = TRUE;
     }
-    BOOLEAN stillDirty = (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
-                          (ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0) != ctx->DisplayState);
+    /* A failed request stays pending for the next display event or D0.
+     * Only a newer target may requeue work, never the same failing I/O. */
+    again = InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
+        (ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0) != targetState;
+    state = ctx->DisplayState;
+    raw = ctx->CurrentRawLevel;
+    offCount = ctx->DisplayOffCount;
+    dimCount = ctx->DisplayDimCount;
+    onCount = ctx->DisplayOnCount;
+    pending = ctx->RestorePending;
     WdfWaitLockRelease(ctx->IoLock);
 
-    if (stillDirty && ctx->PowerWorkItem != NULL) {
-        WdfWorkItemEnqueue(ctx->PowerWorkItem);
-    }
-
-    if (didApply) {
-        UkeBkltWriteParamDword(L"BkltDisplayState", appliedState);
-        UkeBkltWriteParamDword(L"BkltDisplayOffCount", offCnt);
-        UkeBkltWriteParamDword(L"BkltDisplayDimCount", dimCnt);
-        UkeBkltWriteParamDword(L"BkltDisplayOnCount", onCnt);
-        UkeBkltWriteParamDword(L"BkltAppliedRawLevel", (ULONG)appliedRaw);
+    if (again) WdfWorkItemEnqueue(ctx->PowerWorkItem);
+    if (iter != 0U) {
+        UkeBkltWriteParamDword(L"BkltDisplayState", state);
+        UkeBkltWriteParamDword(L"BkltDisplayOffCount", offCount);
+        UkeBkltWriteParamDword(L"BkltDisplayDimCount", dimCount);
+        UkeBkltWriteParamDword(L"BkltDisplayOnCount", onCount);
+        UkeBkltWriteParamDword(L"BkltAppliedRawLevel", raw);
         UkeBkltWriteParamDword(L"BkltDisplayApplyStatus", (ULONG)status);
+        UkeBkltWriteParamDword(L"BkltRestorePending", pending);
     }
 }
 
@@ -1061,13 +1091,17 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         if (ctx->BiasDisabledMask != 0U) {
             status = UkeBkltTogglePowerReg09Locked(ctx, TRUE);
         }
-        if (NT_SUCCESS(status) && ctx->ProbedOnce && PreviousState != WdfPowerDeviceD0) {
-            ULONG pendingState = (ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0);
-            ctx->BlEnabled = FALSE;
-            (void)UkeBkltApplyLevelLocked(ctx,
-                Ktz8866ComputeDisplayTargetLevel(ctx->UserRawLevel, pendingState));
+        if (NT_SUCCESS(status)) {
+            if (ctx->ProbedOnce && PreviousState != WdfPowerDeviceD0) {
+                ctx->BlEnabled = FALSE;
+                ctx->RestorePending = TRUE;
+            }
+            /* Publish readiness before sampling the target. A concurrent
+             * callback either queues its own work or is observed here. */
+            InterlockedExchange(&ctx->DeviceReady, 1);
+            needPowerSync = ctx->RestorePending ||
+                (ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0) != ctx->DisplayState;
         }
-        needPowerSync = ((ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0) != ctx->DisplayState);
     }
     WdfWaitLockRelease(ctx->IoLock);
 
@@ -1076,7 +1110,6 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         return status;
     }
 
-    InterlockedExchange(&ctx->DeviceReady, 1);
     if (needProbe && ctx->ProbeWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->ProbeWorkItem);
     }

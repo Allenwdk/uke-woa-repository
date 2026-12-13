@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T02:35:47",
+  "generated_at": "2026-12-14T02:38:19",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 421,
@@ -456,8 +456,8 @@
     },
     {
       "path": "drivers/uke-backlight/README.md",
-      "bytes": 1134,
-      "sha256": "1a0eaf106dce8aefbccca285c58f6783df6ab8b5a8d79fddce1973d9f579bf04"
+      "bytes": 1948,
+      "sha256": "e4504250db3738c07cfe5ad670ba18ee0af723cd27101f4fc292139b4612f225"
     },
     {
       "path": "drivers/uke-backlight/build.py",
@@ -476,8 +476,8 @@
     },
     {
       "path": "drivers/uke-backlight/src/uke_backlight.c",
-      "bytes": 43846,
-      "sha256": "dc6ebc5054fa656f2b13580a893a72b27f2cc18ad84983ac34dcdad8ea2c390e"
+      "bytes": 45222,
+      "sha256": "82255b9ed067d3074750574428865917f1f719c6a0e57afeeb15f1c64cd628df"
     },
     {
       "path": "drivers/uke-backlight/tests/uke_backlight_host_test.c",
@@ -487,7 +487,7 @@
     {
       "path": "drivers/uke-backlight/uke_backlight.inf",
       "bytes": 1494,
-      "sha256": "68c138831019f15f6a39f76209e49ce3f1236cdf0ff8f621d2b8034ed77ef73e"
+      "sha256": "935b3603f0a5346122f39d77cd60530c4a64ec610339b4a47538358198a83705"
     },
     {
       "path": "drivers/uke-battery/README.md",
