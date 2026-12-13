@@ -25,6 +25,8 @@ static const GUID GUID_UKE_ARB_CLIENT_IR = {
 #define UKE_IR_GCC_VOTE_MASK        ((1U << 18) | (1U << 19) | (1U << 20) | (1U << 21) | (1U << 23))
 #define UKE_IR_GCC_SE1_CBCR_OFF     0x1813CU
 #define UKE_IR_GCC_SE1_RCG_OFF      0x18148U
+#define UKE_IR_GCC_RCG_UPDATE       (1U << 0)
+#define UKE_IR_GCC_CBCR_CLK_OFF     (1U << 31)
 
 /* GENI SPI SE register offsets (verified against Linux drivers/spi/spi-geni-qcom.c) */
 #define GENI_FORCE_DEFAULT_REG      0x0020U
@@ -136,57 +138,66 @@ static VOID SeWr(_In_ PUKE_IR_CTX Ctx, _In_ UINT32 Off, _In_ UINT32 Val)
     WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->SeBase + Off), Val);
 }
 
-static NTSTATUS UkeIrInitHardware(_Inout_ PUKE_IR_CTX Ctx)
+static NTSTATUS UkeIrWaitForClear(UINT64 Phys, UINT32 Mask, UINT32 Attempts, UINT32 StallUs)
 {
-    PHYSICAL_ADDRESS pa;
-    UINT32 tries, cbcr = 0U, dfs = 0U, pin;
-    NTSTATUS st;
-
-    (void)MapRd32(UKE_IR_GCC_BASE + UKE_IR_GCC_SE1_RCG_OFF + 0x14ULL, &dfs);
-    if ((dfs & 1U) == 0U) {
-        (void)MapMod32(UKE_IR_GCC_BASE + UKE_IR_GCC_SE1_RCG_OFF + 4ULL, 0xFFFFFFFFU, 0U);
-        (void)MapMod32(UKE_IR_GCC_BASE + UKE_IR_GCC_SE1_RCG_OFF, 0U, 1U);
-        for (tries = 0U; tries < 40U; ++tries) {
-            UINT32 cmd = 0U;
-            (void)MapRd32(UKE_IR_GCC_BASE + UKE_IR_GCC_SE1_RCG_OFF, &cmd);
-            if ((cmd & 1U) == 0U) break;
-            KeStallExecutionProcessor(25U);
-        }
+    UINT32 i;
+    for (i = 0U; i < Attempts; ++i) {
+        UINT32 value;
+        NTSTATUS st = MapRd32(Phys, &value);
+        if (!NT_SUCCESS(st)) return st;
+        if ((value & Mask) == 0U) return STATUS_SUCCESS;
+        KeStallExecutionProcessor(StallUs);
     }
-    st = UkeArbClientConnectWithRetry(&Ctx->Arb, &GUID_UKE_ARB_CLIENT_IR, "uke-ir", 5000U);
+    return STATUS_IO_TIMEOUT;
+}
+
+/* GENI is inaccessible until the clock vote has taken effect. Rebuild the
+ * root clock and pin state on every D0 entry, including a cold S4 resume. */
+static NTSTATUS UkeIrStartHardware(_Inout_ PUKE_IR_CTX Ctx)
+{
+    const UINT64 rcg = UKE_IR_GCC_BASE + UKE_IR_GCC_SE1_RCG_OFF;
+    UINT32 dfs, pin;
+    NTSTATUS st = MapRd32(rcg + 0x14ULL, &dfs);
     if (!NT_SUCCESS(st)) return st;
+    if ((dfs & 1U) == 0U) {
+        st = MapMod32(rcg + 4ULL, 0xFFFFFFFFU, 0U);
+        if (!NT_SUCCESS(st)) return st;
+        st = MapMod32(rcg, 0U, UKE_IR_GCC_RCG_UPDATE);
+        if (!NT_SUCCESS(st)) return st;
+        st = UkeIrWaitForClear(rcg, UKE_IR_GCC_RCG_UPDATE, 40U, 25U);
+        if (!NT_SUCCESS(st)) return st;
+    }
 
     st = UkeArbClkVoteByGccOffset(&Ctx->Arb, UKE_IR_GCC_VOTE_OFF, UKE_IR_GCC_VOTE_MASK, TRUE);
     if (!NT_SUCCESS(st)) return st;
+    st = UkeIrWaitForClear(UKE_IR_GCC_BASE + UKE_IR_GCC_SE1_CBCR_OFF,
+                           UKE_IR_GCC_CBCR_CLK_OFF, 200U, 50U);
+    if (!NT_SUCCESS(st)) goto Unvote;
 
-    for (tries = 0U; tries < 200U; ++tries) {
-        (void)MapRd32(UKE_IR_GCC_BASE + UKE_IR_GCC_SE1_CBCR_OFF, &cbcr);
-        if ((cbcr & 0x80000000U) == 0U) {
-            Ctx->ClocksReady = 1U;
-            break;
-        }
-        KeStallExecutionProcessor(50U);
-    }
-    if (!Ctx->ClocksReady) return STATUS_IO_TIMEOUT;
-
-    /* Configure GPIO 4..7 = qup0_se1_l0..l3 (func 1, 6mA driveIdx=2, bias-disable) */
+    /* GPIO 4..7 = qup0_se1_l0..l3 (func 1, 6 mA, bias disabled). */
     for (pin = 4U; pin <= 7U; ++pin) {
         UINT64 addr = UKE_IR_TLMM_BASE + ((UINT64)pin * 0x1000ULL);
-        UINT32 ctl = 0U;
-        if (NT_SUCCESS(MapRd32(addr, &ctl))) {
-            ctl &= ~((0x3U << 0) | (0xFU << 2) | (0x7U << 6) | (1U << 9));
-            ctl |= (1U << 2) | (2U << 6);
-            if ((ctl & (1U << 11)) != 0U) ctl |= (1U << 12);
-            (void)MapMod32(addr, 0xFFFFFFFFU, ctl);
-        }
+        UINT32 ctl;
+        st = MapRd32(addr, &ctl);
+        if (!NT_SUCCESS(st)) goto Unvote;
+        ctl &= ~((0x3U << 0) | (0xFU << 2) | (0x7U << 6) | (1U << 9));
+        ctl |= (1U << 2) | (2U << 6);
+        if ((ctl & (1U << 11)) != 0U) ctl |= (1U << 12);
+        st = MapMod32(addr, 0xFFFFFFFFU, ctl);
+        if (!NT_SUCCESS(st)) goto Unvote;
     }
 
-    pa.QuadPart = (LONGLONG)UKE_IR_QUP0_SE1_PHYS;
-    Ctx->SeBase = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_IR_SE_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
-    if (Ctx->SeBase == NULL) return STATUS_INSUFFICIENT_RESOURCES;
-
     Ctx->EngineProto = (SeRd(Ctx, GENI_FW_REV_RO) >> 8U) & 0xFFU;
+    Ctx->ClocksReady = 1U;
     return STATUS_SUCCESS;
+
+Unvote:
+    /* ReleaseHardware will also unregister this client on failed D0 entry. */
+    {
+        NTSTATUS release = UkeArbClkVoteByGccOffset(&Ctx->Arb, UKE_IR_GCC_VOTE_OFF, UKE_IR_GCC_VOTE_MASK, FALSE);
+        if (!NT_SUCCESS(release)) IrWriteDword(L"ClockReleaseError", (ULONG)release);
+    }
+    return st;
 }
 
 static NTSTATUS UkeIrTransmitSpiWords(_Inout_ PUKE_IR_CTX Ctx, _In_reads_(WordCount) const UINT16 *Words, _In_ UINT32 WordCount, _In_ UINT32 CarrierHz)
@@ -393,19 +404,16 @@ static VOID EvtIoDeviceControl(
 static NTSTATUS EvtPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_ WDFCMRESLIST Trans)
 {
     PUKE_IR_CTX ctx = UkeIrGetCtx(Device);
-    NTSTATUS st;
+    PHYSICAL_ADDRESS pa;
     UNREFERENCED_PARAMETER(Raw);
     UNREFERENCED_PARAMETER(Trans);
 
     ctx->WordBuf = (UINT16 *)ExAllocatePool2(POOL_FLAG_NON_PAGED, UKE_IR_MAX_SPI_WORDS * sizeof(UINT16), UKE_IR_POOL_TAG);
     if (ctx->WordBuf == NULL) return STATUS_INSUFFICIENT_RESOURCES;
-
-    st = UkeIrInitHardware(ctx);
-    ctx->LastError = (UINT32)st;
-    IrWriteDword(L"ClocksReady", ctx->ClocksReady);
-    IrWriteDword(L"EngineProto", ctx->EngineProto);
-    IrWriteDword(L"LastError", ctx->LastError);
-    return STATUS_SUCCESS;
+    pa.QuadPart = (LONGLONG)UKE_IR_QUP0_SE1_PHYS;
+    ctx->SeBase = (volatile UINT8 *)MmMapIoSpaceEx(pa, UKE_IR_SE_SPAN, PAGE_READWRITE | PAGE_NOCACHE);
+    if (ctx->SeBase == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    return UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_IR, "uke-ir", 5000U);
 }
 
 static NTSTATUS EvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Trans)
@@ -420,39 +428,32 @@ static NTSTATUS EvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Tran
         ExFreePoolWithTag(ctx->WordBuf, UKE_IR_POOL_TAG);
         ctx->WordBuf = NULL;
     }
-    UkeArbClientDisconnect(&ctx->Arb, TRUE);
-    return STATUS_SUCCESS;
+    ctx->ClocksReady = 0U;
+    return UkeArbClientDisconnect(&ctx->Arb, TRUE);
 }
 
 static NTSTATUS EvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_IR_CTX ctx = UkeIrGetCtx(Device);
-    if (PreviousState != WdfPowerDeviceD0 && ctx->SeBase != NULL && !ctx->ClocksReady) {
-        NTSTATUS st = UkeArbClkVoteByGccOffset(&ctx->Arb, UKE_IR_GCC_VOTE_OFF, UKE_IR_GCC_VOTE_MASK, TRUE);
-        if (NT_SUCCESS(st)) {
-            UINT32 tries, cbcr = 0U;
-            for (tries = 0U; tries < 200U; ++tries) {
-                (void)MapRd32(UKE_IR_GCC_BASE + UKE_IR_GCC_SE1_CBCR_OFF, &cbcr);
-                if ((cbcr & 0x80000000U) == 0U) {
-                    ctx->ClocksReady = 1U;
-                    break;
-                }
-                KeStallExecutionProcessor(50U);
-            }
-        }
-    }
-    return STATUS_SUCCESS;
+    NTSTATUS st;
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    ctx->EngineProto = 0U;
+    st = UkeIrStartHardware(ctx);
+    ctx->LastError = (UINT32)st;
+    IrWriteDword(L"ClocksReady", ctx->ClocksReady);
+    IrWriteDword(L"EngineProto", ctx->EngineProto);
+    IrWriteDword(L"LastError", ctx->LastError);
+    return st;
 }
 
 static NTSTATUS EvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     PUKE_IR_CTX ctx = UkeIrGetCtx(Device);
     UNREFERENCED_PARAMETER(TargetState);
-    if (ctx->ClocksReady) {
-        (void)UkeArbClkVoteByGccOffset(&ctx->Arb, UKE_IR_GCC_VOTE_OFF, UKE_IR_GCC_VOTE_MASK, FALSE);
-        ctx->ClocksReady = 0U;
-    }
-    return STATUS_SUCCESS;
+
+    ctx->ClocksReady = 0U;
+    return UkeArbClkVoteByGccOffset(&ctx->Arb, UKE_IR_GCC_VOTE_OFF, UKE_IR_GCC_VOTE_MASK, FALSE);
 }
 
 static NTSTATUS EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
