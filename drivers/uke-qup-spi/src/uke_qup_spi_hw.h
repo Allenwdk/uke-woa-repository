@@ -347,6 +347,10 @@ uke_u32 UkeSpiDmaRoutes(const UKE_SPI_DMA_IRQ *sources);
 UKE_SPI_DMA_RESULT UkeSpiDmaConsume(UKE_SPI_DMA_IRQ *sources, uke_u32 tx,
                                     uke_u32 rx, uke_u32 master);
 
+/* Evaluate one final snapshot without changing the live ISR mask. */
+UKE_SPI_DMA_RESULT UkeSpiDmaAtDeadline(UKE_SPI_DMA_IRQ pending, uke_u32 tx,
+                                       uke_u32 rx, uke_u32 master, uke_u32 geni);
+
 typedef enum _UKE_SPI_PHASE {
     UkeSpiIdle,
     UkeSpiDelay,

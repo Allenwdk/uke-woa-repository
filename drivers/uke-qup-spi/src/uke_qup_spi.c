@@ -259,6 +259,10 @@ typedef struct _UKE_SPI_DEV_CTX {
     volatile ULONG  SeDmaXferCount;
     volatile ULONG  SeDmaErrCount;
     volatile ULONG  SeDmaTmoCount;
+    volatile ULONG  SeDmaLateCompletions;
+    volatile ULONG  D0Generation;
+    volatile ULONG  LastDeadlineD0;
+    volatile ULONG  LastIsrCpu;
     volatile ULONG  SeDmaLastStatus;
     volatile ULONG  SeDmaLastTxIn;
     volatile ULONG  SeDmaLastRxIn;
@@ -2539,6 +2543,8 @@ static VOID EvtTelemetryWorkItem(_In_ WDFWORKITEM WorkItem)
         UkeSpiSetOpenKeyDword(paramsKey, L"DbgIsrFalseCount", ctx->IsrFalseCount);
         UkeSpiSetOpenKeyDword(paramsKey, L"DbgDpcCount", ctx->DpcCount);
         UkeSpiSetOpenKeyDword(paramsKey, L"DbgTmoCount", ctx->TmoCount);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgLastDeadlineD0", ctx->LastDeadlineD0);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgLastIsrCpu", ctx->LastIsrCpu);
         UkeSpiSetOpenKeyDword(paramsKey, L"DbgLastMCmd0", ctx->LastMCmd0);
         UkeSpiSetOpenKeyDword(paramsKey, L"DbgLastSerClk", ctx->LastSerClk);
         UkeSpiSetOpenKeyDword(paramsKey, L"DbgKickMStat", ctx->LastKickMStat);
@@ -2574,6 +2580,7 @@ static VOID EvtTelemetryWorkItem(_In_ WDFWORKITEM WorkItem)
             UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaXferCount", ctx->SeDmaXferCount);
             UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaErrCount", ctx->SeDmaErrCount);
             UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaTmoCount", ctx->SeDmaTmoCount);
+            UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLateCompletions", ctx->SeDmaLateCompletions);
             UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLastStatus", ctx->SeDmaLastStatus);
             UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLastTxIn", ctx->SeDmaLastTxIn);
             UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLastRxIn", ctx->SeDmaLastRxIn);
@@ -2602,6 +2609,7 @@ static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID
         return FALSE;
     }
     ctx->IsrTotal++;
+    ctx->LastIsrCpu = KeGetCurrentProcessorNumberEx(NULL);
     if (!ctx->IrqArmed) {
         ctx->IsrFalseCount++;
         if (UkeRead32(ctx, UKE_GENI_SE_IRQ_EN) != 0U) {
@@ -2747,24 +2755,46 @@ static VOID EvtPassiveCompletionWorkItem(_In_ WDFWORKITEM WorkItem)
     UkeSpiFinishDetached(ctx, request, reason);
 }
 
-static VOID UkeSpiSnapshotTimeout(PUKE_SPI_DEV_CTX Ctx)
+/* Called under the interrupt lock only after the segment deadline.
+ * A missing ISR does not imply a missing transfer. Stop routing, inspect
+ * the still-latched status once, and never issue a second command. */
+static NTSTATUS UkeSpiResolveDeadline(PUKE_SPI_DEV_CTX Ctx)
 {
-    Ctx->TmoCount++;
+    Ctx->LastDeadlineD0 = Ctx->D0Generation;
+    Ctx->LastTmoSeIrqEn = UkeRead32(Ctx, UKE_GENI_SE_IRQ_EN);
+    UkeSpiMaskSources(Ctx);
     Ctx->LastTmoMStat = UkeRead32(Ctx, UKE_GENI_M_IRQ_STATUS);
     Ctx->LastTmoSStat = UkeRead32(Ctx, UKE_GENI_S_IRQ_STATUS);
     Ctx->LastTmoGeniStat = UkeRead32(Ctx, UKE_GENI_STATUS);
     Ctx->LastTmoGeniIos = UkeRead32(Ctx, UKE_GENI_IOS);
-    Ctx->LastTmoSeIrqEn = UkeRead32(Ctx, UKE_GENI_SE_IRQ_EN);
     Ctx->LastTmoDmaMode = UkeRead32(Ctx, UKE_GENI_DMA_MODE_EN);
     Ctx->LastTmoTxStat = UkeRead32(Ctx, UKE_GENI_TX_FIFO_STATUS);
     Ctx->LastTmoRxStat = UkeRead32(Ctx, UKE_GENI_RX_FIFO_STATUS);
     Ctx->LastTmoMCmdCtrl = UkeRead32(Ctx, UKE_GENI_M_CMD_CTRL_REG);
     if (Ctx->UseSeDma) {
-        Ctx->SeDmaTmoCount++;
-        Ctx->SeDmaLastDmaTxStat = UkeRead32(Ctx, UKE_SE_DMA_TX_IRQ_STAT);
-        Ctx->SeDmaLastDmaRxStat = UkeRead32(Ctx, UKE_SE_DMA_RX_IRQ_STAT);
+        UKE_SPI_DMA_RESULT result;
+        uke_u32 tx = UkeRead32(Ctx, UKE_SE_DMA_TX_IRQ_STAT);
+        uke_u32 rx = UkeRead32(Ctx, UKE_SE_DMA_RX_IRQ_STAT);
+        Ctx->SeDmaLastDmaTxStat = tx;
+        Ctx->SeDmaLastDmaRxStat = rx;
         Ctx->SeDmaLastMStat = Ctx->LastTmoMStat;
+        result = UkeSpiDmaAtDeadline(Ctx->DmaSources, tx, rx,
+                                     Ctx->LastTmoMStat, Ctx->LastTmoGeniStat);
+        if (result == UkeSpiDmaComplete) {
+            UkeWrite32(Ctx, UKE_SE_DMA_TX_IRQ_CLR, tx);
+            UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_CLR, rx);
+            UkeWrite32(Ctx, UKE_GENI_M_IRQ_CLEAR, Ctx->LastTmoMStat);
+            UkeDmaBarrier();
+            Ctx->SeDmaLateCompletions++;
+            return STATUS_SUCCESS;
+        }
+        if (result == UkeSpiDmaError) {
+            return STATUS_IO_DEVICE_ERROR;
+        }
+        Ctx->SeDmaTmoCount++;
     }
+    Ctx->TmoCount++;
+    return STATUS_IO_TIMEOUT;
 }
 
 static SPBREQUEST UkeSpiEndLocked(PUKE_SPI_DEV_CTX Ctx, NTSTATUS Status, BOOLEAN CancelCallback)
@@ -2871,9 +2901,7 @@ static SPBREQUEST UkeSpiServiceLocked(PUKE_SPI_DEV_CTX Ctx, BOOLEAN Expired, NTS
             WdfInterruptReleaseLock(Ctx->Interrupt);
             return NULL;
         }
-        UkeSpiSnapshotTimeout(Ctx);
-        UkeSpiMaskSources(Ctx);
-        *Status = STATUS_IO_TIMEOUT;
+        *Status = UkeSpiResolveDeadline(Ctx);
     } else {
         *Status = Ctx->CurStatus;
         Ctx->SegmentFinished = FALSE;
@@ -3561,8 +3589,17 @@ static NTSTATUS EvtDeviceD0EntryPostInterruptsEnabled(
     _In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(Device);
+    WDF_INTERRUPT_INFO info;
     UNREFERENCED_PARAMETER(PreviousState);
 
+    WDF_INTERRUPT_INFO_INIT(&info);
+    WdfInterruptGetInfo(ctx->Interrupt, &info);
+    ctx->D0Generation++;
+    UkeSpiWriteParamDword(L"SpiD0Generation", ctx->D0Generation);
+    UkeSpiWriteParamDword(L"SpiD0IrqTargets", (ULONG)info.TargetProcessorSet);
+    UkeSpiWriteParamDword(L"SpiD0IsrBaseline", ctx->IsrTotal);
+    UkeSpiWriteParamDword(L"SpiD0TimeoutBaseline", ctx->SeDmaTmoCount);
+    UkeSpiWriteParamDword(L"SpiD0LateBaseline", ctx->SeDmaLateCompletions);
     NT_ASSERT(ctx->Sequence.Phase == UkeSpiIdle);
     ExReInitializeRundownProtection(&ctx->IoRundown);
     InterlockedExchange(&ctx->InD0, 1);

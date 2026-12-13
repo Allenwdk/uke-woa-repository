@@ -720,6 +720,17 @@ UKE_SPI_DMA_RESULT UkeSpiDmaConsume(UKE_SPI_DMA_IRQ *sources, uke_u32 tx,
     return UkeSpiDmaComplete;
 }
 
+UKE_SPI_DMA_RESULT UkeSpiDmaAtDeadline(UKE_SPI_DMA_IRQ pending, uke_u32 tx,
+                                       uke_u32 rx, uke_u32 master, uke_u32 geni)
+{
+    UKE_SPI_DMA_RESULT result = UkeSpiDmaConsume(&pending, tx, rx, master);
+    if (result == UkeSpiDmaComplete &&
+        (geni & UKE_GENI_STATUS_M_ACTIVE) != 0U) {
+        return UkeSpiDmaProgress;
+    }
+    return result;
+}
+
 /* The DMA allocation is noncached and can require natural alignment on
  * ARM64. Each MDL starts at an independent offset. Read each source byte
  * exactly once, without allowing a library copy to overread device memory.

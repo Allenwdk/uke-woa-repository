@@ -23,7 +23,8 @@ copies across unaligned MDL boundaries.
 
 The panel GPIO signals a new frame to `uke_touch_hid`. Its synchronous SPB
 call can sleep while this controller owns the pending request. The controller
-uses the separate SPI4 level interrupt. It enables only the active directions
+uses the separate SPI4 level interrupt (GSIV 389), assigned by the INF to
+the boot CPU across idle and S4 transitions. It enables only the active directions
 and master errors, plus command completion for TX-only transfers. The ISR
 masks the route, acknowledges observed status and rearms outstanding sources
 or schedules the completion DPC. An unrecognized active source stays masked
@@ -32,7 +33,10 @@ and fails that segment. Idle and D0 entry leave `SE_IRQ_EN` at zero.
 The DPC advances a sequence or completes the request outside both locks.
 Dynamic buffers and fault recovery use passive work items. The 500 ms
 watchdog checks the current segment deadline and honors a result already
-published by the ISR. Only the 16-byte startup loopback polls for normal DMA
+published by the ISR. On a missed interrupt it checks the remaining DMA
+and master latches once under the interrupt lock. Only a complete transfer
+with an idle engine can succeed. The driver never replays an SPB command.
+Only the 16-byte startup loopback polls for normal DMA
 completion, before interrupt connection. Cancellation and power-down share
 the same ownership rules. D0 exit closes admission and drains callbacks
 before KMDF disconnects the interrupt and the driver releases DMA resources.
@@ -43,7 +47,12 @@ telemetry updates. Split TX and RX completions can generate two interrupts.
 Check `SpiSeDmaErrCount`, `SpiSeDmaTmoCount`, `DbgIsrFalseCount` and
 `SpiSeDmaResetStatus`. Compare `ThpFramesRead`, `ThpFramesValid` and
 `PenSpiFailures` on the touch device before and after screen transitions
-and S4. Profile all processes, since DPC samples can interrupt any thread.
+and S4. Correlate `SpiD0Generation` and `DbgLastDeadlineD0`. Compare
+`SpiSeDmaLateCompletions` and `SpiSeDmaTmoCount` with `SpiD0LateBaseline`
+and `SpiD0TimeoutBaseline`. Both deltas should stay zero. A late completion
+still indicates interrupt delivery needs investigation. Verify
+`SpiD0IrqTargets` is 1 and `DbgLastIsrCpu` is 0 after traffic.
+Profile all processes, since DPC samples can interrupt any thread.
 
 ## Limits
 

@@ -88,6 +88,30 @@ static void TestDmaIrqs(void)
     }
 }
 
+static void TestDmaDeadline(void)
+{
+    UKE_SPI_DMA_IRQ tx = UkeSpiDmaSources(UKE_SPI_M_CMD_TX_ONLY);
+    UKE_SPI_DMA_IRQ both = UkeSpiDmaSources(UKE_SPI_M_CMD_TX_AND_RX);
+    UKE_SPI_DMA_IRQ rx = UkeSpiDmaSources(UKE_SPI_M_CMD_RX_ONLY);
+
+    /* Pad 7 missed TX interrupt: route 6, TX DONE+EOT, master DONE, idle. */
+    assert(UkeSpiDmaRoutes(&tx) == 6U);
+    assert(UkeSpiDmaAtDeadline(tx, 3U, 0U, 1U, 0U) == UkeSpiDmaComplete);
+    assert(UkeSpiDmaAtDeadline(tx, 3U, 0U, 1U, 1U) == UkeSpiDmaProgress);
+    assert(UkeSpiDmaAtDeadline(tx, 3U, 0U, 0U, 0U) == UkeSpiDmaProgress);
+    assert(UkeSpiDmaAtDeadline(tx, 0U, 0U, 1U, 0U) == UkeSpiDmaProgress);
+    assert(UkeSpiDmaAtDeadline(tx, 0U, 0U, 0U, 0U) == UkeSpiDmaNoSource);
+    assert(UkeSpiDmaAtDeadline(tx, 7U, 0U, 1U, 0U) == UkeSpiDmaError);
+    assert(UkeSpiDmaAtDeadline(tx, 3U, 0U, 9U, 0U) == UkeSpiDmaError);
+    assert(UkeSpiDmaAtDeadline(rx, 0U, 3U, 0U, 0U) == UkeSpiDmaComplete);
+    assert(UkeSpiDmaAtDeadline(both, 3U, 0U, 1U, 0U) == UkeSpiDmaProgress);
+    assert(UkeSpiDmaAtDeadline(both, 3U, 3U, 1U, 0U) == UkeSpiDmaComplete);
+    assert(UkeSpiDmaConsume(&both, 1U, 0U, 0U) == UkeSpiDmaProgress);
+    assert(UkeSpiDmaAtDeadline(both, 0U, 1U, 0U, 0U) == UkeSpiDmaComplete);
+    assert(UkeSpiDmaAtDeadline(both, 0U, 5U, 0U, 0U) == UkeSpiDmaError);
+    assert(UkeSpiDmaRoutes(&both) == 5U);
+}
+
 static void TestAsyncSequence(void)
 {
     UKE_SPI_SEQUENCE seq;
@@ -470,6 +494,7 @@ int main(void)
     }
     TestRxCopy();
     TestDmaIrqs();
+    TestDmaDeadline();
     TestAsyncSequence();
     printf("UKE_QUP_SPI_HOST_TEST=PASS (including DMA IRQ and request lifecycle)\n");
     return 0;
