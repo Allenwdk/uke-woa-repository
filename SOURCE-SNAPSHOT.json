@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-14T02:29:52",
+  "generated_at": "2026-12-14T02:33:42",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
-  "file_count": 420,
+  "file_count": 421,
   "files": [
     {
       "path": ".gitattributes",
@@ -546,8 +546,8 @@
     },
     {
       "path": "drivers/uke-bt/src/uke_bt.c",
-      "bytes": 110090,
-      "sha256": "bd7ee89a361d276f94da85a43c82160d5c9f02fe932c4a93a445dbb8b8ad9159"
+      "bytes": 109958,
+      "sha256": "915b41021788c6f44224c9c67de1dce311858be4c75342dacb6dbd6fc84f1d49"
     },
     {
       "path": "drivers/uke-bt/src/uke_bt_proto.c",
@@ -572,7 +572,7 @@
     {
       "path": "drivers/uke-bt/uke_bt.inf",
       "bytes": 1274,
-      "sha256": "5dd42d5c550eab6f56bbb7438363a68b990a2369866975a8cdc4e279c7f465f6"
+      "sha256": "e04744263853cf0030d8529f147bfba0b094c183168a47ff9754649e58a9b745"
     },
     {
       "path": "drivers/uke-camera/README.md",
@@ -1431,8 +1431,13 @@
     },
     {
       "path": "drivers/uke-qup-uart/src/uke_qup_uart.c",
-      "bytes": 78275,
-      "sha256": "c6cb9d76cbe138503c260f8380c26a7bdaee3a088c7c4b5f2e19e6c62ad49936"
+      "bytes": 77596,
+      "sha256": "21f4e6d511ea3c7e5dbc97ca07d4d37daf1a4639848eebc418a553146f6aabb2"
+    },
+    {
+      "path": "drivers/uke-qup-uart/src/uke_qup_uart_clock.h",
+      "bytes": 841,
+      "sha256": "a51efda92011b454e75789f45c94cc6df3243cde095bacb74031f7b3803a83aa"
     },
     {
       "path": "drivers/uke-qup-uart/src/uke_qup_uart_hw.c",
@@ -1452,7 +1457,7 @@
     {
       "path": "drivers/uke-qup-uart/uke_qup_uart.inf",
       "bytes": 1282,
-      "sha256": "3d0890c732af05a103fa40c7bca1521a2d235e91c8f2326c0c3a18ff94092f78"
+      "sha256": "38e6ab939b7e31dbcd58bff6ef9b3301c8406d226b39aedc74497c8619381211"
     },
     {
       "path": "drivers/uke-sensors/README.md",

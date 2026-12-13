@@ -10,8 +10,7 @@
 #pragma warning(pop)
 
 #include "uke_bt_proto.h"
-#include "uke_qup_uart_hw.h"
-#include "../../common/tier3_km/uke_km_arb_client.h"
+#include "uke_qup_uart_clock.h"
 
 /* {554B4502-4254-0000-0000-000000000004} */
 static const GUID GUID_UKE_ARB_CLIENT_BT = {
@@ -393,17 +392,6 @@ static VOID UkeBtVotePowerRails(_In_ PUKE_BT_CTX Ctx)
     UkeBtSleepMs(10U);
 }
 
-static VOID UkeBtEnsureGpll0(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 CfgRcgr)
-{
-    uke_u32 srcSel = (CfgRcgr >> 8U) & 0x7U;
-    if (srcSel == 1U || srcSel == 6U) {
-        if (NT_SUCCESS(UkeArbClkVoteByGccOffset(&Ctx->Arb, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT, TRUE))) {
-            Ctx->Gpll0Voted = TRUE;
-            KeStallExecutionProcessor(50U);
-        }
-    }
-}
-
 static VOID UkeBtDisableClocks(_In_ PUKE_BT_CTX Ctx)
 {
     Ctx->ClocksReady = FALSE;
@@ -428,6 +416,7 @@ static NTSTATUS UkeBtSetUartBaud(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 BaudRate, _I
     uke_u32 coreHz = 0U;
     uke_u32 dfsSlot = 0U;
     uke_u32 poll;
+    NTSTATUS status;
 
     if (!UkeUartPlanBaudClock(BaudRate, &plan)) {
         return STATUS_INVALID_PARAMETER;
@@ -438,7 +427,8 @@ static NTSTATUS UkeBtSetUartBaud(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 BaudRate, _I
 
     if ((dfsCtrl & UKE_RCG2_DFS_EN) == 0U) {
         uke_u32 curCfg, targetCfg, cmdVal = 0U;
-        UkeBtEnsureGpll0(Ctx, plan.CfgRcgr);
+        status = UkeUartVoteSource(&Ctx->Arb, plan.CfgRcgr, &Ctx->Gpll0Voted);
+        if (!NT_SUCCESS(status)) return status;
         curCfg = UkePageRd32(Ctx->GccRcgPage, rcgrOff + UKE_RCG2_CFG_OFFSET);
         targetCfg = (curCfg & ~UKE_RCG2_CFG_UPDATE_MASK) |
                     (plan.CfgRcgr & (UKE_RCG2_CFG_UPDATE_MASK & ~UKE_RCG2_CFG_HW_CLK_CTRL)) |
@@ -455,12 +445,15 @@ static NTSTATUS UkeBtSetUartBaud(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 BaudRate, _I
             }
             KeStallExecutionProcessor(10U);
         }
+        if ((cmdVal & UKE_RCG2_CMD_UPDATE) != 0U) {
+            return STATUS_IO_TIMEOUT;
+        }
         coreHz = UkeUartEstimateFreqFromRcg(
             UkePageRd32(Ctx->GccRcgPage, rcgrOff + UKE_RCG2_CFG_OFFSET),
             UkePageRd32(Ctx->GccRcgPage, rcgrOff + UKE_RCG2_M_OFFSET),
             UkePageRd32(Ctx->GccRcgPage, rcgrOff + UKE_RCG2_N_OFFSET));
         if (coreHz == 0U) {
-            coreHz = plan.RcgFreqHz;
+            return STATUS_DEVICE_HARDWARE_ERROR;
         }
         (void)UkeUartComputeDivForSourceClock(coreHz, BaudRate, &serClkCfg);
     } else {
@@ -478,7 +471,8 @@ static NTSTATUS UkeBtSetUartBaud(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 BaudRate, _I
         dfsSlot = sel.Slot;
         coreHz = sel.CoreHz;
         serClkCfg = sel.SerClkCfg;
-        UkeBtEnsureGpll0(Ctx, cfg[dfsSlot]);
+        status = UkeUartVoteSource(&Ctx->Arb, cfg[dfsSlot], &Ctx->Gpll0Voted);
+        if (!NT_SUCCESS(status)) return status;
     }
 
     lineCfg.BaudRate       = BaudRate;
