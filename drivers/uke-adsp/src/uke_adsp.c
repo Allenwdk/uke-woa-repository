@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma warning(push)
 #pragma warning(disable: 4324)
-#include <ntddk.h>
+#include <ntifs.h>
 #include <wdf.h>
 #include <wdmsec.h>
 #pragma warning(pop)
@@ -16,6 +16,7 @@
 #include "uke_wpss_smmu.h"
 #include "../../common/tier3_km/uke_km_arb_client.h"
 #include "../../common/tier3_km/uke_km_trace.h"
+#include "../../common/tier3_km/uke_km_thread.h"
 
 UKE_TRACE_DEFINE_PROVIDER(g_UkeAdspTrace, "UkeWoA.Adsp", UKE_ETW_GUID_ADSP);
 
@@ -108,7 +109,7 @@ typedef struct _UKE_ADSP_CTX {
     volatile LONG    IpccProvider;
     volatile LONG    IpccWakeCount;
     volatile LONG    IpccActiveCalls;
-    PKTHREAD         WorkerThread;
+    HANDLE           WorkerThread;
     volatile LONG    Stopping;
 
     /* Mapped hardware windows */
@@ -2691,10 +2692,29 @@ static NTSTATUS EvtDevicePrepareHardware(
     return STATUS_SUCCESS;
 }
 
+static VOID UkeAdspStopWorker(_Inout_ PUKE_ADSP_CTX ctx)
+{
+    UINT32 i;
+
+    if (ctx->FastRpcDrained) return;
+    InterlockedExchange(&ctx->Stopping, 1);
+    KeSetEvent(&ctx->StopEvent, IO_NO_INCREMENT, FALSE);
+    for (i = 0U; i < UKE_ADSP_MAX_CHANNELS; ++i) {
+        KeSetEvent(&ctx->GlinkRxEvent[i], IO_NO_INCREMENT, FALSE);
+    }
+    for (i = 0U; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
+        KeSetEvent(&ctx->FastRpcDone[i], IO_NO_INCREMENT, FALSE);
+    }
+    KeSetEvent(&ctx->QrtrRxEvent, IO_NO_INCREMENT, FALSE);
+    ExWaitForRundownProtectionRelease(&ctx->FastRpcRundown);
+    ctx->FastRpcDrained = TRUE;
+
+    UkeJoinSystemThread(&ctx->WorkerThread);
+}
+
 static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_ADSP_CTX ctx = UkeAdspGetCtx(Device);
-    HANDLE hThread = NULL;
     NTSTATUS st;
     UNREFERENCED_PARAMETER(PreviousState);
 
@@ -2719,25 +2739,19 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     }
     KeClearEvent(&ctx->StopEvent);
     KeClearEvent(&ctx->WakeEvent);
-    UKE_TRACE_POWER(g_UkeAdspTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
-
     if (KeReadStateEvent(&ctx->FatalEvent) != 0) {
+        UKE_TRACE_POWER(g_UkeAdspTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
 
-    st = PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL, UkeAdspWorkerThread, ctx);
+    st = UkeStartSystemThread(&ctx->WorkerThread, UkeAdspWorkerThread, ctx);
     if (!NT_SUCCESS(st)) {
-        return st;
+        /* KMDF skips D0Exit on a failed D0Entry. Close FastRPC admission
+         * and drain users before ReleaseHardware can free the rings. */
+        UkeAdspStopWorker(ctx);
     }
-    st = ObReferenceObjectByHandle(hThread, SYNCHRONIZE, *PsThreadType, KernelMode, (PVOID *)&ctx->WorkerThread, NULL);
-    ZwClose(hThread);
-    if (!NT_SUCCESS(st)) {
-        ctx->WorkerThread = NULL;
-        InterlockedExchange(&ctx->Stopping, 1);
-        KeSetEvent(&ctx->StopEvent, IO_NO_INCREMENT, FALSE);
-        return st;
-    }
-    return STATUS_SUCCESS;
+    UKE_TRACE_POWER(g_UkeAdspTrace, "D0Entry", (ULONG)PreviousState, st);
+    return st;
 }
 
 static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
@@ -2746,23 +2760,7 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     UINT32 i;
     UNREFERENCED_PARAMETER(TargetState);
 
-    InterlockedExchange(&ctx->Stopping, 1);
-    KeSetEvent(&ctx->StopEvent, IO_NO_INCREMENT, FALSE);
-    for (i = 0U; i < UKE_ADSP_MAX_CHANNELS; ++i) {
-        KeSetEvent(&ctx->GlinkRxEvent[i], IO_NO_INCREMENT, FALSE);
-    }
-    for (i = 0U; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
-        KeSetEvent(&ctx->FastRpcDone[i], IO_NO_INCREMENT, FALSE);
-    }
-    KeSetEvent(&ctx->QrtrRxEvent, IO_NO_INCREMENT, FALSE);
-    ExWaitForRundownProtectionRelease(&ctx->FastRpcRundown);
-    ctx->FastRpcDrained = TRUE;
-
-    if (ctx->WorkerThread != NULL) {
-        (void)KeWaitForSingleObject(ctx->WorkerThread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(ctx->WorkerThread);
-        ctx->WorkerThread = NULL;
-    }
+    UkeAdspStopWorker(ctx);
 
     /* All transport users have drained. Keep DMA and the grant pinned,
      * but require a fresh hardware binding on the next FastRPC call. */
@@ -2901,6 +2899,7 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     PUKE_ADSP_CTX ctx = UkeAdspGetCtx(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    UkeAdspStopWorker(ctx);
     if (ctx->DisplayRegistration != NULL) {
         (void)PoUnregisterPowerSettingCallback(ctx->DisplayRegistration);
         ctx->DisplayRegistration = NULL;

@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-14T02:23:02",
+  "generated_at": "2026-12-14T02:24:14",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
-  "file_count": 419,
+  "file_count": 420,
   "files": [
     {
       "path": ".gitattributes",
@@ -325,6 +325,11 @@
       "sha256": "74ec63d08db4c9f16df10a4fc29a337002ebdbc0dfebb5c35187903c4dd51958"
     },
     {
+      "path": "drivers/common/tier3_km/uke_km_thread.h",
+      "bytes": 1130,
+      "sha256": "602473e6c3992d779435972b508958fb16e693dd5b136e160221053e2e5821c8"
+    },
+    {
       "path": "drivers/common/tier3_km/uke_km_trace.h",
       "bytes": 5658,
       "sha256": "a68655c579351a958c230256b1b4d4857a1cfa36e7a577039a44bc5243a1c78e"
@@ -341,8 +346,8 @@
     },
     {
       "path": "drivers/uke-adsp/src/uke_adsp.c",
-      "bytes": 122121,
-      "sha256": "23b013f42d7e194052aea854adac4873efde0ea8f739407c0dedb1107c36df8a"
+      "bytes": 122002,
+      "sha256": "b955a8cb64e34245af0ce61fb53de198ca47018afeb80f926235e7f14ac01061"
     },
     {
       "path": "drivers/uke-adsp/src/uke_adsp_fastrpc.c",
@@ -392,7 +397,7 @@
     {
       "path": "drivers/uke-adsp/uke_adsp.inf",
       "bytes": 1326,
-      "sha256": "458d6201665db3d1b941795348efb6a5bd259313a13f995a19c284bc418097ed"
+      "sha256": "ca9bf957562fb58732b6b786ecb7ebff54862aafbb7324eaffea8188b6408d33"
     },
     {
       "path": "drivers/uke-audio/README.md",
@@ -1865,14 +1870,14 @@
       "sha256": "a8717b7073e41a845423502b85f2eabe481dd1a62df9d2d1a181ca82ce4d4e18"
     },
     {
-      "path": "drivers/uke-wpss/src/uke_wpss_lifecycle.h",
-      "bytes": 4102,
-      "sha256": "cfa7e6e79f2a4cf72ae3d417ab3ebab7069a282f62ac03d6b58d1b8f64521f34"
-    },
-    {
       "path": "drivers/uke-wpss/src/uke_wpss_ioctl.h",
       "bytes": 54580,
       "sha256": "2e55c42c9c00ccf1407d2e13889c8c8a95270cbba624af696569875e808bed1b"
+    },
+    {
+      "path": "drivers/uke-wpss/src/uke_wpss_lifecycle.h",
+      "bytes": 4102,
+      "sha256": "cfa7e6e79f2a4cf72ae3d417ab3ebab7069a282f62ac03d6b58d1b8f64521f34"
     },
     {
       "path": "drivers/uke-wpss/src/uke_wpss_pil.c",
