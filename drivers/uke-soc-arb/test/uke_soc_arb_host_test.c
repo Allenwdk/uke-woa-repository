@@ -245,6 +245,7 @@ static void MockClkWrite(void *ctx, uke_u32 regIdx, uke_u32 val)
 
 typedef struct _MOCK_RPMH_HW {
     uke_u32 EmitCalls;
+    uke_u32 FailEmit;
     uke_u32 LastAddr;
     uke_u32 LastData;
 } MOCK_RPMH_HW;
@@ -253,6 +254,7 @@ static UKE_STATUS MockRpmhEmit(void *ctx, const UKE_RPMH_CMD *cmds, uke_u32 coun
 {
     MOCK_RPMH_HW *m = (MOCK_RPMH_HW *)ctx;
     m->EmitCalls++;
+    if (m->EmitCalls == m->FailEmit) return UKE_STATUS_TIMEOUT;
     if (count > 0U) {
         m->LastAddr = cmds[count - 1U].Addr;
         m->LastData = cmds[count - 1U].Data;
@@ -326,6 +328,10 @@ static void TestS4ColdResumeReplay(void)
     CHECK(UkeRpmhVoteArc(&rpmhAgg, clientId, "xo.lvl", 0x0080U) == UKE_STATUS_OK, "vote xo.lvl");
     CHECK(UkeRpmhVoteBcm(&rpmhAgg, clientId, "MM0", 100U, 50U) == UKE_STATUS_OK, "vote MM0");
     rpmhHw.EmitCalls = 0U;
+    rpmhHw.FailEmit = 1U;
+    CHECK(UkeRpmhReplay(&rpmhAgg) == UKE_STATUS_TIMEOUT, "S4 propagates the first RPMh timeout");
+    rpmhHw.EmitCalls = 0U;
+    rpmhHw.FailEmit = 0U;
     CHECK(UkeRpmhReplay(&rpmhAgg) == UKE_STATUS_OK, "rpmh replay OK");
     CHECK(rpmhHw.EmitCalls == 3U, "rpmh replay emitted VRM + ARC + BCM batches");
 

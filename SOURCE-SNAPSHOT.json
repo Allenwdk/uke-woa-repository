@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T02:19:29",
+  "generated_at": "2026-12-14T02:20:17",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 419,
@@ -1522,12 +1522,12 @@
     {
       "path": "drivers/uke-soc-arb/inf/uke_soc_arb.inf",
       "bytes": 1859,
-      "sha256": "3460d8e75b2f47eb663d75780de90d393041e0c44a4a5b73031c58a52f935aa8"
+      "sha256": "5381b9ec1a308fd5da3504db40fd6e1393c9a1e73e0076404852ed627cee8a6f"
     },
     {
       "path": "drivers/uke-soc-arb/src/uke_soc_arb.c",
-      "bytes": 47124,
-      "sha256": "f4230630ce58e50356fa9997c59ece617ef16fe5bd67eaeae3eba88a39f5e646"
+      "bytes": 47761,
+      "sha256": "ea0f4036c23ac3a33eea53276a1e103ff1edd52310627d57b59574b220327257"
     },
     {
       "path": "drivers/uke-soc-arb/src/uke_soc_arb_hw.c",
@@ -1546,8 +1546,8 @@
     },
     {
       "path": "drivers/uke-soc-arb/test/uke_soc_arb_host_test.c",
-      "bytes": 17898,
-      "sha256": "575285cea608d33416ce8f5530633200e80074a9eafc704fa702f5a6f16febb6"
+      "bytes": 18161,
+      "sha256": "e69e1119d8f73371b0e1125366ab5f40bdb21ac01612ff3a91afe5cfc5a44948"
     },
     {
       "path": "drivers/uke-spmi-buttons/README.md",
