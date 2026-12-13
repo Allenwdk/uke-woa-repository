@@ -632,9 +632,9 @@ static VOID UkeSpiGpiCaptureSnapshot(PUKE_SPI_DEV_CTX Ctx)
     Ctx->GpiLastFailSrcEvIrq = UkeGsiRead32(Ctx, UkeGsiCmdRegOffset(gpii, UKE_GSI_CNTXT_SRC_EV_CH_IRQ));
 
     if (Ctx->SeBase != NULL) {
-        Ctx->LastTmoMStat = master;
+        Ctx->LastTmoMStat = UkeRead32(Ctx, UKE_GENI_M_IRQ_STATUS);
         Ctx->LastTmoSStat = UkeRead32(Ctx, UKE_GENI_S_IRQ_STATUS);
-        Ctx->LastTmoGeniStat = geni;
+        Ctx->LastTmoGeniStat = UkeRead32(Ctx, UKE_GENI_STATUS);
         Ctx->LastTmoGeniIos = UkeRead32(Ctx, UKE_GENI_IOS);
         Ctx->LastTmoSeIrqEn = UkeRead32(Ctx, UKE_GENI_SE_IRQ_EN);
         Ctx->LastTmoDmaMode = UkeRead32(Ctx, UKE_GENI_DMA_MODE_EN);
@@ -1897,11 +1897,12 @@ static NTSTATUS UkeSpiSeDmaInit(PUKE_SPI_DEV_CTX Ctx)
         Ctx->SeDmaLoopbackActive = FALSE;
         Ctx->SeDmaConfigValid = FALSE;
 
-        if (!NT_SUCCESS(loopSt) || match != 16U) {
+        if (!NT_SUCCESS(loopSt) || match != sizeof(kPattern)) {
             /* ReleaseHardware also runs after a failed PrepareHardware.
-             * Force a bounded channel reset even if M_ACTIVE went low. */
-            Ctx->DmaStopStatus = loopSt;
-            return NT_SUCCESS(loopSt) ? STATUS_IO_DEVICE_ERROR : loopSt;
+             * A corrupt echo needs the same bounded reset as a timeout,
+             * even when the command is already idle. */
+            Ctx->DmaStopStatus = NT_SUCCESS(loopSt) ? STATUS_IO_DEVICE_ERROR : loopSt;
+            return Ctx->DmaStopStatus;
         }
     }
 
