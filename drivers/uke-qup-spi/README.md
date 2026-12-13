@@ -31,11 +31,13 @@ or schedules the completion DPC. An unrecognized active source stays masked
 and fails that segment. Idle and D0 entry leave `SE_IRQ_EN` at zero.
 
 The DPC advances a sequence or completes the request outside both locks.
-Dynamic buffers and fault recovery use passive work items. The 500 ms
-watchdog checks the current segment deadline and honors a result already
-published by the ISR. On a missed interrupt it checks the remaining DMA
-and master latches once under the interrupt lock. Only a complete transfer
-with an idle engine can succeed. The driver never replays an SPB command.
+Dynamic buffers and fault recovery use passive work items. The timer honors any
+result already published by the ISR. Once per DMA segment, it checks for
+a missing completion interrupt after the configured wire time plus 1 ms.
+An incomplete snapshot leaves the IRQ route and latches untouched until
+the ISR or the original 500 ms deadline. A timer can accept a transfer
+only with all remaining completion bits set, no errors and an idle engine.
+The driver never replays an SPB command.
 Only the 16-byte startup loopback polls for normal DMA
 completion, before interrupt connection. Cancellation and power-down share
 the same ownership rules. D0 exit closes admission and drains callbacks

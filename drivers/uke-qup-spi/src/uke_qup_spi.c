@@ -248,6 +248,7 @@ typedef struct _UKE_SPI_DEV_CTX {
     BOOLEAN         DmaResetFailed;
     BOOLEAN         SeDmaLoopbackActive;
     UKE_SPI_TARGET_PARAMS SeDmaLastParams;
+    uke_u32         SeDmaSerialHz;
     BOOLEAN         SmmuBypassConfigured;
     BOOLEAN         SmmuOwnedSlot;
     UKE_ARB_SMMU_HANDLE SmmuHandle;
@@ -631,9 +632,9 @@ static VOID UkeSpiGpiCaptureSnapshot(PUKE_SPI_DEV_CTX Ctx)
     Ctx->GpiLastFailSrcEvIrq = UkeGsiRead32(Ctx, UkeGsiCmdRegOffset(gpii, UKE_GSI_CNTXT_SRC_EV_CH_IRQ));
 
     if (Ctx->SeBase != NULL) {
-        Ctx->LastTmoMStat = UkeRead32(Ctx, UKE_GENI_M_IRQ_STATUS);
+        Ctx->LastTmoMStat = master;
         Ctx->LastTmoSStat = UkeRead32(Ctx, UKE_GENI_S_IRQ_STATUS);
-        Ctx->LastTmoGeniStat = UkeRead32(Ctx, UKE_GENI_STATUS);
+        Ctx->LastTmoGeniStat = geni;
         Ctx->LastTmoGeniIos = UkeRead32(Ctx, UKE_GENI_IOS);
         Ctx->LastTmoSeIrqEn = UkeRead32(Ctx, UKE_GENI_SE_IRQ_EN);
         Ctx->LastTmoDmaMode = UkeRead32(Ctx, UKE_GENI_DMA_MODE_EN);
@@ -1670,6 +1671,7 @@ static VOID UkeSpiSeDmaApplyConfig(
     UkeWrite32(Ctx, UKE_GENI_SER_M_CLK_CFG, clkCfg);
     Ctx->LastSerClk = clkCfg;
 
+    Ctx->SeDmaSerialHz = coreHz / clkDiv;
     Ctx->SeDmaLastParams = *Params;
     Ctx->SeDmaLoopbackActive = Loopback;
     Ctx->SeDmaConfigValid = TRUE;
@@ -2755,31 +2757,48 @@ static VOID EvtPassiveCompletionWorkItem(_In_ WDFWORKITEM WorkItem)
     UkeSpiFinishDetached(ctx, request, reason);
 }
 
-/* Called under the interrupt lock only after the segment deadline.
- * A missing ISR does not imply a missing transfer. Stop routing, inspect
- * the still-latched status once, and never issue a second command. */
-static NTSTATUS UkeSpiResolveDeadline(PUKE_SPI_DEV_CTX Ctx)
+typedef enum _UKE_SPI_COMPLETION_SOURCE {
+    UkeSpiFromIsr,
+    UkeSpiAtTimeout,
+    UkeSpiCheckDma
+} UKE_SPI_COMPLETION_SOURCE;
+
+/* Under the interrupt lock. A missing ISR does not imply a missing
+ * transfer. An early check cannot consume partial status or mask the IRQ. */
+static NTSTATUS UkeSpiResolveDeadline(PUKE_SPI_DEV_CTX Ctx, BOOLEAN Final)
 {
+    UKE_SPI_DMA_RESULT result = UkeSpiDmaNoSource;
+    uke_u32 tx = 0U, rx = 0U;
+    uke_u32 master, geni;
+
+    if (Ctx->UseSeDma) {
+        tx = UkeRead32(Ctx, UKE_SE_DMA_TX_IRQ_STAT);
+        rx = UkeRead32(Ctx, UKE_SE_DMA_RX_IRQ_STAT);
+    }
+    master = UkeRead32(Ctx, UKE_GENI_M_IRQ_STATUS);
+    geni = UkeRead32(Ctx, UKE_GENI_STATUS);
+    if (Ctx->UseSeDma) {
+        result = UkeSpiDmaAtDeadline(Ctx->DmaSources, tx, rx, master, geni);
+    }
+    if (!Final && result != UkeSpiDmaComplete && result != UkeSpiDmaError) {
+        return STATUS_PENDING;
+    }
+
     Ctx->LastDeadlineD0 = Ctx->D0Generation;
     Ctx->LastTmoSeIrqEn = UkeRead32(Ctx, UKE_GENI_SE_IRQ_EN);
     UkeSpiMaskSources(Ctx);
-    Ctx->LastTmoMStat = UkeRead32(Ctx, UKE_GENI_M_IRQ_STATUS);
+    Ctx->LastTmoMStat = master;
     Ctx->LastTmoSStat = UkeRead32(Ctx, UKE_GENI_S_IRQ_STATUS);
-    Ctx->LastTmoGeniStat = UkeRead32(Ctx, UKE_GENI_STATUS);
+    Ctx->LastTmoGeniStat = geni;
     Ctx->LastTmoGeniIos = UkeRead32(Ctx, UKE_GENI_IOS);
     Ctx->LastTmoDmaMode = UkeRead32(Ctx, UKE_GENI_DMA_MODE_EN);
     Ctx->LastTmoTxStat = UkeRead32(Ctx, UKE_GENI_TX_FIFO_STATUS);
     Ctx->LastTmoRxStat = UkeRead32(Ctx, UKE_GENI_RX_FIFO_STATUS);
     Ctx->LastTmoMCmdCtrl = UkeRead32(Ctx, UKE_GENI_M_CMD_CTRL_REG);
     if (Ctx->UseSeDma) {
-        UKE_SPI_DMA_RESULT result;
-        uke_u32 tx = UkeRead32(Ctx, UKE_SE_DMA_TX_IRQ_STAT);
-        uke_u32 rx = UkeRead32(Ctx, UKE_SE_DMA_RX_IRQ_STAT);
         Ctx->SeDmaLastDmaTxStat = tx;
         Ctx->SeDmaLastDmaRxStat = rx;
         Ctx->SeDmaLastMStat = Ctx->LastTmoMStat;
-        result = UkeSpiDmaAtDeadline(Ctx->DmaSources, tx, rx,
-                                     Ctx->LastTmoMStat, Ctx->LastTmoGeniStat);
         if (result == UkeSpiDmaComplete) {
             UkeWrite32(Ctx, UKE_SE_DMA_TX_IRQ_CLR, tx);
             UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_CLR, rx);
@@ -2854,8 +2873,15 @@ static ULONGLONG UkeSpiNow(VOID)
  * current segment deadline. No timer callback owns a request pointer. */
 static VOID UkeSpiArmLocked(PUKE_SPI_DEV_CTX Ctx, UKE_SPI_PHASE Phase, ULONGLONG Interval)
 {
-    UkeSpiSequenceArm(&Ctx->Sequence, Phase, UkeSpiNow(), Interval);
-    WdfTimerStart(Ctx->WatchdogTimer, -(LONGLONG)Interval);
+    ULONGLONG now = UkeSpiNow();
+
+    UkeSpiSequenceArm(&Ctx->Sequence, Phase, now, Interval);
+    if (Phase == UkeSpiRunning && Ctx->UseSeDma) {
+        const UKE_SPI_SEGMENT *seg = &Ctx->Segments[Ctx->Sequence.CurSegment];
+        UkeSpiSequenceSetDmaCheck(&Ctx->Sequence, now, seg->ByteLen,
+                                  Ctx->ActiveParams.DataBitLength, Ctx->SeDmaSerialHz);
+    }
+    WdfTimerStart(Ctx->WatchdogTimer, -(LONGLONG)(Ctx->Sequence.TimerDue - now));
 }
 
 static SPBREQUEST UkeSpiAdvanceLocked(PUKE_SPI_DEV_CTX Ctx, BOOLEAN DelayElapsed)
@@ -2873,7 +2899,6 @@ static SPBREQUEST UkeSpiAdvanceLocked(PUKE_SPI_DEV_CTX Ctx, BOOLEAN DelayElapsed
             continue;
         }
 
-        UkeSpiArmLocked(Ctx, UkeSpiRunning, UKE_SPI_TIMEOUT_MS * 10000ULL);
         WdfInterruptAcquireLock(Ctx->Interrupt);
         Ctx->SegmentFinished = FALSE;
         if (Ctx->UseSeDma) {
@@ -2883,6 +2908,8 @@ static SPBREQUEST UkeSpiAdvanceLocked(PUKE_SPI_DEV_CTX Ctx, BOOLEAN DelayElapsed
             UkeSpiStartFifo(Ctx, seg);
         }
         WdfInterruptReleaseLock(Ctx->Interrupt);
+        /* ReqLock keeps both the DPC and cancellation behind this arm. */
+        UkeSpiArmLocked(Ctx, UkeSpiRunning, UKE_SPI_TIMEOUT_MS * 10000ULL);
         return NULL;
     }
     return UkeSpiEndLocked(Ctx, STATUS_SUCCESS, FALSE);
@@ -2891,17 +2918,21 @@ static SPBREQUEST UkeSpiAdvanceLocked(PUKE_SPI_DEV_CTX Ctx, BOOLEAN DelayElapsed
 /* A stale DPC can only service a published completion for the current
  * segment. The watchdog takes the same lock and honors a latched result
  * even if the DPC has not run yet. */
-static SPBREQUEST UkeSpiServiceLocked(PUKE_SPI_DEV_CTX Ctx, BOOLEAN Expired, NTSTATUS *Status)
+static SPBREQUEST UkeSpiServiceLocked(PUKE_SPI_DEV_CTX Ctx, UKE_SPI_COMPLETION_SOURCE Source, NTSTATUS *Status)
 {
     const UKE_SPI_SEGMENT *seg = &Ctx->Segments[Ctx->Sequence.CurSegment];
 
     WdfInterruptAcquireLock(Ctx->Interrupt);
     if (!Ctx->SegmentFinished) {
-        if (!Expired) {
+        if (Source == UkeSpiFromIsr) {
             WdfInterruptReleaseLock(Ctx->Interrupt);
             return NULL;
         }
-        *Status = UkeSpiResolveDeadline(Ctx);
+        *Status = UkeSpiResolveDeadline(Ctx, Source == UkeSpiAtTimeout);
+        if (*Status == STATUS_PENDING) {
+            WdfInterruptReleaseLock(Ctx->Interrupt);
+            return NULL;
+        }
     } else {
         *Status = Ctx->CurStatus;
         Ctx->SegmentFinished = FALSE;
@@ -2935,7 +2966,7 @@ static VOID EvtCompletionDpc(_In_ WDFDPC Dpc)
     WdfSpinLockAcquire(ctx->ReqLock);
     ctx->DpcCount++;
     if (ctx->Sequence.Phase == UkeSpiRunning) {
-        detached = UkeSpiServiceLocked(ctx, FALSE, &status);
+        detached = UkeSpiServiceLocked(ctx, UkeSpiFromIsr, &status);
     }
     WdfSpinLockRelease(ctx->ReqLock);
     UkeSpiFinishDetached(ctx, detached, status);
@@ -2952,13 +2983,20 @@ static VOID EvtWatchdogTimer(_In_ WDFTIMER Timer)
     now = UkeSpiNow();
     switch (UkeSpiSequenceTimer(&ctx->Sequence, now)) {
     case UkeSpiTimerRearm:
-        WdfTimerStart(Timer, -(LONGLONG)(ctx->Sequence.Deadline - now));
+        WdfTimerStart(Timer, -(LONGLONG)(ctx->Sequence.TimerDue - now));
         break;
     case UkeSpiTimerLaunch:
         detached = UkeSpiAdvanceLocked(ctx, TRUE);
         break;
+    case UkeSpiTimerCheckDma:
+        /* A still-running command gets only its original hard deadline.
+         * Completing or advancing a segment stops or replaces this arm. */
+        ctx->Sequence.TimerDue = ctx->Sequence.Deadline;
+        WdfTimerStart(Timer, -(LONGLONG)(ctx->Sequence.Deadline - now));
+        detached = UkeSpiServiceLocked(ctx, UkeSpiCheckDma, &status);
+        break;
     case UkeSpiTimerExpire:
-        detached = UkeSpiServiceLocked(ctx, TRUE, &status);
+        detached = UkeSpiServiceLocked(ctx, UkeSpiAtTimeout, &status);
         break;
     case UkeSpiTimerIgnore:
         break;

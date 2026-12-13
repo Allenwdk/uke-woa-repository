@@ -347,7 +347,7 @@ uke_u32 UkeSpiDmaRoutes(const UKE_SPI_DMA_IRQ *sources);
 UKE_SPI_DMA_RESULT UkeSpiDmaConsume(UKE_SPI_DMA_IRQ *sources, uke_u32 tx,
                                     uke_u32 rx, uke_u32 master);
 
-/* Evaluate one final snapshot without changing the live ISR mask. */
+/* Check the latched result without changing the live ISR mask. */
 UKE_SPI_DMA_RESULT UkeSpiDmaAtDeadline(UKE_SPI_DMA_IRQ pending, uke_u32 tx,
                                        uke_u32 rx, uke_u32 master, uke_u32 geni);
 
@@ -365,6 +365,7 @@ typedef struct _UKE_SPI_SEQUENCE {
     uke_u32 CurSegment;
     uke_u32 NumSegments;
     uke_u64 Deadline;
+    uke_u64 TimerDue;
     int TransferStarted;
 } UKE_SPI_SEQUENCE;
 
@@ -372,6 +373,7 @@ typedef enum _UKE_SPI_TIMER_ACTION {
     UkeSpiTimerIgnore,
     UkeSpiTimerRearm,
     UkeSpiTimerLaunch,
+    UkeSpiTimerCheckDma,
     UkeSpiTimerExpire
 } UKE_SPI_TIMER_ACTION;
 
@@ -379,6 +381,8 @@ void UkeSpiCopyRx(uke_u8 *dst, const volatile uke_u8 *src, uke_u32 bytes);
 void UkeSpiSequenceBegin(UKE_SPI_SEQUENCE *sequence, uke_u32 count);
 void UkeSpiSequenceArm(UKE_SPI_SEQUENCE *sequence, UKE_SPI_PHASE phase,
                        uke_u64 now, uke_u64 interval);
+void UkeSpiSequenceSetDmaCheck(UKE_SPI_SEQUENCE *sequence, uke_u64 now,
+                               uke_u32 bytes, uke_u8 bitsPerWord, uke_u32 serialHz);
 UKE_SPI_TIMER_ACTION UkeSpiSequenceTimer(const UKE_SPI_SEQUENCE *sequence, uke_u64 now);
 void UkeSpiSequenceEnd(UKE_SPI_SEQUENCE *sequence, int cancelPending, int failed);
 

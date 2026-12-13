@@ -772,6 +772,7 @@ void UkeSpiSequenceBegin(UKE_SPI_SEQUENCE *sequence, uke_u32 count)
     sequence->CurSegment = 0U;
     sequence->NumSegments = count;
     sequence->Deadline = 0U;
+    sequence->TimerDue = 0U;
     sequence->TransferStarted = 0;
 }
 
@@ -780,8 +781,23 @@ void UkeSpiSequenceArm(UKE_SPI_SEQUENCE *sequence, UKE_SPI_PHASE phase,
 {
     sequence->Phase = phase;
     sequence->Deadline = now + interval;
+    sequence->TimerDue = sequence->Deadline;
     if (phase == UkeSpiRunning) {
         sequence->TransferStarted = 1;
+    }
+}
+
+/* Relative times are in 100 ns. Allow one millisecond for setup and
+ * scheduling beyond the wire time. The original timeout remains absolute. */
+void UkeSpiSequenceSetDmaCheck(UKE_SPI_SEQUENCE *sequence, uke_u64 now,
+                               uke_u32 bytes, uke_u8 bitsPerWord, uke_u32 serialHz)
+{
+    const uke_u64 bits = (uke_u64)UkeSpiBytesToTransLen(bytes, bitsPerWord) * bitsPerWord;
+    const uke_u64 wire = (bits * 10000000ULL + serialHz - 1U) / serialHz;
+    const uke_u64 due = now + wire + 10000ULL;
+
+    if (due < sequence->Deadline) {
+        sequence->TimerDue = due;
     }
 }
 
@@ -790,8 +806,11 @@ UKE_SPI_TIMER_ACTION UkeSpiSequenceTimer(const UKE_SPI_SEQUENCE *sequence, uke_u
     if (sequence->Phase != UkeSpiRunning && sequence->Phase != UkeSpiDelay) {
         return UkeSpiTimerIgnore;
     }
-    if (now < sequence->Deadline) {
+    if (now < sequence->TimerDue) {
         return UkeSpiTimerRearm;
+    }
+    if (now < sequence->Deadline) {
+        return UkeSpiTimerCheckDma;
     }
     return sequence->Phase == UkeSpiDelay ? UkeSpiTimerLaunch : UkeSpiTimerExpire;
 }

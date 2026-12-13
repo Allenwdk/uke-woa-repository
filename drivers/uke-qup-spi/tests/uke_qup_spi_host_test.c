@@ -112,6 +112,37 @@ static void TestDmaDeadline(void)
     assert(UkeSpiDmaRoutes(&both) == 5U);
 }
 
+static void TestDmaTimer(void)
+{
+    UKE_SPI_SEQUENCE seq;
+
+    UkeSpiSequenceBegin(&seq, 2U);
+    UkeSpiSequenceArm(&seq, UkeSpiRunning, 100U, 5000000U);
+    UkeSpiSequenceSetDmaCheck(&seq, 100U, 3U, 8U, 19200000U);
+    assert(seq.TimerDue == 10113U && seq.Deadline == 5000100U);
+    assert(UkeSpiSequenceTimer(&seq, 10112U) == UkeSpiTimerRearm);
+    assert(UkeSpiSequenceTimer(&seq, 10113U) == UkeSpiTimerCheckDma);
+    assert(UkeSpiSequenceTimer(&seq, 5000100U) == UkeSpiTimerExpire);
+    seq.TimerDue = seq.Deadline;
+    assert(UkeSpiSequenceTimer(&seq, 10114U) == UkeSpiTimerRearm);
+    assert(UkeSpiSequenceTimer(&seq, 5000100U) == UkeSpiTimerExpire);
+
+    seq.CurSegment++;
+    UkeSpiSequenceArm(&seq, UkeSpiRunning, 12000U, 5000000U);
+    UkeSpiSequenceSetDmaCheck(&seq, 12000U, 5434U, 8U, 19200000U);
+    assert(seq.TimerDue == 44642U);
+    assert(UkeSpiSequenceTimer(&seq, 12001U) == UkeSpiTimerRearm);
+    assert(UkeSpiSequenceTimer(&seq, 44642U) == UkeSpiTimerCheckDma);
+    UkeSpiSequenceEnd(&seq, 1, 0);
+    assert(UkeSpiSequenceTimer(&seq, 44642U) == UkeSpiTimerIgnore);
+
+    UkeSpiSequenceBegin(&seq, 1U);
+    UkeSpiSequenceArm(&seq, UkeSpiRunning, 50000U, 5000000U);
+    UkeSpiSequenceSetDmaCheck(&seq, 50000U, 1048576U, 16U, 1000000U);
+    assert(seq.TimerDue == seq.Deadline);
+    assert(UkeSpiSequenceTimer(&seq, 5050000U) == UkeSpiTimerExpire);
+}
+
 static void TestAsyncSequence(void)
 {
     UKE_SPI_SEQUENCE seq;
@@ -495,6 +526,7 @@ int main(void)
     TestRxCopy();
     TestDmaIrqs();
     TestDmaDeadline();
+    TestDmaTimer();
     TestAsyncSequence();
     printf("UKE_QUP_SPI_HOST_TEST=PASS (including DMA IRQ and request lifecycle)\n");
     return 0;
