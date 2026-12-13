@@ -52,8 +52,7 @@ typedef struct _UKE_AUDIO_HW_CTX {
     KSPIN_LOCK      StateLock;
     KMUTEX          HwMutex;
     KEVENT          WorkerWakeEvent;
-    KEVENT          WorkerStopEvent;
-    PKTHREAD        WorkerThread;
+    HANDLE          WorkerThread;
     volatile LONG   Stopping;
 
     /* Registry service path for telemetry */
@@ -229,8 +228,7 @@ typedef struct _UKE_AUDIO_HW_CTX {
     UINT32                  MicCodecReinitCount;
     KMUTEX                  MicSnapMutex;      /* dedicated snapshot lock, never HwMutex */
     KEVENT                  MicSnapWakeEvent;
-    KEVENT                  MicSnapStopEvent;
-    PKTHREAD                MicSnapThread;
+    HANDLE                  MicSnapThread;
     volatile LONG           MicSnapStopping;
     volatile LONG           MicSnapArmed;
     volatile LONG           MicSnapP2Done;

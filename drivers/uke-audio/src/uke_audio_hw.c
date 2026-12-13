@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 #pragma warning(push)
 #pragma warning(disable: 4324)
-#include <ntddk.h>
+#include <ntifs.h>
 #pragma warning(pop)
 
 #include "uke_audio_hw.h"
 #include "../../common/tier3_km/uke_km_trace.h"
+#include "../../common/tier3_km/uke_km_thread.h"
 
 UKE_TRACE_DECLARE_PROVIDER(g_UkeAudioTrace);
 
@@ -2194,35 +2195,21 @@ static VOID UkeAudioMicSnapThread(_In_ PVOID StartContext)
             UkeAudioFlushMicSnapshot(ctx, UKE_AUDIO_SNAP_PHASE_P2);
         }
     }
-    KeSetEvent(&ctx->MicSnapStopEvent, IO_NO_INCREMENT, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 static VOID UkeAudioEnsureMicSnapThread(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
 {
-    HANDLE hSnapThread = NULL;
     NTSTATUS st;
 
-    if (Ctx->MicSnapEn == 0U || Ctx->MicSnapThread != NULL ||
-        InterlockedCompareExchange(&Ctx->MicSnapStopping, 0, 0) != 0) {
+    /* The capture worker is the sole creator. Diagnostics are optional and
+     * a failed launch may be retried on the next capture graph open. */
+    if (!Ctx->MicSnapEn || Ctx->MicSnapThread != NULL ||
+        InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
         return;
     }
-    st = PsCreateSystemThread(&hSnapThread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
-                              UkeAudioMicSnapThread, Ctx);
-    if (NT_SUCCESS(st)) {
-        st = ObReferenceObjectByHandle(hSnapThread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
-                                       (PVOID *)&Ctx->MicSnapThread, NULL);
-        if (!NT_SUCCESS(st)) {
-            LARGE_INTEGER timeout;
-            Ctx->LastError = (UINT32)st;
-            InterlockedExchange(&Ctx->MicSnapStopping, 1);
-            KeSetEvent(&Ctx->MicSnapWakeEvent, IO_NO_INCREMENT, FALSE);
-            timeout.QuadPart = -50000000LL; /* 5 s */
-            (void)KeWaitForSingleObject(&Ctx->MicSnapStopEvent, Executive, KernelMode, FALSE,
-                                        &timeout);
-        }
-        ZwClose(hSnapThread);
-    } else {
+    st = UkeStartSystemThread(&Ctx->MicSnapThread, UkeAudioMicSnapThread, Ctx);
+    if (!NT_SUCCESS(st)) {
         Ctx->LastError = (UINT32)st;
     }
 }
@@ -2333,9 +2320,6 @@ static VOID UkeAudioReloadMicSelectorsForCapture(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         Ctx->MicCodecReady = FALSE;
         Ctx->MicBias1OrderApplied = 0U;
         Ctx->MicCodecReinitCount++;
-    }
-    if (Ctx->MicSnapEn != 0U) {
-        UkeAudioEnsureMicSnapThread(Ctx);
     }
 }
 
@@ -2839,6 +2823,7 @@ static NTSTATUS UkeAudioOpenCaptureGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     /* .59: safely refresh registry A/B selectors on fresh capture open (CapGraphOpen == 0)
      * before programming SoundWire/codec, avoiding pnputil device-restart pending reboots. */
     UkeAudioReloadMicSelectorsForCapture(Ctx);
+    UkeAudioEnsureMicSnapThread(Ctx);
 
     st = UkeAudioEnsurePrmAndLpi(Ctx, FALSE, TRUE);
     if (!NT_SUCCESS(st)) {
@@ -3493,7 +3478,6 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
     UkeAudioCloseCaptureGraph(ctx);
     (void)KeReleaseMutex(&ctx->HwMutex, FALSE);
 
-    KeSetEvent(&ctx->WorkerStopEvent, IO_NO_INCREMENT, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -3508,7 +3492,6 @@ NTSTATUS UkeAudioHwInit(
 )
 {
     PHYSICAL_ADDRESS pa;
-    HANDLE hThread = NULL;
     NTSTATUS st;
 
     RtlZeroMemory(Ctx, sizeof(*Ctx));
@@ -3518,10 +3501,8 @@ NTSTATUS UkeAudioHwInit(
     ExInitializeFastMutex(&Ctx->AdspTargetLock);
     UkeDmaQuarantineInit(&Ctx->DmaQuarantine, UKE_DMA_QUARANTINE_DEFAULT_CAP);
     KeInitializeEvent(&Ctx->WorkerWakeEvent, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&Ctx->WorkerStopEvent, NotificationEvent, FALSE);
     KeInitializeMutex(&Ctx->MicSnapMutex, 0);
     KeInitializeEvent(&Ctx->MicSnapWakeEvent, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&Ctx->MicSnapStopEvent, NotificationEvent, FALSE);
 
     Ctx->SpeakerVolumePct = 100;
     Ctx->SpeakerMuted     = 0;
@@ -3568,21 +3549,14 @@ NTSTATUS UkeAudioHwInit(
     }
 
     /* Start background audio thread (completes arbiter/SMMU/I2C9/amp bringup off PnP ROOT thread) */
-    st = PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL, UkeAudioWorkerThread, Ctx);
-    if (NT_SUCCESS(st)) {
-        (void)ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
-                                        (PVOID *)&Ctx->WorkerThread, NULL);
-        ZwClose(hThread);
-    } else {
-        Ctx->LastError = (UINT32)st;
-    }
-
-    /* .53/.59: dedicated PASSIVE_LEVEL snapshot thread, only when MicSnapEn=1.
-     * At the default (0) no thread is created until MicSnapEn is enabled. */
-    UkeAudioEnsureMicSnapThread(Ctx);
-
     UkeAudioHwFlushTelemetry(Ctx);
-    return STATUS_SUCCESS;
+    st = UkeStartSystemThread(&Ctx->WorkerThread, UkeAudioWorkerThread, Ctx);
+    if (!NT_SUCCESS(st)) {
+        Ctx->LastError = (UINT32)st;
+        UkeAudioHwFlushTelemetry(Ctx);
+        UkeAudioHwCleanup(Ctx);
+    }
+    return st;
 }
 
 VOID UkeAudioHwSetPowerState(_Inout_ PUKE_AUDIO_HW_CTX Ctx, _In_ BOOLEAN PowerOn)
@@ -3638,19 +3612,13 @@ VOID UkeAudioHwCleanup(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         return;
     }
     InterlockedExchange(&Ctx->Stopping, 1);
-    KeSetEvent(&Ctx->WorkerWakeEvent, IO_NO_INCREMENT, FALSE);
-    if (Ctx->WorkerThread != NULL) {
-        (void)KeWaitForSingleObject(Ctx->WorkerThread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(Ctx->WorkerThread);
-        Ctx->WorkerThread = NULL;
-    }
     InterlockedExchange(&Ctx->MicSnapStopping, 1);
+    KeSetEvent(&Ctx->WorkerWakeEvent, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&Ctx->MicSnapWakeEvent, IO_NO_INCREMENT, FALSE);
-    if (Ctx->MicSnapThread != NULL) {
-        (void)KeWaitForSingleObject(Ctx->MicSnapThread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(Ctx->MicSnapThread);
-        Ctx->MicSnapThread = NULL;
-    }
+    /* The worker may be completing a snapshot thread launch. Join the
+     * creator first, then the last possible consumer of codec registers. */
+    UkeJoinSystemThread(&Ctx->WorkerThread);
+    UkeJoinSystemThread(&Ctx->MicSnapThread);
     UkeAudioCloseAdspTarget(Ctx);
     UkeAudioTeardownSmmu(Ctx);
     if (Ctx->GraphCloseFailed) {
