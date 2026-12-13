@@ -245,7 +245,7 @@ typedef struct _UKE_SPI_DEV_CTX {
     /* GENI SE_DMA + apps_smmu SID 0xA3 bypass state (used when GENI_DMA_IF_EN_RO & 1) */
     BOOLEAN         UseSeDma;
     BOOLEAN         SeDmaConfigValid;
-    BOOLEAN         DmaResetFailed;
+    NTSTATUS        DmaStopStatus;
     BOOLEAN         SeDmaLoopbackActive;
     UKE_SPI_TARGET_PARAMS SeDmaLastParams;
     uke_u32         SeDmaSerialHz;
@@ -1553,18 +1553,6 @@ static NTSTATUS UkeSpiConfigureSmmuBypass(PUKE_SPI_DEV_CTX Ctx)
     return status;
 }
 
-static VOID UkeSpiReleaseSmmuBypass(PUKE_SPI_DEV_CTX Ctx)
-{
-    if (Ctx->SmmuBypassConfigured && Ctx->SmmuHandle != UKE_ARB_INVALID_SMMU) {
-        (VOID)UkeArbSmmuRelease(&Ctx->Arb, Ctx->SmmuHandle, TRUE, 0ULL);
-    }
-    Ctx->SmmuBypassConfigured = FALSE;
-    Ctx->SmmuOwnedSlot = FALSE;
-    Ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
-    Ctx->SmmuSlot = 0xFFFFFFFFU;
-    Ctx->SmmuBank = 0xFFFFFFFFU;
-}
-
 static VOID UkeSpiMaskSources(PUKE_SPI_DEV_CTX Ctx)
 {
     UkeWrite32(Ctx, UKE_GENI_SE_IRQ_EN, 0U);
@@ -1814,8 +1802,6 @@ static NTSTATUS UkeSpiCheckLoopback(PUKE_SPI_DEV_CTX Ctx,
     return status;
 }
 
-static VOID UkeSpiSeDmaDeinit(PUKE_SPI_DEV_CTX Ctx);
-
 static NTSTATUS UkeSpiSeDmaInit(PUKE_SPI_DEV_CTX Ctx)
 {
     NTSTATUS status;
@@ -1827,13 +1813,10 @@ static NTSTATUS UkeSpiSeDmaInit(PUKE_SPI_DEV_CTX Ctx)
 
     status = UkeAllocDmaBuf(&Ctx->TxDmaBounce, Ctx->BounceCapacity);
     if (!NT_SUCCESS(status)) {
-        UkeSpiReleaseSmmuBypass(Ctx);
         return status;
     }
     status = UkeAllocDmaBuf(&Ctx->RxDmaBounce, Ctx->BounceCapacity);
     if (!NT_SUCCESS(status)) {
-        UkeFreeDmaBuf(&Ctx->TxDmaBounce);
-        UkeSpiReleaseSmmuBypass(Ctx);
         return status;
     }
 
@@ -1890,6 +1873,7 @@ static NTSTATUS UkeSpiSeDmaInit(PUKE_SPI_DEV_CTX Ctx)
         loopSeg.RxLen = 16U;
 
         UkeDmaCopyIn(Ctx->TxDmaBounce.Va, kPattern, sizeof(kPattern));
+        Ctx->UseSeDma = TRUE;
         loopSt = UkeSpiCheckLoopback(Ctx, &loopParams, &loopSeg);
         if (NT_SUCCESS(loopSt)) {
             const volatile uke_u8 *rx = (const volatile uke_u8 *)Ctx->RxDmaBounce.Va;
@@ -1914,28 +1898,55 @@ static NTSTATUS UkeSpiSeDmaInit(PUKE_SPI_DEV_CTX Ctx)
         Ctx->SeDmaConfigValid = FALSE;
 
         if (!NT_SUCCESS(loopSt) || match != 16U) {
-            UkeSpiSeDmaDeinit(Ctx);
+            /* ReleaseHardware also runs after a failed PrepareHardware.
+             * Force a bounded channel reset even if M_ACTIVE went low. */
+            Ctx->DmaStopStatus = loopSt;
             return NT_SUCCESS(loopSt) ? STATUS_IO_DEVICE_ERROR : loopSt;
         }
     }
 
-    Ctx->UseSeDma = TRUE;
     return STATUS_SUCCESS;
 }
 
-static VOID UkeSpiSeDmaDeinit(PUKE_SPI_DEV_CTX Ctx)
+/* All SPB ownership is drained and IRQ delivery is off. Both a failed
+ * prepare and a normal D0 exit come through here exactly once per grant.
+ * Do not release a DMA allocation if the last reset was never confirmed. */
+static NTSTATUS UkeSpiStopDma(PUKE_SPI_DEV_CTX Ctx)
 {
-    if (Ctx->SeBase != NULL && Ctx->ClocksReady && Ctx->EngineUsable) {
-        (void)UkeSpiSeDmaRecover(Ctx);
-        UkeWrite32(Ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(Ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
+    NTSTATUS release;
+    NTSTATUS stop = Ctx->DmaStopStatus;
+    UINT64 bytes = 0ULL;
+
+    if (!Ctx->SmmuBypassConfigured) return stop;
+    NT_ASSERT(Ctx->SmmuHandle != UKE_ARB_INVALID_SMMU);
+    if (Ctx->UseSeDma) {
+        if (!Ctx->ClocksReady || !Ctx->EngineUsable) {
+            if (NT_SUCCESS(stop)) stop = STATUS_DEVICE_NOT_READY;
+        } else {
+            if (!NT_SUCCESS(stop) || (UkeRead32(Ctx, UKE_GENI_STATUS) & UKE_GENI_STATUS_M_ACTIVE)) {
+                stop = UkeSpiSeDmaRecover(Ctx);
+            }
+            UkeWrite32(Ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(Ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
+            UkeDmaBarrier();
+        }
     }
-    /* S7 / ADR-005: Isolate SMMU strictly BEFORE freeing DMA bounce buffers. */
-    UkeSpiReleaseSmmuBypass(Ctx);
-    UkeFreeDmaBuf(&Ctx->TxDmaBounce);
-    UkeFreeDmaBuf(&Ctx->RxDmaBounce);
-    Ctx->UseSeDma = FALSE;
+    if (!NT_SUCCESS(stop)) {
+        bytes = Ctx->TxDmaBounce.Bytes + Ctx->RxDmaBounce.Bytes +
+                Ctx->DynTxDma.Bytes + Ctx->DynRxDma.Bytes;
+        UkeSpiWriteParamDword(L"SpiSeDmaResetStatus", (ULONG)stop);
+        UkeSpiWriteParamDword(L"SpiDmaQuarantinedBytes", (ULONG)bytes);
+        UKE_TRACE_ERROR(g_UkeSpiTrace, "DmaQuarantine", stop, Ctx->SmmuBank, (ULONG)bytes);
+    }
+    release = UkeArbSmmuRelease(&Ctx->Arb, Ctx->SmmuHandle, NT_SUCCESS(stop), bytes);
+    Ctx->SmmuBypassConfigured = FALSE;
+    Ctx->SmmuOwnedSlot = FALSE;
+    Ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
+    Ctx->SmmuSlot = 0xFFFFFFFFU;
+    Ctx->SmmuBank = 0xFFFFFFFFU;
     Ctx->SeDmaConfigValid = FALSE;
     Ctx->SeDmaLoopbackActive = FALSE;
+    Ctx->DmaStopStatus = stop;
+    return NT_SUCCESS(stop) ? release : stop;
 }
 
 static NTSTATUS UkeMapModifyPage32(uke_u64 PhysAddr, uke_u32 ClearMask, uke_u32 SetMask, uke_u32 *OutNewVal)
@@ -2483,9 +2494,8 @@ static VOID UkeSpiFinishRequest(
         }
     }
 
-    /* A failed reset quarantines the DMA buffers until SMMU isolation.
-     * No further I/O is admitted before teardown and reinitialization. */
-    if (!Ctx->DmaResetFailed) {
+    /* A failed reset keeps all buffers pinned for the final stop. */
+    if (NT_SUCCESS(Ctx->DmaStopStatus)) {
         UkeSpiFreeDynamicBuffers(Ctx);
     }
 
@@ -2743,9 +2753,9 @@ static VOID EvtPassiveCompletionWorkItem(_In_ WDFWORKITEM WorkItem)
         if (ctx->UseSeDma) {
             NTSTATUS reset = UkeSpiSeDmaRecover(ctx);
             if (!NT_SUCCESS(reset)) {
-                ctx->DmaResetFailed = TRUE;
+                ctx->DmaStopStatus = reset;
                 UkeSpiWriteParamDword(L"SpiSeDmaResetStatus", (ULONG)reset);
-                WdfDeviceSetFailed(ctx->Device, WdfDeviceFailedAttemptRestart);
+                WdfDeviceSetFailed(ctx->Device, WdfDeviceFailedNoRestart);
             }
         } else {
             UkeSpiRecoverFifo(ctx);
@@ -3109,8 +3119,8 @@ static VOID UkeSpiProcessTransferListImpl(
     }
     UkeSpiTraceStep(ctx, 10U, STATUS_SUCCESS);
 
-    if (ctx->DmaResetFailed) {
-        SpbRequestComplete(Request, STATUS_DEVICE_HARDWARE_ERROR);
+    if (!NT_SUCCESS(ctx->DmaStopStatus)) {
+        SpbRequestComplete(Request, ctx->DmaStopStatus);
         return;
     }
     if (!ctx->EngineUsable || !ctx->ClocksReady || ctx->SeBase == NULL) {
@@ -3471,7 +3481,7 @@ static NTSTATUS EvtDevicePrepareHardware(
     ctx->UseGpiDma = FALSE;
     ctx->GsiReady = FALSE;
     ctx->GsiGpii = UKE_GSI_INVALID_GPII;
-    ctx->DmaResetFailed = FALSE;
+    if (!NT_SUCCESS(ctx->DmaStopStatus)) return ctx->DmaStopStatus;
     UkeSpiFlushStepFile("0_PREP_ENTER");
 
     for (i = 0U; i < count; ++i) {
@@ -3558,6 +3568,7 @@ static NTSTATUS EvtDevicePrepareHardware(
     }
 
     UkeSpiWriteParamDword(L"SpiSeDmaResetStatus", (ULONG)STATUS_SUCCESS);
+    UkeSpiWriteParamDword(L"SpiDmaQuarantinedBytes", 0U);
     UkeSpiWriteParamDword(L"SpiUseSeDma", ctx->UseSeDma ? 1U : 0U);
     UkeSpiWriteParamDword(L"SpiGpiUsedMode", 0U);
     UkeSpiWriteParamDword(L"PrepGeniStat", UkeRead32(ctx, UKE_GENI_STATUS));
@@ -3586,6 +3597,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(Device);
     NTSTATUS status = STATUS_SUCCESS;
 
+    if (!NT_SUCCESS(ctx->DmaStopStatus)) return ctx->DmaStopStatus;
     if (ctx->SeBase != NULL) {
         if (!ctx->ClocksReady || ctx->HasEnteredD0) {
             status = UkeSpiEnableClocksAndPins(ctx);
@@ -3673,36 +3685,32 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
 {
     PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(Device);
 
-    /* EvtDeviceD0Exit runs after KMDF EvtInterruptDisable; never call WdfInterruptSynchronize here. */
+    NTSTATUS status;
+    NTSTATUS vote;
+
+    /* The interrupt is already disconnected. Drain DMA before unvoting. */
     (void)UkeSpiMaskIrqsSynced(NULL, ctx);
-    if (ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable && ctx->UseSeDma) {
-        /* Successful transfers are already drained. Do not reset idle
-         * channels on every power transition. */
-        if (ctx->DmaResetFailed || (UkeRead32(ctx, UKE_GENI_STATUS) & UKE_GENI_STATUS_M_ACTIVE)) {
-            (void)UkeSpiSeDmaRecover(ctx);
-        }
-        UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
-    }
-    if (ctx->UseSeDma && ctx->SmmuBypassConfigured) {
-        /* Release SMMU bypass after DMA halt so D0Entry cleanly re-acquires after D3cold. */
-        UkeSpiReleaseSmmuBypass(ctx);
-    }
+    status = UkeSpiStopDma(ctx);
     if (ctx->ClocksReady) {
-        (VOID)UkeArbClkVoteByGccOffset(&ctx->Arb, ctx->HwCfg.VoteRegOffset, ctx->HwCfg.VoteMask, FALSE);
+        vote = UkeArbClkVoteByGccOffset(&ctx->Arb, ctx->HwCfg.VoteRegOffset, ctx->HwCfg.VoteMask, FALSE);
+        if (NT_SUCCESS(status)) status = vote;
         ctx->ClocksReady = FALSE;
     }
     if (ctx->Gpll0Voted) {
-        (VOID)UkeArbClkVoteByGccOffset(&ctx->Arb, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT, FALSE);
+        vote = UkeArbClkVoteByGccOffset(&ctx->Arb, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT, FALSE);
+        if (NT_SUCCESS(status)) status = vote;
         ctx->Gpll0Voted = FALSE;
     }
-    UKE_TRACE_POWER(g_UkeSpiTrace, "D0Exit", (ULONG)TargetState, STATUS_SUCCESS);
-    return STATUS_SUCCESS;
+    UKE_TRACE_POWER(g_UkeSpiTrace, "D0Exit", (ULONG)TargetState, status);
+    return status;
 }
 
 static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)
 {
     PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(Device);
 
+    NTSTATUS status;
+    NTSTATUS disconnect;
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     WdfTimerStop(ctx->WatchdogTimer, TRUE);
@@ -3713,11 +3721,12 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     /* S7: Mask IRQs (interrupt already disconnected) -> halt DMA & release SMMU -> free DMA buffers -> unmap MMIO. */
     (void)UkeSpiMaskIrqsSynced(NULL, ctx);
 
-    if (ctx->UseSeDma || ctx->SmmuBypassConfigured ||
-        ctx->TxDmaBounce.Va != NULL || ctx->RxDmaBounce.Va != NULL) {
-        UkeSpiSeDmaDeinit(ctx);
+    status = UkeSpiStopDma(ctx);
+    if (NT_SUCCESS(ctx->DmaStopStatus)) {
+        UkeFreeDmaBuf(&ctx->TxDmaBounce);
+        UkeFreeDmaBuf(&ctx->RxDmaBounce);
+        UkeSpiFreeDynamicBuffers(ctx);
     }
-    UkeSpiFreeDynamicBuffers(ctx);
 
     if (ctx->TxBounce != NULL) {
         ExFreePoolWithTag(ctx->TxBounce, UKE_SPI_POOL_TAG);
@@ -3739,9 +3748,10 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     ctx->EngineUsable = FALSE;
     ctx->HasEnteredD0 = FALSE;
     ctx->Gpll0Voted = FALSE;
-    UkeArbClientDisconnect(&ctx->Arb, TRUE);
-    UKE_TRACE_LIFECYCLE(g_UkeSpiTrace, "ReleaseHardware", STATUS_SUCCESS, 0U);
-    return STATUS_SUCCESS;
+    disconnect = UkeArbClientDisconnect(&ctx->Arb, NT_SUCCESS(ctx->DmaStopStatus));
+    if (NT_SUCCESS(status)) status = disconnect;
+    UKE_TRACE_LIFECYCLE(g_UkeSpiTrace, "ReleaseHardware", status, 0U);
+    return status;
 }
 
 static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
