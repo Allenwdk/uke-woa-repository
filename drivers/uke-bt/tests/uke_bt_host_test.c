@@ -153,6 +153,11 @@ typedef struct _TEST_GENI_RX {
     uke_bt_u32 Status;
     uke_bt_u32 Irq;
     uke_bt_u32 Enable;
+    uke_bt_u32 Route;
+    uke_bt_u32 Events;
+    uke_bt_u32 MainEnable;
+    uke_bt_u32 StuckRegister;
+    unsigned RouteWrites;
     uke_bt_u32 Words[UKE_BT_RX_WORD_BUDGET + 1U];
     uke_bt_u32 Read;
     uke_bt_u32 Depth;
@@ -190,7 +195,14 @@ static void TestInjectSleepInd(TEST_GENI_RX *Geni, int RaiseLast)
 static uke_bt_u32 TestGeniRead(void *Context, uke_bt_u32 Register)
 {
     TEST_GENI_RX *geni = Context;
+    uke_bt_u32 stuck = geni->StuckRegister == Register ? 1U : 0U;
     switch (Register) {
+    case UKE_SE_IRQ_EN:
+        return geni->Route | stuck;
+    case UKE_SE_GSI_EVENT_EN:
+        return geni->Events | stuck;
+    case UKE_GENI_M_IRQ_EN:
+        return geni->MainEnable | stuck;
     case UKE_GENI_STATUS:
         return geni->Status;
     case UKE_GENI_S_IRQ_STATUS:
@@ -201,7 +213,7 @@ static uke_bt_u32 TestGeniRead(void *Context, uke_bt_u32 Register)
             geni->MaskReadbackPending = 0;
             ++geni->MaskReadbacks;
         }
-        return geni->Enable;
+        return geni->Enable | stuck;
     case UKE_GENI_RX_FIFO_STATUS: {
         uke_bt_u32 words = geni->Depth - geni->Read;
         if (words == 0U && geni->InjectAfterEmptyRead) {
@@ -226,6 +238,18 @@ static void TestGeniWrite(void *Context, uke_bt_u32 Register, uke_bt_u32 Value)
 {
     TEST_GENI_RX *geni = Context;
     switch (Register) {
+    case UKE_SE_IRQ_EN:
+        geni->Route = Value;
+        ++geni->RouteWrites;
+        break;
+    case UKE_SE_GSI_EVENT_EN:
+        assert(geni->Route == 0U);
+        geni->Events = Value;
+        break;
+    case UKE_GENI_M_IRQ_EN:
+        assert(geni->Route == 0U);
+        geni->MainEnable = Value;
+        break;
     case UKE_GENI_S_IRQ_CLEAR:
         if (geni->Clears++ == 0U) {
             geni->FirstClear = Value;
@@ -295,6 +319,63 @@ static void TestGeniStall(void *Context)
 }
 
 static const UKE_BT_RX_IO g_TestGeniIo = {TestGeniRead, TestGeniWrite, TestGeniStall};
+
+static int TestD0InterruptWindow(void)
+{
+    static const uke_bt_u32 gates[] = {
+        UKE_SE_IRQ_EN, UKE_SE_GSI_EVENT_EN, UKE_GENI_M_IRQ_EN, UKE_GENI_S_IRQ_EN
+    };
+    TEST_GENI_RX geni = {0};
+    uke_bt_u32 sources;
+    int checks = 0;
+
+    /* Simulate a warm reset with RX still active and a level held high.
+     * Both the first boot and a subsequent D0 entry must isolate it before
+     * KMDF connects the line, even if the async work item never runs. */
+    TestInjectSleepInd(&geni, 1);
+    geni.Status = UKE_GENI_S_ACTIVE;
+    for (unsigned entry = 1U; entry <= 2U; ++entry) {
+        geni.Route = UKE_SE_IRQ_EN_ALL;
+        geni.Events = UKE_SE_IRQ_EN_ALL;
+        geni.MainEnable = UKE_M_IRQ_DEFAULT_EN;
+        geni.Enable = UKE_BT_RX_IRQ_MASK;
+        assert((geni.Irq & geni.Enable) != 0U); checks++;
+        assert(UkeBtQuiesceUartIrqs(&g_TestGeniIo, &geni)); checks++;
+        assert(geni.Route == 0U && geni.Events == 0U && geni.MainEnable == 0U && geni.Enable == 0U); checks++;
+        assert(geni.MaskReadbacks == entry && !geni.MaskReadbackPending); checks++;
+        assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 0, &sources) == UkeBtIrqNotPending); checks++;
+        assert(geni.RouteWrites == entry && sources == 0U); checks++;
+        assert(geni.Clears == 0U && geni.Read == 0U && geni.Stalls == 0U); checks++;
+    }
+
+    /* An inherited route that reappears before RX is ready is masked on
+     * the first delivery. A stale delivery cannot consume the byte. */
+    geni.Route = UKE_SE_IRQ_EN_S_ONLY;
+    geni.Enable = UKE_BT_RX_IRQ_MASK;
+    assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 0, &sources) == UkeBtIrqQuiesced); checks++;
+    assert(geni.Route == 0U && geni.Enable == 0U && geni.RouteWrites == 3U); checks++;
+    assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 0, &sources) == UkeBtIrqNotPending); checks++;
+    assert(geni.Read == 0U && geni.Clears == 0U && geni.Irq == UKE_S_IRQ_RX_FIFO_LAST); checks++;
+
+    geni.Route = UKE_SE_IRQ_EN_S_ONLY;
+    geni.Enable = UKE_BT_RX_IRQ_MASK;
+    assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 1, &sources) == UkeBtIrqReceive); checks++;
+    assert(sources == UKE_S_IRQ_RX_FIFO_LAST && geni.RouteWrites == 3U); checks++;
+    geni.Irq = 0U;
+    assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 1, &sources) == UkeBtIrqNotPending); checks++;
+    assert(geni.RouteWrites == 3U && geni.Enable == UKE_BT_RX_IRQ_MASK); checks++;
+    geni.Route = UKE_SE_IRQ_EN_ALL;
+    assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 1, &sources) == UkeBtIrqQuiesced); checks++;
+    assert(geni.Route == 0U && geni.Enable == 0U); checks++;
+
+    for (unsigned i = 0U; i < sizeof(gates) / sizeof(gates[0]); ++i) {
+        geni.StuckRegister = gates[i];
+        assert(!UkeBtQuiesceUartIrqs(&g_TestGeniIo, &geni)); checks++;
+        geni.Route = UKE_SE_IRQ_EN_S_ONLY;
+        assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 0, &sources) == UkeBtIrqMaskFailed); checks++;
+    }
+    return checks;
+}
 
 static int TestGeniRxIrq(void)
 {
@@ -712,6 +793,7 @@ int main(void)
     assert(UkeBtRxUsesIrq(1) && !UkeBtRxUsesIrq(0));
     asserts += 5;
     asserts += TestRxDrainContinuations();
+    asserts += TestD0InterruptWindow();
     asserts += TestGeniRxIrq();
     asserts += TestLevelLatchedWatermark();
     asserts += TestWatchdogPollFallback();

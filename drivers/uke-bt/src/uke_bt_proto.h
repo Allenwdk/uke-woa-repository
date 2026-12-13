@@ -75,6 +75,13 @@ typedef struct _UKE_BT_RX_IO {
     void (*Stall)(void *Context);
 } UKE_BT_RX_IO;
 
+typedef enum _UKE_BT_IRQ_ACTION {
+    UkeBtIrqNotPending,
+    UkeBtIrqReceive,
+    UkeBtIrqQuiesced,
+    UkeBtIrqMaskFailed
+} UKE_BT_IRQ_ACTION;
+
 typedef struct _UKE_BT_RX_SNAPSHOT {
     uke_bt_u32 GeniStatus;
     uke_bt_u32 SIrqStatus;
@@ -95,6 +102,9 @@ int UkeBtRxNeedsRecovery(uke_bt_u32 GeniStatus, uke_bt_u32 SIrqStatus);
 int UkeBtRxNeedsService(const UKE_BT_RX_SNAPSHOT *Snapshot, int Masked, int ArmIrq);
 int UkeBtRxWatchdogMissedIrq(UKE_BT_RX_WATCHDOG_STATE *State,
                             const UKE_BT_RX_SNAPSHOT *Snapshot, uke_bt_u32 IsrEntries);
+int UkeBtQuiesceUartIrqs(const UKE_BT_RX_IO *Io, void *Context);
+UKE_BT_IRQ_ACTION UkeBtUartClaimIrq(const UKE_BT_RX_IO *Io, void *Context,
+                                  int ReceiveEnabled, uke_bt_u32 *Sources);
 void UkeBtRxMaskIrq(const UKE_BT_RX_IO *Io, void *Context);
 int UkeBtRxStageFifo(const UKE_BT_RX_IO *Io, void *Context, uke_bt_u32 Sources,
                      uke_bt_u8 *Ring, uke_bt_u32 Read, uke_bt_u32 *Write, int ArmIrq);

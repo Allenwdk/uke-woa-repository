@@ -9,6 +9,21 @@
 
 Host tests pass; PnP status 0; a Bluetooth headset enumerated. Audio latency and input stability remain open.
 
+Version 1.0.0.26 votes for the QUP branch and checks that the UART interrupt
+outputs are masked in D0Entry, before KMDF connects the level interrupt. A
+warm boot can otherwise strand the radio worker behind repeated deliveries
+before it has had a chance to reset the sequencers. The branch stays powered
+through radio retries and interrupt disconnect. Only the receive sequencer
+is routed when the radio worker arms RX.
+
+Check `BtD0Entries`, `BtEntrySeIrqEn`, `BtEntryMPending` and
+`BtEntrySPending` for the state inherited on entry. The pending values
+record each sequencer's status intersected with its enable mask.
+`BtRxUnexpectedMasks` counts later deliveries where the ISR closed an
+unexpected output. `BtRxMaskFailures` records failures to verify the mask
+while connected. Normal traffic should advance `BtRxIrqCount` and the HCI
+completion counters with no mask failures or polling fallback.
+
 Version 1.0.0.14 acknowledges RX LAST before draining the FIFO and acknowledges
 the level-latched watermark after the drain. A 500 ms watchdog switches to
 1 ms high-resolution polling for the rest of D0 after two consecutive samples

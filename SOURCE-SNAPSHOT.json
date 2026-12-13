@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T02:51:28",
+  "generated_at": "2026-12-14T03:57:47",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 421,
@@ -536,8 +536,8 @@
     },
     {
       "path": "drivers/uke-bt/README.md",
-      "bytes": 2761,
-      "sha256": "ec677ccc0f45869c5bf04bf8aa49b3c7885cd0388970da142f28f848fb78005d"
+      "bytes": 3661,
+      "sha256": "f3961850542d4b523ec706b728c3b7ed7f336438e9f687980c866c01e197d226"
     },
     {
       "path": "drivers/uke-bt/build.py",
@@ -546,18 +546,18 @@
     },
     {
       "path": "drivers/uke-bt/src/uke_bt.c",
-      "bytes": 109958,
-      "sha256": "915b41021788c6f44224c9c67de1dce311858be4c75342dacb6dbd6fc84f1d49"
+      "bytes": 111504,
+      "sha256": "14523a451b5d40b7d1ea38e860d3f3bcafa70afc2ead3d94a1b57c3f9b493ce5"
     },
     {
       "path": "drivers/uke-bt/src/uke_bt_proto.c",
-      "bytes": 19885,
-      "sha256": "8e9640217c8ece5c3c4360272951a826ad1c423e895562ef0a801c7723cb5e15"
+      "bytes": 21508,
+      "sha256": "5db606d7c4bcc6f953af09e84ff71bceaec120c6d14eb4183b58b4e8daa94ce7"
     },
     {
       "path": "drivers/uke-bt/src/uke_bt_proto.h",
-      "bytes": 8311,
-      "sha256": "ca0f8e2e2d8a7757dcc4cc2c33eea9fd7f9d74d364e2b5981c98173015b21022"
+      "bytes": 8673,
+      "sha256": "3ec77816b040ccd7fa06b449cc1e9f99f35076caf01b8028023c7a1ce953bfb1"
     },
     {
       "path": "drivers/uke-bt/tests/Test-UkeBleMouse.ps1",
@@ -566,13 +566,13 @@
     },
     {
       "path": "drivers/uke-bt/tests/uke_bt_host_test.c",
-      "bytes": 29522,
-      "sha256": "2f5486f8928be2aec379137fb3fa60e02e38cf858f27e6bc5ad9495ab6c104e1"
+      "bytes": 33233,
+      "sha256": "47049a57161a6452acf155d66128c7bece43a61b0bf9494d50b2d8f9aa8fcc13"
     },
     {
       "path": "drivers/uke-bt/uke_bt.inf",
       "bytes": 1274,
-      "sha256": "e04744263853cf0030d8529f147bfba0b094c183168a47ff9754649e58a9b745"
+      "sha256": "f0427954925b0dfdcde4b9fad3968fb9d8a3632fa71a2c5ea37da469508fc496"
     },
     {
       "path": "drivers/uke-camera/README.md",

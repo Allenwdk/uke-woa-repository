@@ -26,6 +26,45 @@ int UkeBtRxWatchdogMissedIrq(UKE_BT_RX_WATCHDOG_STATE *State,
     return missed;
 }
 
+/* Close the level output before changing either sequencer. A warm reset can
+ * retain both enables and pending data. Leave W1C and FIFO consumption to
+ * the owner of the command, even if the device is still receiving bytes. */
+int UkeBtQuiesceUartIrqs(const UKE_BT_RX_IO *Io, void *Context)
+{
+    uke_bt_u32 enabled;
+    Io->Write(Context, UKE_SE_IRQ_EN, 0U);
+    Io->Write(Context, UKE_SE_GSI_EVENT_EN, 0U);
+    Io->Write(Context, UKE_GENI_M_IRQ_EN, 0U);
+    Io->Write(Context, UKE_GENI_S_IRQ_EN, 0U);
+    enabled = Io->Read(Context, UKE_GENI_S_IRQ_EN);
+    enabled |= Io->Read(Context, UKE_GENI_M_IRQ_EN);
+    enabled |= Io->Read(Context, UKE_SE_GSI_EVENT_EN);
+    enabled |= Io->Read(Context, UKE_SE_IRQ_EN);
+    return enabled == 0U;
+}
+
+UKE_BT_IRQ_ACTION UkeBtUartClaimIrq(const UKE_BT_RX_IO *Io, void *Context,
+                                  int ReceiveEnabled, uke_bt_u32 *Sources)
+{
+    uke_bt_u32 route;
+    *Sources = 0U;
+    if (ReceiveEnabled) {
+        uke_bt_u32 pending = Io->Read(Context, UKE_GENI_S_IRQ_STATUS);
+        *Sources = pending & Io->Read(Context, UKE_GENI_S_IRQ_EN);
+        if ((*Sources & UKE_BT_RX_IRQ_MASK) != 0U) {
+            return UkeBtIrqReceive;
+        }
+    }
+
+    /* A stale GIC delivery with the gate already closed needs no MMIO
+     * writes. Never leave an unexpected level source routed to the CPU. */
+    route = Io->Read(Context, UKE_SE_IRQ_EN);
+    if (route == 0U || (ReceiveEnabled && route == UKE_SE_IRQ_EN_S_ONLY && *Sources == 0U)) {
+        return UkeBtIrqNotPending;
+    }
+    return UkeBtQuiesceUartIrqs(Io, Context) ? UkeBtIrqQuiesced : UkeBtIrqMaskFailed;
+}
+
 void UkeBtRxMaskIrq(const UKE_BT_RX_IO *Io, void *Context)
 {
     Io->Write(Context, UKE_GENI_S_IRQ_EN, 0U);
