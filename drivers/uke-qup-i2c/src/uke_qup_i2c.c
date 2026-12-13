@@ -276,8 +276,12 @@ static NTSTATUS UkeI2cEnableClocksAndPins(PUKE_I2C_DEV_CTX Ctx)
         BOOLEAN clocksReady = FALSE;
 
         (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, &voteBefore);
-        (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + 0x14ULL, &dfsCtrl);
-        if ((dfsCtrl & 1U) == 0U) {
+        /* An unreadable DFS control register must never select the direct RCG write path. */
+        status = UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + UKE_RCG2_DFS_CTRL_OFFSET, &dfsCtrl);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        if ((dfsCtrl & UKE_RCG2_DFS_EN) == 0U) {
             status = UkeMapModifyPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + 4ULL, 0xFFFFFFFFU, 0U);
             if (!NT_SUCCESS(status)) {
                 return status;

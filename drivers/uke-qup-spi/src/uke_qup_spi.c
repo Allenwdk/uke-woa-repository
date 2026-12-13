@@ -2030,22 +2030,28 @@ static NTSTATUS UkeSpiEnableClocksAndPins(PUKE_SPI_DEV_CTX Ctx)
             return status;
         }
         (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, &voteBefore);
-        (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + UKE_RCG2_DFS_CTRL_OFFSET, &dfsCtrl);
+        /* An unreadable DFS control register must never select the direct RCG write path. */
+        status = UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + UKE_RCG2_DFS_CTRL_OFFSET, &dfsCtrl);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
 
         if ((dfsCtrl & UKE_RCG2_DFS_EN) != 0U) {
             uke_u32 slot;
             Ctx->DfsEnabled = TRUE;
             Ctx->DfsCtrlVal = dfsCtrl;
             for (slot = 0U; slot < UKE_RCG2_DFS_SLOTS; ++slot) {
-                uke_u32 sCfg = 0U, sM = 0U, sN = 0U;
-                (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + UKE_RCG2_PERF_DFS_CFG_BASE + (slot * 4ULL), &sCfg);
-                (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + UKE_RCG2_PERF_DFS_M_BASE + (slot * 4ULL), &sM);
-                (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + UKE_RCG2_PERF_DFS_N_BASE + (slot * 4ULL), &sN);
-                Ctx->DfsSlots[slot].CfgRcgr = sCfg;
-                Ctx->DfsSlots[slot].MVal = sM;
-                Ctx->DfsSlots[slot].NVal = sN;
-                Ctx->DfsSlots[slot].RateHz = UkeSpiEstimateFreqFromRcg(sCfg, sM, sN);
-                if (UkeSpiRcgSrcNeedsGpll0(sCfg) != 0) {
+                const uke_u64 base = UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + (slot * 4ULL);
+                UKE_SPI_DFS_SLOT *entry = &Ctx->DfsSlots[slot];
+
+                status = UkeMapReadPage32(base + UKE_RCG2_PERF_DFS_CFG_BASE, &entry->CfgRcgr);
+                if (!NT_SUCCESS(status)) return status;
+                status = UkeMapReadPage32(base + UKE_RCG2_PERF_DFS_M_BASE, &entry->MVal);
+                if (!NT_SUCCESS(status)) return status;
+                status = UkeMapReadPage32(base + UKE_RCG2_PERF_DFS_N_BASE, &entry->NVal);
+                if (!NT_SUCCESS(status)) return status;
+                entry->RateHz = UkeSpiEstimateFreqFromRcg(entry->CfgRcgr, entry->MVal, entry->NVal);
+                if (UkeSpiRcgSrcNeedsGpll0(entry->CfgRcgr) != 0) {
                     needGpll0 = TRUE;
                 }
             }
@@ -2068,7 +2074,7 @@ static NTSTATUS UkeSpiEnableClocksAndPins(PUKE_SPI_DEV_CTX Ctx)
         }
         (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, &voteAfter);
 
-        if ((dfsCtrl & 1U) == 0U) {
+        if ((dfsCtrl & UKE_RCG2_DFS_EN) == 0U) {
             /* Plain freq_tbl RCG (wrap0 S4 0x183C8): program exact F(19.2MHz, TCXO=0, div=1, M=0, N=0, D=0), then UPDATE */
             status = UkeMapModifyPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + 8ULL, 0xFFFFFFFFU, 0U, NULL);
             if (!NT_SUCCESS(status)) {

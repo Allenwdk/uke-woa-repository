@@ -152,6 +152,8 @@ typedef uint64_t uke_u64;
 #define UKE_PACKING_8BIT_CFG0               0x0007F8FEU
 #define UKE_PACKING_8BIT_CFG1               0x000FFEFEU
 
+#define UKE_RCG2_DFS_CTRL_OFFSET            0x14U
+#define UKE_RCG2_DFS_EN                     (1U << 0)
 #define UKE_SM7675_GCC_BASE                 0x00100000ULL
 #define UKE_SM7675_TLMM_BASE                0x0F100000ULL
 #define UKE_TLMM_PIN_STRIDE                 0x1000U
