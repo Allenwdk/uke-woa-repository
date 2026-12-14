@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T18:31:33",
+  "generated_at": "2026-12-14T18:48:55",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 422,
@@ -546,8 +546,8 @@
     },
     {
       "path": "drivers/uke-bt/src/uke_bt.c",
-      "size": 113298,
-      "sha256": "f2a02079744a4773efebe842d1996442f5936954875bb2654c282db65b0a58f7"
+      "size": 113457,
+      "sha256": "dbea47a3468d3d91a46a492f46478e71b4ad346edbfb61b334f355aa9526eb04"
     },
     {
       "path": "drivers/uke-bt/src/uke_bt_proto.c",

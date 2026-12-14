@@ -1137,6 +1137,12 @@ static int UkeBtIrqRxPending(_In_ PUKE_BT_CTX Ctx)
                               Ctx->RxIrqMasked != 0, Ctx->RxIrqLive != 0);
 }
 
+/* Synchronous startup exchanges consume RX before the radio is published. */
+static __inline int UkeBtRxAllowed(_In_ PUKE_BT_CTX Ctx)
+{
+    return Ctx->DeviceReady != 0 && (Ctx->RadioReady != 0 || Ctx->SyncWaitActive);
+}
+
 static VOID UkeBtRecoverRx(_In_ PUKE_BT_CTX Ctx)
 {
     uke_bt_u32 sources;
@@ -1153,13 +1159,16 @@ static VOID UkeBtRecoverRx(_In_ PUKE_BT_CTX Ctx)
         /* RX data loss can hide a SLEEP_IND on a link that uses IBS. */
         Ctx->Ibs.HostTx = UkeBtIbsHostAsleep;
     }
-    if (Ctx->DeviceReady != 0 && (Ctx->RadioReady != 0 || Ctx->SyncWaitActive) &&
-        UkeBtRxStartSequencer(&g_UkeBtRxIo, Ctx) &&
-        Ctx->DeviceReady != 0 && (Ctx->RadioReady != 0 || Ctx->SyncWaitActive)) {
-        (void)WdfInterruptSynchronize(Ctx->RxInterrupt, UkeBtFinishRxRecovery, Ctx);
-        if (Ctx->RxRecoveryPending == 0) {
-            InterlockedIncrement(&Ctx->RxSeqRecoveries);
-        }
+    if (!UkeBtRxAllowed(Ctx) || !UkeBtRxStartSequencer(&g_UkeBtRxIo, Ctx)) {
+        return;
+    }
+    /* D0 exit can revoke RX while the sequencer waits for S_ACTIVE. */
+    if (!UkeBtRxAllowed(Ctx)) {
+        return;
+    }
+    (void)WdfInterruptSynchronize(Ctx->RxInterrupt, UkeBtFinishRxRecovery, Ctx);
+    if (Ctx->RxRecoveryPending == 0) {
+        InterlockedIncrement(&Ctx->RxSeqRecoveries);
     }
 }
 
@@ -1176,7 +1185,7 @@ static uke_bt_u32 UkeBtDrainIrqRxBatch(void *Context, int *Pending)
     UKE_BT_RX_CONTINUATION *continuation = (UKE_BT_RX_CONTINUATION *)Context;
     PUKE_BT_CTX ctx = continuation->Ctx;
     *Pending = 0;
-    if (ctx->DeviceReady == 0 || (ctx->RadioReady == 0 && !ctx->SyncWaitActive) || ctx->RxIrqLive == 0) {
+    if (!UkeBtRxAllowed(ctx) || ctx->RxIrqLive == 0) {
         return 0U;
     }
 
