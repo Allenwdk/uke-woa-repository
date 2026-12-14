@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T15:45:20",
+  "generated_at": "2026-12-14T15:46:24",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 421,
@@ -572,7 +572,7 @@
     {
       "path": "drivers/uke-bt/uke_bt.inf",
       "size": 1274,
-      "sha256": "f0427954925b0dfdcde4b9fad3968fb9d8a3632fa71a2c5ea37da469508fc496"
+      "sha256": "be1435d7168c241457d815a802eaf8d810e2efcd88f0a68ee362f1e5beb72670"
     },
     {
       "path": "drivers/uke-camera/README.md",
@@ -1037,7 +1037,7 @@
     {
       "path": "drivers/uke-ir/uke_ir.inf",
       "size": 1304,
-      "sha256": "f28496bf88dd31c9af68f3a8b55a6921e847d329d1d83caf980dad450f4bf317"
+      "sha256": "d57cd3c6d50b97f23507135cb1572714089051856231bb52f967bb777e801252"
     },
     {
       "path": "drivers/uke-kbd/README.md",
@@ -1382,7 +1382,7 @@
     {
       "path": "drivers/uke-qup-i2c/uke_qup_i2c.inf",
       "size": 2753,
-      "sha256": "7d30161d53adc7a50f0a89822c11acc96a17a39e4b222274e4ca40649ca239a5"
+      "sha256": "a683e56a5edff0366e22d37fb763a9f0e66cfa6350a4850d0d62e6f1b98ebb07"
     },
     {
       "path": "drivers/uke-qup-spi/README.md",
@@ -1417,7 +1417,7 @@
     {
       "path": "drivers/uke-qup-spi/uke_qup_spi.inf",
       "size": 2155,
-      "sha256": "b65ca12367e175434454daf16f48e41a1af58024184300e24640d47f924bfea8"
+      "sha256": "5c54912060b488a75a7c63da94315eefe8d5ec122baac0e2c87af8cea2b5a785"
     },
     {
       "path": "drivers/uke-qup-uart/README.md",
@@ -1457,7 +1457,7 @@
     {
       "path": "drivers/uke-qup-uart/uke_qup_uart.inf",
       "size": 1282,
-      "sha256": "7513711ccb515142c011678c6b02028ffc68541ad221329aee8428f917fa3516"
+      "sha256": "c1f22d0fde291763e549b5333413bc900527bda2c93a21dc022e37c462e1958b"
     },
     {
       "path": "drivers/uke-sensors/README.md",
@@ -1807,7 +1807,7 @@
     {
       "path": "drivers/uke-usb-phy/uke_usb_phy.inf",
       "size": 1715,
-      "sha256": "9fc895c836239e734b1b53691ecc1870a7f5c8a6a0383c7b11897e9f6377d378"
+      "sha256": "9bc8e55e49a18495650d495c417fa89303d29f4ca819291db444d49d31c710be"
     },
     {
       "path": "drivers/uke-wpss/README.md",
