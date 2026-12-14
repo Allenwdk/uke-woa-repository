@@ -16,6 +16,14 @@ enabled only when `DebugFileLogs` is set.
 
 v1.0.0.20: Host tests pass (56 assertions + worker shutdown); PnP status 0; accelerometer, gyroscope, magnetometer, front ALS, rear SIP1328 ALS (ambient_light_back), and Windows auto-rotation verified on device.
 
+## Power transitions
+
+Version 1.0.0.27 requires uke-adsp 1.0.0.22 or later. Install or roll back
+the pair together. Each SSC, TFTP and FastRPC channel binds the manual-reset
+stop event for the current D0 interval before issuing a receive. D0 exit
+signals the event before joining workers. Reentry uses a new event and
+new channel handles.
+
 ## Limits
 
 Depends on ADSP/SSC firmware and sensor configuration from the device's own firmware partition.

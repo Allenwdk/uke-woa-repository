@@ -141,6 +141,7 @@ extern "C" {
 #define UKE_SMMU_ERR_NOT_MAPPED         10U
 #define UKE_SMMU_ERR_TLB_TIMEOUT        11U
 #define UKE_SMMU_ERR_BAD_PA             12U
+#define UKE_SMMU_ERR_RELEASE            13U
 
 typedef struct _UKE_SMMU_PT_POOL {
     UINT8  *PoolVa;
@@ -299,7 +300,7 @@ void UkeSmmuClearFsr(
 );
 
 /* Clean teardown clearing ONLY our allocated SMR/S2CR/CB (never touching others) */
-void UkeSmmuTeardown(UKE_SMMU_STATE *state);
+UINT32 UkeSmmuTeardown(UKE_SMMU_STATE *state);
 
 #ifdef __cplusplus
 }

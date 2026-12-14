@@ -1105,8 +1105,41 @@ static void CheckGraphTransactions(void)
     }
 }
 
+static void CheckPowerTransitions(void)
+{
+    UKE_AUDIO_POWER_STATE state = UkeAudioNextPowerState(UkeAudioActive, UkeAudioEnterD3);
+    CHECK(state == UkeAudioQuiescing, "D3 fences new work before the hardware lock");
+    CHECK(UkeAudioCommandAllowed(UkeAudioActive, UKE_AR_OP_GRAPH_START), "D0 accepts start");
+    CHECK(!UkeAudioCommandAllowed(state, UKE_AR_OP_GRAPH_START), "D3 blocks start");
+    CHECK(!UkeAudioCommandAllowed(state, UKE_AR_OP_MEM_MAP), "D3 blocks map");
+    CHECK(UkeAudioCommandAllowed(state, UKE_AR_OP_GRAPH_STOP), "D3 allows stop");
+    CHECK(UkeAudioCommandAllowed(state, UKE_AR_OP_GRAPH_CLOSE), "D3 allows close");
+    CHECK(UkeAudioCommandAllowed(state, UKE_AR_OP_MEM_UNMAP), "D3 allows unmap");
+    CHECK(!UkeAudioCommandAllowed(UkeAudioSuspended, UKE_AR_OP_GRAPH_CLOSE), "D3 drained");
+    CHECK(!UkeAudioCommandAllowed(UkeAudioResumePending, UKE_AR_OP_MEM_MAP), "early D0 blocks map");
+    CHECK(UkeAudioCommandAllowed(UkeAudioResumePending, UKE_AR_OP_MEM_UNMAP), "early D0 allows rollback");
+    CHECK(!UkeAudioCommandAllowed(UkeAudioFaulted, UKE_AR_OP_MEM_MAP), "fault blocks map");
+    CHECK(UkeAudioNextPowerState(state, UkeAudioTargetLost) == state, "target loss respects D3");
+    CHECK(UkeAudioNextPowerState(state, UkeAudioEnterD3) == state, "duplicate D3");
+    CHECK(UkeAudioNextPowerState(state, UkeAudioDrained) == UkeAudioSuspended, "drained into D3");
+    CHECK(UkeAudioNextPowerState(UkeAudioSuspended, UkeAudioEnterD0) == UkeAudioActive, "ordinary D0");
+    state = UkeAudioNextPowerState(state, UkeAudioEnterD0);
+    CHECK(state == UkeAudioResumePending, "early D0 cannot skip a pending drain");
+    CHECK(UkeAudioNextPowerState(state, UkeAudioDrained) == UkeAudioActive, "D0 after drain");
+    CHECK(UkeAudioNextPowerState(state, UkeAudioEnterD3) == UkeAudioQuiescing, "D3 supersedes queued D0");
+    CHECK(UkeAudioNextPowerState(UkeAudioActive, UkeAudioTargetLost) == state, "ADSP loss needs drain");
+    CHECK(UkeAudioNextPowerState(UkeAudioSuspended, UkeAudioTargetLost) == UkeAudioSuspended,
+          "target loss cannot wake a suspended client");
+    state = UkeAudioNextPowerState(state, UkeAudioDrainFailed);
+    CHECK(state == UkeAudioFaulted, "failed graph close isolates DMA");
+    CHECK(UkeAudioNextPowerState(state, UkeAudioEnterD0) == state, "D0 cannot clear failure");
+    CHECK(UkeAudioNextPowerState(state, UkeAudioEnterD3) == state, "D3 cannot clear failure");
+    CHECK(UkeAudioNextPowerState(state, UkeAudioDrained) == state, "late drain cannot clear failure");
+}
+
 int main(void)
 {
+    CheckPowerTransitions();
     CheckGraphTransactions();
     FILE *f = fopen("../../firmware/fs19xx.fsm", "rb");
     UINT8 *fw = NULL;
@@ -1115,6 +1148,18 @@ int main(void)
     UINT8 pkt[512];
     UINT32 n;
 
+    {
+        const UINT32 primary = 0x80801001U, extra = 0x80001061U;
+        CHECK(UkeAudioRoutesMatch(primary, 6U, extra, 6U, 6U), "both audio SIDs owned");
+        CHECK(UkeAudioRoutesMatch(primary, 0x80000006U, extra, 6U, 6U), "ignore unrelated route bits");
+        CHECK(!UkeAudioRoutesMatch(primary, 6U, extra ^ 0x80000000U, 6U, 6U), "extra invalid");
+        CHECK(!UkeAudioRoutesMatch(primary ^ 0x00800000U, 6U, extra, 6U, 6U), "changed SID mask");
+        CHECK(!UkeAudioRoutesMatch(primary, 7U, extra, 6U, 6U), "primary reassigned");
+        CHECK(!UkeAudioRoutesMatch(primary, 6U, extra, 7U, 6U), "extra reassigned");
+        CHECK(!UkeAudioRoutesMatch(primary, 0x10006U, extra, 6U, 6U), "bypass route");
+        CHECK(!UkeAudioRoutesMatch(primary, 6U, extra, 0x20006U, 6U), "fault route");
+        CHECK(!UkeAudioRoutesMatch(primary, 0x10006U, extra, 0x10006U, 0x10006U), "invalid bank");
+    }
     CheckPcmChunkStats();
     CheckMicMapSelection();
     CheckMicBiasWrites();

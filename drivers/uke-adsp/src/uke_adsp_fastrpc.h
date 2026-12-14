@@ -12,6 +12,8 @@ extern "C" {
 #define UKE_FASTRPC_RMID_INIT_ATTACH        0U
 #define UKE_FASTRPC_RMID_INIT_RELEASE       1U
 
+#define UKE_FASTRPC_SESSION_SCALARS(method) UKE_FASTRPC_SCALARS((method), 1U, 0U)
+
 #define UKE_FASTRPC_ALIGN                   128U
 #define UKE_FASTRPC_PAGE_SIZE               4096U
 #define UKE_FASTRPC_MAX_FDLIST              16U
@@ -100,6 +102,10 @@ int UkeFastRpcDeliverEx(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
                         UKE_FASTRPC_ALLOC_STATS *Stats,
                         int *OutWasAbandoned);
 void UkeFastRpcRelease(UKE_FASTRPC_SLOT *Slot, int Submitted);
+int UkeFastRpcRouteMatches(UINT32 Smr, UINT32 S2cr, UINT32 ExpectedSmr, UINT32 Bank);
+/* Only after a successful RMID_INIT_RELEASE reply for this open and PD. */
+void UkeFastRpcRetireClient(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
+                            UINT32 Client, UINT32 Pd, UINT32 Epoch);
 void UkeFastRpcReleaseEx(UKE_FASTRPC_SLOT *Slot, int Submitted, UINT64 NowMs);
 
 int UkeFastRpcPackInvoke(

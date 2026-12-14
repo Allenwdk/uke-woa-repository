@@ -1106,6 +1106,22 @@ static void WriteBe32(uke_u8 *p, uke_u32 v)
     p[3] = (uke_u8)(v & 0xFFU);
 }
 
+int UkeKbdBootTransferComplete(uke_u64 transferred, uke_u32 expected)
+{
+    return transferred == expected;
+}
+
+UKE_KBD_FW_PHASE UkeKbdFirmwareResult(uke_u32 attempts, int success, int retryable, int inD0)
+{
+    if (!inD0) {
+        return UkeKbdFwStopped;
+    }
+    if (success) {
+        return UkeKbdFwRunning;
+    }
+    return retryable && attempts < UKE_KBD_FW_MAX_ATTEMPTS ? UkeKbdFwReset : UkeKbdFwStopped;
+}
+
 uke_u32 UkeKbdComputeBootChecksum32(const uke_u8 *buf, uke_u32 len)
 {
     uke_u32 sum = 0U;

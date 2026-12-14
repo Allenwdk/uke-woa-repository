@@ -77,6 +77,7 @@ typedef struct _UKE_ARB_DEV_CTX {
     EX_RUNDOWN_REF       HwRundown;
     BOOLEAN              HwReady;
     BOOLEAN              SleepIoReady;
+    BOOLEAN              HasEnteredD0;
 } UKE_ARB_DEV_CTX, *PUKE_ARB_DEV_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_ARB_DEV_CTX, UkeArbGetCtx)
@@ -97,6 +98,7 @@ static NTSTATUS MapStatusToNt(UKE_STATUS st)
     case UKE_STATUS_QUARANTINED:    return STATUS_DEVICE_DOES_NOT_EXIST;
     case UKE_STATUS_OUT_OF_RANGE:   return STATUS_INVALID_PARAMETER;
     case UKE_STATUS_NOT_READY:      return STATUS_DEVICE_NOT_READY;
+    case UKE_STATUS_HW_FAULT:       return STATUS_DEVICE_HARDWARE_ERROR;
     default:                        return STATUS_UNSUCCESSFUL;
     }
 }
@@ -200,45 +202,37 @@ static void ArbSmmuWriteGr1(void *ctx, uke_u32 off, uke_u32 val)
     KmWrite32((void *)dev->SmmuVa, dev->SmmuPageSize + off, val);
 }
 
-static volatile UINT8 *ArbSmmuGetCbVa(PUKE_ARB_DEV_CTX dev, uke_u32 cbIdx)
+/* SmmuLock serializes bank selection. The VA remains valid through S4
+ * until ReleaseHardware drains all clients and unmaps every bank. */
+static UKE_STATUS ArbSmmuMapCb(void *ctx, uke_u32 cbIdx)
 {
+    PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)ctx;
     PHYSICAL_ADDRESS pa;
-    if (dev == NULL || cbIdx >= UKE_SMMU_MAX_CBS || cbIdx >= dev->SmmuAlloc.NumCbs) {
-        return NULL;
+    NT_ASSERT(cbIdx < dev->SmmuAlloc.NumCbs);
+    if (dev->SmmuCbVa[cbIdx] == NULL) {
+        pa.QuadPart = (LONGLONG)(UKE_ARB_SMMU_PHYS + (UINT64)dev->SmmuCbBaseOff +
+                                 ((UINT64)cbIdx * (UINT64)dev->SmmuPageSize));
+        dev->SmmuCbVa[cbIdx] = (volatile UINT8 *)MmMapIoSpaceEx(
+            pa, dev->SmmuPageSize, PAGE_READWRITE | PAGE_NOCACHE);
+        if (dev->SmmuCbVa[cbIdx] == NULL) return UKE_STATUS_NO_RESOURCES;
     }
-    if (dev->SmmuCbVa[cbIdx] != NULL) {
-        return dev->SmmuCbVa[cbIdx];
-    }
-    pa.QuadPart = (LONGLONG)(UKE_ARB_SMMU_PHYS + (UINT64)dev->SmmuCbBaseOff +
-                             ((UINT64)cbIdx * (UINT64)dev->SmmuPageSize));
-    dev->SmmuCbVa[cbIdx] = (volatile UINT8 *)MmMapIoSpaceEx(pa, dev->SmmuPageSize, PAGE_READWRITE | PAGE_NOCACHE);
-    return dev->SmmuCbVa[cbIdx];
+    return UKE_STATUS_OK;
 }
 
 static uke_u32 ArbSmmuReadCb(void *ctx, uke_u32 cbIdx, uke_u32 off)
 {
     PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)ctx;
-    volatile UINT8 *va;
-
-    if (dev == NULL || cbIdx >= dev->SmmuAlloc.NumCbs || (off + 4U) > dev->SmmuPageSize) {
-        return 0U;
-    }
-    va = ArbSmmuGetCbVa(dev, cbIdx);
-    return (va != NULL) ? KmRead32((void *)va, off) : 0U;
+    NT_ASSERT(cbIdx < dev->SmmuAlloc.NumCbs && dev->SmmuCbVa[cbIdx] != NULL);
+    NT_ASSERT(off + 4U <= dev->SmmuPageSize);
+    return KmRead32((void *)dev->SmmuCbVa[cbIdx], off);
 }
 
 static void ArbSmmuWriteCb(void *ctx, uke_u32 cbIdx, uke_u32 off, uke_u32 val)
 {
     PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)ctx;
-    volatile UINT8 *va;
-
-    if (dev == NULL || cbIdx >= dev->SmmuAlloc.NumCbs || (off + 4U) > dev->SmmuPageSize) {
-        return;
-    }
-    va = ArbSmmuGetCbVa(dev, cbIdx);
-    if (va != NULL) {
-        KmWrite32((void *)va, off, val);
-    }
+    NT_ASSERT(cbIdx < dev->SmmuAlloc.NumCbs && dev->SmmuCbVa[cbIdx] != NULL);
+    NT_ASSERT(off + 4U <= dev->SmmuPageSize);
+    KmWrite32((void *)dev->SmmuCbVa[cbIdx], off, val);
 }
 
 static uke_u32 ArbClkOffset(uke_u32 regIdx)
@@ -413,7 +407,7 @@ static NTSTATUS ArbIfUnregisterClient(
     PUKE_ARB_DEV_CTX dev = (PUKE_ARB_DEV_CTX)Context;
     uke_u32 cid;
     KIRQL oldIrql;
-    UKE_STATUS stRpmh, stSmmu;
+    UKE_STATUS stRpmh, stSmmu, stClk;
 
     if (dev == NULL || Client == UKE_ARB_INVALID_CLIENT || Client > UKE_RPMH_MAX_CLIENTS) {
         return STATUS_INVALID_PARAMETER;
@@ -443,7 +437,7 @@ static NTSTATUS ArbIfUnregisterClient(
     KeReleaseMutex(&dev->SmmuLock, FALSE);
 
     KeAcquireSpinLock(&dev->ClkLock, &oldIrql);
-    (VOID)UkeClkAggUnregisterClient(&dev->ClkAgg, cid);
+    stClk = UkeClkAggUnregisterClient(&dev->ClkAgg, cid);
     KeReleaseSpinLock(&dev->ClkLock, oldIrql);
 
     dev->Clients[cid].Active = FALSE;
@@ -454,10 +448,9 @@ static NTSTATUS ArbIfUnregisterClient(
     WriteDiagDword(L"ActiveClients", (ULONG)dev->ActiveClients);
     WriteDiagDword(L"SmmuQuarantinedCbs", (ULONG)dev->SmmuAlloc.QuarantinedRegions);
 
-    if (stSmmu == UKE_STATUS_QUARANTINED) {
-        return MapStatusToNt(stSmmu);
-    }
-    return MapStatusToNt(stRpmh);
+    if (stRpmh != UKE_STATUS_OK) return MapStatusToNt(stRpmh);
+    if (stSmmu != UKE_STATUS_OK) return MapStatusToNt(stSmmu);
+    return MapStatusToNt(stClk);
 }
 
 static NTSTATUS ArbIfVoteVrm(
@@ -1121,6 +1114,7 @@ static NTSTATUS EvtPrepareHardware(
     smmuOps.WriteGr0 = ArbSmmuWriteGr0;
     smmuOps.ReadGr1 = ArbSmmuReadGr1;
     smmuOps.WriteGr1 = ArbSmmuWriteGr1;
+    smmuOps.MapCb = ArbSmmuMapCb;
     smmuOps.ReadCb = ArbSmmuReadCb;
     smmuOps.WriteCb = ArbSmmuWriteCb;
     smmuOps.Barrier = KmBarrier;
@@ -1142,7 +1136,7 @@ static NTSTATUS EvtPrepareHardware(
     ExReInitializeRundownProtection(&dev->HwRundown);
     dev->HwReady = TRUE;
     ArbPublishSleepSet(dev, STATUS_SUCCESS);
-    WriteDiagDword(L"ArbReady", 1U);
+    WriteDiagDword(L"ArbReady", 0U);
     WriteDiagDword(L"CmdDbVrmBound", dev->CmdDbVrmBound);
     WriteDiagDword(L"CmdDbArcBound", dev->CmdDbArcBound);
     WriteDiagDword(L"CmdDbBcmBound", dev->CmdDbBcmBound);
@@ -1156,32 +1150,74 @@ static EVT_WDF_DEVICE_D0_ENTRY ArbEvtD0Entry;
 static NTSTATUS ArbEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_ARB_DEV_CTX dev = UkeArbGetCtx(Device);
+    NTSTATUS status = STATUS_SUCCESS;
+    NTSTATUS rpmhStatus = STATUS_DEVICE_NOT_READY;
+    NTSTATUS clkStatus = STATUS_DEVICE_NOT_READY;
+    NTSTATUS smmuStatus = STATUS_DEVICE_NOT_READY;
+    BOOLEAN replay;
+    KIRQL oldIrql;
+
     UNREFERENCED_PARAMETER(PreviousState);
 
+    /* Serialize sleep-set writers through the complete dependency chain.
+     * The internal RPMh emit callback needs HwReady while restoring rails. */
     KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
-    dev->SleepIoReady = TRUE;
+    dev->SleepIoReady = FALSE;
+    replay = dev->HasEnteredD0;
+    if (!dev->HwReady) {
+        status = STATUS_DEVICE_NOT_READY;
+    } else if (replay) {
+        rpmhStatus = MapStatusToNt(UkeRpmhReplay(&dev->RpmhAgg));
+        status = rpmhStatus;
+        if (NT_SUCCESS(status)) {
+            KeAcquireSpinLock(&dev->ClkLock, &oldIrql);
+            clkStatus = MapStatusToNt(UkeClkAggReplay(&dev->ClkAgg));
+            KeReleaseSpinLock(&dev->ClkLock, oldIrql);
+            status = clkStatus;
+        }
+        if (NT_SUCCESS(status)) {
+            KeWaitForSingleObject(&dev->SmmuLock, Executive, KernelMode, FALSE, NULL);
+            smmuStatus = MapStatusToNt(UkeSmmuReplay(&dev->SmmuAlloc));
+            KeReleaseMutex(&dev->SmmuLock, FALSE);
+            status = smmuStatus;
+        }
+    }
+    if (NT_SUCCESS(status)) {
+        dev->HasEnteredD0 = TRUE;
+        dev->SleepIoReady = TRUE;
+    } else {
+        dev->HwReady = FALSE;
+    }
     KeReleaseMutex(&dev->RscLock, FALSE);
-    return STATUS_SUCCESS;
+
+    if (replay) {
+        WriteDiagDword(L"D0ReplayRpmhSt", (ULONG)rpmhStatus);
+        WriteDiagDword(L"D0ReplayClkSt", (ULONG)clkStatus);
+        WriteDiagDword(L"D0ReplaySmmuSt", (ULONG)smmuStatus);
+    }
+    WriteDiagDword(L"ArbReady", NT_SUCCESS(status) ? 1U : 0U);
+    return status;
 }
 
 static EVT_WDF_DEVICE_D0_EXIT ArbEvtD0Exit;
 static NTSTATUS ArbEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     PUKE_ARB_DEV_CTX dev = UkeArbGetCtx(Device);
+    UKE_STATUS st = UKE_STATUS_OK;
     UNREFERENCED_PARAMETER(TargetState);
 
     KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
     dev->SleepIoReady = FALSE;
     if (dev->SleepSet.SleepMask != 0U || dev->SleepSet.WakeMask != 0U) {
         UKE_ARB_MMIO_OPS ops = ArbRscOps(dev);
-        UKE_STATUS st = ArbClearSleepSetLocked(dev, &ops);
+        st = ArbClearSleepSetLocked(dev, &ops);
         if (st != UKE_STATUS_OK) {
             ++dev->SleepSetErrorCount;
         }
         ArbPublishSleepSet(dev, MapStatusToNt(st));
     }
     KeReleaseMutex(&dev->RscLock, FALSE);
-    return STATUS_SUCCESS;
+    return MapStatusToNt(st);
 }
 
 static NTSTATUS EvtReleaseHardware(
@@ -1190,22 +1226,25 @@ static NTSTATUS EvtReleaseHardware(
 )
 {
     PUKE_ARB_DEV_CTX dev = UkeArbGetCtx(Device);
+    UKE_STATUS st = UKE_STATUS_OK;
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     dev->HwReady = FALSE;
     ExWaitForRundownProtectionRelease(&dev->HwRundown);
     KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
+    dev->SleepIoReady = FALSE;
     if (dev->RscVa != NULL) {
         UKE_ARB_MMIO_OPS ops = ArbRscOps(dev);
-        UKE_STATUS st = ArbClearSleepSetLocked(dev, &ops);
+        st = ArbClearSleepSetLocked(dev, &ops);
         if (st != UKE_STATUS_OK) {
             ++dev->SleepSetErrorCount;
         }
         ArbPublishSleepSet(dev, MapStatusToNt(st));
     }
     UnmapAllMmio(dev);
+    dev->HasEnteredD0 = FALSE;
     KeReleaseMutex(&dev->RscLock, FALSE);
     WriteDiagDword(L"ArbReady", 0U);
-    return STATUS_SUCCESS;
+    return MapStatusToNt(st);
 }
 
 static VOID ArbIfReference(_In_ PVOID Context)

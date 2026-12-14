@@ -34,6 +34,13 @@ extern "C" {
 #define UKE_SMEM_ITEM_GLINK_RX_FIFO     0x01E0U     /* 480: allocated by WPSS */
 #define UKE_SMEM_ITEM_CRASH_REASON      0x0272U     /* 626: WPSS SFR crash string */
 
+/* GLINK descriptor in retained SMEM. Only TX_HEAD and RX_TAIL belong to APSS. */
+#define UKE_GLINK_DESC_SIZE             32U
+#define UKE_GLINK_TX_TAIL               0x00U
+#define UKE_GLINK_TX_HEAD               0x04U
+#define UKE_GLINK_RX_TAIL               0x08U
+#define UKE_GLINK_RX_HEAD               0x0CU
+
 /* SMP2P constants (Spec 01 Sec 4.1 & 4.2, Spec 02 Sec 2.4) */
 #define UKE_SMP2P_MAGIC                 0x504D5324U /* "$SMP" */
 #define UKE_SMP2P_VERSION               1U
@@ -65,6 +72,16 @@ extern "C" {
 #define UKE_SCM_PIL_PAS_MEM_SETUP       0x02U
 #define UKE_SCM_PIL_PAS_AUTH_AND_RESET  0x05U
 #define UKE_SCM_PIL_PAS_SHUTDOWN        0x06U
+#define UKE_SCM_SVC_WAITQ              0x24U
+#define UKE_SCM_WAITQ_ACK              0x01U
+#define UKE_SCM_WAITQ_RESUME           0x02U
+#define UKE_SCM_WAITQ_GET_CONTEXT      0xC2002403ULL
+#define UKE_SCM_WAKE_ONE               1U
+#define UKE_SCM_WAKE_ALL               2U
+#define UKE_SCM_INTERRUPTED            1ULL
+#define UKE_SCM_WAITQ_SLEEP            2ULL
+#define UKE_SCM_WAITQ_WAKE             3ULL
+#define UKE_SCM_MAX_CONTINUATIONS          16U
 #define UKE_SCM_V2_EBUSY                (-12LL)
 #define UKE_SCM_EBUSY_MAX_RETRIES       21U
 #define UKE_SCM_EBUSY_DELAY_MS          30U
@@ -106,6 +123,9 @@ extern "C" {
 #define UKE_PIL_ERR_IPCC_NOT_MAPPED     21U
 #define UKE_PIL_ERR_STOP_TIMEOUT        22U
 #define UKE_PIL_ERR_STOP_ACK_STALE      23U /* stop-ack was already 1 before the request; no 0->1 edge */
+#define UKE_PIL_ERR_PAS_GATE           26U
+#define UKE_PIL_PAS_WAIT_MS            2000U
+#define UKE_PIL_ERR_CANCELLED           25U
 #define UKE_PIL_ERR_STOP_ACK_UNKNOWN    24U /* inbound 0x269 not visible before the request; pre-state unknown */
 
 typedef struct _UKE_SMEM_PART_INFO {
@@ -170,6 +190,8 @@ typedef struct _UKE_PIL_OPS {
 
     /* SMC64 invoker (UkeArmSmcccSmc on ARM64 kernel; mock in host test) */
     UKE_SMC_INVOKER_FN SmcInvoke;
+    UINT32 (*AcquirePas)(void *UserCtx, UINT32 TimeoutMs);
+    void   (*ReleasePas)(void *UserCtx);
 
     /* D-cache clean+invalidate to PoC (UkeArmDcCivacRange on ARM64 kernel) */
     void   (*DcCivacRange)(void *UserCtx, void *Va, UINT64 Length);
@@ -187,6 +209,7 @@ typedef struct _UKE_PIL_OPS {
 
     /* Optional callbacks during boot wait */
     void   (*OnHandover)(void *UserCtx);          /* drop proxy votes cx/mx/xo */
+    UINT32 (*Cancelled)(void *UserCtx);
     UINT32 (*CheckWdogFired)(void *UserCtx);      /* returns non-zero if GSI 0xE8 fired */
 
     void   *UserCtx;
@@ -199,10 +222,21 @@ typedef struct _UKE_PIL_DIAG {
     UINT32         Smp2pOutOffset;
     UINT32         Smp2pOutExisted;
     UINT32         Smp2pInOffset;
+    UINT32         PreviousTxTail;
+    UINT32         PreviousRxHead;
+    UINT32         RestartWaitPolls;
+    UINT32         RestartAcks;
     UINT32         SegmentsLoaded;
     UINT32         TotalBytesCopied;
     UINT32         TotalBytesZeroed;
     UINT32         SmcEbusyRetries;
+    UINT32         SmcWakeAcks;
+    UINT32         SmcSleeps;
+    UINT32         SmcResumes;
+    UINT32         WakeQueryStatus;
+    UINT32         SmcPending;
+    UINT32         LastWakeQueue;
+    UINT32         LastWakeFlags;
     UKE_SMC_RESULT LastSmcResult;
     UINT32         ReadyReceived;
     UINT32         HandoverReceived;
@@ -222,13 +256,18 @@ typedef struct _UKE_PIL_CTX {
     UINT32             IpccSize;
 
     UKE_PIL_OPS        Ops;
+    UINT32             PasStopBudgetMs;
     UINT32             BootTimeoutMs;   /* default 5000 ms */
+    /* PAS accepted AUTH_AND_RESET and has not confirmed SHUTDOWN. */
+    UINT32 FirmwareRunning;
     UINT32             StopTimeoutMs;   /* default 5000 ms */
 
     /* Cached SMP2P SMEM offsets & state */
     UINT32             Smp2pOutOffset;
     UINT32             Smp2pInOffset;
     UINT32             Smp2pNegotiated;
+    UINT32             PreparedDesc;
+    UINT32             Smp2pFeatures;
     UINT32             PrevSlaveKernelVal;
     UINT32             HandoverDelivered;
 

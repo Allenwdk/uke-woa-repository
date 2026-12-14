@@ -28,11 +28,13 @@ static uke_u32 ComputeUnion(const UKE_CLK_AGG *agg, uke_u32 regIdx)
 
 static void ApplyDelta(UKE_CLK_AGG *agg, uke_u32 regIdx, uke_u32 oldUnion, uke_u32 newUnion)
 {
-    uke_u32 setBits = newUnion & (~oldUnion);
+    uke_u32 cur = agg->Ops.ReadReg(agg->Ops.Ctx, regIdx);
+    /* Always enforce all active UnionMask bits in HW (covers S4 cold-boot reset where
+     * oldUnion already contained the bit, or any external/boot register reset). */
+    uke_u32 setBits = newUnion & (~cur);
     /* Never clear GCC vote bits that were already enabled by UEFI/boot before init. */
     uke_u32 clrBits = oldUnion & (~newUnion) & (~agg->BootMask[regIdx]);
     if (setBits != 0U || clrBits != 0U) {
-        uke_u32 cur = agg->Ops.ReadReg(agg->Ops.Ctx, regIdx);
         uke_u32 next = (cur | setBits) & (~clrBits);
         agg->Ops.WriteReg(agg->Ops.Ctx, regIdx, next);
     }
@@ -82,6 +84,23 @@ UKE_STATUS UkeClkAggUnregisterClient(UKE_CLK_AGG *agg, uke_u32 clientId)
             agg->ClientMask[r][clientId] = 0U;
             newUnion = ComputeUnion(agg, r);
             ApplyDelta(agg, r, oldUnion, newUnion);
+        }
+    }
+    return UKE_STATUS_OK;
+}
+
+UKE_STATUS UkeClkAggReplay(UKE_CLK_AGG *agg)
+{
+    uke_u32 r;
+    if (agg == NULL || agg->Ops.ReadReg == NULL || agg->Ops.WriteReg == NULL) {
+        return UKE_STATUS_INVALID_PARAM;
+    }
+    for (r = 0U; r < UKE_CLK_VOTE_REGS; ++r) {
+        if (agg->UnionMask[r] != 0U) {
+            uke_u32 cur = agg->Ops.ReadReg(agg->Ops.Ctx, r);
+            if ((agg->UnionMask[r] & (~cur)) != 0U) {
+                agg->Ops.WriteReg(agg->Ops.Ctx, r, cur | agg->UnionMask[r]);
+            }
         }
     }
     return UKE_STATUS_OK;

@@ -287,6 +287,25 @@ int UkeFastRpcDeliver(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT], const UKE_
     return UkeFastRpcDeliverEx(Slots, Rsp, 0U, 0, 0);
 }
 
+int UkeFastRpcRouteMatches(UINT32 Smr, UINT32 S2cr, UINT32 ExpectedSmr, UINT32 Bank)
+{
+    const UINT32 typeMask = 3U << 16;
+    const UINT32 bankMask = 0xFFU;
+    return Smr == ExpectedSmr && (S2cr & typeMask) == 0U && (S2cr & bankMask) == Bank;
+}
+
+void UkeFastRpcRetireClient(UKE_FASTRPC_SLOT Slots[UKE_FASTRPC_SLOT_COUNT],
+                            UINT32 Client, UINT32 Pd, UINT32 Epoch)
+{
+    for (UINT32 i = 0; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
+        UKE_FASTRPC_SLOT *slot = &Slots[i];
+        if (slot->Abandoned && slot->ClientHandleId == Client && slot->Epoch == Epoch &&
+            (slot->Ctx & 0xFFU) == Pd && Client != 0U) {
+            FrZero(slot, sizeof(*slot));
+        }
+    }
+}
+
 void UkeFastRpcReleaseEx(UKE_FASTRPC_SLOT *Slot, int Submitted, UINT64 NowMs)
 {
     /* A timeout doesn't revoke DSP access to an already submitted DMA range. */

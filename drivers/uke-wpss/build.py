@@ -395,7 +395,7 @@ def check_release_failsafe_semantics() -> None:
     The poll-thread stop is a handshake that cannot be host-tested (WiFiCx is
     ARM64-only). Guard the source ordering/visibility contract instead:
       1. ReleaseHardware quiesces the command work item, THEN stops the poll
-         thread, THEN shuts the stack down (bounded, no unbounded WdfWorkItemFlush);
+         thread, THEN returns to the hardware owner to shut down the stack;
       2. the stop wait is 25 s and only STATUS_SUCCESS proves the thread exited;
       3. a failed stop makes ReleaseHardware fail without touching the stack;
       4. StartPollThread / EnsureStackBooted refuse to start polling once
@@ -410,9 +410,8 @@ def check_release_failsafe_semantics() -> None:
     release = extract_c_function(cx, r'extern\s+"C"\s+NTSTATUS\s+UkeWifiOnReleaseHardware\s*\(')
     i_quiesce = release.find("UkeWifiQuiesceCmdWorkItem")
     i_stop = release.find("UkeWifiStopPollThread")
-    i_shutdown = release.find("UkeWpssWifiShutdownStack")
-    if not (0 <= i_quiesce < i_stop < i_shutdown):
-        raise RuntimeError("UkeWifiOnReleaseHardware must order quiesce -> stop poll -> shutdown")
+    if not (0 <= i_quiesce < i_stop) or "UkeWpssWifiShutdownStack" in release:
+        raise RuntimeError("UkeWifiOnReleaseHardware must quiesce and stop polling before handing off teardown")
     if "WdfWorkItemFlush" in release:
         raise RuntimeError("Unbounded WdfWorkItemFlush reintroduced in UkeWifiOnReleaseHardware")
     if re.search(r"if\s*\(\s*status\s*!=\s*STATUS_SUCCESS\s*\)\s*\{[^}]*return\s+STATUS_DEVICE_BUSY",
@@ -433,39 +432,60 @@ def check_release_failsafe_semantics() -> None:
     if "PollStopCompleted" not in stop or "PollEverStarted" not in stop:
         raise RuntimeError("UkeWifiStopPollThread can report success while another stop is in progress")
 
-    start = extract_c_function(cx, r"static\s+VOID\s+UkeWifiStartPollThread\s*\(")
+    start = extract_c_function(cx, r"static\s+NTSTATUS\s+UkeWifiStartPollThread\s*\(")
     if "Removing" not in start or "UkeWpssWifiIsShutdownInProgress" not in start:
         raise RuntimeError("UkeWifiStartPollThread must refuse when Removing/ShutdownInProgress is set")
-    if start.find("UkeWpssWifiIsShutdownInProgress") > start.find("PsCreateSystemThread"):
+    if "ZwWaitForSingleObject(threadHandle" not in stop or "ZwClose(threadHandle)" not in stop:
+        raise RuntimeError("Poll stop must join and close the retained system thread handle")
+    if "UkeWpssPollReference" not in start or "IoCreateSystemThread" not in start:
+        raise RuntimeError("Polling must retain framework and I/O manager references")
+    if start.find("UkeWpssWifiIsShutdownInProgress") > start.find("IoCreateSystemThread"):
         raise RuntimeError("UkeWifiStartPollThread checks shutdown only after creating the thread")
 
-    ensure = extract_c_function(cx, r"static\s+BOOLEAN\s+UkeWifiEnsurePollThread\s*\(")
-    if not (0 <= ensure.find("KeWaitForSingleObject(&DevCtx->PollLifecycleLock")
-            < ensure.find("UkeWifiStartPollThread(")
-            < ensure.find("KeReleaseMutex(&DevCtx->PollLifecycleLock")):
+    ensure = extract_c_function(cx, r"static\s+NTSTATUS\s+UkeWifiEnsurePollThread\s*\(")
+    lock = "KeWaitForSingleObject(&DevCtx->PollLifecycleLock"
+    unlock = "KeReleaseMutex(&DevCtx->PollLifecycleLock"
+    if not (0 <= ensure.find(lock) < ensure.find("UkeWifiStartPollThread(") < ensure.find(unlock)):
         raise RuntimeError("poll thread publication must be serialized with stop")
-    if not (0 <= start.find("PsCreateSystemThread(")
-            < start.find("DevCtx->PollThreadHandle = threadHandle")
+    if not (0 <= start.find("IoCreateSystemThread(")
+            < start.find("DevCtx->PollHandle = threadHandle")
             < start.find("InterlockedExchange(&DevCtx->PollStopCompleted, 0L)")):
         raise RuntimeError("poll start must publish the kernel handle before reporting a live worker")
-    if not (0 <= stop.find("KeWaitForSingleObject(&DevCtx->PollLifecycleLock")
-            < stop.find("DevCtx->PollThreadHandle = NULL")
-            < stop.rfind("KeReleaseMutex(&DevCtx->PollLifecycleLock")
-            < stop.find("ZwWaitForSingleObject(threadHandle")
-            < stop.find("ZwClose(threadHandle)")
-            < stop.find("InterlockedExchange(&DevCtx->PollStopCompleted, 1L)")):
+    join = stop.find("ZwWaitForSingleObject(threadHandle")
+    close = stop.find("ZwClose(threadHandle)")
+    if not (0 <= stop.find(lock) < stop.find("DevCtx->PollHandle = NULL")
+            < stop.rfind(unlock, 0, join) < join < close
+            < stop.find(lock, close) < stop.find("InterlockedExchange(&DevCtx->PollStopCompleted, 1L)")
+            < stop.rfind(unlock)):
         raise RuntimeError("poll stop must atomically claim the handle and join outside the mutex")
+    if not (0 <= join < stop.find("waitStatus != STATUS_SUCCESS") < stop.find(lock, join)
+            < stop.find("InterlockedExchange(&DevCtx->PollLeaked, 1L)")
+            < stop.find("DevCtx->PollHandle = threadHandle") < stop.find(unlock, join) < close):
+        raise RuntimeError("a failed poll join must restore the handle under the lifecycle mutex")
 
-    boot = extract_c_function(cx, r"static\s+BOOLEAN\s+UkeWifiEnsureStackBooted\s*\(")
+    boot = extract_c_function(cx, r"static\s+NTSTATUS\s+UkeWifiBootStack\s*\(")
+    if "return FALSE" in boot + ensure + start or "StackOpened" in boot:
+        raise RuntimeError("boot and poll errors must be propagated as failing NTSTATUS values")
+    if not (0 <= boot.find(lock) < boot.find("InterlockedExchange(&DevCtx->Removing, 0L)")
+            < boot.find(unlock) < boot.find("UkeWpssWifiBootStack(")):
+        raise RuntimeError("boot may clear Removing only under the poll lifecycle mutex")
     i_boot_call = boot.find("UkeWpssWifiBootStack")
     i_recheck = boot.find("UkeWpssWifiIsShutdownInProgress")
-    i_opened = boot.find("StackOpened = TRUE", i_recheck) if i_recheck >= 0 else -1
+    i_opened = boot.find("UkeWifiIndicateRadioStatus", i_recheck) if i_recheck >= 0 else -1
     i_mac = boot.find("UkeWpssWifiGetPermanentMac")
-    if not (0 <= i_boot_call < i_recheck < i_opened and i_recheck < i_mac):
-        raise RuntimeError("UkeWifiEnsureStackBooted must re-check shutdown/Removing after BootStack "
-                           "and before StackOpened/GetPermanentMac/StartPollThread")
+    i_poll = boot.find("UkeWifiEnsurePollThread")
+    i_ready = boot.find("UkeWpssWifiPublishReady")
+    if not (0 <= i_boot_call < i_recheck < i_mac < i_poll < i_ready < i_opened):
+        raise RuntimeError("Wi-Fi boot must re-check shutdown, start polling, then publish Ready")
+    publish = extract_c_function(drv, r"NTSTATUS\s+UkeWpssWifiPublishReady\s*\(")
+    if not 0 <= publish.find("UkeLifePublish") < publish.find("InterlockedExchange(&ctx->WifiIoReady, 1L)"):
+        raise RuntimeError("Only the current Starting generation may publish Online")
+    for action in ("Scan", "Connect", "CreatePort"):
+        handler = extract_c_function(cx, rf"static\s+VOID\s+UkeWifiHandleTask{action}\s*\(")
+        if "UkeWifiEnsureStackBooted" in handler or "UkeWpssWifiIsStackReady" not in handler:
+            raise RuntimeError(f"{action} must use online hardware without booting firmware")
     if "Removing" not in boot[i_boot_call:i_recheck]:
-        raise RuntimeError("UkeWifiEnsureStackBooted post-boot re-check does not include Removing")
+        raise RuntimeError("UkeWifiBootStack post-boot re-check does not include Removing")
 
     release_hw = extract_c_function(drv, r"static\s+NTSTATUS\s+UkeWpssEvtReleaseHardware\s*\(")
     i_wdi = release_hw.find("UkeWifiOnReleaseHardware")
@@ -477,7 +497,8 @@ def check_release_failsafe_semantics() -> None:
                            "poll thread could not be stopped")
 
     pil_boot = extract_c_function(pil, r"UINT32\s+UkePilBoot\s*\(")
-    if "UKE_SCM_PIL_PAS_SHUTDOWN" in pil_boot:
+    pil_image = extract_c_function(pil, r"UINT32\s+UkePilStartImage\s*\(")
+    if "UKE_SCM_PIL_PAS_SHUTDOWN" in pil_boot + pil_image:
         raise RuntimeError("UkePilBoot must not issue PAS_SHUTDOWN on the auth/reset failure path")
 
     pil_stop = extract_c_function(pil, r"UINT32\s+UkePilStop\s*\(")
@@ -486,6 +507,35 @@ def check_release_failsafe_semantics() -> None:
     if "UkeSmp2pInStateVisible" not in pil_stop:
         raise RuntimeError("UkePilStop does not require a visible pre-sample before accepting an edge")
 
+
+
+def check_command_completion_on_suspend() -> None:
+    cx = (ROOT / "src/uke_wpss_wificx.cpp").read_text(encoding="utf-8")
+    send = extract_c_function(cx, r"static\s+VOID\s+NTAPI\s+UkeWifiEvtSendCommand\s*\(")
+    queue = send.split("node->PendingRequest = SendRequest;", 1)[-1]
+    if "InsertTailList" not in queue or "WifiRequestComplete(SendRequest, STATUS_SUCCESS" in queue:
+        raise RuntimeError("Queued WDI commands must retain the original request")
+    worker = extract_c_function(cx, r"static\s+VOID\s+UkeWifiEvtCmdWorkItem\s*\(")
+    dequeue = worker.index("RemoveHeadList")
+    acknowledge = worker.index("WifiRequestComplete(request, STATUS_SUCCESS")
+    dispatch = worker.index("switch (node->MessageId)")
+    if not dequeue < acknowledge < dispatch:
+        raise RuntimeError("A WDI task must be dequeued before it can be acknowledged")
+    drain = extract_c_function(cx, r"static\s+VOID\s+UkeWifiDrainPendingCmds\s*\(")
+    if "WifiRequestComplete(node->PendingRequest, STATUS_CANCELLED" not in drain:
+        raise RuntimeError("Suspending must complete queued WDI requests with cancellation")
+    teardown = extract_c_function(cx, r"static\s+BOOLEAN\s+UkeWifiIsTeardown\s*\(")
+    for task in ("DISCONNECT", "DOT11_RESET", "DELETE_PORT", "CLOSE"):
+        if f"WDI_TASK_{task}" not in teardown:
+            raise RuntimeError(f"Suspend must keep the WDI teardown path for {task}")
+    if "UkeWifiIsTeardown(item->MessageId)" not in drain or "UkeWifiIsTeardown(msgId)" not in queue:
+        raise RuntimeError("Admission and suspend drain must share WDI teardown policy")
+    disc = extract_c_function(cx, r"static\s+NDIS_STATUS\s+UkeWifiDisconnectIfConnected\s*\(")
+    if not disc.index("UkeWifiClearConnectionState") < disc.index("UkeWmiDisconnectSta") < disc.index("UkeWifiIndicateDisassociation"):
+        raise RuntimeError("Clear peer state and finish teardown before notifying WiFiCx")
+    task = extract_c_function(cx, r"static\s+VOID\s+UkeWifiHandleTaskDisconnect\s*\(")
+    if task.index("UkeWifiDisconnectIfConnected") > task.index("WDI_INDICATION_DISCONNECT_COMPLETE"):
+        raise RuntimeError("Disassociation must precede DISCONNECT_COMPLETE")
 
 def check_baseline_bss_semantics() -> None:
     cx = (ROOT / "src/uke_wpss_wificx.cpp").read_text(encoding="utf-8")
@@ -506,6 +556,8 @@ def main() -> None:
     check_release_failsafe_semantics()
     print("RELEASE_FAILSAFE_CHECK=PASS")
     check_baseline_bss_semantics()
+    check_command_completion_on_suspend()
+    print("WDI_SUSPEND_COMPLETION_CHECK=PASS")
     for d in (OUT, OUT_X64, OUT_ARM64, OUT_PKG):
         d.mkdir(parents=True, exist_ok=True)
 

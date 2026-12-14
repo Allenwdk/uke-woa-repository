@@ -273,9 +273,15 @@ static void UkeQrtrOnGlinkRx(void *callbackCtx, const UINT8 *payload, UINT32 pay
         break;
 
     case UKE_QRTR_TYPE_BYE:
+        if (qrtr->DmsFound && hdr.SrcNodeId == qrtr->DmsNode) {
+            qrtr->DmsFound = 0U;
+        }
+        if (hdr.SrcNodeId != (qrtr->WlfwFound ? qrtr->WlfwNode : qrtr->RemoteNodeId)) {
+            break;
+        }
         qrtr->RemoteByeSeen = 1U;
         qrtr->WlfwFound     = 0U;
-        qrtr->DmsFound      = 0U;
+
         break;
 
     case UKE_QRTR_TYPE_NEW_SERVER:
@@ -291,6 +297,13 @@ static void UkeQrtrOnGlinkRx(void *callbackCtx, const UINT8 *payload, UINT32 pay
             if (svc == UKE_QMI_SVC_WLFW &&
                 qmiVer == UKE_QMI_WLFW_VERSION &&
                 qmiInst == UKE_QMI_WLFW_INSTANCE_WCN6750) {
+                /* A changed endpoint requires a fresh protocol session. */
+                if (qrtr->RemoteByeSeen || (qrtr->WlfwFound &&
+                    (node != qrtr->WlfwNode || port != qrtr->WlfwPort))) {
+                    qrtr->RemoteByeSeen = 1U;
+                    qrtr->WlfwFound = 0U;
+                    break;
+                }
                 qrtr->WlfwFound = 1U;
                 qrtr->WlfwNode  = node;
                 qrtr->WlfwPort  = port;
@@ -306,7 +319,15 @@ static void UkeQrtrOnGlinkRx(void *callbackCtx, const UINT8 *payload, UINT32 pay
         if (bodyLen >= UKE_QRTR_CTRL_PKT_SIZE) {
             UINT32 svc  = UkeRdLe32(body + 0x04U);
             UINT32 inst = UkeRdLe32(body + 0x08U);
-            if (svc == UKE_QMI_SVC_WLFW && inst == UKE_QMI_WLFW_QRTR_INSTANCE) {
+            UINT32 node = UkeRdLe32(body + 0x0CU);
+            UINT32 port = UkeRdLe32(body + 0x10U);
+            if (svc == UKE_QMI_SVC_DMS && inst == UKE_QMI_DMS_QRTR_INSTANCE &&
+                node == qrtr->DmsNode && port == qrtr->DmsPort) {
+                qrtr->DmsFound = 0U;
+            }
+            if (svc == UKE_QMI_SVC_WLFW && inst == UKE_QMI_WLFW_QRTR_INSTANCE &&
+                qrtr->WlfwFound && node == qrtr->WlfwNode && port == qrtr->WlfwPort) {
+                qrtr->RemoteByeSeen = 1U;
                 qrtr->WlfwFound = 0U;
             }
         }
@@ -372,8 +393,14 @@ UINT32 UkeQrtrPoll(UKE_QRTR_CTX *qrtr)
         return UKE_QMI_ERR_INVALID_PARAM;
     }
     err = UkeGlinkPollRx(qrtr->Glink);
+    if (err != UKE_QMI_OK) {
+        return err;
+    }
+    if (qrtr->RemoteByeSeen) {
+        return UKE_QMI_ERR_REMOTE_BYE;
+    }
     UkeQrtrFlushPendingResume(qrtr);
-    return err;
+    return UKE_QMI_OK;
 }
 
 UINT32 UkeQrtrSendData(
@@ -429,9 +456,9 @@ UINT32 UkeQrtrWaitForWlfw(UKE_QRTR_CTX *qrtr, UINT32 timeoutMs)
 
     deadlineUs = UkeGlinkNowUs(qrtr->Glink, fallbackUs) + ((UINT64)effMs * 1000ULL);
     for (;;) {
-        (void)UkeQrtrPoll(qrtr);
-        if (qrtr->RemoteByeSeen != 0U) {
-            return UKE_QMI_ERR_REMOTE_BYE;
+        UINT32 err = UkeQrtrPoll(qrtr);
+        if (err != UKE_QMI_OK) {
+            return err;
         }
         if (qrtr->WlfwFound != 0U) {
             return UKE_QMI_OK;

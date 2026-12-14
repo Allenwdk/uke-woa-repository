@@ -118,6 +118,9 @@ typedef struct _UKE_QTEE_MEMFS {
     UKE_QTEE_MEMFS_FILE Files[UKE_MEMFS_MAX_FILES];
     UKE_QTEE_MEMFS_FD   Fds[UKE_MEMFS_MAX_FDS];
 } UKE_QTEE_MEMFS;
+
+/* Open file descriptions belong to the old TA. Preserve the in-memory files. */
+void UkeQteeMemFsCloseSession(UKE_QTEE_MEMFS *fs);
 #define UKE_MINK_QSEECOM_LDR_OP_LOAD_REG  0U
 #define UKE_MINK_QSEECOM_LDR_OP_LOAD_BUF  1U
 #define UKE_MINK_QSEECOM_LDR_OP_LOOKUP_TA 2U

@@ -2168,6 +2168,11 @@ static void UkeWmiInvokePollTick(const UKE_WMI_CTX *ctx)
     }
 }
 
+static int UkeWmiScanQuiescing(const UKE_WMI_CTX *ctx)
+{
+    return ctx->Ops.ScanQuiescing != 0 && ctx->Ops.ScanQuiescing(ctx->Ops.UserCtx) != 0U;
+}
+
 static UINT32 UkeWmiWaitForFlag(
     UKE_WMI_CTX *ctx,
     const UINT32 *flagPtr,
@@ -2185,6 +2190,9 @@ static UINT32 UkeWmiWaitForFlag(
             return UKE_WMI_OK;
         }
         for (burst = 0U; burst < 16U; ++burst) {
+            if (UkeWmiScanQuiescing(ctx)) {
+                return UKE_WMI_ERR_SCAN_QUIESCED;
+            }
             if (UkeWmiPumpRxOnce(ctx) != UKE_CE_OK) {
                 break;
             }
@@ -2213,6 +2221,9 @@ static void UkeWmiDrainForMs(UKE_WMI_CTX *ctx, UINT32 durationMs)
 
     for (iter = 0U; iter < maxIter; ++iter) {
         UINT32 burst;
+        if (UkeWmiScanQuiescing(ctx)) {
+            return;
+        }
         for (burst = 0U; burst < 16U; ++burst) {
             if (UkeWmiPumpRxOnce(ctx) != UKE_CE_OK) {
                 break;
@@ -2654,10 +2665,6 @@ UINT32 UkeWmiInit(
  * Gate F3 Active / Passive Wi-Fi Scan (Spec 04 Sec.3.4 - 3.7)
  * ========================================================================= */
 
-static int UkeWmiScanQuiescing(const UKE_WMI_CTX *ctx)
-{
-    return ctx->Ops.ScanQuiescing != 0 && ctx->Ops.ScanQuiescing(ctx->Ops.UserCtx) != 0U;
-}
 
 UINT32 UkeWmiRunScan(
     UKE_WMI_CTX *ctx,
@@ -2885,11 +2892,18 @@ UINT32 UkeWmiRunScan(
 
     for (iter = 0U; iter < maxIter; ++iter) {
         UINT32 burst;
-        if (UkeWmiScanQuiescing(ctx)) {
-            /* Release the command worker and the control lock. The F2B owner
-             * stops the outstanding firmware scan using this same scan ID. */
+        UINT32 cancel = ctx->Ops.ScanQuiescing ? ctx->Ops.ScanQuiescing(ctx->Ops.UserCtx) : 0U;
+        if (cancel != 0U) {
+            /* In D0 the worker owns STOP_ONE. During a power transition
+             * F2B retains the outstanding ID and owns STOP_ALL instead. */
             UINT64 now = UkeWmiNowUs(ctx);
             ctx->ScanDurationMs = now >= startUs ? (UINT32)((now - startUs) / 1000ULL) : 0U;
+            if (cancel == UKE_WMI_CANCEL_TASK) {
+                rc = UkeWmiStopScan(ctx, 0U);
+                if (rc != UKE_WMI_OK) {
+                    return rc;
+                }
+            }
             return UKE_WMI_ERR_SCAN_QUIESCED;
         }
         for (burst = 0U; burst < 64U; ++burst) {
@@ -4928,6 +4942,9 @@ UINT32 UkeWmiDisconnectSta(
         return UKE_WMI_ERR_WDOG_FIRED;
     }
 
+    if (UkeWmiScanQuiescing(ctx)) {
+        return UKE_WMI_ERR_SCAN_QUIESCED;
+    }
     ctx->ConnectCaptureActive = 0U;
     UkeWmiEnsureValidMac(ctx);
 
@@ -4945,17 +4962,27 @@ UINT32 UkeWmiDisconnectSta(
     ctx->ConnectedChanFreqMhz = 0U;
 
     /* Stock wma_delete_peer_on_vdev_stop order: VDEV_STOP -> wait STOPPED -> PEER_DELETE -> wait PEER_DELETE_RESP (0x6003) -> VDEV_DOWN */
+    if (UkeWmiScanQuiescing(ctx)) {
+        return UKE_WMI_ERR_SCAN_QUIESCED;
+    }
     rc = UkeWmiSendVdevStop(ctx, vdevId);
     if (rc != UKE_WMI_OK) {
         return rc;
     }
-    (void)UkeWmiWaitVdevStopped(ctx, 1500U);
+    rc = UkeWmiWaitVdevStopped(ctx, 1500U);
+    if (rc != UKE_WMI_OK) {
+        return rc;
+    }
     ctx->PeerDeleteRespReceived = 0U;
     rc = UkeWmiSendPeerDelete(ctx, vdevId, bssid);
     if (rc != UKE_WMI_OK) {
         return rc;
     }
-    (void)UkeWmiWaitForFlag(ctx, &ctx->PeerDeleteRespReceived, 150U, UKE_WMI_OK);
+    /* PEER_DELETE_RESP is optional on this target. Cancellation is not. */
+    rc = UkeWmiWaitForFlag(ctx, &ctx->PeerDeleteRespReceived, 150U, UKE_WMI_OK);
+    if (rc != UKE_WMI_OK) {
+        return rc;
+    }
     UkeWmiDrainForMs(ctx, 20U);
-    return UkeWmiSendVdevDown(ctx, vdevId);
+    return UkeWmiScanQuiescing(ctx) ? UKE_WMI_ERR_SCAN_QUIESCED : UkeWmiSendVdevDown(ctx, vdevId);
 }

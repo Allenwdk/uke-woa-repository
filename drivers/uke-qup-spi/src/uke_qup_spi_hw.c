@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "uke_qup_spi_hw.h"
+#ifndef UKE_KERNEL_BUILD
+#include <string.h>
+#endif
 
 static const UKE_SPI_HW_CONFIG g_UkeSpiInstances[] = {
     /* QUPv3_0 SE4 -> SPI4 @ 0x00A90000 (NT36532 Touch), GPIO 16..19 func 1, 6mA, GSI SE=4 proto=1(SPI) */
@@ -665,4 +668,161 @@ int UkeSmmuDecodeGeometry(
         *outGlobalSize = globalSize;
     }
     return 1;
+}
+
+UKE_SPI_DMA_IRQ UkeSpiDmaSources(uke_u8 mode)
+{
+    UKE_SPI_DMA_IRQ sources = {0U, 0U, UKE_SPI_M_IRQ_ERROR_MASK};
+
+    if (mode != UKE_SPI_M_CMD_RX_ONLY) {
+        sources.Tx = UKE_SPI_DMA_IRQ_MASK;
+    }
+    if (mode != UKE_SPI_M_CMD_TX_ONLY) {
+        sources.Rx = UKE_SPI_DMA_IRQ_MASK;
+    } else {
+        sources.Master |= UKE_M_IRQ_CMD_DONE;
+    }
+    return sources;
+}
+
+uke_u32 UkeSpiDmaRoutes(const UKE_SPI_DMA_IRQ *sources)
+{
+    return (sources->Tx ? UKE_SE_IRQ_DMA_TX : 0U) |
+           (sources->Rx ? UKE_SE_IRQ_DMA_RX : 0U) |
+           (sources->Master ? UKE_SE_IRQ_MASTER : 0U);
+}
+
+UKE_SPI_DMA_RESULT UkeSpiDmaConsume(UKE_SPI_DMA_IRQ *sources, uke_u32 tx,
+                                    uke_u32 rx, uke_u32 master)
+{
+    tx &= sources->Tx;
+    rx &= sources->Rx;
+    master &= sources->Master;
+    if ((tx | rx | master) == 0U) {
+        return UkeSpiDmaNoSource;
+    }
+    if (((tx | rx) & UKE_SE_DMA_AHB_ERR) || (master & UKE_SPI_M_IRQ_ERROR_MASK)) {
+        sources->Tx = sources->Rx = sources->Master = 0U;
+        return UkeSpiDmaError;
+    }
+
+    if (tx & UKE_SE_DMA_DONE) {
+        sources->Tx = 0U;
+    }
+    if (rx & UKE_SE_DMA_DONE) {
+        sources->Rx = 0U;
+    }
+    sources->Master &= ~(master & UKE_M_IRQ_CMD_DONE);
+    if (sources->Tx || sources->Rx || (sources->Master & UKE_M_IRQ_CMD_DONE)) {
+        return UkeSpiDmaProgress;
+    }
+    sources->Master = 0U;
+    return UkeSpiDmaComplete;
+}
+
+UKE_SPI_DMA_RESULT UkeSpiDmaAtDeadline(UKE_SPI_DMA_IRQ pending, uke_u32 tx,
+                                       uke_u32 rx, uke_u32 master, uke_u32 geni)
+{
+    UKE_SPI_DMA_RESULT result = UkeSpiDmaConsume(&pending, tx, rx, master);
+    if (result == UkeSpiDmaComplete &&
+        (geni & UKE_GENI_STATUS_M_ACTIVE) != 0U) {
+        return UkeSpiDmaProgress;
+    }
+    return result;
+}
+
+/* The DMA allocation is noncached and can require natural alignment on
+ * ARM64. Each MDL starts at an independent offset. Read each source byte
+ * exactly once, without allowing a library copy to overread device memory.
+ * Only the ordinary RAM destination may be unaligned. */
+void UkeSpiCopyRx(uke_u8 *dst, const volatile uke_u8 *src, uke_u32 bytes)
+{
+    while (bytes && ((uintptr_t)src & (sizeof(uke_u64) - 1U))) {
+        *dst++ = *src++;
+        --bytes;
+    }
+    while (bytes >= 4U * sizeof(uke_u64)) {
+        const volatile uke_u64 *words = (const volatile uke_u64 *)src;
+        uke_u64 block[4];
+        block[0] = words[0];
+        block[1] = words[1];
+        block[2] = words[2];
+        block[3] = words[3];
+        memcpy(dst, block, sizeof(block));
+        src += sizeof(block);
+        dst += sizeof(block);
+        bytes -= (uke_u32)sizeof(block);
+    }
+    while (bytes >= sizeof(uke_u64)) {
+        uke_u64 word = *(const volatile uke_u64 *)src;
+        memcpy(dst, &word, sizeof(word));
+        src += sizeof(word);
+        dst += sizeof(word);
+        bytes -= (uke_u32)sizeof(word);
+    }
+    while (bytes) {
+        *dst++ = *src++;
+        --bytes;
+    }
+}
+
+void UkeSpiSequenceBegin(UKE_SPI_SEQUENCE *sequence, uke_u32 count)
+{
+    sequence->Phase = UkeSpiIdle;
+    sequence->CurSegment = 0U;
+    sequence->NumSegments = count;
+    sequence->Deadline = 0U;
+    sequence->TimerDue = 0U;
+    sequence->TransferStarted = 0;
+}
+
+void UkeSpiSequenceArm(UKE_SPI_SEQUENCE *sequence, UKE_SPI_PHASE phase,
+                       uke_u64 now, uke_u64 interval)
+{
+    sequence->Phase = phase;
+    sequence->Deadline = now + interval;
+    sequence->TimerDue = sequence->Deadline;
+    if (phase == UkeSpiRunning) {
+        sequence->TransferStarted = 1;
+    }
+}
+
+/* Relative times are in 100 ns. Allow one millisecond for setup and
+ * scheduling beyond the wire time. The original timeout remains absolute. */
+void UkeSpiSequenceSetDmaCheck(UKE_SPI_SEQUENCE *sequence, uke_u64 now,
+                               uke_u32 bytes, uke_u8 bitsPerWord, uke_u32 serialHz)
+{
+    const uke_u64 bits = (uke_u64)UkeSpiBytesToTransLen(bytes, bitsPerWord) * bitsPerWord;
+    const uke_u64 wire = (bits * 10000000ULL + serialHz - 1U) / serialHz;
+    const uke_u64 due = now + wire + 10000ULL;
+
+    if (due < sequence->Deadline) {
+        sequence->TimerDue = due;
+    }
+}
+
+UKE_SPI_TIMER_ACTION UkeSpiSequenceTimer(const UKE_SPI_SEQUENCE *sequence, uke_u64 now)
+{
+    if (sequence->Phase != UkeSpiRunning && sequence->Phase != UkeSpiDelay) {
+        return UkeSpiTimerIgnore;
+    }
+    if (now < sequence->TimerDue) {
+        return UkeSpiTimerRearm;
+    }
+    if (now < sequence->Deadline) {
+        return UkeSpiTimerCheckDma;
+    }
+    return sequence->Phase == UkeSpiDelay ? UkeSpiTimerLaunch : UkeSpiTimerExpire;
+}
+
+void UkeSpiSequenceEnd(UKE_SPI_SEQUENCE *sequence, int cancelPending, int failed)
+{
+    if (cancelPending) {
+        sequence->Phase = UkeSpiCancelPending;
+    } else if (failed && sequence->TransferStarted) {
+        /* Even between segments the previous command can be holding CS. */
+        sequence->Phase = UkeSpiRecovering;
+    } else {
+        sequence->Phase = UkeSpiIdle;
+    }
 }

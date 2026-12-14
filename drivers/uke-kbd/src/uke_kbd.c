@@ -17,9 +17,9 @@
 #define UKE_KBD_DEVAUTH_DATA_MAX          0x1000U
 #define UKE_KBD_DEVAUTH_CMD_CHALLENGE_GET 0x2008U
 #define UKE_KBD_DEVAUTH_CMD_TOKEN_OFFLINE 0x2020U
-#define UKE_KBD_AUTH_MIN_INTERVAL_100NS   (15ULL * 10000000ULL)
-#define UKE_KBD_AUTH_RETRY_INTERVAL_100NS (15ULL * 10000000ULL)
 #define UKE_KBD_AUTH_RETRY_MAX            10L
+#define UKE_KBD_AUTH_REPLY_100NS          (200ULL * 10000ULL)
+#define UKE_KBD_AUTH_MAX_FRAMES           16U
 
 #define UKE_KBD_POOL_TAG      'dbKU'
 #define UKE_KBD_IO_TIMEOUT_MS 1500U
@@ -118,7 +118,8 @@ typedef struct _UKE_KBD_CTX {
     volatile LONG   IsrCount;
     volatile LONG   InterruptEnableCount;
     volatile LONG   InterruptDisableCount;
-    volatile LONG   FwUploadAttempted;
+    UKE_KBD_FW_PHASE FwPhase; /* ReadLock, or quiesced D0 transition */
+    ULONG           FwAttempts;
     volatile LONG   VersionQueried;
     volatile LONG   HostInitDone;
     volatile LONG   NeedReactivate;
@@ -146,12 +147,8 @@ typedef struct _UKE_KBD_CTX {
     volatile LONG   InvalidFrameCount;
     volatile LONG   BootloaderSeen;
     volatile LONG   BootloaderFrameCount;
-    volatile LONG   BootloaderRetryPending;
-    volatile LONG   FwRetryInProgress;
+    volatile LONG64 FwRetryDue;
     volatile LONG   FwRetryAttemptCount;
-    volatile LONG   FwUploadDoneFlag;
-    volatile LONG   FwBootloaderDetected;
-    volatile LONG   FwActivationPending;
     volatile LONG   BootloaderConfirmed;
     volatile LONG   ActivationRetryPending;
     volatile LONG   ActivationRetryCount;
@@ -159,7 +156,7 @@ typedef struct _UKE_KBD_CTX {
     volatile LONG64 LastActivationRetryTick;
     uke_u64         LastBootloaderFrameTick;
     uke_u32         BootloaderFrameStreak;
-    volatile LONG64 LastFwRetryTick;
+    ULONGLONG       LastFwRetryTick; /* ReadLock */
     volatile LONG   HealthStallTicks;      /* legacy name: mirrors Health.InputStallTicks */
     volatile LONG   InputStallTicks;       /* consecutive 1 Hz samples without VHF input */
     volatile LONG   WatchdogTriggerCount;
@@ -193,6 +190,9 @@ typedef struct _UKE_KBD_CTX {
     LONG            LastProbeReadStatus;
     volatile LONG64 LastInputTick;         /* 100 ns interrupt time of the newest VHF input */
     volatile LONG64 LastProbeSentTick;     /* completed-write time of the outstanding probe */
+    PVOID           DisplayStateRegistration;
+    volatile LONG   DisplayOff;
+    volatile LONG64 DisplayWakeTick;
     volatile LONG64 LastLinkActivityTick; /* 100 ns interrupt time of the newest frame or ISR */
     volatile LONG64 IdleAuthLostSince;    /* first missing Auth bit, in interrupt time */
     volatile LONG   IdleRecoveryPending;  /* a gated recovery attempt is in flight */
@@ -269,6 +269,8 @@ typedef struct _UKE_KBD_CTX {
     volatile LONG          AuthRequestCount;
     ULONG                  LastAuthStep;
     ULONG                  LastAuthStep5Reply;
+    volatile LONG          PogoStatusGeneration; /* Advances on each actual A2 */
+    KEVENT                 AuthRxEvent;
     NTSTATUS               LastAuthStatus;
     INT32                  LastAuthTaStatus;
     ULONG                  AuthKeyMeta1Dw;
@@ -527,30 +529,40 @@ static VOID UkeKbdSampleGpioStatusPin(_In_ PUKE_KBD_CTX Ctx)
     }
 }
 
-static VOID UkeKbdPulseResetPin(PUKE_KBD_CTX Ctx)
+static NTSTATUS UkeKbdPulseResetPin(PUKE_KBD_CTX Ctx)
 {
     LARGE_INTEGER delay;
     NTSTATUS status;
 
     if (Ctx->GpioOutTarget == NULL) {
-        return;
+        return STATUS_DEVICE_NOT_READY;
     }
 
     /* Nanosic_GPIO_register: reset=0,sleep=0 (2ms) -> reset=1 (500ms) -> sleep=1 (50ms). */
     status = UkeKbdWriteGpioOutPins(Ctx, 0x00U);
     UkeKbdWriteParamDword(L"GpioOutLowStatus", (ULONG)status);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
     delay.QuadPart = -20000LL; /* 2 ms */
     KeDelayExecutionThread(KernelMode, FALSE, &delay);
 
     status = UkeKbdWriteGpioOutPins(Ctx, 0x02U);
     UkeKbdWriteParamDword(L"GpioOutMidStatus", (ULONG)status);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
     delay.QuadPart = -5000000LL; /* 500 ms */
     KeDelayExecutionThread(KernelMode, FALSE, &delay);
 
     status = UkeKbdWriteGpioOutPins(Ctx, 0x03U);
     UkeKbdWriteParamDword(L"GpioOutStatus", (ULONG)status);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
     delay.QuadPart = -500000LL; /* 50 ms */
     KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    return status;
 }
 
 static VOID UkeKbdRecordConsHist(_In_ PUKE_KBD_CTX Ctx, _In_ ULONG Usage)
@@ -675,6 +687,7 @@ static VOID UkeKbdTriggerBacklightAction(_In_ PUKE_KBD_CTX Ctx, _In_ uke_u8 BtnM
 
 static VOID UkeKbdClearIdleState(_In_ PUKE_KBD_CTX Ctx)
 {
+    InterlockedExchange64(&Ctx->DisplayWakeTick, 0);
     InterlockedExchange64(&Ctx->IdleAuthLostSince, 0);
     InterlockedExchange(&Ctx->IdleRecoveryPending, 0);
     InterlockedExchange(&Ctx->IdleRecoveryFinished, 0);
@@ -791,7 +804,10 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
         }
 
         if (confirmed) {
-            InterlockedExchange(&Ctx->BootloaderRetryPending, 1);
+            /* Confirmed runtime ROM reports are rate limited. A D0 upload
+             * failure uses a separate, bounded reset sequence. */
+            ULONGLONG due = Ctx->LastFwRetryTick + UKE_KBD_FW_RETRY_INTERVAL_100NS;
+            (void)InterlockedCompareExchange64(&Ctx->FwRetryDue, (LONG64)due, 0);
             if (InterlockedCompareExchange(&Ctx->BootloaderConfirmed, 1, 0) == 0) {
                 UkeKbdWriteParamDword(L"BootloaderConfirmed", 1U);
                 UkeKbdRecordDiagSubStep(UKE_KBD_DIAG_SUB_BOOTLOADER_SEEN, STATUS_SUCCESS);
@@ -1016,6 +1032,7 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
 
     if (vendorInfo.HasPogoStatus) {
         BOOLEAN nowConn = (vendorInfo.Connected != 0U);
+        InterlockedIncrement(&Ctx->PogoStatusGeneration);
         if (InterlockedCompareExchange(&Ctx->ProbeOutstanding, 0, 0) != 0 &&
             InterlockedCompareExchange64(&Ctx->LastProbeSentTick, 0, 0) != 0 &&
             InterlockedCompareExchange(&Ctx->ProbeStatusSeen, 1, 0) == 0) {
@@ -1039,6 +1056,7 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
          * Authenticated Pad 7 firmware reports PogoRawStatus=0x27 (Connected=1, PogoOk=1, Auth=1, Power=1).
          */
         if (!nowConn) {
+            InterlockedExchange(&Ctx->AuthPending, 0);
             InterlockedExchange(&Ctx->AuthCompleted, 0);
             InterlockedExchange(&Ctx->AuthRetryCount, 0);
             UkeKbdReleaseLostInput(Ctx);
@@ -1195,7 +1213,6 @@ static VOID UkeKbdResetHealthProbeState(_In_ PUKE_KBD_CTX Ctx)
 
 static VOID UkeKbdSleepMs(_In_ ULONG Millis);
 static VOID UkeKbdQueryFirmwareVersion(_In_ PUKE_KBD_CTX Ctx);
-static VOID UkeKbdTryBootloaderFirmwareUpload(_In_ PUKE_KBD_CTX Ctx);
 static NTSTATUS UkeKbdSendHostCmd1(
     _In_ PUKE_KBD_CTX Ctx,
     _In_ uke_u8 Dst,
@@ -1336,11 +1353,82 @@ Cleanup:
 }
 
 /*
+ * The passive GPIO ISR signals AuthRxEvent while ReadLock is held by this
+ * worker. IrqPending and the active-low line are authoritative, not the
+ * wake-up itself. A missed edge is covered by the GPIO guard and one final
+ * pin check at the deadline. Non-auth input is dispatched in arrival order.
+ */
+static NTSTATUS UkeKbdWaitAuthFrame(_In_ PUKE_KBD_CTX Ctx, _In_ ULONGLONG Deadline)
+{
+    LARGE_INTEGER timeout;
+    ULONGLONG now;
+    NTSTATUS status;
+    for (;;) {
+        KeClearEvent(&Ctx->AuthRxEvent);
+        if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
+            return STATUS_CANCELLED;
+        }
+        if (InterlockedExchange(&Ctx->IrqPending, 0) != 0 ||
+            (Ctx->TlmmPin116 != NULL && (READ_REGISTER_ULONG(&Ctx->TlmmPin116[1U]) & 1U) == 0U)) {
+            return UkeKbdReadAndDispatchOnce(Ctx);
+        }
+        now = KeQueryInterruptTime();
+        if (now >= Deadline) {
+            return STATUS_IO_TIMEOUT;
+        }
+        timeout.QuadPart = -(LONGLONG)(Deadline - now);
+        status = KeWaitForSingleObject(&Ctx->AuthRxEvent, Executive, KernelMode, FALSE, &timeout);
+        if (status != STATUS_SUCCESS && status != STATUS_TIMEOUT) {
+            return status;
+        }
+    }
+}
+
+typedef enum _UKE_KBD_AUTH_REPLY {
+    UkeKbdAuthStartReply,
+    UkeKbdAuthChallengeReply,
+    UkeKbdAuthPogoReply
+} UKE_KBD_AUTH_REPLY;
+
+static NTSTATUS UkeKbdWaitAuthReply(_In_ PUKE_KBD_CTX Ctx, _In_ UKE_KBD_AUTH_REPLY Reply,
+                                    _In_ ULONG PriorStatusGeneration, _In_ LONG RequestGeneration)
+{
+    ULONGLONG deadline = KeQueryInterruptTime() + UKE_KBD_AUTH_REPLY_100NS;
+    for (ULONG n = 0U; n < UKE_KBD_AUTH_MAX_FRAMES; ++n) {
+        NTSTATUS status = UkeKbdWaitAuthFrame(Ctx, deadline);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        if (!Ctx->DeviceReady) {
+            return STATUS_CANCELLED;
+        }
+        if (Ctx->ReauthRequestCount != RequestGeneration) {
+            /* A new explicit INIT/REAUTH supersedes this handshake, even in
+             * a frame which also carries an authenticated Pogo status. */
+            return STATUS_CANCELLED;
+        }
+        if (!Ctx->PogoConnected) {
+            return STATUS_DEVICE_NOT_CONNECTED;
+        }
+        if ((Reply == UkeKbdAuthStartReply && Ctx->AuthStartRsp.Valid) ||
+            (Reply == UkeKbdAuthChallengeReply && Ctx->AuthStep3Rsp.Valid) ||
+            (Reply == UkeKbdAuthPogoReply && UkeKbdFreshAuthStatus(
+                PriorStatusGeneration, (ULONG)Ctx->PogoStatusGeneration, Ctx->LastPogoRawStatus))) {
+            return STATUS_SUCCESS;
+        }
+        if (KeQueryInterruptTime() >= deadline) {
+            break;
+        }
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+/*
  * Clean-room 5-step Pogo keyboard mutual authentication executed under ReadLock
  * at PASSIVE_LEVEL. Calls standalone uke_qtee (\DosDevices\UkeQtee) for DevAuth
  * TA challenge (0x2008) and offline token (0x2020) generation.
  */
-static VOID UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
+static BOOLEAN UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
 {
     static const char kHex[] = "0123456789abcdef";
     ULONGLONG now;
@@ -1348,7 +1436,8 @@ static VOID UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
     NTSTATUS st;
     INT32 taSt = 0;
     ULONG outLen = 0U;
-    ULONG poll;
+    ULONG priorStatusGeneration;
+    LONG requestGeneration;
     uke_u8 chalArg[16];
     uke_u8 hostChal[16];
     uke_u8 tokIn[56];
@@ -1356,18 +1445,16 @@ static VOID UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
     uke_u8 keyMeta[4];
     ULONG i;
 
-    if (Ctx->SpbTarget == NULL || !Ctx->VhfStarted ||
-        InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0 ||
-        InterlockedCompareExchange(&Ctx->HostInitDone, 0, 0) == 0) {
-        return;
-    }
-
     now = KeQueryInterruptTime();
     lastTick = InterlockedCompareExchange64(&Ctx->LastAuthTick, 0, 0);
-    if (lastTick != 0LL && now >= (ULONGLONG)lastTick &&
-        (now - (ULONGLONG)lastTick) < UKE_KBD_AUTH_MIN_INTERVAL_100NS) {
-        return;
+    if (Ctx->SpbTarget == NULL || !Ctx->VhfStarted || !Ctx->DeviceReady || !Ctx->HostInitDone ||
+        !Ctx->PogoConnected || Ctx->TabletHallActive || Ctx->AuthCompleted ||
+        !UkeKbdAuthDue((ULONGLONG)lastTick, now) ||
+        InterlockedExchange(&Ctx->AuthPending, 0) == 0) {
+        return FALSE;
     }
+    requestGeneration = Ctx->ReauthRequestCount;
+    Ctx->LastAuthStep5Reply = 0U;
     InterlockedExchange64(&Ctx->LastAuthTick, (LONG64)now);
     InterlockedIncrement(&Ctx->AuthAttempts);
 
@@ -1382,12 +1469,8 @@ static VOID UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
     if (!NT_SUCCESS(st)) {
         goto Fail;
     }
-    for (poll = 0U; poll < 8U && Ctx->AuthStartRsp.Valid == 0U; ++poll) {
-        UkeKbdSleepMs(25U);
-        (void)UkeKbdReadAndDispatchOnce(Ctx);
-    }
-    if (Ctx->AuthStartRsp.Valid == 0U) {
-        st = STATUS_IO_TIMEOUT;
+    st = UkeKbdWaitAuthReply(Ctx, UkeKbdAuthStartReply, 0U, requestGeneration);
+    if (!NT_SUCCESS(st)) {
         goto Fail;
     }
     Ctx->AuthKeyMeta1Dw = ((ULONG)Ctx->AuthStartRsp.KeyMeta1[0]) |
@@ -1415,7 +1498,11 @@ static VOID UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
         hostChal, sizeof(hostChal), &outLen, &taSt
     );
     Ctx->LastAuthTaStatus = taSt;
-    if (!NT_SUCCESS(st) || outLen < 16U) {
+    if (!NT_SUCCESS(st)) {
+        goto Fail;
+    }
+    if (outLen < 16U) {
+        st = STATUS_DEVICE_PROTOCOL_ERROR;
         goto Fail;
     }
 
@@ -1430,25 +1517,15 @@ static VOID UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
     if (!NT_SUCCESS(st)) {
         goto Fail;
     }
-    for (poll = 0U; poll < 8U && Ctx->AuthStep3Rsp.Valid == 0U; ++poll) {
-        UkeKbdSleepMs(25U);
-        (void)UkeKbdReadAndDispatchOnce(Ctx);
-    }
-    if (Ctx->AuthStep3Rsp.Valid == 0U) {
-        st = STATUS_IO_TIMEOUT;
+    st = UkeKbdWaitAuthReply(Ctx, UkeKbdAuthChallengeReply, 0U, requestGeneration);
+    if (!NT_SUCCESS(st)) {
         goto Fail;
     }
     if (Ctx->AuthStep3Rsp.HasKbdChallenge == 0U) {
-        /* Legacy 16-byte single-way auth response: no Step 4/5 required */
+        /* Legacy 16-byte single-way auth skips the token exchange but must
+         * still report a fresh authenticated status. */
         Ctx->LastAuthStep = 5U;
-        Ctx->LastAuthStatus = STATUS_SUCCESS;
-        InterlockedExchange(&Ctx->AuthCompleted, 1);
-        Ctx->LastPogoRawStatus = UkeKbdStatusAfterAuth(Ctx->LastPogoRawStatus);
-        InterlockedExchange64(&Ctx->IdleAuthLostSince, 0);
-        InterlockedExchange(&Ctx->AuthRetryCount, 0);
-        InterlockedIncrement(&Ctx->AuthSuccessCount);
-        UkeKbdMarkDiagDirty(Ctx);
-        return;
+        goto Confirm;
     }
 
     /* Step 4: Compute 16-byte hostToken via standalone uke_qtee devauth TA offline key (0x2020) */
@@ -1469,13 +1546,16 @@ static VOID UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
         hostTok, sizeof(hostTok), &outLen, &taSt
     );
     Ctx->LastAuthTaStatus = taSt;
-    if (!NT_SUCCESS(st) || outLen < 16U) {
+    if (!NT_SUCCESS(st)) {
+        goto Fail;
+    }
+    if (outLen < 16U) {
+        st = STATUS_DEVICE_PROTOCOL_ERROR;
         goto Fail;
     }
 
     /* Step 5: Send AUTH_STEP5 (0x33, hostToken[16]) back to keyboard */
     Ctx->LastAuthStep = 5U;
-    Ctx->LastAuthStep5Reply = 0U;
     if (!UkeKbdBuildAuthStep5Cmd(hostTok, Ctx->CmdWriteBuf, sizeof(Ctx->CmdWriteBuf))) {
         st = STATUS_INVALID_PARAMETER;
         goto Fail;
@@ -1484,34 +1564,43 @@ static VOID UkeKbdRunMutualAuth(_In_ PUKE_KBD_CTX Ctx)
     if (!NT_SUCCESS(st)) {
         goto Fail;
     }
-    for (poll = 0U; poll < 8U && Ctx->LastAuthStep5Reply == 0U; ++poll) {
-        UkeKbdSleepMs(25U);
-        (void)UkeKbdReadAndDispatchOnce(Ctx);
+Confirm:
+    /*
+     * The 803 need not send a standalone 0x33 acknowledgement. Ask for a
+     * fresh A2 and require Connected + Auth. A cached 0x27 from a previous
+     * handshake, or an empty 0x57 frame, cannot complete this attempt.
+     */
+    priorStatusGeneration = (ULONG)Ctx->PogoStatusGeneration;
+    st = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0xA1U, 0x01U);
+    if (!NT_SUCCESS(st)) {
+        goto Fail;
     }
-    /* Query Pogo status (0xA1 -> 0xA2) to refresh PogoRawStatus (expect 0x27 with Auth bit2=1). */
-    if (NT_SUCCESS(UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0xA1U, 0x01U))) {
-        UkeKbdSleepMs(25U);
-        (void)UkeKbdReadAndDispatchOnce(Ctx);
-        if ((Ctx->LastPogoRawStatus & 0x04U) == 0U) {
-            UkeKbdSleepMs(25U);
-            (void)UkeKbdReadAndDispatchOnce(Ctx);
-        }
+    st = UkeKbdWaitAuthReply(Ctx, UkeKbdAuthPogoReply, priorStatusGeneration, requestGeneration);
+    if (!NT_SUCCESS(st)) {
+        goto Fail;
     }
 
     Ctx->LastAuthStatus = STATUS_SUCCESS;
     InterlockedExchange(&Ctx->AuthCompleted, 1);
-    Ctx->LastPogoRawStatus = UkeKbdStatusAfterAuth(Ctx->LastPogoRawStatus);
+    /* The reader owns all explicit 0x24 requests. Only a coalesced timer
+     * retry or keepalive can still be pending on this successful path. */
+    InterlockedExchange(&Ctx->AuthPending, 0);
     InterlockedExchange64(&Ctx->IdleAuthLostSince, 0);
     InterlockedExchange(&Ctx->AuthRetryCount, 0);
     InterlockedIncrement(&Ctx->AuthSuccessCount);
     UkeKbdMarkDiagDirty(Ctx);
-    return;
+    return TRUE;
 
 Fail:
     Ctx->LastAuthStatus = st;
+    if (st == STATUS_CANCELLED || st == STATUS_DEVICE_NOT_CONNECTED) {
+        UkeKbdMarkDiagDirty(Ctx);
+        return FALSE;
+    }
     InterlockedIncrement(&Ctx->AuthFailCount);
     InterlockedIncrement(&Ctx->AuthRetryCount);
     UkeKbdMarkDiagDirty(Ctx);
+    return TRUE;
 }
 
 static NTSTATUS UkeKbdSendHostCmd1(
@@ -1768,11 +1857,20 @@ static NTSTATUS UkeKbdBootWriteRaw(_In_ PUKE_KBD_CTX Ctx, _In_reads_(Len) const 
     if (Ctx->SpbTarget == NULL || Buf == NULL || Len == 0U) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
+        return STATUS_CANCELLED;
+    }
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&writeDesc, (PVOID)Buf, Len);
     UkeKbdInitTimeoutOpts(&reqOpts);
     status = WdfIoTargetSendWriteSynchronously(Ctx->SpbTarget, NULL, &writeDesc, NULL, &reqOpts, &written);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (!UkeKbdBootTransferComplete(written, Len)) {
+        return STATUS_DEVICE_DATA_ERROR;
+    }
     UkeKbdSleepMs(3U);
-    return status;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS UkeKbdBootWriteCmd1(_In_ PUKE_KBD_CTX Ctx, _In_ uke_u8 Cmd)
@@ -1794,6 +1892,9 @@ static NTSTATUS UkeKbdBootRead1(_In_ PUKE_KBD_CTX Ctx, _Out_ uke_u8 *OutByte)
     NTSTATUS status;
 
     *OutByte = 0U;
+    if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
+        return STATUS_CANCELLED;
+    }
     if (Ctx->SpbTarget == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
@@ -1805,6 +1906,9 @@ static NTSTATUS UkeKbdBootRead1(_In_ PUKE_KBD_CTX Ctx, _Out_ uke_u8 *OutByte)
     UkeKbdInitTimeoutOpts(&reqOpts);
     status = WdfIoTargetSendIoctlSynchronously(Ctx->SpbTarget, NULL, IOCTL_SPB_EXECUTE_SEQUENCE, &inDesc, NULL, &reqOpts, &done);
     if (NT_SUCCESS(status)) {
+        if (!UkeKbdBootTransferComplete(done, sizeof(prefix) + sizeof(rx))) {
+            return STATUS_DEVICE_DATA_ERROR;
+        }
         *OutByte = rx;
     }
     return status;
@@ -1873,11 +1977,23 @@ static NTSTATUS UkeKbdLoadFirmwareFile(
     return STATUS_SUCCESS;
 }
 
-static VOID UkeKbdTryBootloaderFirmwareUpload(_In_ PUKE_KBD_CTX Ctx)
+static NTSTATUS UkeKbdBootReadStatus(_In_ PUKE_KBD_CTX Ctx, _In_ PCWSTR Name)
+{
+    uke_u8 value = 0U;
+    NTSTATUS status = UkeKbdBootWriteCmd1(Ctx, UKE_KBD_BOOT_CMD_STATUS);
+    if (NT_SUCCESS(status)) {
+        status = UkeKbdBootRead1(Ctx, &value);
+        if (NT_SUCCESS(status)) {
+            UkeKbdWriteParamDword(Name, value);
+        }
+    }
+    return status;
+}
+
+static NTSTATUS UkeKbdTryBootloaderFirmwareUpload(_In_ PUKE_KBD_CTX Ctx)
 {
     static const WCHAR kFwPath[] = L"\\SystemRoot\\System32\\drivers\\uke_nanosic_fw.bin";
     uke_u8 bootId = 0U;
-    uke_u8 bootSt = 0U;
     uke_u8 *fwBuf = NULL;
     ULONG fwLen = 0U;
     const uke_u8 *imgSlice = NULL;
@@ -1887,12 +2003,10 @@ static VOID UkeKbdTryBootloaderFirmwareUpload(_In_ PUKE_KBD_CTX Ctx)
     NTSTATUS status;
 
     if (Ctx->SpbTarget == NULL || InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
-        return;
+        return STATUS_CANCELLED;
     }
 
-    InterlockedExchange(&Ctx->FwUploadDoneFlag, 0);
-    InterlockedExchange(&Ctx->FwBootloaderDetected, 0);
-
+    UkeKbdWriteParamDword(L"FwChunksSent", 0U);
     /* Probe Nanosic 803 ROM bootloader ID (0x5C, 0x04 -> expect 0xC8). */
     status = UkeKbdBootWriteCmd1(Ctx, UKE_KBD_BOOT_CMD_READ_ID);
     if (NT_SUCCESS(status)) {
@@ -1900,48 +2014,51 @@ static VOID UkeKbdTryBootloaderFirmwareUpload(_In_ PUKE_KBD_CTX Ctx)
     }
     UkeKbdWriteParamDword(L"BootIdStatus", (ULONG)status);
     UkeKbdWriteParamDword(L"BootId", (ULONG)bootId);
-    if (!NT_SUCCESS(status) || bootId != UKE_KBD_BOOT_EXPECTED_ID) {
-        UkeKbdWriteParamDword(L"FwUploadDone", 0U);
-        return;
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
-    InterlockedExchange(&Ctx->FwBootloaderDetected, 1);
+    if (bootId != UKE_KBD_BOOT_EXPECTED_ID) {
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
 
     status = UkeKbdLoadFirmwareFile(kFwPath, &fwBuf, &fwLen);
     UkeKbdWriteParamDword(L"FwFileStatus", (ULONG)status);
     UkeKbdWriteParamDword(L"FwFileBytes", fwLen);
-    if (!NT_SUCCESS(status) || fwBuf == NULL) {
-        return;
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     if (!UkeKbdValidateFwImage(fwBuf, fwLen, &imgSlice, &binLen)) {
         UkeKbdWriteParamDword(L"FwValidateOk", 0U);
         ExFreePoolWithTag(fwBuf, UKE_KBD_POOL_TAG);
-        return;
+        return STATUS_INVALID_IMAGE_FORMAT;
     }
     UkeKbdWriteParamDword(L"FwValidateOk", 1U);
     UkeKbdWriteParamDword(L"FwBinBytes", binLen);
 
     /* Read pre-header status (0x05). */
-    if (NT_SUCCESS(UkeKbdBootWriteCmd1(Ctx, UKE_KBD_BOOT_CMD_STATUS)) &&
-        NT_SUCCESS(UkeKbdBootRead1(Ctx, &bootSt))) {
-        UkeKbdWriteParamDword(L"BootStatusPre", (ULONG)bootSt);
+    status = UkeKbdBootReadStatus(Ctx, L"BootStatusPre");
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(fwBuf, UKE_KBD_POOL_TAG);
+        return status;
     }
 
     /* Send 66-byte header command (0x5C + 0x06 + header + checksums). */
     if (!UkeKbdBuildBootHeaderPkt(imgSlice, binLen, Ctx->BootPktBuf, sizeof(Ctx->BootPktBuf))) {
         ExFreePoolWithTag(fwBuf, UKE_KBD_POOL_TAG);
-        return;
+        return STATUS_INVALID_PARAMETER;
     }
     status = UkeKbdBootWriteRaw(Ctx, Ctx->BootPktBuf, UKE_KBD_BOOT_HDR_I2C_LEN);
     UkeKbdWriteParamDword(L"FwHeaderStatus", (ULONG)status);
     if (!NT_SUCCESS(status)) {
         ExFreePoolWithTag(fwBuf, UKE_KBD_POOL_TAG);
-        return;
+        return status;
     }
 
-    if (NT_SUCCESS(UkeKbdBootWriteCmd1(Ctx, UKE_KBD_BOOT_CMD_STATUS)) &&
-        NT_SUCCESS(UkeKbdBootRead1(Ctx, &bootSt))) {
-        UkeKbdWriteParamDword(L"BootStatusPostHdr", (ULONG)bootSt);
+    status = UkeKbdBootReadStatus(Ctx, L"BootStatusPostHdr");
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(fwBuf, UKE_KBD_POOL_TAG);
+        return status;
     }
 
     /* Stream firmware payload in 513-byte I2C packets (0x5C + 0x07 + BE32 off + BE32 len + <=503B data). */
@@ -1972,78 +2089,134 @@ static VOID UkeKbdTryBootloaderFirmwareUpload(_In_ PUKE_KBD_CTX Ctx)
     UkeKbdWriteParamDword(L"FwChunksSent", chunksSent);
     ExFreePoolWithTag(fwBuf, UKE_KBD_POOL_TAG);
     if (!NT_SUCCESS(status)) {
-        return;
+        return status;
     }
 
     /* Finish (0x08) -> read status (0x05) -> Start application firmware (0x09). */
     status = UkeKbdBootWriteCmd1(Ctx, UKE_KBD_BOOT_CMD_FINISH);
     if (NT_SUCCESS(status)) {
-        if (NT_SUCCESS(UkeKbdBootWriteCmd1(Ctx, UKE_KBD_BOOT_CMD_STATUS)) &&
-            NT_SUCCESS(UkeKbdBootRead1(Ctx, &bootSt))) {
-            UkeKbdWriteParamDword(L"BootStatusPostBin", (ULONG)bootSt);
-        }
+        status = UkeKbdBootReadStatus(Ctx, L"BootStatusPostBin");
+    }
+    if (NT_SUCCESS(status)) {
         status = UkeKbdBootWriteCmd1(Ctx, UKE_KBD_BOOT_CMD_START);
     }
     UkeKbdWriteParamDword(L"FwStartStatus", (ULONG)status);
     if (NT_SUCCESS(status)) {
         UkeKbdSleepMs(120U);
         UkeKbdSampleGpioStatusPin(Ctx);
-        UkeKbdWriteParamDword(L"FwUploadDone", 1U);
-        InterlockedExchange(&Ctx->FwUploadDoneFlag, 1);
-        /* The rebooted MCU runs application firmware: activation must re-run. */
-        InterlockedExchange(&Ctx->FwActivationPending, 1);
     }
+    return status;
 }
 
-/*
- * One bootloader upload attempt. If the MCU answered as a bootloader but the
- * upload did not complete, re-arm the pending flag so the 1 Hz pump can retry
- * after the 30 s rate limit. If it is not in bootloader mode, clear the retry:
- * a later 0x5C frame will arm it again.
- */
-static BOOLEAN UkeKbdRunBootloaderUploadAttempt(_In_ PUKE_KBD_CTX Ctx)
+static ULONGLONG UkeKbdGetSilenceOrigin(_In_ PUKE_KBD_CTX Ctx)
 {
-    UkeKbdTryBootloaderFirmwareUpload(Ctx);
-    if (InterlockedCompareExchange(&Ctx->FwUploadDoneFlag, 0, 0) == 0 &&
-        InterlockedCompareExchange(&Ctx->FwBootloaderDetected, 0, 0) != 0) {
-        InterlockedExchange(&Ctx->BootloaderRetryPending, 1);
+    LONG64 wake = InterlockedCompareExchange64(&Ctx->DisplayWakeTick, 0, 0);
+    LONG64 last = InterlockedCompareExchange64(&Ctx->LastLinkActivityTick, 0, 0);
+    return UkeKbdSilenceOrigin(
+        InterlockedCompareExchange(&Ctx->AuthCompleted, 0, 0) != 0,
+        (ULONGLONG)last, (ULONGLONG)wake);
+}
+
+/* Called by the passive reader with ReadLock held. The timer may have
+ * queued this request before a detach, authentication or posture change. */
+static BOOLEAN UkeKbdTakeIdleReset(_In_ PUKE_KBD_CTX Ctx, _In_ ULONGLONG Now)
+{
+    ULONG quiet;
+    ULONG lost;
+    if (InterlockedExchange(&Ctx->IdleResetPending, 0) == 0) {
+        return FALSE;
+    }
+    quiet = UkeKbdElapsedSeconds(UkeKbdGetSilenceOrigin(Ctx), Now);
+    lost = UkeKbdElapsedSeconds((ULONGLONG)InterlockedCompareExchange64(
+        &Ctx->IdleAuthLostSince, 0, 0), Now);
+    if (!Ctx->DeviceReady || Ctx->TabletHallActive || Ctx->AuthCompleted ||
+        !Ctx->IdleRecoveryPending || Ctx->GpioOutTarget == NULL ||
+        UkeKbdIdleRecoveryArmed(Ctx->PogoConnected, Ctx->HostInitDone,
+            (Ctx->LastPogoRawStatus & 4U) == 0U, quiet, lost) != UKE_KBD_IDLE_REC_ARM) {
+        UkeKbdClearIdleState(Ctx);
         return FALSE;
     }
     return TRUE;
 }
 
-/*
- * Re-run the ROM-bootloader firmware upload at most once per 30 s. The pending
- * flag is set by UkeKbdReadAndDispatchOnce when a 0x5C frame is seen; the actual
- * upload stays on the passive-level ReadWorkItem path (same as the one-shot
- * per-D0Entry attempt) and is serialized by FwRetryInProgress.
- */
-static BOOLEAN UkeKbdMaybeRetryBootloaderUpload(_In_ PUKE_KBD_CTX Ctx)
+/* Called under ReadLock. Timer and IRQ callbacks only queue this worker.
+ * A transport error can leave the MCU halfway through a 513-byte write.
+ * Reset both GPIOs before replaying from byte zero, never issue HID commands
+ * to a partial image. Only a new D0 entry can restart an exhausted budget. */
+static BOOLEAN UkeKbdEnsureFirmware(_In_ PUKE_KBD_CTX Ctx)
 {
-    ULONGLONG now;
-    LONG64 last;
-    BOOLEAN noRetryNeeded;
+    LONG64 due = InterlockedCompareExchange64(&Ctx->FwRetryDue, 0, 0);
+    NTSTATUS status;
+    BOOLEAN retryable;
 
-    if (InterlockedCompareExchange(&Ctx->BootloaderRetryPending, 0, 0) == 0) {
-        return TRUE;
+    if (Ctx->FwPhase == UkeKbdFwStopped || !Ctx->DeviceReady) {
+        return FALSE;
     }
-
-    now = KeQueryInterruptTime();
-    last = InterlockedCompareExchange64(&Ctx->LastFwRetryTick, 0, 0);
-    if (last != 0 && (now - (ULONGLONG)last) < UKE_KBD_FW_RETRY_INTERVAL_100NS) {
+    if (Ctx->FwPhase == UkeKbdFwRunning) {
+        ULONGLONG now = KeQueryInterruptTime();
+        BOOLEAN idleReset = UkeKbdTakeIdleReset(Ctx, now);
+        Ctx->FwPhase = UkeKbdRunningFirmwareAction((uke_u64)due, now, idleReset);
+        if (Ctx->FwPhase == UkeKbdFwRunning) {
+            return TRUE;
+        }
+        Ctx->FwAttempts = 0U;
+        UkeKbdReleaseLostInput(Ctx);
+        if (Ctx->FwPhase == UkeKbdFwReset) {
+            UkeKbdSampleGpioStatusPin(Ctx);
+            Ctx->IdleResetCount++;
+        }
+    } else if (due != 0 && KeQueryInterruptTime() < (ULONGLONG)due) {
         return FALSE;
     }
 
-    if (InterlockedCompareExchange(&Ctx->FwRetryInProgress, 1, 0) != 0) {
-        return FALSE;
-    }
-
-    InterlockedExchange64(&Ctx->LastFwRetryTick, (LONG64)now);
+    /* A pin reset invalidates both the application and its authentication.
+     * A failed pulse uses the same error handling as a failed ROM transfer. */
+    InterlockedExchange64(&Ctx->FwRetryDue, 0);
+    InterlockedExchange(&Ctx->HostInitDone, 0);
+    UkeKbdClearIdleState(Ctx);
+    UkeKbdResetHealthProbeState(Ctx);
+    UkeKbdClearBootloaderFrameStreak(&Ctx->BootloaderFrameStreak, &Ctx->LastBootloaderFrameTick);
+    InterlockedExchange64(&Ctx->LastAuthTick, 0);
+    InterlockedExchange(&Ctx->AuthCompleted, 0);
+    InterlockedExchange(&Ctx->AuthPending, 0);
+    InterlockedExchange(&Ctx->NeedReactivate, 0);
+    InterlockedExchange(&Ctx->ActivationRetryPending, 0);
+    InterlockedExchange(&Ctx->VersionQueried, 0);
+    UkeKbdWriteParamDword(L"HostInitDone", 0U);
+    UkeKbdWriteParamDword(L"FwUploadDone", 0U);
+    Ctx->LastFwRetryTick = KeQueryInterruptTime();
+    ++Ctx->FwAttempts;
     InterlockedIncrement(&Ctx->FwRetryAttemptCount);
-    InterlockedExchange(&Ctx->BootloaderRetryPending, 0);
-    noRetryNeeded = UkeKbdRunBootloaderUploadAttempt(Ctx);
-    InterlockedExchange(&Ctx->FwRetryInProgress, 0);
-    return noRetryNeeded;
+    if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
+        status = STATUS_CANCELLED;
+    } else {
+        status = Ctx->FwPhase == UkeKbdFwReset ? UkeKbdPulseResetPin(Ctx) : STATUS_SUCCESS;
+    }
+    if (NT_SUCCESS(status)) {
+        status = UkeKbdTryBootloaderFirmwareUpload(Ctx);
+    }
+    retryable = status == STATUS_IO_TIMEOUT || status == STATUS_DEVICE_DATA_ERROR ||
+                status == STATUS_DEVICE_PROTOCOL_ERROR || status == STATUS_DEVICE_NOT_READY ||
+                status == STATUS_IO_DEVICE_ERROR;
+    Ctx->FwPhase = UkeKbdFirmwareResult(Ctx->FwAttempts, NT_SUCCESS(status), retryable,
+                                       InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0));
+    UkeKbdWriteParamDword(L"FwAttemptStatus", (ULONG)status);
+    UkeKbdWriteParamDword(L"FwD0Attempt", Ctx->FwAttempts);
+    UkeKbdMarkDiagDirty(Ctx);
+    if (Ctx->FwPhase == UkeKbdFwReset) {
+        InterlockedExchange64(&Ctx->FwRetryDue,
+            (LONG64)(KeQueryInterruptTime() + UKE_KBD_ACTIVATION_RETRY_INTERVAL_100NS));
+    }
+    if (Ctx->FwPhase != UkeKbdFwRunning) {
+        return FALSE;
+    }
+
+    UkeKbdWriteParamDword(L"FwUploadDone", 1U);
+    InterlockedExchange(&Ctx->ActivationRetryCount, 0);
+    InterlockedExchange64(&Ctx->LastActivationRetryTick, 0);
+    UkeKbdQueryFirmwareVersion(Ctx);
+    UkeKbdActivateKeyboardAndTouchpad(Ctx);
+    return TRUE;
 }
 
 static VOID UkeKbdWorkItemEnter(_In_ PUKE_KBD_CTX Ctx)
@@ -2130,7 +2303,7 @@ static VOID UkeKbdRunPendingReactivation(_In_ PUKE_KBD_CTX Ctx)
     if (request == 0) {
         return;
     }
-    /* Genuine Pogo hotplug and gated idle/DRIPS recovery both re-run activation. */
+    /* A hotplug keeps the running firmware. A reset goes through the ROM path. */
     UkeKbdActivateKeyboardAndTouchpad(Ctx);
 }
 
@@ -2139,7 +2312,6 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfWorkItemGetParentObject(WorkItem));
     ULONG iter;
     BOOLEAN requeue = FALSE;
-    BOOLEAN idleResetStarted = FALSE;
 
     UkeKbdWorkItemEnter(ctx);
 
@@ -2152,44 +2324,11 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         goto Done;
     }
 
-    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
-        InterlockedExchange(&ctx->FwUploadAttempted, 1) == 0) {
-        InterlockedExchange64(&ctx->LastFwRetryTick, (LONG64)KeQueryInterruptTime());
-        InterlockedIncrement(&ctx->FwRetryAttemptCount);
-        (void)UkeKbdRunBootloaderUploadAttempt(ctx);
+    if (!UkeKbdEnsureFirmware(ctx)) {
+        goto Unlock;
     }
 
-    /*
-     * Deferred gated idle/DRIPS MCU reset. Only this PASSIVE_LEVEL worker under
-     * ReadLock may sample the status pin and pulse the reset pin.
-     */
-    if (InterlockedExchange(&ctx->IdleResetPending, 0) != 0) {
-        ULONGLONG tick = KeQueryInterruptTime();
-        ULONG quiet = UkeKbdElapsedSeconds((ULONGLONG)InterlockedCompareExchange64(
-            &ctx->LastLinkActivityTick, 0, 0), tick);
-        ULONG lost = UkeKbdElapsedSeconds((ULONGLONG)InterlockedCompareExchange64(
-            &ctx->IdleAuthLostSince, 0, 0), tick);
-        /* Lock contention may have delayed this attempt past recovery or detach. */
-        if (ctx->DeviceReady && !ctx->TabletHallActive && !ctx->AuthCompleted &&
-            ctx->GpioOutTarget != NULL && ctx->IdleRecoveryPending &&
-            UkeKbdIdleRecoveryArmed(ctx->PogoConnected, ctx->HostInitDone,
-                (ctx->LastPogoRawStatus & 4U) == 0U, quiet, lost) == UKE_KBD_IDLE_REC_ARM) {
-            idleResetStarted = TRUE;
-            UkeKbdSampleGpioStatusPin(ctx);
-            UkeKbdPulseResetPin(ctx);
-            ctx->IdleResetCount++;
-            InterlockedCompareExchange(&ctx->NeedReactivate, 1L, 0);
-            InterlockedExchange(&ctx->DiagDirty, 1);
-        } else {
-            UkeKbdClearIdleState(ctx);
-        }
-    }
-
-    /* Watchdog/pogo-hotplug recovery is executed here at PASSIVE_LEVEL. */
     UkeKbdRunPendingReactivation(ctx);
-    if (idleResetStarted) {
-        InterlockedExchange(&ctx->IdleRecoveryFinished, 1);
-    }
 
     /*
      * A ROM reply or transient SPB failure interrupted initialization. The 1 Hz
@@ -2222,12 +2361,8 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         }
     }
 
-    /* Leave queued authentication pending while the keyboard is folded. */
-    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
-        InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) != 0 &&
-        !ctx->TabletHallActive &&
-        InterlockedExchange(&ctx->AuthPending, 0) != 0) {
-        UkeKbdRunMutualAuth(ctx);
+    /* A deferred or superseded handshake is not a failed recovery. */
+    if (ctx->AuthPending && UkeKbdRunMutualAuth(ctx)) {
         InterlockedExchange(&ctx->IdleRecoveryFinished, 1);
     }
 
@@ -2235,7 +2370,6 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) != 0 &&
         InterlockedExchange(&ctx->ProbePending, 0) != 0) {
         UkeKbdRunHealthProbe(ctx);
-        (void)UkeKbdMaybeRetryBootloaderUpload(ctx);
     }
 
     for (iter = 0U; iter < 16U; ++iter) {
@@ -2247,7 +2381,6 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
             break;
         }
         status = UkeKbdReadAndDispatchOnce(ctx);
-        (void)UkeKbdMaybeRetryBootloaderUpload(ctx);
         if (!NT_SUCCESS(status) &&
             InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) == 0 &&
             InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
@@ -2276,24 +2409,7 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         requeue = TRUE;
     }
 
-    /* Catches a bootloader frame seen inside activation/version reads. */
-    (void)UkeKbdMaybeRetryBootloaderUpload(ctx);
-
-    /*
-     * A completed firmware upload reboots the MCU into its application image.
-     * Re-run the initialization sequence immediately instead of waiting for an
-     * IRQ that the ROM bootloader never raises.
-     */
-    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
-        InterlockedExchange(&ctx->FwActivationPending, 0) != 0) {
-        InterlockedExchange(&ctx->ActivationRetryPending, 0);
-        InterlockedExchange(&ctx->ActivationRetryCount, 0);
-        InterlockedExchange64(&ctx->LastActivationRetryTick, 0);
-        InterlockedExchange(&ctx->VersionQueried, 0);
-        UkeKbdQueryFirmwareVersion(ctx);
-        UkeKbdActivateKeyboardAndTouchpad(ctx);
-    }
-
+Unlock:
     if (ctx->ReadLock != NULL) {
         WdfWaitLockRelease(ctx->ReadLock);
     }
@@ -2333,6 +2449,7 @@ static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID
     }
 
     InterlockedExchange(&ctx->IrqPending, 1);
+    KeSetEvent(&ctx->AuthRxEvent, IO_NO_INCREMENT, FALSE);
     /* GPIO 116 is delivered through a KMDF passive interrupt. */
     if (ctx->ReadWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->ReadWorkItem);
@@ -2428,7 +2545,8 @@ static VOID EvtLedWorkItem(_In_ WDFWORKITEM WorkItem)
         goto Done;
     }
 
-    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 && ctx->SpbTarget != NULL) {
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 && ctx->SpbTarget != NULL &&
+        ctx->HostInitDone != 0) {
         capsOn = InterlockedExchange(&ctx->PendingLedState, -1L);
         if (capsOn >= 0L) {
             uke_u8 val = (capsOn != 0L) ? UKE_KBD_CAPS_LED_ON : UKE_KBD_CAPS_LED_OFF;
@@ -2810,6 +2928,8 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
     UkeKbdWriteParamDword(L"AuthKeyMeta2", ctx->AuthKeyMeta2Dw);
     UkeKbdWriteParamDword(L"AuthCompleted", (ULONG)InterlockedCompareExchange(&ctx->AuthCompleted, 0, 0));
     UkeKbdWriteParamDword(L"LastAuthStep5Reply", ctx->LastAuthStep5Reply);
+    UkeKbdWriteParamDword(L"PogoStatusGeneration", (ULONG)InterlockedCompareExchange(&ctx->PogoStatusGeneration, 0, 0));
+    UkeKbdWriteParamDword(L"AuthPending", (ULONG)InterlockedCompareExchange(&ctx->AuthPending, 0, 0));
     UkeKbdWriteParamDword(L"SlateDesired", (ULONG)InterlockedCompareExchange(&ctx->SlateDesired, -1L, -1L));
     UkeKbdWriteParamDword(L"SlateSynced", (ULONG)InterlockedCompareExchange(&ctx->SlateSynced, -1L, -1L));
     UkeKbdWriteParamDword(L"SlateObserved", (ULONG)InterlockedCompareExchange(&ctx->SlateObserved, -1L, -1L));
@@ -2873,6 +2993,7 @@ static VOID UkeKbdHrPollTimerCb(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
         if (action == UKE_KBD_IRQ_GUARD_READ) {
             ctx->PollTriggerCount++;
             enqueue = InterlockedExchange(&ctx->IrqPending, 1) == 0;
+            KeSetEvent(&ctx->AuthRxEvent, IO_NO_INCREMENT, FALSE);
         } else if (action == UKE_KBD_IRQ_GUARD_AGAIN) {
             (void)ExSetTimer(Timer, -40000LL, 0LL, NULL);
         }
@@ -2957,7 +3078,6 @@ static BOOLEAN UkeKbdHealthWatchdog(_In_ PUKE_KBD_CTX Ctx)
 {
     ULONGLONG now;
     LONG64 lastInput;
-    LONG64 lastActivity;
     LONG64 lastRecovery;
     ULONG silentSeconds = 0U;
     ULONG authLostSeconds;
@@ -2977,10 +3097,7 @@ static BOOLEAN UkeKbdHealthWatchdog(_In_ PUKE_KBD_CTX Ctx)
     }
 
     now = KeQueryInterruptTime();
-    lastActivity = InterlockedCompareExchange64(&Ctx->LastLinkActivityTick, 0, 0);
-    if (lastActivity != 0LL && now > (ULONGLONG)lastActivity) {
-        silentSeconds = (ULONG)((now - (ULONGLONG)lastActivity) / 10000000ULL);
-    }
+    silentSeconds = UkeKbdElapsedSeconds(UkeKbdGetSilenceOrigin(Ctx), now);
     authBitLost = (Ctx->LastPogoRawStatus & 0x04U) == 0U;
     if (authBitLost) {
         InterlockedCompareExchange64(&Ctx->IdleAuthLostSince, (LONG64)now, 0);
@@ -3028,6 +3145,7 @@ static BOOLEAN UkeKbdHealthWatchdog(_In_ PUKE_KBD_CTX Ctx)
             (int)InterlockedCompareExchange(&Ctx->IdleReauthFailures, 0, 0));
 
         if (action == UKE_KBD_IDLE_ACTION_REAUTH) {
+            InterlockedExchange64(&Ctx->DisplayWakeTick, 0);
             InterlockedExchange(&Ctx->AuthCompleted, 0);
             InterlockedExchange(&Ctx->AuthRetryCount, 0);
             InterlockedExchange(&Ctx->AuthPending, 1);
@@ -3046,7 +3164,7 @@ static BOOLEAN UkeKbdHealthWatchdog(_In_ PUKE_KBD_CTX Ctx)
              * UkeKbdPulseResetPin() issue synchronous GPIO I/O, registry writes and
              * KeDelayExecutionThread(), so they must never run in the DISPATCH_LEVEL
              * DiagTimer callback. EvtReadWorkItem performs them at PASSIVE_LEVEL
-             * under ReadLock and then arms the normal reactivation pass.
+             * under ReadLock as part of the bounded firmware restart.
              */
             InterlockedExchange(&Ctx->IdleRecoveryPending, 1);
             InterlockedExchange(&Ctx->IdleRecoveryFinished, 0);
@@ -3120,9 +3238,9 @@ static VOID UkeKbdScheduleDeadlines(_In_ PUKE_KBD_CTX Ctx)
     UkeKbdConsiderDeadline(&deadline, Ctx->SlateRetryDue);
     UkeKbdConsiderDeadline(&deadline, Ctx->TabletPollDue);
     if (Ctx->DeadlineReadPending == 0) {
-        if (Ctx->BootloaderRetryPending != 0 && Ctx->FwRetryInProgress == 0) {
-            last = InterlockedCompareExchange64(&Ctx->LastFwRetryTick, 0, 0);
-            UkeKbdConsiderDeadline(&deadline, last != 0 ? (ULONGLONG)last + UKE_KBD_FW_RETRY_INTERVAL_100NS : now);
+        last = InterlockedCompareExchange64(&Ctx->FwRetryDue, 0, 0);
+        if (last != 0) {
+            UkeKbdConsiderDeadline(&deadline, (ULONGLONG)last);
         }
         if (Ctx->ActivationRetryPending != 0 && Ctx->HostInitDone == 0 &&
             Ctx->ActivationRetryCount < UKE_KBD_ACTIVATION_RETRY_MAX) {
@@ -3148,14 +3266,14 @@ static VOID UkeKbdScheduleDeadlines(_In_ PUKE_KBD_CTX Ctx)
              * Gated idle/DRIPS recovery deadlines. The one-shot DiagTimer has to be
              * re-armed for every state the watchdog must re-sample, otherwise the
              * recovery gate never opens:
-             *   - link silence threshold (LastLinkActivityTick + 10 s),
+             *   - a silent display wake or an incomplete handshake,
              *   - the monotonic Auth-bit-lost debounce,
              *   - an in-flight attempt that still has to be resolved,
              *   - an outstanding health probe reply window.
              * Re-check at 1 Hz once a threshold has passed so a silent link cannot
              * spin the timer.
              */
-            last = InterlockedCompareExchange64(&Ctx->LastLinkActivityTick, 0, 0);
+            last = (LONG64)UkeKbdGetSilenceOrigin(Ctx);
             if (last != 0) {
                 ULONGLONG silentDue =
                     (ULONGLONG)last + ((ULONGLONG)UKE_KBD_IDLE_LINK_SILENT_SECONDS * 10000000ULL);
@@ -3218,9 +3336,8 @@ static VOID EvtDiagTimer(_In_ WDFTIMER Timer)
     if (ctx->HostInitDone != 0 && ctx->PogoConnected != 0 && ctx->TlmmPin116 != NULL) {
         UkeKbdArmIrqGuard(ctx, FALSE, FALSE);
     }
-    last = InterlockedCompareExchange64(&ctx->LastFwRetryTick, 0, 0);
-    if (ctx->BootloaderRetryPending != 0 && ctx->FwRetryInProgress == 0 &&
-        (last == 0 || now >= (ULONGLONG)last + UKE_KBD_FW_RETRY_INTERVAL_100NS)) {
+    last = InterlockedCompareExchange64(&ctx->FwRetryDue, 0, 0);
+    if (last != 0 && now >= (ULONGLONG)last) {
         read = TRUE;
     }
     last = InterlockedCompareExchange64(&ctx->LastActivationRetryTick, 0, 0);
@@ -3232,7 +3349,7 @@ static VOID EvtDiagTimer(_In_ WDFTIMER Timer)
     last = InterlockedCompareExchange64(&ctx->LastAuthTick, 0, 0);
     if (ctx->HostInitDone != 0 && ctx->PogoConnected != 0 &&
         !ctx->TabletHallActive && ctx->AuthCompleted == 0 && ctx->AuthRetryCount < UKE_KBD_AUTH_RETRY_MAX &&
-        (last == 0 || now >= (ULONGLONG)last + UKE_KBD_AUTH_RETRY_INTERVAL_100NS)) {
+        UkeKbdAuthDue((ULONGLONG)last, now)) {
         InterlockedExchange(&ctx->AuthPending, 1);
         read = TRUE;
     }
@@ -3434,6 +3551,34 @@ static NTSTATUS UkeKbdEnsureTargetsOpen(_In_ WDFDEVICE Device, _In_ PUKE_KBD_CTX
     return STATUS_SUCCESS;
 }
 
+/* GUID_CONSOLE_DISPLAY_STATE. Kept local to avoid a UUID library dependency. */
+static const GUID UkeKbdDisplayState = {
+    0x6fe69556U, 0x704aU, 0x47a0U, { 0x8fU, 0x24U, 0xc2U, 0x8dU, 0x93U, 0x6fU, 0xdaU, 0x47U }
+};
+
+static NTSTATUS UkeKbdDisplayChanged(_In_ LPCGUID Setting, _In_reads_bytes_(Length) PVOID Value,
+                                    _In_ ULONG Length, _Inout_opt_ PVOID Context)
+{
+    PUKE_KBD_CTX ctx = (PUKE_KBD_CTX)Context;
+    ULONG state;
+    LONG wasOff;
+
+    UNREFERENCED_PARAMETER(Setting);
+    if (ctx == NULL || Value == NULL || Length != sizeof(state)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlCopyMemory(&state, Value, sizeof(state));
+    wasOff = InterlockedExchange(&ctx->DisplayOff, state == 0U);
+    if (state == 0U) {
+        InterlockedExchange64(&ctx->DisplayWakeTick, 0);
+    } else if (wasOff && ctx->DeviceReady && ctx->HostInitDone &&
+               ctx->PogoConnected && !ctx->TabletHallActive) {
+        InterlockedExchange64(&ctx->DisplayWakeTick, (LONG64)KeQueryInterruptTime());
+        UkeKbdScheduleDeadlines(ctx);
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS EvtDevicePrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
@@ -3603,6 +3748,13 @@ static NTSTATUS EvtDevicePrepareHardware(
         return status;
     }
 
+    if (ctx->DisplayStateRegistration == NULL) {
+        status = PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
+            &UkeKbdDisplayState, UkeKbdDisplayChanged, ctx, &ctx->DisplayStateRegistration);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
     UkeKbdRecordStep(UKE_KBD_STEP_PREPARE_HW_OK);
     return STATUS_SUCCESS;
 }
@@ -3616,6 +3768,12 @@ static NTSTATUS EvtDeviceReleaseHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     InterlockedExchange(&ctx->DeviceReady, 0);
+    KeSetEvent(&ctx->AuthRxEvent, IO_NO_INCREMENT, FALSE);
+    if (ctx->DisplayStateRegistration != NULL) {
+        (void)PoUnregisterPowerSettingCallback(ctx->DisplayStateRegistration);
+        ctx->DisplayStateRegistration = NULL;
+    }
+    InterlockedExchange(&ctx->DisplayOff, 0);
     if (ctx->SlatePnpNotifEntry != NULL) {
         (void)IoUnregisterPlugPlayNotificationEx(ctx->SlatePnpNotifEntry);
         ctx->SlatePnpNotifEntry = NULL;
@@ -3677,7 +3835,12 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     if (!UkeKbdWaitForWorkItems(ctx)) {
         return STATUS_IO_TIMEOUT;
     }
-    InterlockedExchange(&ctx->FwUploadAttempted, 0);
+    ctx->FwPhase = UkeKbdFwProbe;
+    ctx->FwAttempts = 0U;
+    ctx->LastFwRetryTick = 0ULL;
+    InterlockedExchange64(&ctx->FwRetryDue, 0);
+    InterlockedExchange64(&ctx->LastAuthTick, 0);
+    InterlockedExchange(&ctx->AuthPending, 0);
     InterlockedExchange(&ctx->VersionQueried, 0);
     InterlockedExchange(&ctx->HostInitDone, 0);
     InterlockedExchange(&ctx->NeedReactivate, 0);
@@ -3687,14 +3850,10 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     InterlockedExchange(&ctx->SlateSynced, -1L);
     InterlockedExchange(&ctx->SlateSyncRetryCount, 0L);
     InterlockedExchange(&ctx->BootloaderSeen, 0);
-    InterlockedExchange(&ctx->BootloaderRetryPending, 0);
     InterlockedExchange(&ctx->BootloaderConfirmed, 0);
     InterlockedExchange(&ctx->ActivationRetryPending, 0);
     InterlockedExchange(&ctx->ActivationRetryCount, 0);
     InterlockedExchange64(&ctx->LastActivationRetryTick, 0);
-    InterlockedExchange(&ctx->FwUploadDoneFlag, 0);
-    InterlockedExchange(&ctx->FwBootloaderDetected, 0);
-    InterlockedExchange(&ctx->FwActivationPending, 0);
     UkeKbdClearBootloaderFrameStreak(&ctx->BootloaderFrameStreak, &ctx->LastBootloaderFrameTick);
     InterlockedExchange(&ctx->HealthStallPending, 0);
     InterlockedExchange(&ctx->ProbeTimeoutPending, 0);
@@ -3717,7 +3876,10 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         return status;
     }
 
-    UkeKbdPulseResetPin(ctx);
+    status = UkeKbdPulseResetPin(ctx);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
     UkeKbdSampleGpioStatusPin(ctx);
 
     if (ctx->VhfHandle != NULL && !ctx->VhfStarted) {
@@ -3747,6 +3909,7 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     KIRQL irql;
     KeAcquireSpinLock(&ctx->TimerLock, &irql);
     InterlockedExchange(&ctx->DeviceReady, 0);
+    KeSetEvent(&ctx->AuthRxEvent, IO_NO_INCREMENT, FALSE);
     ctx->DiagDue = 0;
     ctx->DiagDirtyDue = 0;
     ctx->SlateRetryDue = 0;
@@ -3814,6 +3977,7 @@ static VOID EvtDeviceSelfManagedIoCleanup(_In_ WDFDEVICE Device)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(Device);
     InterlockedExchange(&ctx->DeviceReady, 0);
+    KeSetEvent(&ctx->AuthRxEvent, IO_NO_INCREMENT, FALSE);
     if (ctx->VhfHandle != NULL) {
         VhfDelete(ctx->VhfHandle, TRUE);
         ctx->VhfHandle = NULL;
@@ -3825,6 +3989,7 @@ static VOID EvtDeviceCleanup(_In_ WDFOBJECT Object)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx((WDFDEVICE)Object);
     InterlockedExchange(&ctx->DeviceReady, 0);
+    KeSetEvent(&ctx->AuthRxEvent, IO_NO_INCREMENT, FALSE);
     if (ctx->VhfHandle != NULL) {
         VhfDelete(ctx->VhfHandle, (KeGetCurrentIrql() == PASSIVE_LEVEL) ? TRUE : FALSE);
         ctx->VhfHandle = NULL;
@@ -3983,6 +4148,7 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     KeInitializeSpinLock(&ctx->TimerLock);
     ctx->Device = device;
     KeInitializeEvent(&ctx->WorkItemsIdleEvent, NotificationEvent, TRUE);
+    KeInitializeEvent(&ctx->AuthRxEvent, NotificationEvent, FALSE);
     ctx->PendingLedState = -1L;
     ctx->PendingBacklightLevel = -1L;
     ctx->BacklightHostControlled = 0L;

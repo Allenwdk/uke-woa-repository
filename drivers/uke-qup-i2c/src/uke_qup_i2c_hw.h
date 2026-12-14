@@ -16,6 +16,7 @@ typedef uint64_t uke_u64;
 #endif
 
 /* QUPv3 GENI SE Common + I2C Specific MMIO Registers (verified from i2c-msm-geni.ko / I2CDxe.efi) */
+#define UKE_I2C_POGO_BASE                   0x00A8C000ULL
 #define UKE_GENI_SE_SPAN                    0x4000U
 #define UKE_GENI_FORCE_DEFAULT_REG          0x0020U
 #define UKE_GENI_OUTPUT_CTRL                0x0024U
@@ -151,6 +152,8 @@ typedef uint64_t uke_u64;
 #define UKE_PACKING_8BIT_CFG0               0x0007F8FEU
 #define UKE_PACKING_8BIT_CFG1               0x000FFEFEU
 
+#define UKE_RCG2_DFS_CTRL_OFFSET            0x14U
+#define UKE_RCG2_DFS_EN                     (1U << 0)
 #define UKE_SM7675_GCC_BASE                 0x00100000ULL
 #define UKE_SM7675_TLMM_BASE                0x0F100000ULL
 #define UKE_TLMM_PIN_STRIDE                 0x1000U
@@ -195,6 +198,7 @@ typedef struct _UKE_I2C_WRAP_CLOCK_SPEC {
     uke_u32 Core2xCbcrOffset;
 } UKE_I2C_WRAP_CLOCK_SPEC;
 
+int UkeI2cCanRetryPolled(uke_u64 sePhysBase, uke_u32 startIsr, uke_u32 currentIsr, uke_u32 pending);
 int UkeI2cLookupHardwareConfig(uke_u64 sePhysBase, UKE_I2C_HW_CONFIG *outCfg);
 int UkeI2cGetWrapClockSpec(uke_u64 sePhysBase, UKE_I2C_WRAP_CLOCK_SPEC *outSpec);
 int UkeI2cIsBranchClockReady(uke_u32 cbcrVal, int hasHwCtl);

@@ -273,6 +273,24 @@ static void TestRpmbAndMemFsListeners(void)
           *(uke_u32 *)(fbuf + UKE_FS_LISTENER_READ_RET_OFF) == 16U &&
           memcmp(fbuf + 4U, msg, 16U) == 0,
           "MemFS read matches written payload");
+
+    fs.LastErrno = 9;
+    UkeQteeMemFsCloseSession(&fs);
+    CHECK(fs.LastErrno == 0 && !fs.Fds[fd - 100].InUse && fs.Fds[fd - 100].Pos == 0U,
+          "D0 exit retires open descriptors and listener errors");
+    UkeQteeMemFsCloseSession(&fs);
+    memset(fbuf, 0, sizeof(fbuf));
+    *(uke_u32 *)fbuf = UKE_FS_LISTENER_CMD_OPEN;
+    memcpy(fbuf + 4U, path, strlen(path) + 1U);
+    CHECK(UkeQteeMemFsDispatch(&fs, fbuf, sizeof(fbuf), &cmdOut) == 0 &&
+          *(uke_u32 *)(fbuf + 4U) == 100U, "D0 entry reopens first descriptor");
+    memset(fbuf, 0, sizeof(fbuf));
+    *(uke_u32 *)fbuf = UKE_FS_LISTENER_CMD_READ;
+    *(uke_u32 *)(fbuf + 4U) = 100U;
+    *(uke_u32 *)(fbuf + 8U) = 64U;
+    CHECK(UkeQteeMemFsDispatch(&fs, fbuf, sizeof(fbuf), &cmdOut) == 0 &&
+          *(uke_u32 *)(fbuf + UKE_FS_LISTENER_READ_RET_OFF) == 16U &&
+          memcmp(fbuf + 4U, msg, 16U) == 0, "D0 exit preserves RAM file contents");
 }
 
 int main(void)

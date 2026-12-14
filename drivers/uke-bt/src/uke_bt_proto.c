@@ -26,6 +26,45 @@ int UkeBtRxWatchdogMissedIrq(UKE_BT_RX_WATCHDOG_STATE *State,
     return missed;
 }
 
+/* Close the level output before changing either sequencer. A warm reset can
+ * retain both enables and pending data. Leave W1C and FIFO consumption to
+ * the owner of the command, even if the device is still receiving bytes. */
+int UkeBtQuiesceUartIrqs(const UKE_BT_RX_IO *Io, void *Context)
+{
+    uke_bt_u32 enabled;
+    Io->Write(Context, UKE_SE_IRQ_EN, 0U);
+    Io->Write(Context, UKE_SE_GSI_EVENT_EN, 0U);
+    Io->Write(Context, UKE_GENI_M_IRQ_EN, 0U);
+    Io->Write(Context, UKE_GENI_S_IRQ_EN, 0U);
+    enabled = Io->Read(Context, UKE_GENI_S_IRQ_EN);
+    enabled |= Io->Read(Context, UKE_GENI_M_IRQ_EN);
+    enabled |= Io->Read(Context, UKE_SE_GSI_EVENT_EN);
+    enabled |= Io->Read(Context, UKE_SE_IRQ_EN);
+    return enabled == 0U;
+}
+
+UKE_BT_IRQ_ACTION UkeBtUartClaimIrq(const UKE_BT_RX_IO *Io, void *Context,
+                                  int ReceiveEnabled, uke_bt_u32 *Sources)
+{
+    uke_bt_u32 route;
+    *Sources = 0U;
+    if (ReceiveEnabled) {
+        uke_bt_u32 pending = Io->Read(Context, UKE_GENI_S_IRQ_STATUS);
+        *Sources = pending & Io->Read(Context, UKE_GENI_S_IRQ_EN);
+        if ((*Sources & UKE_BT_RX_IRQ_MASK) != 0U) {
+            return UkeBtIrqReceive;
+        }
+    }
+
+    /* A stale GIC delivery with the gate already closed needs no MMIO
+     * writes. Never leave an unexpected level source routed to the CPU. */
+    route = Io->Read(Context, UKE_SE_IRQ_EN);
+    if (route == 0U || (ReceiveEnabled && route == UKE_SE_IRQ_EN_S_ONLY && *Sources == 0U)) {
+        return UkeBtIrqNotPending;
+    }
+    return UkeBtQuiesceUartIrqs(Io, Context) ? UkeBtIrqQuiesced : UkeBtIrqMaskFailed;
+}
+
 void UkeBtRxMaskIrq(const UKE_BT_RX_IO *Io, void *Context)
 {
     Io->Write(Context, UKE_GENI_S_IRQ_EN, 0U);
@@ -402,12 +441,6 @@ uke_bt_u32 UkeBtBuildHciResetCmd(uke_bt_u8 *OutWire, uke_bt_u32 OutCap)
     return UkeBtBuildHciCmd(UKE_BT_OP_HCI_RESET, 0, 0U, OutWire, OutCap);
 }
 
-uke_bt_u32 UkeBtBuildGetBuildInfoCmd(uke_bt_u8 *OutWire, uke_bt_u32 OutCap)
-{
-    uke_bt_u8 p = UKE_BT_EDL_GET_BUILD_INFO;
-    return UkeBtBuildHciCmd(UKE_BT_OP_QCA_EDL, &p, 1U, OutWire, OutCap);
-}
-
 uke_bt_u32 UkeBtBuildWriteBdAddrCmd(const uke_bt_u8 BdAddr[6], uke_bt_u8 *OutWire, uke_bt_u32 OutCap)
 {
     uke_bt_u8 swapped[6];
@@ -444,7 +477,7 @@ int UkeBtParseCmdComplete(
     if (EvtPayload[0] != UKE_BT_EVT_CMD_COMPLETE) {
         return 0;
     }
-    if ((uke_bt_u32)EvtPayload[1] + 2U > EvtLen) {
+    if (EvtPayload[1] < 3U || (uke_bt_u32)EvtPayload[1] + 2U != EvtLen) {
         return 0;
     }
     op = BtLe16(EvtPayload + 3U);
@@ -484,7 +517,8 @@ int UkeBtParseSocVersionResp(
             return 0;
         }
         vptr = ret + 3U;
-    } else if (EvtLen >= 16U && EvtPayload[0] == UKE_BT_EVT_VENDOR &&
+    } else if (EvtLen >= 16U && (uke_bt_u32)EvtPayload[1] + 2U == EvtLen &&
+               EvtPayload[0] == UKE_BT_EVT_VENDOR &&
                EvtPayload[2] == 0x00U && EvtPayload[3] == 0x02U) {
         vptr = EvtPayload + 4U;
     } else {
@@ -499,6 +533,118 @@ int UkeBtParseSocVersionResp(
     OutVer->RomVerByte = (uke_bt_u8)(((OutVer->SocVerCombined & 0x00000F00U) >> 4U) |
                                      (OutVer->SocVerCombined & 0x0000000FU));
     return (OutVer->SocId != 0U && OutVer->RomVer != 0U) ? 1 : 0;
+}
+
+static int BtCommandStatus(const uke_bt_u8 *Event, uke_bt_u32 Len)
+{
+    return Len == 6U && Event[0] == UKE_BT_EVT_CMD_STATUS && Event[1] == 4U;
+}
+
+UKE_BT_REPLY UkeBtMatchReply(uke_bt_u16 Opcode, uke_bt_u8 EdlCommand,
+                             const uke_bt_u8 *Event, uke_bt_u32 Length)
+{
+    const uke_bt_u8 *ret;
+    uke_bt_u32 n;
+    UKE_BT_SOC_VER ver;
+
+    if (BtCommandStatus(Event, Length) && BtLe16(Event + 4U) == Opcode && Event[2] != 0U) {
+        return UkeBtReplyRejected;
+    }
+    if (!UkeBtParseCmdComplete(Event, Length, Opcode, &ret, &n)) {
+        /* Only ROM version discovery accepts a legacy vendor event. */
+        if (Opcode == UKE_BT_OP_QCA_EDL && EdlCommand == UKE_BT_EDL_PATCH_VER_REQ &&
+            UkeBtParseSocVersionResp(Event, Length, &ver)) {
+            return UkeBtReplySuccess;
+        }
+        return UkeBtReplyPending;
+    }
+    /* WCN6750 multiplexes patch configuration, TLV acks and version over FC00. */
+    if (Opcode == UKE_BT_OP_QCA_EDL && n >= 2U && ret[1] != EdlCommand) {
+        return UkeBtReplyPending;
+    }
+    if (n == 0U || ret[0] != 0U || (Opcode == UKE_BT_OP_QCA_EDL && n < 2U)) {
+        return UkeBtReplyRejected;
+    }
+    return UkeBtReplySuccess;
+}
+
+int UkeBtHasLeController(const uke_bt_u8 *Event, uke_bt_u32 Length)
+{
+    const uke_bt_u8 *ret;
+    uke_bt_u32 n;
+    /* LMP feature page zero, bit 38 (LE supported by controller). */
+    return UkeBtParseCmdComplete(Event, Length, UKE_BT_OP_READ_FEATURES, &ret, &n) &&
+           n == 9U && ret[0] == 0U && (ret[5] & 0x40U) != 0U;
+}
+
+int UkeBtVerifyAddress(const uke_bt_u8 *Event, uke_bt_u32 Length, const uke_bt_u8 Address[6])
+{
+    const uke_bt_u8 *ret;
+    uke_bt_u32 n;
+    uke_bt_u32 i;
+    if (!UkeBtParseCmdComplete(Event, Length, UKE_BT_OP_READ_BD_ADDR, &ret, &n) ||
+        n != 7U || ret[0] != 0U) {
+        return 0;
+    }
+    for (i = 0U; i < 6U; ++i) {
+        if (ret[1U + i] != Address[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void UkeBtRecordCommand(UKE_BT_STARTUP *Startup, const uke_bt_u8 *Cmd, uke_bt_u32 Len)
+{
+    UKE_BT_COMMAND_RESULT *slot;
+    if (Startup->Count >= UKE_BT_STARTUP_COMMANDS || Len < 3U || Cmd[2] + 3U != Len) {
+        return;
+    }
+    slot = &Startup->Commands[Startup->Count++];
+    slot->Opcode = BtLe16(Cmd);
+    if (slot->Opcode == UKE_BT_OP_WRITE_LE_HOST && Len == 5U && Cmd[3] == 1U) {
+        Startup->LeFlags |= UKE_BT_LE_HOST_REQUESTED;
+    }
+}
+
+void UkeBtRecordReply(UKE_BT_STARTUP *Startup, const uke_bt_u8 *Event, uke_bt_u32 Len)
+{
+    uke_bt_u32 i;
+    uke_bt_u16 opcode;
+    uke_bt_u8 status;
+    if (Startup->Responses == Startup->Count) {
+        return;
+    }
+    if (BtCommandStatus(Event, Len)) {
+        opcode = BtLe16(Event + 4U);
+        status = Event[2];
+    } else if (Len >= 6U && Event[0] == UKE_BT_EVT_CMD_COMPLETE && Event[1] + 2U == Len) {
+        opcode = BtLe16(Event + 3U);
+        status = Event[5];
+    } else {
+        return;
+    }
+    for (i = 0U; i < Startup->Count; ++i) {
+        UKE_BT_COMMAND_RESULT *slot = &Startup->Commands[i];
+        if (slot->Opcode == opcode && slot->Event == 0U) {
+            slot->Event = Event[0];
+            slot->Status = status;
+            ++Startup->Responses;
+            if (status == 0U && Event[0] == UKE_BT_EVT_CMD_COMPLETE) {
+                if (opcode == UKE_BT_OP_READ_FEATURES && UkeBtHasLeController(Event, Len)) {
+                    Startup->LeFlags |= UKE_BT_LE_CONTROLLER;
+                } else if (opcode == UKE_BT_OP_WRITE_LE_HOST) {
+                    Startup->LeFlags |= UKE_BT_LE_HOST_ACCEPTED;
+                } else if (opcode == UKE_BT_OP_READ_EXT_FEATURES && Len == 16U &&
+                           Event[6] == 1U && (Event[8] & 2U) != 0U) {
+                    Startup->LeFlags |= UKE_BT_LE_HOST_REPORTED;
+                } else if (opcode == UKE_BT_OP_LE_READ_FEATURES && Len == 14U) {
+                    Startup->LeFlags |= UKE_BT_LE_FEATURES_READ;
+                }
+            }
+            return;
+        }
+    }
 }
 
 int UkeBtInspectRampatch(
@@ -618,15 +764,15 @@ int UkeBtPatchNvmBuffer(
     return 1;
 }
 
-uke_bt_s32 UkeBtStartRadio(void *Context, UKE_BT_RADIO_INIT Init, UKE_BT_RADIO_RESET Reset)
+uke_bt_s32 UkeBtStartRadio(void *Context, UKE_BT_RADIO_INIT Init, UKE_BT_RADIO_RESET Reset, uke_bt_s32 CancelStatus)
 {
     uke_bt_s32 status = Init(Context);
-    if (status >= 0) {
+    if (status >= 0 || status == CancelStatus) {
         return status;
     }
     Reset(Context);
     status = Init(Context);
-    if (status < 0) {
+    if (status < 0 && status != CancelStatus) {
         Reset(Context);
     }
     return status;

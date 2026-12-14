@@ -181,6 +181,16 @@ static void TestPerfSelectionAndClamping(void)
     }
     UkeEpssInitDomainFromRawLut(0U, rawD0, 40U, &tbl);
 
+    assert(UkePpmBudgetLimit(&tbl, 0U) == 1901U);
+    assert(UkePpmBudgetLimit(&tbl, UKE_PPM_DISPLAY_OFF) == 1901U);
+    assert(UkePpmBudgetLimit(&tbl, UKE_PPM_ON_BATTERY) == 1901U);
+    assert(UkePpmBudgetLimit(&tbl, UKE_PPM_DISPLAY_OFF | UKE_PPM_ON_BATTERY) == 749U);
+    {
+        UKE_EPSS_DOMAIN_TABLE fallback = tbl;
+        fallback.Source = UKE_EPSS_LUT_SOURCE_FALLBACK;
+        assert(UkePpmBudgetLimit(&fallback, UKE_PPM_DISPLAY_OFF | UKE_PPM_ON_BATTERY) == 1901U);
+    }
+
     /* Discrete state selection: index 0 is highest (1901 MHz, EPSS 12), index 12 is lowest (365 MHz, EPSS 0) */
     assert(UkeEpssSelectDiscreteState(&tbl, 0U, 12U, 0U, &epssIdx, &freqMhz));
     assert(epssIdx == 12U && freqMhz == 1901U);

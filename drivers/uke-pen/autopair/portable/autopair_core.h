@@ -56,6 +56,32 @@ std::string FormatBluetoothAddress(std::uint64_t address);
 std::string NormalizeName(std::string_view name);
 bool EqualsCaseInsensitiveAscii(std::string_view lhs, std::string_view rhs);
 
+struct ChargerPenState {
+    bool available{false};
+    bool attachKnown{false};
+    bool attached{false};
+    bool macValid{false};
+    std::uint64_t mac{0};
+    bool hall3Known{false};
+    bool hall4Known{false};
+    std::uint32_t hall3{0};
+    std::uint32_t hall4{0};
+    bool chargeConnectKnown{false};
+    std::uint32_t chargeConnect{0};
+    bool socKnown{false};
+    std::uint32_t soc{0};
+
+    bool HasDockIdentity() const {
+        return available && attachKnown && attached && hall3Known && hall4Known &&
+               hall3 == 0 && hall4 == 1 && macValid && mac != 0 &&
+               (!chargeConnectKnown || chargeConnect != 0);
+    }
+
+    bool MatchesDock(std::uint64_t target) const {
+        return HasDockIdentity() && mac == target;
+    }
+};
+
 struct PenIdentity {
     std::string name{kDefaultPenName};
     std::string secondaryName{kDefaultPenProName};
@@ -100,8 +126,7 @@ struct MatchResult {
 MatchResult MatchAdvertisement(const PenIdentity& identity,
                                const Advertisement& ad);
 
-/* A presence event is produced by the periodic device poll, the device watcher
- * or the charger pen-property reader; it does not require an advertisement. */
+/* A dock event or an address lookup can find a pen without an advertisement. */
 struct Presence {
     std::uint64_t address{0};
     std::int64_t timestampMs{0};
@@ -201,6 +226,10 @@ public:
     bool SetTargetAddress(std::uint64_t newAddress);
     void Reset();
 
+    // Check before starting WinRT resolution as well as when it completes.
+    bool WaitingForRecheck(std::int64_t nowMs) const {
+        return phase_ == Phase::Paired && nowMs < nextActionAtMs_;
+    }
     Phase phase() const { return phase_; }
     std::uint32_t attempts() const { return attempts_; }
     std::int64_t nextRetryAtMs() const { return nextActionAtMs_; }

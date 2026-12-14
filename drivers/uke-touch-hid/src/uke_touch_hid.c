@@ -36,6 +36,9 @@ typedef struct _UKE_TOUCH_CTX {
     WDFTIMER        PenTrialTimer;
     ULONG           TrialBaselineFrames;
     BOOLEAN         TrialUsed;
+    BOOLEAN         TrialActive;
+    BOOLEAN         SavedPenEnable;
+    uke_u32         SavedPenSwitchState;
     WDFWAITLOCK     ReadLock;
     WDFSPINLOCK     PollLock;
     PVOID           DisplayRegistration;
@@ -50,9 +53,11 @@ typedef struct _UKE_TOUCH_CTX {
     VHFHANDLE       VhfHandle;
     BOOLEAN         VhfStarted;
     volatile LONG   DeviceReady;
-    volatile LONG   ProbeDone;
-    volatile LONG   TrimReady;
-    volatile LONG   MissedIrqDuringProbe;
+    volatile LONG   ScanReady; /* published only after scanning and restoring the event page */
+    ULONG           D0Generation;
+    ULONG           LastSpiFailureD0;
+    NTSTATUS        LastSpiFailure;
+    ULONG           ProbeAttempts;
 
     BOOLEAN         HasSpb;
     LARGE_INTEGER   SpbConnId;
@@ -223,8 +228,10 @@ enum {
     UKE_TOUCH_PROBE_BOOT_RST       = 5,
     UKE_TOUCH_PROBE_TRIM_IO        = 6,
     UKE_TOUCH_PROBE_MMAP_FWINFO    = 7,
-    UKE_TOUCH_PROBE_TELEMETRY      = 8,
-    UKE_TOUCH_PROBE_DONE           = 9
+    UKE_TOUCH_PROBE_DONE           = 9,
+    UKE_TOUCH_PROBE_FIRMWARE       = 10,
+    UKE_TOUCH_PROBE_SCAN           = 11,
+    UKE_TOUCH_PROBE_EVENT_PAGE     = 12
 };
 
 static WCHAR g_UkeTouchSvcPathBuf[UKE_TOUCH_REG_MAX_CHARS + 1];
@@ -431,6 +438,7 @@ static NTSTATUS UkeTouchSpiSetPage(PUKE_TOUCH_CTX Ctx, uke_u32 Addr)
     }
     UkeTouchBuildSetPageCmd(Addr, pageCmd);
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&wrDesc, pageCmd, sizeof(pageCmd));
+    if (!InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0)) return STATUS_CANCELLED;
     UkeTouchInitTimeoutOpts(&reqOpts);
     return WdfIoTargetSendWriteSynchronously(Ctx->SpbTarget, NULL, &wrDesc, NULL, &reqOpts, NULL);
 }
@@ -462,6 +470,7 @@ static NTSTATUS UkeTouchSpiWriteAddr(
         return STATUS_INVALID_PARAMETER;
     }
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&wrDesc, Ctx->SpiTxBuf, wireLen);
+    if (!InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0)) return STATUS_CANCELLED;
     UkeTouchInitTimeoutOpts(&reqOpts);
     return WdfIoTargetSendWriteSynchronously(Ctx->SpbTarget, NULL, &wrDesc, NULL, &reqOpts, NULL);
 }
@@ -499,6 +508,7 @@ static NTSTATUS UkeTouchSpiReadAddr(PUKE_TOUCH_CTX Ctx, uke_u32 Addr, uke_u8 *Ou
     fdList.ExtraTransfers[0] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(SpbTransferDirectionFromDevice, 0, Ctx->SpiRxBuf, wireLen);
 
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&ioctlDesc, &fdList, sizeof(fdList));
+    if (!InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0)) return STATUS_CANCELLED;
     UkeTouchInitTimeoutOpts(&reqOpts);
     status = WdfIoTargetSendIoctlSynchronously(Ctx->SpbTarget, NULL, IOCTL_SPB_FULL_DUPLEX, &ioctlDesc, NULL, &reqOpts, NULL);
     if (!NT_SUCCESS(status)) {
@@ -523,6 +533,7 @@ static NTSTATUS UkeTouchSpiRawWrite(PUKE_TOUCH_CTX Ctx, const uke_u8 *Data, uke_
     }
     RtlCopyMemory(Ctx->SpiTxBuf, Data, DataLen);
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&wrDesc, Ctx->SpiTxBuf, DataLen);
+    if (!InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0)) return STATUS_CANCELLED;
     UkeTouchInitTimeoutOpts(&reqOpts);
     return WdfIoTargetSendWriteSynchronously(Ctx->SpbTarget, NULL, &wrDesc, NULL, &reqOpts, NULL);
 }
@@ -551,6 +562,7 @@ static NTSTATUS UkeTouchSpiRawRead(
     fdList.ExtraTransfers[0] = SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(SpbTransferDirectionFromDevice, 0, Ctx->SpiRxBuf, DataLen);
 
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&ioctlDesc, &fdList, sizeof(fdList));
+    if (!InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0)) return STATUS_CANCELLED;
     UkeTouchInitTimeoutOpts(&reqOpts);
     status = WdfIoTargetSendIoctlSynchronously(Ctx->SpbTarget, NULL, IOCTL_SPB_FULL_DUPLEX, &ioctlDesc, NULL, &reqOpts, NULL);
     if (!NT_SUCCESS(status)) {
@@ -634,7 +646,7 @@ static NTSTATUS UkeTouchPenSendInitStep(
     return STATUS_IO_TIMEOUT;
 }
 
-/* Only the explicit, bounded trial enables these two vendor commands. */
+/* Both the trial and the persistent pen mode use this command sequence. */
 static NTSTATUS UkeTouchPenIssueInitCommands(PUKE_TOUCH_CTX Ctx)
 {
     UKE_TOUCH_PEN_INIT_PLAN plan;
@@ -863,7 +875,7 @@ static NTSTATUS UkeTouchStartScanning(PUKE_TOUCH_CTX Ctx)
     return scSt;
 }
 
-static NTSTATUS UkeTouchDownloadAndStartScanning(PUKE_TOUCH_CTX Ctx)
+static NTSTATUS UkeTouchDownloadFirmware(PUKE_TOUCH_CTX Ctx)
 {
     PCWSTR fwPath = (Ctx->LcdIdValue == 0U)
         ? L"\\SystemRoot\\System32\\drivers\\novatek_nt36532_o82_fw_tm.bin"
@@ -874,13 +886,6 @@ static NTSTATUS UkeTouchDownloadAndStartScanning(PUKE_TOUCH_CTX Ctx)
     NTSTATUS st = STATUS_UNSUCCESSFUL;
     uke_u32 attempt;
     uke_u8 crcFlags = 0U;
-
-    Ctx->FwDownloaded = FALSE;
-    Ctx->FwScanning = FALSE;
-    Ctx->FwDlStage = 0U;
-    Ctx->FwDlAttempts = 0U;
-    Ctx->FwCrcFlags = 0U;
-    Ctx->FwResetState = 0U;
 
     st = UkeTouchLoadFwFile(fwPath, &fwBuf, &fwSize);
     Ctx->FwLoadStatus = st;
@@ -1046,7 +1051,7 @@ static NTSTATUS UkeTouchDownloadAndStartScanning(PUKE_TOUCH_CTX Ctx)
         }
     }
 
-    if (NT_SUCCESS(UkeTouchSpiReadAddr(Ctx, UKE_NVT_BLD_CRC_FLAGS_ADDR, &crcFlags, 1U))) {
+    if (Ctx->DeviceReady && NT_SUCCESS(UkeTouchSpiReadAddr(Ctx, UKE_NVT_BLD_CRC_FLAGS_ADDR, &crcFlags, 1U))) {
         Ctx->FwCrcFlags = (ULONG)crcFlags;
     }
 
@@ -1062,6 +1067,7 @@ static NTSTATUS UkeTouchDownloadAndStartScanning(PUKE_TOUCH_CTX Ctx)
         uke_u32 tries;
         uke_u8 fwInfo[UKE_NVT_FW_INFO_PAYLOAD_LEN];
         for (tries = 0U; tries < 4U; ++tries) {
+            if (!Ctx->DeviceReady) return STATUS_CANCELLED;
             if (NT_SUCCESS(UkeTouchSpiReadAddr(Ctx, Ctx->EventBufAddr + UKE_NVT_FW_INFO_OFFSET, fwInfo, sizeof(fwInfo)))) {
                 uke_u16 maxX = 0U, maxY = 0U;
                 if (UkeTouchValidateFwInfo(fwInfo, sizeof(fwInfo), &Ctx->FwVer, &maxX, &maxY)) {
@@ -1076,42 +1082,31 @@ static NTSTATUS UkeTouchDownloadAndStartScanning(PUKE_TOUCH_CTX Ctx)
         }
     }
 
-    return UkeTouchStartScanning(Ctx);
+    return STATUS_SUCCESS;
 }
 
-static VOID UkeTouchProbeTrim(PUKE_TOUCH_CTX Ctx)
+static NTSTATUS UkeTouchProbeTrim(_Inout_ PUKE_TOUCH_CTX Ctx, _Inout_ ULONG *Step)
 {
     static const uke_u8 kZero6[6] = { 0U, 0U, 0U, 0U, 0U, 0U };
     uke_u32 retry;
     uke_u32 profIdx;
     uke_u8 cascadeReg = 0U;
-    uke_u8 fwInfo[UKE_NVT_FW_INFO_PAYLOAD_LEN];
     NTSTATUS st = STATUS_UNSUCCESSFUL;
 
-    InterlockedExchange(&Ctx->TrimReady, 0);
-    Ctx->TrimMatched = FALSE;
-    Ctx->DetectedChipId = 0U;
-    Ctx->MatchedProfileIdx = 0xFFFFFFFFU;
     Ctx->IsCascade = TRUE;
     Ctx->EventBufAddr = UKE_NVT_CASCADE_EVENT_BUF_ADDR;
     Ctx->RawPipe0Addr = UKE_NVT_CASCADE_RAW_PIPE0_ADDR;
     Ctx->SwrstN8Addr = g_UkeNvtRegProfiles[0].SwrstN8Addr;
-    Ctx->FwInfoValid = FALSE;
-    Ctx->FwVer = 0U;
-    RtlZeroMemory(Ctx->LastTrimBytes, sizeof(Ctx->LastTrimBytes));
-
     if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
-        Ctx->LastProbeStatus = STATUS_CANCELLED;
-        return;
+        return STATUS_CANCELLED;
     }
 
     /* nvt_ts_probe: nvt_eng_reset() (0x7FFF80 <- 0x5A, 1ms + 10ms) */
-    UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_ENG_RST);
+    *Step = UKE_TOUCH_PROBE_ENG_RST;
+    UkeTouchRecordProbeStep(*Step);
     st = UkeTouchSpiWriteByte(Ctx, UKE_NVT_ENG_RST_ADDR, UKE_NVT_CMD_ENG_RST);
     if (!NT_SUCCESS(st)) {
-        Ctx->LastProbeStatus = st;
-        UkeTouchRecordProbeFailure(UKE_TOUCH_PROBE_ENG_RST, st);
-        return;
+        return st;
     }
     UkeTouchDelayMs(11U);
 
@@ -1119,45 +1114,41 @@ static VOID UkeTouchProbeTrim(PUKE_TOUCH_CTX Ctx)
         BOOLEAN fatalBus = FALSE;
 
         if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
-            Ctx->LastProbeStatus = STATUS_CANCELLED;
-            return;
+            return STATUS_CANCELLED;
         }
 
         for (profIdx = 0U; profIdx < UKE_NVT_REG_PROFILE_COUNT; ++profIdx) {
             const UKE_NVT_REG_PROFILE *prof = &g_UkeNvtRegProfiles[profIdx];
 
             if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
-                Ctx->LastProbeStatus = STATUS_CANCELLED;
-                return;
+                return STATUS_CANCELLED;
             }
 
             /* nvt_bootloader_reset() (SwrstN8Addr <- 0x69, 5ms) */
-            UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_BOOT_RST);
+            *Step = UKE_TOUCH_PROBE_BOOT_RST;
+            UkeTouchRecordProbeStep(*Step);
             st = UkeTouchSpiWriteByte(Ctx, prof->SwrstN8Addr, UKE_NVT_CMD_BOOTLOADER_RST);
             if (!NT_SUCCESS(st)) {
                 fatalBus = UkeTouchIsFatalBusStatus(st);
-                UkeTouchRecordProbeFailure(UKE_TOUCH_PROBE_BOOT_RST, st);
                 break;
             }
             UkeTouchDelayMs(5U);
             if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) == 0) {
-                Ctx->LastProbeStatus = STATUS_CANCELLED;
-                return;
+                return STATUS_CANCELLED;
             }
 
             /* Latch-clear write of 6 zeros before reading trim ID */
-            UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_TRIM_IO);
+            *Step = UKE_TOUCH_PROBE_TRIM_IO;
+            UkeTouchRecordProbeStep(*Step);
             st = UkeTouchSpiWriteAddr(Ctx, prof->TrimAddr, kZero6, sizeof(kZero6));
             if (!NT_SUCCESS(st)) {
                 fatalBus = UkeTouchIsFatalBusStatus(st);
-                UkeTouchRecordProbeFailure(UKE_TOUCH_PROBE_TRIM_IO, st);
                 break;
             }
 
             st = UkeTouchSpiReadAddr(Ctx, prof->TrimAddr, Ctx->LastTrimBytes, sizeof(Ctx->LastTrimBytes));
             if (!NT_SUCCESS(st)) {
                 fatalBus = UkeTouchIsFatalBusStatus(st);
-                UkeTouchRecordProbeFailure(UKE_TOUCH_PROBE_TRIM_IO, st);
                 break;
             }
 
@@ -1166,38 +1157,12 @@ static VOID UkeTouchProbeTrim(PUKE_TOUCH_CTX Ctx)
                 Ctx->MatchedProfileIdx = profIdx;
                 Ctx->SwrstN8Addr = prof->SwrstN8Addr;
 
-                UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_MMAP_FWINFO);
-                if (NT_SUCCESS(UkeTouchSpiReadAddr(Ctx, UKE_NVT_CASCADE_ID_ADDR, &cascadeReg, 1U))) {
-                    Ctx->IsCascade = UkeTouchSelectMmap(cascadeReg, &Ctx->EventBufAddr, &Ctx->RawPipe0Addr) ? TRUE : FALSE;
-                }
-
-                (void)UkeTouchDownloadAndStartScanning(Ctx);
-                if (!Ctx->FwInfoValid &&
-                    NT_SUCCESS(UkeTouchSpiReadAddr(Ctx, Ctx->EventBufAddr + UKE_NVT_FW_INFO_OFFSET, fwInfo, sizeof(fwInfo)))) {
-                    uke_u16 maxX = 0U;
-                    uke_u16 maxY = 0U;
-                    if (UkeTouchValidateFwInfo(fwInfo, sizeof(fwInfo), &Ctx->FwVer, &maxX, &maxY)) {
-                        Ctx->FwInfoValid = TRUE;
-                        Ctx->FwXNum = fwInfo[2];
-                        Ctx->FwYNum = fwInfo[3];
-                        Ctx->FwPid = (uke_u16)(((uke_u16)fwInfo[35] << 8) | (uke_u16)fwInfo[34]);
-                    }
-                }
-
-                if (Ctx->PenEnable != FALSE && Ctx->FwScanning != FALSE) {
-                    NTSTATUS penSt = UkeTouchPenIssueInitCommands(Ctx);
-                    if (NT_SUCCESS(penSt)) {
-                        WdfSpinLockAcquire(Ctx->PenLock);
-                        Ctx->PenModeApplied = TRUE;
-                        Ctx->PenModeAppliedState = Ctx->PenSwitchState;
-                        WdfSpinLockRelease(Ctx->PenLock);
-                        (void)UkeTouchStartScanning(Ctx);
-                    }
-                }
-                (void)UkeTouchSpiSetPage(Ctx, Ctx->EventBufAddr);
-                InterlockedExchange(&Ctx->TrimReady, 1);
-                Ctx->LastProbeStatus = STATUS_SUCCESS;
-                return;
+                *Step = UKE_TOUCH_PROBE_MMAP_FWINFO;
+                UkeTouchRecordProbeStep(*Step);
+                st = UkeTouchSpiReadAddr(Ctx, UKE_NVT_CASCADE_ID_ADDR, &cascadeReg, 1U);
+                if (!NT_SUCCESS(st)) return st;
+                Ctx->IsCascade = UkeTouchSelectMmap(cascadeReg, &Ctx->EventBufAddr, &Ctx->RawPipe0Addr) ? TRUE : FALSE;
+                return STATUS_SUCCESS;
             }
         }
 
@@ -1207,13 +1172,69 @@ static VOID UkeTouchProbeTrim(PUKE_TOUCH_CTX Ctx)
         UkeTouchDelayMs(10U);
     }
 
-    if (NT_SUCCESS(st) && !Ctx->TrimMatched) {
-        st = STATUS_DEVICE_DATA_ERROR;
+    return NT_SUCCESS(st) ? STATUS_DEVICE_DATA_ERROR : st;
+}
+
+/* The read lock serializes resets, mode changes and frame reads. A matching
+ * trim ID only identifies the chip. It says nothing about running firmware. */
+static NTSTATUS UkeTouchProbePanel(_Inout_ PUKE_TOUCH_CTX Ctx, _Out_ ULONG *Step)
+{
+    NTSTATUS st;
+
+    Ctx->FwScanning = FALSE;
+    Ctx->FwDownloaded = FALSE;
+    Ctx->FwInfoValid = FALSE;
+    Ctx->FwVer = 0U;
+    Ctx->FwPid = 0U;
+    Ctx->FwXNum = Ctx->FwYNum = 0U;
+    Ctx->MatchedProfileIdx = 0xFFFFFFFFU;
+    RtlZeroMemory(Ctx->LastTrimBytes, sizeof(Ctx->LastTrimBytes));
+    Ctx->FwLoadStatus = STATUS_PENDING;
+    Ctx->FwDlStatus = STATUS_PENDING;
+    Ctx->FwDlStage = 0U;
+    Ctx->FwDlAttempts = 0U;
+    Ctx->FwCrcFlags = Ctx->FwResetState = 0U;
+    Ctx->TrimMatched = FALSE;
+    Ctx->DetectedChipId = 0U;
+    WdfSpinLockAcquire(Ctx->PenLock);
+    Ctx->PenModeApplied = FALSE;
+    Ctx->PenModeAppliedState = 0U;
+    WdfSpinLockRelease(Ctx->PenLock);
+
+    *Step = UKE_TOUCH_PROBE_LCD_ID_OPEN;
+    UkeTouchRecordProbeStep(*Step);
+    UkeTouchReadLcdIdGpio(Ctx);
+    if (!NT_SUCCESS(Ctx->LastLcdIdStatus)) return Ctx->LastLcdIdStatus;
+    UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_LCD_ID_DONE);
+    st = UkeTouchProbeTrim(Ctx, Step);
+    if (!NT_SUCCESS(st)) return st;
+
+    *Step = UKE_TOUCH_PROBE_FIRMWARE;
+    UkeTouchRecordProbeStep(*Step);
+    st = UkeTouchDownloadFirmware(Ctx);
+    if (!NT_SUCCESS(st)) return st;
+
+    *Step = UKE_TOUCH_PROBE_SCAN;
+    UkeTouchRecordProbeStep(*Step);
+    st = UkeTouchStartScanning(Ctx);
+    if (!NT_SUCCESS(st)) return st;
+    if (Ctx->PenEnable) {
+        NTSTATUS penSt = UkeTouchPenIssueInitCommands(Ctx);
+        if (penSt == STATUS_CANCELLED) return penSt;
+        /* Optional stylus errors are reported separately. Always restore
+         * finger scanning after a possibly partial pen command sequence. */
+        st = UkeTouchStartScanning(Ctx);
+        if (!NT_SUCCESS(st)) return st;
+        WdfSpinLockAcquire(Ctx->PenLock);
+        if (NT_SUCCESS(penSt)) {
+            Ctx->PenModeApplied = TRUE;
+            Ctx->PenModeAppliedState = Ctx->PenSwitchState;
+        }
+        WdfSpinLockRelease(Ctx->PenLock);
     }
-    Ctx->LastProbeStatus = st;
-    if (!NT_SUCCESS(st)) {
-        UkeTouchRecordProbeFailure(UKE_TOUCH_PROBE_TRIM_IO, st);
-    }
+    *Step = UKE_TOUCH_PROBE_EVENT_PAGE;
+    UkeTouchRecordProbeStep(*Step);
+    return UkeTouchSpiSetPage(Ctx, Ctx->EventBufAddr);
 }
 
 static VOID UkeTouchRecordTelemetry(PUKE_TOUCH_CTX Ctx)
@@ -1247,6 +1268,11 @@ static VOID UkeTouchRecordTelemetry(PUKE_TOUCH_CTX Ctx)
     DECLARE_CONST_UNICODE_STRING(uMatched, L"TrimMatched");
     DECLARE_CONST_UNICODE_STRING(uProfIdx, L"MatchedProfileIdx");
     DECLARE_CONST_UNICODE_STRING(uStatus, L"LastProbeStatus");
+    DECLARE_CONST_UNICODE_STRING(uReady, L"ScanReady");
+    DECLARE_CONST_UNICODE_STRING(uD0, L"D0Generation");
+    DECLARE_CONST_UNICODE_STRING(uAttempts, L"ProbeAttempts");
+    DECLARE_CONST_UNICODE_STRING(uFailureD0, L"LastSpiFailureD0");
+    DECLARE_CONST_UNICODE_STRING(uFailure, L"LastSpiFailure");
     DECLARE_CONST_UNICODE_STRING(uEventBuf, L"EventBufAddr");
     DECLARE_CONST_UNICODE_STRING(uCascade, L"IsCascade");
     DECLARE_CONST_UNICODE_STRING(uFwValid, L"FwInfoValid");
@@ -1359,6 +1385,11 @@ static VOID UkeTouchRecordTelemetry(PUKE_TOUCH_CTX Ctx)
         (void)WdfRegistryAssignULong(key, &uMatched, Ctx->TrimMatched ? 1U : 0U);
         (void)WdfRegistryAssignULong(key, &uProfIdx, Ctx->MatchedProfileIdx);
         (void)WdfRegistryAssignULong(key, &uStatus, (ULONG)Ctx->LastProbeStatus);
+        (void)WdfRegistryAssignULong(key, &uReady, (ULONG)Ctx->ScanReady);
+        (void)WdfRegistryAssignULong(key, &uD0, Ctx->D0Generation);
+        (void)WdfRegistryAssignULong(key, &uAttempts, Ctx->ProbeAttempts);
+        (void)WdfRegistryAssignULong(key, &uFailureD0, Ctx->LastSpiFailureD0);
+        (void)WdfRegistryAssignULong(key, &uFailure, (ULONG)Ctx->LastSpiFailure);
         (void)WdfRegistryAssignULong(key, &uEventBuf, Ctx->EventBufAddr);
         (void)WdfRegistryAssignULong(key, &uCascade, Ctx->IsCascade ? 1U : 0U);
         (void)WdfRegistryAssignULong(key, &uFwValid, Ctx->FwInfoValid ? 1U : 0U);
@@ -1433,7 +1464,9 @@ static VOID EvtTelemetryWorkItem(_In_ WDFWORKITEM WorkItem)
     if (ctx == NULL || InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
         return;
     }
+    WdfWaitLockAcquire(ctx->ReadLock, NULL);
     UkeTouchRecordTelemetry(ctx);
+    WdfWaitLockRelease(ctx->ReadLock);
 }
 
 static VOID UkeTouchMaybeScheduleTelemetry(PUKE_TOUCH_CTX Ctx, BOOLEAN Force)
@@ -1689,18 +1722,24 @@ static VOID UkeTouchEnterPenSuppression(PUKE_TOUCH_CTX ctx)
     UkeTouchReleaseActiveContacts(ctx);
 }
 
-/* Restore the ordinary D0 probe independently of GPIO activity or the caller. */
+/* Called with ReadLock. A trial must never become the saved mode on S4. */
+static VOID UkeTouchEndPenTrial(PUKE_TOUCH_CTX Ctx)
+{
+    if (!Ctx->TrialActive) return;
+    Ctx->TrialActive = FALSE;
+    WdfSpinLockAcquire(Ctx->PenLock);
+    Ctx->PenEnable = Ctx->SavedPenEnable;
+    Ctx->PenSwitchState = Ctx->SavedPenSwitchState;
+    WdfSpinLockRelease(Ctx->PenLock);
+}
+
 static VOID EvtPenTrialTimer(_In_ WDFTIMER Timer)
 {
     PUKE_TOUCH_CTX ctx = UkeTouchGetCtx(WdfTimerGetParentObject(Timer));
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
-    if (ctx->PenEnable && InterlockedCompareExchange(&ctx->DeviceReady, 0, 0)) {
-        WdfSpinLockAcquire(ctx->PenLock);
-        ctx->PenEnable = FALSE;
-        ctx->PenSwitchState = UKE_TOUCH_PEN_SWITCH_M80P;
-        WdfSpinLockRelease(ctx->PenLock);
-        InterlockedExchange(&ctx->ProbeDone, 0);
-        InterlockedExchange(&ctx->TrimReady, 0);
+    if (ctx->TrialActive && InterlockedCompareExchange(&ctx->DeviceReady, 0, 0)) {
+        UkeTouchEndPenTrial(ctx);
+        InterlockedExchange(&ctx->ScanReady, 0);
         ctx->TrialBaselineFrames = 0;
         UkeTouchPenPublishInvalid(ctx);
         WdfWorkItemEnqueue(ctx->ProbeWorkItem);
@@ -1715,12 +1754,14 @@ static NTSTATUS UkeTouchStartPenTrial(PUKE_TOUCH_CTX Ctx, ULONG PenSwitchState)
     if (Ctx->TrialUsed) {
         status = STATUS_DEVICE_BUSY;
     } else if (!Ctx->DisplayPaused && InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) &&
-               InterlockedCompareExchange(&Ctx->ProbeDone, 0, 0) &&
-               InterlockedCompareExchange(&Ctx->TrimReady, 0, 0) &&
+               InterlockedCompareExchange(&Ctx->ScanReady, 0, 0) &&
                Ctx->FwScanning && Ctx->TrialBaselineFrames >= 2U &&
                Ctx->PrevContactCount == 0 && Ctx->PenTrialTimer != NULL) {
         Ctx->TrialUsed = TRUE;
+        Ctx->TrialActive = TRUE;
         WdfSpinLockAcquire(Ctx->PenLock);
+        Ctx->SavedPenEnable = Ctx->PenEnable;
+        Ctx->SavedPenSwitchState = Ctx->PenSwitchState;
         Ctx->PenEnable = TRUE;
         Ctx->PenSwitchState = PenSwitchState;
         Ctx->PenSwitchStatus = STATUS_PENDING;
@@ -1735,7 +1776,10 @@ static NTSTATUS UkeTouchStartPenTrial(PUKE_TOUCH_CTX Ctx, ULONG PenSwitchState)
             UkeTouchResetTrackingAndLift(Ctx);
             status = UkeTouchSpiSetPage(Ctx, Ctx->EventBufAddr);
         }
-        if (!NT_SUCCESS(status)) WdfTimerStart(Ctx->PenTrialTimer, WDF_REL_TIMEOUT_IN_MS(1));
+        if (!NT_SUCCESS(status)) {
+            InterlockedExchange(&Ctx->ScanReady, 0);
+            WdfTimerStart(Ctx->PenTrialTimer, WDF_REL_TIMEOUT_IN_MS(1));
+        }
         UkeTouchRecordTelemetry(Ctx);
     }
     WdfWaitLockRelease(Ctx->ReadLock);
@@ -1762,7 +1806,13 @@ static NTSTATUS UkeTouchSetPenModePersistent(
     if (Ctx->PenTrialTimer != NULL) {
         (void)WdfTimerStop(Ctx->PenTrialTimer, FALSE);
     }
-    Ctx->TrialUsed = FALSE;
+    if (Ctx->TrialActive) {
+        /* A persistent request supersedes any queued trial timeout. Reset
+         * before applying it, including when the trial only partly ran. */
+        Ctx->TrialActive = FALSE;
+        InterlockedExchange(&Ctx->ScanReady, 0);
+        if (Ctx->DeviceReady) WdfWorkItemEnqueue(Ctx->ProbeWorkItem);
+    }
 
     WdfSpinLockAcquire(Ctx->PenLock);
     Ctx->PenEnable = (Enable != 0U) ? TRUE : FALSE;
@@ -1774,7 +1824,7 @@ static NTSTATUS UkeTouchSetPenModePersistent(
     WdfSpinLockRelease(Ctx->PenLock);
 
     if (InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) != 0 &&
-        InterlockedCompareExchange(&Ctx->TrimReady, 0, 0) != 0 &&
+        InterlockedCompareExchange(&Ctx->ScanReady, 0, 0) != 0 &&
         Ctx->FwScanning != FALSE) {
         if (Enable != 0U) {
             if (needApply) {
@@ -1805,10 +1855,15 @@ static NTSTATUS UkeTouchSetPenModePersistent(
             Ctx->PenStylusStatus = status;
             Ctx->PenStylusAttempts = attempts;
             WdfSpinLockRelease(Ctx->PenLock);
-            (void)UkeTouchStartScanning(Ctx);
-            (void)UkeTouchSpiSetPage(Ctx, Ctx->EventBufAddr);
+            if (NT_SUCCESS(status)) status = UkeTouchStartScanning(Ctx);
+            if (NT_SUCCESS(status)) status = UkeTouchSpiSetPage(Ctx, Ctx->EventBufAddr);
             UkeTouchResetTrackingAndLift(Ctx);
             UkeTouchPenPublishInvalid(Ctx);
+        }
+        if (!NT_SUCCESS(status)) {
+            InterlockedExchange(&Ctx->ScanReady, 0);
+            Ctx->LastProbeStatus = status;
+            if (Ctx->DeviceReady) WdfWorkItemEnqueue(Ctx->ProbeWorkItem);
         }
     }
     UkeTouchRecordTelemetry(Ctx);
@@ -2022,22 +2077,25 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         WdfWaitLockRelease(ctx->ReadLock);
         return;
     }
-    if (InterlockedCompareExchange(&ctx->ProbeDone, 0, 0) == 0) {
-        InterlockedExchange(&ctx->MissedIrqDuringProbe, 1);
-        WdfWaitLockRelease(ctx->ReadLock);
-        return;
-    }
-    if (!ctx->TrimMatched || InterlockedCompareExchange(&ctx->TrimReady, 0, 0) == 0) {
+    if (!ctx->ScanReady) {
         WdfWaitLockRelease(ctx->ReadLock);
         return;
     }
 
     status = UkeTouchSpiReadAddr(ctx, ctx->EventBufAddr, ctx->ThpFrameBuf, UKE_TOUCH_THP_FRAME_SIZE);
     if (!NT_SUCCESS(status)) {
+        BOOLEAN first = ctx->LastSpiFailureD0 != ctx->D0Generation;
+        if (!ctx->DeviceReady) {
+            WdfWaitLockRelease(ctx->ReadLock);
+            return;
+        }
+        ctx->LastSpiFailureD0 = ctx->D0Generation;
+        ctx->LastSpiFailure = status;
         WdfSpinLockAcquire(ctx->PenLock);
         ctx->PenSpiFailures++;
         ctx->PenLastSpiStatus = (uke_u32)status;
         WdfSpinLockRelease(ctx->PenLock);
+        UkeTouchMaybeScheduleTelemetry(ctx, first);
         WdfWaitLockRelease(ctx->ReadLock);
         return;
     }
@@ -2059,6 +2117,24 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
      * parser would reject (or treat as a watchdog stall) available to user mode.
      */
     UkeTouchPenPublishCapture(ctx, ctx->ThpFrameBuf);
+
+    /* A controller reset pattern has no valid THP subtype. Count it
+     * before filtering touch frames or applying palm suppression. */
+    if (UkeTouchCheckWatchdog(&ctx->ThpState, ctx->ThpFrameBuf, UKE_TOUCH_THP_FRAME_SIZE, &resetCode)) {
+        if (resetCode != 0U) {
+            ctx->WatchdogResets++;
+            InterlockedExchange(&ctx->ScanReady, 0);
+            ctx->FwScanning = FALSE;
+            UkeTouchResetTrackingAndLift(ctx);
+            UkeTouchPenPublishInvalid(ctx);
+            if (ctx->DeviceReady) WdfWorkItemEnqueue(ctx->ProbeWorkItem);
+        }
+        WdfWaitLockRelease(ctx->ReadLock);
+        if (resetCode != 0U) {
+            UkeTouchMaybeScheduleTelemetry(ctx, TRUE);
+        }
+        return;
+    }
 
     /*
      * THP subtype gate.  Only subtype 0x03 is a touch frame.  The 0x1D
@@ -2108,28 +2184,6 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
             ctx->ThpHdrDw[1] = (ULONG)h[4] | ((ULONG)h[5] << 8) | ((ULONG)h[6] << 16) | ((ULONG)h[7] << 24);
             ctx->ThpHdrDw[2] = (ULONG)h[8] | ((ULONG)h[9] << 8) | ((ULONG)h[10] << 16) | ((ULONG)h[11] << 24);
             ctx->ThpHdrDw[3] = (ULONG)h[12] | ((ULONG)h[13] << 8) | ((ULONG)h[14] << 16) | ((ULONG)h[15] << 24);
-        }
-
-        if (UkeTouchCheckWatchdog(&ctx->ThpState, ctx->ThpFrameBuf, UKE_TOUCH_THP_FRAME_SIZE, &resetCode)) {
-            if (resetCode != 0U) {
-                ctx->WatchdogResets++;
-                (void)UkeTouchSpiWriteByte(ctx, ctx->SwrstN8Addr, UKE_NVT_CMD_SW_RST_IDLE);
-                if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
-                    UkeTouchDelayMs(15U);
-                    (void)UkeTouchStartScanning(ctx);
-                    if (ctx->PenEnable) {
-                        (void)UkeTouchPenIssueInitCommands(ctx);
-                        (void)UkeTouchStartScanning(ctx);
-                    }
-                    UkeTouchResetTrackingAndLift(ctx);
-                    (void)UkeTouchSpiSetPage(ctx, ctx->EventBufAddr);
-                }
-            }
-            WdfWaitLockRelease(ctx->ReadLock);
-            if (resetCode != 0U) {
-                UkeTouchMaybeScheduleTelemetry(ctx, TRUE);
-            }
-            return;
         }
 
         if (strictOk) {
@@ -2213,36 +2267,41 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
 static VOID EvtProbeWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_TOUCH_CTX ctx = UkeTouchGetCtx(WdfWorkItemGetParentObject(WorkItem));
-    BOOLEAN enqueueRead = FALSE;
+    ULONG step = UKE_TOUCH_PROBE_ENTER;
+    NTSTATUS status;
 
-    if (ctx == NULL || ctx->ReadLock == NULL || InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+    WdfWaitLockAcquire(ctx->ReadLock, NULL);
+    if (!ctx->DeviceReady || ctx->DisplayPaused || ctx->ScanReady || ctx->SpbTarget == NULL) {
+        WdfWaitLockRelease(ctx->ReadLock);
         return;
     }
 
-    UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_ENTER);
-    WdfWaitLockAcquire(ctx->ReadLock, NULL);
-    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 && !ctx->DisplayPaused && ctx->SpbTarget != NULL) {
-        RtlZeroMemory(&ctx->ThpState, sizeof(ctx->ThpState));
-        UkeTouchResetTrackingAndLift(ctx);
-        UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_LCD_ID_OPEN);
-        UkeTouchReadLcdIdGpio(ctx);
-        UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_LCD_ID_DONE);
-        UkeTouchProbeTrim(ctx);
-        UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_TELEMETRY);
-        UkeTouchRecordTelemetry(ctx);
-        InterlockedExchange(&ctx->ProbeDone, 1);
-        UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_DONE);
-        if (ctx->TrimMatched &&
-            InterlockedCompareExchange(&ctx->TrimReady, 0, 0) != 0 &&
-            (ctx->FwScanning || InterlockedExchange(&ctx->MissedIrqDuringProbe, 0) != 0)) {
-            enqueueRead = TRUE;
-        }
-    }
-    WdfWaitLockRelease(ctx->ReadLock);
+    UkeTouchRecordProbeStep(step);
+    RtlZeroMemory(&ctx->ThpState, sizeof(ctx->ThpState));
+    UkeTouchResetTrackingAndLift(ctx);
+    ctx->TrialBaselineFrames = 0U;
+    ctx->ProbeAttempts = 0U;
+    do {
+        ++ctx->ProbeAttempts;
+        status = UkeTouchProbePanel(ctx, &step);
+        if (!ctx->DeviceReady) status = STATUS_CANCELLED;
+        if (NT_SUCCESS(status) || status == STATUS_CANCELLED) break;
+        UkeTouchRecordProbeFailure(step, status);
+        /* Retry a transient startup fault once from a fresh controller
+         * reset. Never repeat the firmware loader's own retry loop. */
+    } while (ctx->ProbeAttempts < 2U && step != UKE_TOUCH_PROBE_FIRMWARE &&
+             (status == STATUS_IO_TIMEOUT || status == STATUS_DEVICE_NOT_READY ||
+              status == STATUS_IO_DEVICE_ERROR || status == STATUS_DEVICE_POWER_FAILURE));
 
-    if (enqueueRead && InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 && ctx->ReadWorkItem != NULL) {
+    ctx->LastProbeStatus = status;
+    if (NT_SUCCESS(status)) {
+        InterlockedExchange(&ctx->ScanReady, 1);
+        UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_DONE);
+        /* Cover an edge received before the panel was ready. */
         WdfWorkItemEnqueue(ctx->ReadWorkItem);
     }
+    UkeTouchRecordTelemetry(ctx);
+    WdfWaitLockRelease(ctx->ReadLock);
 }
 
 static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
@@ -2258,11 +2317,7 @@ static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID
     if (ctx->DisplayPaused || InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
         return TRUE;
     }
-    if (InterlockedCompareExchange(&ctx->ProbeDone, 0, 0) == 0) {
-        InterlockedExchange(&ctx->MissedIrqDuringProbe, 1);
-        return TRUE;
-    }
-    if (InterlockedCompareExchange(&ctx->TrimReady, 0, 0) == 0) {
+    if (InterlockedCompareExchange(&ctx->ScanReady, 0, 0) == 0) {
         return TRUE;
     }
     if (ctx->ReadWorkItem != NULL) {
@@ -2290,8 +2345,7 @@ static VOID EvtPollTimer(_In_ WDFTIMER Timer)
     }
 
     if (ctx->TlmmPin54 != NULL &&
-        InterlockedCompareExchange(&ctx->ProbeDone, 0, 0) != 0 &&
-        InterlockedCompareExchange(&ctx->TrimReady, 0, 0) != 0) {
+        InterlockedCompareExchange(&ctx->ScanReady, 0, 0) != 0) {
         curIsr = InterlockedCompareExchange(&ctx->IsrCount, 0, 0);
         if (curIsr != ctx->LastPollIsrCount) {
             ctx->LastPollIsrCount = curIsr;
@@ -2406,7 +2460,7 @@ static NTSTATUS UkeTouchDisplayChanged(LPCGUID Guid, PVOID Value, ULONG Length, 
             WdfSpinLockRelease(ctx->PenLock);
             UkeTouchPenPublishInvalid(ctx);
             if (!paused) {
-                if (ctx->ProbeDone) {
+                if (ctx->ScanReady) {
                     WdfWorkItemEnqueue(ctx->ReadWorkItem);
                 } else {
                     WdfWorkItemEnqueue(ctx->ProbeWorkItem);
@@ -2479,7 +2533,7 @@ static NTSTATUS EvtDevicePrepareHardware(
         }
     }
 
-    if (!ctx->HasSpb) {
+    if (!ctx->HasSpb || !ctx->HasLcdIdGpio) {
         UkeTouchRecordFailure(UKE_TOUCH_STEP_PREPARE_HW, STATUS_DEVICE_CONFIGURATION_ERROR);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -2583,12 +2637,12 @@ static NTSTATUS EvtDeviceReleaseHardware(
         ctx->DisplayRegistration = NULL;
     }
     InterlockedExchange(&ctx->DeviceReady, 0);
-    InterlockedExchange(&ctx->ProbeDone, 0);
-    InterlockedExchange(&ctx->TrimReady, 0);
-    InterlockedExchange(&ctx->MissedIrqDuringProbe, 0);
     /* The capture queue remains power-independent. A trial that passed its
      * readiness check must finish under ReadLock before targets/timers drain. */
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
+    InterlockedExchange(&ctx->ScanReady, 0);
+    ctx->FwScanning = FALSE;
+    UkeTouchEndPenTrial(ctx);
     WdfWaitLockRelease(ctx->ReadLock);
     if (ctx->PollLock != NULL) {
         WdfSpinLockAcquire(ctx->PollLock);
@@ -2629,6 +2683,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
 
     UkeTouchRecordStep(UKE_TOUCH_STEP_D0_ENTRY);
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
+    ctx->D0Generation++;
     ctx->TrialUsed = FALSE;
     ctx->TrialBaselineFrames = 0;
     if (PreviousState == WdfPowerDeviceD3Final) {
@@ -2656,9 +2711,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     WdfWaitLockRelease(ctx->ReadLock);
     /* A new power session starts with no published capture. */
     UkeTouchPenPublishInvalid(ctx);
-    InterlockedExchange(&ctx->ProbeDone, 0);
-    InterlockedExchange(&ctx->TrimReady, 0);
-    InterlockedExchange(&ctx->MissedIrqDuringProbe, 0);
+    InterlockedExchange(&ctx->ScanReady, 0);
 
     if (ctx->SpbTarget == NULL && ctx->HasSpb) {
         UkeTouchRecordStep(UKE_TOUCH_STEP_OPEN_SPB);
@@ -2704,13 +2757,13 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     UNREFERENCED_PARAMETER(TargetState);
 
     InterlockedExchange(&ctx->DeviceReady, 0);
-    InterlockedExchange(&ctx->ProbeDone, 0);
-    InterlockedExchange(&ctx->TrimReady, 0);
-    InterlockedExchange(&ctx->MissedIrqDuringProbe, 0);
     /* The capture queue remains power-independent. A trial that passed its
      * readiness check must finish under ReadLock before targets/timers drain.
      * Lift any active touch contacts so none remain stuck across suspend. */
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
+    InterlockedExchange(&ctx->ScanReady, 0);
+    ctx->FwScanning = FALSE;
+    UkeTouchEndPenTrial(ctx);
     UkeTouchReleaseActiveContacts(ctx);
     WdfWaitLockRelease(ctx->ReadLock);
     if (ctx->PollLock != NULL) {
@@ -2752,8 +2805,7 @@ static VOID EvtDeviceCleanup(_In_ WDFOBJECT Object)
         return;
     }
     InterlockedExchange(&ctx->DeviceReady, 0);
-    InterlockedExchange(&ctx->ProbeDone, 0);
-    InterlockedExchange(&ctx->TrimReady, 0);
+    InterlockedExchange(&ctx->ScanReady, 0);
     if (ctx->PenCaptureCallback != NULL) {
         ObDereferenceObject(ctx->PenCaptureCallback);
         ctx->PenCaptureCallback = NULL;

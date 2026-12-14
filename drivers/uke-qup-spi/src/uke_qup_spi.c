@@ -209,6 +209,8 @@ typedef struct _UKE_SPI_DEV_CTX {
     WDFINTERRUPT    Interrupt;
     WDFSPINLOCK     ReqLock;
     WDFTIMER        WatchdogTimer;
+    WDFDPC          CompletionDpc;
+    WDFWORKITEM     PassiveCompletionWorkItem;
     WDFWORKITEM     TelemetryWorkItem;
     EX_RUNDOWN_REF  IoRundown;
     volatile LONG   InD0;
@@ -223,6 +225,8 @@ typedef struct _UKE_SPI_DEV_CTX {
     uke_u32         HwProto;
     BOOLEAN         ClocksReady;
     BOOLEAN         EngineUsable;
+    BOOLEAN         HasEnteredD0;
+    BOOLEAN         Gpll0Voted;
     UKE_SPI_HW_CONFIG HwCfg;
     BOOLEAN         DfsEnabled;
     uke_u32         DfsCtrlVal;
@@ -238,11 +242,13 @@ typedef struct _UKE_SPI_DEV_CTX {
     uke_u8         *DynTxBuf;
     uke_u8         *DynRxBuf;
 
-    /* Polled GENI SE_DMA + apps_smmu SID 0xA3 bypass state (used when GENI_DMA_IF_EN_RO & 1) */
+    /* GENI SE_DMA + apps_smmu SID 0xA3 bypass state (used when GENI_DMA_IF_EN_RO & 1) */
     BOOLEAN         UseSeDma;
     BOOLEAN         SeDmaConfigValid;
+    NTSTATUS        DmaStopStatus;
     BOOLEAN         SeDmaLoopbackActive;
     UKE_SPI_TARGET_PARAMS SeDmaLastParams;
+    uke_u32         SeDmaSerialHz;
     BOOLEAN         SmmuBypassConfigured;
     BOOLEAN         SmmuOwnedSlot;
     UKE_ARB_SMMU_HANDLE SmmuHandle;
@@ -254,6 +260,10 @@ typedef struct _UKE_SPI_DEV_CTX {
     volatile ULONG  SeDmaXferCount;
     volatile ULONG  SeDmaErrCount;
     volatile ULONG  SeDmaTmoCount;
+    volatile ULONG  SeDmaLateCompletions;
+    volatile ULONG  D0Generation;
+    volatile ULONG  LastDeadlineD0;
+    volatile ULONG  LastIsrCpu;
     volatile ULONG  SeDmaLastStatus;
     volatile ULONG  SeDmaLastTxIn;
     volatile ULONG  SeDmaLastRxIn;
@@ -328,20 +338,20 @@ typedef struct _UKE_SPI_DEV_CTX {
     volatile ULONG  RtDfsCoreHz;
     volatile ULONG  RtLastStatus;
 
-    /* Active request state protected by ReqLock / Interrupt lock */
+    /* Sequential SPB queue. Take ReqLock before the interrupt lock.
+     * Only the latter is available to the ISR. Segments are immutable
+     * between arming the interrupt and masking it on completion/abort. */
+    UKE_SPI_SEQUENCE Sequence;
+    NTSTATUS        PassiveStatus;
+    BOOLEAN         IrqArmed;
+    UKE_SPI_DMA_IRQ DmaSources;
     SPBREQUEST      ActiveRequest;
     UKE_SPI_TARGET_PARAMS ActiveParams;
     UKE_SPI_SEGMENT Segments[UKE_SPI_MAX_SEGMENTS];
-    uke_u32         NumSegments;
-    uke_u32         CurSegment;
     uke_u32         CurTxPos;
     uke_u32         CurRxPos;
     NTSTATUS        CurStatus;
     BOOLEAN         SegmentFinished;
-    BOOLEAN         Completing;
-    uke_u32         TotalTransferred;
-    uke_u32         ActiveSeq;
-    uke_u32         Generation;
 
     /* Transfer & ISR diagnostic snapshots (flushed at PASSIVE_LEVEL by TelemetryWorkItem) */
     volatile ULONG  KickCount;
@@ -470,17 +480,6 @@ static __inline VOID UkeDmaCopyIn(_Out_writes_bytes_(Bytes) PVOID Dst, _In_reads
     }
 }
 
-static __inline VOID UkeDmaCopyOut(_Out_writes_bytes_(Bytes) PVOID Dst, _In_reads_bytes_(Bytes) const VOID *Src, _In_ SIZE_T Bytes)
-{
-    uke_u8 *d = (uke_u8 *)Dst;
-    const volatile uke_u8 *s = (const volatile uke_u8 *)Src;
-    SIZE_T i;
-
-    for (i = 0U; i < Bytes; ++i) {
-        d[i] = s[i];
-    }
-}
-
 static NTSTATUS UkeAllocDmaBuf(_Out_ UKE_DMA_BUF *Buf, _In_ SIZE_T Bytes)
 {
     PHYSICAL_ADDRESS low = { 0 };
@@ -489,7 +488,7 @@ static NTSTATUS UkeAllocDmaBuf(_Out_ UKE_DMA_BUF *Buf, _In_ SIZE_T Bytes)
 
     RtlZeroMemory(Buf, sizeof(*Buf));
     /* Non-coherent DMA (SPI4 has no _CCA) + strict <4GB PA with apps_smmu bypass.
-     * On ARM64 Windows, KeFlushIoBuffers is a no-op for MmCached; use MmNonCached with volatile byte copies + DSB SY. */
+     * On ARM64 Windows, KeFlushIoBuffers is a no-op for MmCached; use MmNonCached with volatile accesses + DSB SY. */
     high.QuadPart = 0xFFFFFFFFLL;
     Buf->Va = MmAllocateContiguousMemorySpecifyCache(Bytes, low, high, boundary, MmNonCached);
     if (Buf->Va == NULL) {
@@ -1554,22 +1553,27 @@ static NTSTATUS UkeSpiConfigureSmmuBypass(PUKE_SPI_DEV_CTX Ctx)
     return status;
 }
 
-static VOID UkeSpiReleaseSmmuBypass(PUKE_SPI_DEV_CTX Ctx)
+static VOID UkeSpiMaskSources(PUKE_SPI_DEV_CTX Ctx)
 {
-    if (Ctx->SmmuBypassConfigured && Ctx->SmmuHandle != UKE_ARB_INVALID_SMMU) {
-        (VOID)UkeArbSmmuRelease(&Ctx->Arb, Ctx->SmmuHandle, TRUE, 0ULL);
+    UkeWrite32(Ctx, UKE_GENI_SE_IRQ_EN, 0U);
+    UkeWrite32(Ctx, UKE_GENI_M_IRQ_EN, 0U);
+    if (Ctx->UseSeDma || Ctx->SeDmaLoopbackActive) {
+        UkeWrite32(Ctx, UKE_SE_DMA_TX_IRQ_EN_CLR, UKE_SPI_DMA_IRQ_MASK);
+        UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_EN_CLR, UKE_SPI_DMA_IRQ_MASK);
     }
-    Ctx->SmmuBypassConfigured = FALSE;
-    Ctx->SmmuOwnedSlot = FALSE;
-    Ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
-    Ctx->SmmuSlot = 0xFFFFFFFFU;
-    Ctx->SmmuBank = 0xFFFFFFFFU;
+    UkeDmaBarrier();
+    Ctx->IrqArmed = FALSE;
 }
 
-static VOID UkeSpiSeDmaRecover(PUKE_SPI_DEV_CTX Ctx)
+/* Slow abort/reset is confined to PASSIVE_LEVEL, with the CPU route masked. */
+static NTSTATUS UkeSpiSeDmaRecover(PUKE_SPI_DEV_CTX Ctx)
 {
     uke_u32 t;
+    NTSTATUS status;
 
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    NT_ASSERT(!Ctx->IrqArmed);
+    Ctx->SeDmaConfigValid = FALSE;
     UkeWrite32(Ctx, UKE_GENI_TX_WATERMARK, 0U);
     if ((UkeRead32(Ctx, UKE_GENI_STATUS) & UKE_GENI_STATUS_M_ACTIVE) != 0U) {
         UkeWrite32(Ctx, UKE_GENI_M_CMD_CTRL_REG, UKE_GENI_M_CMD_CANCEL);
@@ -1596,6 +1600,8 @@ static VOID UkeSpiSeDmaRecover(PUKE_SPI_DEV_CTX Ctx)
         }
     }
 
+    UkeWrite32(Ctx, UKE_SE_DMA_TX_IRQ_CLR, UKE_SE_DMA_RESET_DONE);
+    UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_CLR, UKE_SE_DMA_RESET_DONE);
     UkeWrite32(Ctx, UKE_SE_DMA_TX_FSM_RST, 1U);
     UkeWrite32(Ctx, UKE_SE_DMA_RX_FSM_RST, 1U);
     for (t = 0U; t < 100U; ++t) {
@@ -1606,9 +1612,12 @@ static VOID UkeSpiSeDmaRecover(PUKE_SPI_DEV_CTX Ctx)
         }
         KeStallExecutionProcessor(5U);
     }
+    status = (t == 100U || (UkeRead32(Ctx, UKE_GENI_STATUS) & UKE_GENI_STATUS_M_ACTIVE))
+        ? STATUS_IO_TIMEOUT : STATUS_SUCCESS;
     UkeWrite32(Ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
     UkeWrite32(Ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
     UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
+    return status;
 }
 
 static VOID UkeSpiSeDmaApplyConfig(
@@ -1650,12 +1659,13 @@ static VOID UkeSpiSeDmaApplyConfig(
     UkeWrite32(Ctx, UKE_GENI_SER_M_CLK_CFG, clkCfg);
     Ctx->LastSerClk = clkCfg;
 
+    Ctx->SeDmaSerialHz = coreHz / clkDiv;
     Ctx->SeDmaLastParams = *Params;
     Ctx->SeDmaLoopbackActive = Loopback;
     Ctx->SeDmaConfigValid = TRUE;
 }
 
-static NTSTATUS UkeSpiSeDmaRunSegment(
+static VOID UkeSpiSeDmaStart(
     PUKE_SPI_DEV_CTX Ctx,
     const UKE_SPI_TARGET_PARAMS *Params,
     const UKE_SPI_SEGMENT *Seg,
@@ -1664,25 +1674,13 @@ static NTSTATUS UkeSpiSeDmaRunSegment(
     BOOLEAN Loopback
 )
 {
-    BOOLEAN hasTx = ((Seg->Mode == UKE_SPI_M_CMD_TX_ONLY || Seg->Mode == UKE_SPI_M_CMD_TX_AND_RX) && Seg->ByteLen > 0U);
-    BOOLEAN hasRx = ((Seg->Mode == UKE_SPI_M_CMD_RX_ONLY || Seg->Mode == UKE_SPI_M_CMD_TX_AND_RX) && Seg->ByteLen > 0U);
-    BOOLEAN txDone = !hasTx;
-    BOOLEAN rxDone = !hasRx;
-    BOOLEAN mCmdDone = FALSE;
+    UKE_SPI_DMA_IRQ sources = UkeSpiDmaSources(Seg->Mode);
     uke_u32 transLen;
     uke_u32 mCmd0;
-    LARGE_INTEGER freq, t0, now;
-    LONGLONG deadlineTicks;
-    NTSTATUS status = STATUS_IO_TIMEOUT;
 
-    if (Seg->ByteLen == 0U) {
-        return STATUS_SUCCESS;
-    }
-
-    if (Seg->DelayInUs > 0U) {
-        KeStallExecutionProcessor((Seg->DelayInUs > 500U) ? 500U : Seg->DelayInUs);
-    }
-
+    NT_ASSERT(Seg->ByteLen != 0U);
+    NT_ASSERT(!Ctx->IrqArmed);
+    UkeWrite32(Ctx, UKE_GENI_SE_IRQ_EN, 0U);
     if (!Ctx->SeDmaConfigValid ||
         Ctx->SeDmaLoopbackActive != Loopback ||
         UkeSpiTargetParamsChanged(Params, &Ctx->SeDmaLastParams)) {
@@ -1691,20 +1689,16 @@ static NTSTATUS UkeSpiSeDmaRunSegment(
 
     transLen = UkeSpiBytesToTransLen(Seg->ByteLen, Params->DataBitLength);
 
-    if (hasTx) {
-        if (TxDma == NULL || TxDma->Va == NULL) {
-            return STATUS_INVALID_PARAMETER;
-        }
+    if (sources.Tx) {
+        NT_ASSERT(TxDma->Va != NULL && (SIZE_T)Seg->TxOffset + Seg->ByteLen <= TxDma->Bytes);
         UkeFlushDmaToDevice(TxDma);
         UkeWrite32(Ctx, UKE_SPI_TX_TRANS_LEN, transLen);
     } else {
         UkeWrite32(Ctx, UKE_SPI_TX_TRANS_LEN, 0U);
     }
 
-    if (hasRx) {
-        if (RxDma == NULL || RxDma->Va == NULL) {
-            return STATUS_INVALID_PARAMETER;
-        }
+    if (sources.Rx) {
+        NT_ASSERT(RxDma->Va != NULL && (SIZE_T)Seg->RxOffset + Seg->ByteLen <= RxDma->Bytes);
         UkeInvalidateDmaFromDevice(RxDma);
         UkeWrite32(Ctx, UKE_SPI_RX_TRANS_LEN, transLen);
     } else {
@@ -1715,14 +1709,21 @@ static NTSTATUS UkeSpiSeDmaRunSegment(
     UkeWrite32(Ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
     UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
 
+    /* Clear inherited enables as well as pending latches. Install local
+     * masks before launch, but expose the level IRQ only after both LENs. */
+    UkeWrite32(Ctx, UKE_SE_DMA_TX_IRQ_EN_CLR, 0xFFFFFFFFU);
+    UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_EN_CLR, 0xFFFFFFFFU);
+    UkeWrite32(Ctx, UKE_SE_DMA_TX_IRQ_EN_SET, sources.Tx);
+    UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_EN_SET, sources.Rx);
+    UkeWrite32(Ctx, UKE_GENI_M_IRQ_EN, sources.Master);
+    Ctx->DmaSources = sources;
     mCmd0 = UkeSpiBuildMCmd0(Seg->Mode, Seg->Fragmentation);
     Ctx->LastMCmd0 = mCmd0;
     UkeWrite32(Ctx, UKE_GENI_M_CMD0, mCmd0);
     UkeDmaBarrier();
 
-    if (hasRx) {
+    if (sources.Rx) {
         uke_u64 rxPa = (uke_u64)RxDma->Pa.QuadPart + (uke_u64)Seg->RxOffset;
-        UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_EN_SET, UKE_SE_DMA_DONE | UKE_SE_DMA_EOT | UKE_SE_DMA_AHB_ERR);
         UkeWrite32(Ctx, UKE_SE_DMA_RX_PTR_L, (uke_u32)(rxPa & 0xFFFFFFFFULL));
         UkeWrite32(Ctx, UKE_SE_DMA_RX_PTR_H, (uke_u32)(rxPa >> 32));
         UkeWrite32(Ctx, UKE_SE_DMA_RX_ATTR, 0U);
@@ -1730,9 +1731,8 @@ static NTSTATUS UkeSpiSeDmaRunSegment(
         UkeWrite32(Ctx, UKE_SE_DMA_RX_LEN, Seg->ByteLen);
     }
 
-    if (hasTx) {
+    if (sources.Tx) {
         uke_u64 txPa = (uke_u64)TxDma->Pa.QuadPart + (uke_u64)Seg->TxOffset;
-        UkeWrite32(Ctx, UKE_SE_DMA_TX_IRQ_EN_SET, UKE_SE_DMA_DONE | UKE_SE_DMA_EOT | UKE_SE_DMA_AHB_ERR);
         UkeWrite32(Ctx, UKE_SE_DMA_TX_PTR_L, (uke_u32)(txPa & 0xFFFFFFFFULL));
         UkeWrite32(Ctx, UKE_SE_DMA_TX_PTR_H, (uke_u32)(txPa >> 32));
         UkeWrite32(Ctx, UKE_SE_DMA_TX_ATTR, UKE_SE_DMA_TX_ATTR_EOT_BUF);
@@ -1740,110 +1740,67 @@ static NTSTATUS UkeSpiSeDmaRunSegment(
         UkeWrite32(Ctx, UKE_SE_DMA_TX_LEN, Seg->ByteLen);
     }
 
-    t0 = KeQueryPerformanceCounter(&freq);
-    deadlineTicks = (freq.QuadPart > 0) ? ((LONGLONG)UKE_SPI_TIMEOUT_MS * freq.QuadPart) / 1000LL : 0LL;
-
-    {
-        for (;;) {
-            uke_u32 ts = hasTx ? UkeRead32(Ctx, UKE_SE_DMA_TX_IRQ_STAT) : 0U;
-            uke_u32 rs = hasRx ? UkeRead32(Ctx, UKE_SE_DMA_RX_IRQ_STAT) : 0U;
-            uke_u32 ms = UkeRead32(Ctx, UKE_GENI_M_IRQ_STATUS);
-
-            if (ts != 0U) {
-                UkeWrite32(Ctx, UKE_SE_DMA_TX_IRQ_CLR, ts);
-            }
-            if (rs != 0U) {
-                UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_CLR, rs);
-            }
-            if (ms != 0U) {
-                UkeWrite32(Ctx, UKE_GENI_M_IRQ_CLEAR, ms);
-            }
-
-            if ((ts & UKE_SE_DMA_AHB_ERR) != 0U ||
-                (rs & UKE_SE_DMA_AHB_ERR) != 0U ||
-                (ms & UKE_SPI_M_IRQ_ERROR_MASK) != 0U) {
-                Ctx->SeDmaLastDmaTxStat = ts;
-                Ctx->SeDmaLastDmaRxStat = rs;
-                Ctx->SeDmaLastMStat = ms;
-                status = STATUS_IO_DEVICE_ERROR;
-                break;
-            }
-
-            if ((ts & UKE_SE_DMA_DONE) != 0U) {
-                txDone = TRUE;
-            }
-            if ((rs & UKE_SE_DMA_DONE) != 0U) {
-                rxDone = TRUE;
-            }
-            if ((ms & UKE_M_IRQ_CMD_DONE) != 0U) {
-                mCmdDone = TRUE;
-            }
-
-            if (txDone && rxDone) {
-                status = STATUS_SUCCESS;
-                break;
-            }
-
-            now = KeQueryPerformanceCounter(NULL);
-            if (deadlineTicks > 0LL && (now.QuadPart - t0.QuadPart) >= deadlineTicks) {
-                Ctx->SeDmaLastDmaTxStat = UkeRead32(Ctx, UKE_SE_DMA_TX_IRQ_STAT);
-                Ctx->SeDmaLastDmaRxStat = UkeRead32(Ctx, UKE_SE_DMA_RX_IRQ_STAT);
-                Ctx->SeDmaLastMStat = UkeRead32(Ctx, UKE_GENI_M_IRQ_STATUS);
-                status = STATUS_IO_TIMEOUT;
-                break;
-            }
-            /* Avoid KeDelayExecutionThread for sub-ms SPI DMA waits: Windows rounds
-             * relative sleeps up to the system timer tick (~15.6 ms), which drops
-             * 144 Hz touch frames during fast swipes. */
-            KeStallExecutionProcessor(1U);
-        }
-    }
-
-    /* For TX-only commands, ensure the SPI shift engine finishes clocking before releasing or starting next segment */
-    if (NT_SUCCESS(status) && !hasRx && !mCmdDone) {
-        uke_u32 waitUs;
-        for (waitUs = 0U; waitUs < 5000U; ++waitUs) {
-            uke_u32 ms = UkeRead32(Ctx, UKE_GENI_M_IRQ_STATUS);
-            if ((ms & UKE_M_IRQ_CMD_DONE) != 0U) {
-                UkeWrite32(Ctx, UKE_GENI_M_IRQ_CLEAR, ms);
-                break;
-            }
-            if ((UkeRead32(Ctx, UKE_GENI_STATUS) & UKE_GENI_STATUS_M_ACTIVE) == 0U) {
-                break;
-            }
-            KeStallExecutionProcessor(1U);
-        }
-    }
-
-    Ctx->SeDmaLastTxIn = hasTx ? UkeRead32(Ctx, UKE_SE_DMA_TX_LEN_IN) : 0U;
-    Ctx->SeDmaLastRxIn = hasRx ? UkeRead32(Ctx, UKE_SE_DMA_RX_LEN_IN) : 0U;
-    Ctx->SeDmaLastStatus = (ULONG)status;
+    UkeDmaBarrier();
     if (!Loopback) {
-        Ctx->SeDmaXferCount++;
+        Ctx->KickCount++;
+        Ctx->IrqArmed = TRUE;
+        UkeWrite32(Ctx, UKE_GENI_SE_IRQ_EN, UkeSpiDmaRoutes(&sources));
     }
-
-    if (NT_SUCCESS(status)) {
-        if (hasRx) {
-            UkeInvalidateDmaFromDevice(RxDma);
-        }
-        return STATUS_SUCCESS;
-    }
-
-    if (status == STATUS_IO_TIMEOUT) {
-        Ctx->SeDmaTmoCount++;
-    } else {
-        Ctx->SeDmaErrCount++;
-    }
-    Ctx->LastTmoMStat = UkeRead32(Ctx, UKE_GENI_M_IRQ_STATUS);
-    Ctx->LastTmoGeniStat = UkeRead32(Ctx, UKE_GENI_STATUS);
-    Ctx->LastTmoGeniIos = UkeRead32(Ctx, UKE_GENI_IOS);
-    Ctx->LastTmoSeIrqEn = UkeRead32(Ctx, UKE_GENI_SE_IRQ_EN);
-    Ctx->LastTmoDmaMode = UkeRead32(Ctx, UKE_GENI_DMA_MODE_EN);
-    UkeSpiSeDmaRecover(Ctx);
-    return status;
 }
 
-static VOID UkeSpiSeDmaDeinit(PUKE_SPI_DEV_CTX Ctx);
+static UKE_SPI_DMA_RESULT UkeSpiReadDmaStatus(PUKE_SPI_DEV_CTX Ctx)
+{
+    uke_u32 tx = UkeRead32(Ctx, UKE_SE_DMA_TX_IRQ_STAT);
+    uke_u32 rx = UkeRead32(Ctx, UKE_SE_DMA_RX_IRQ_STAT);
+    uke_u32 master = UkeRead32(Ctx, UKE_GENI_M_IRQ_STATUS);
+    UKE_SPI_DMA_RESULT result;
+
+    Ctx->LastIsrDmaTx = tx;
+    Ctx->LastIsrDmaRx = rx;
+    Ctx->LastIsrRawM = master;
+    Ctx->LastIsrEnM = Ctx->DmaSources.Master;
+    result = UkeSpiDmaConsume(&Ctx->DmaSources, tx, rx, master);
+    if (tx) {
+        UkeWrite32(Ctx, UKE_SE_DMA_TX_IRQ_CLR, tx);
+    }
+    if (rx) {
+        UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_CLR, rx);
+    }
+    if (master) {
+        UkeWrite32(Ctx, UKE_GENI_M_IRQ_CLEAR, master);
+    }
+    if (result == UkeSpiDmaError) {
+        Ctx->SeDmaLastDmaTxStat = tx;
+        Ctx->SeDmaLastDmaRxStat = rx;
+        Ctx->SeDmaLastMStat = master;
+    }
+    return result;
+}
+
+/* PrepareHardware runs before KMDF connects the interrupt. This 16-byte
+ * internal loopback is the only polled DMA transfer. Never used for SPB. */
+static NTSTATUS UkeSpiCheckLoopback(PUKE_SPI_DEV_CTX Ctx,
+                                    const UKE_SPI_TARGET_PARAMS *Params,
+                                    const UKE_SPI_SEGMENT *Seg)
+{
+    NTSTATUS status = STATUS_IO_TIMEOUT;
+    ULONG attempt;
+
+    UkeSpiSeDmaStart(Ctx, Params, Seg, &Ctx->TxDmaBounce, &Ctx->RxDmaBounce, TRUE);
+    for (attempt = 0U; attempt < 50U; ++attempt) {
+        UKE_SPI_DMA_RESULT result = UkeSpiReadDmaStatus(Ctx);
+        if (result == UkeSpiDmaComplete || result == UkeSpiDmaError) {
+            status = result == UkeSpiDmaComplete ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+            break;
+        }
+        KeStallExecutionProcessor(1U);
+    }
+    UkeSpiMaskSources(Ctx);
+    Ctx->SeDmaLastTxIn = UkeRead32(Ctx, UKE_SE_DMA_TX_LEN_IN);
+    Ctx->SeDmaLastRxIn = UkeRead32(Ctx, UKE_SE_DMA_RX_LEN_IN);
+    UkeInvalidateDmaFromDevice(&Ctx->RxDmaBounce);
+    return status;
+}
 
 static NTSTATUS UkeSpiSeDmaInit(PUKE_SPI_DEV_CTX Ctx)
 {
@@ -1856,17 +1813,14 @@ static NTSTATUS UkeSpiSeDmaInit(PUKE_SPI_DEV_CTX Ctx)
 
     status = UkeAllocDmaBuf(&Ctx->TxDmaBounce, Ctx->BounceCapacity);
     if (!NT_SUCCESS(status)) {
-        UkeSpiReleaseSmmuBypass(Ctx);
         return status;
     }
     status = UkeAllocDmaBuf(&Ctx->RxDmaBounce, Ctx->BounceCapacity);
     if (!NT_SUCCESS(status)) {
-        UkeFreeDmaBuf(&Ctx->TxDmaBounce);
-        UkeSpiReleaseSmmuBypass(Ctx);
         return status;
     }
 
-    /* Switch GENI SE into poll-only SE_DMA mode (no GSI, SE_IRQ_EN=0 so GIC never races polling) */
+    /* Keep all CPU routes masked during the self-test. */
     UkeWrite32(Ctx, UKE_GENI_GSI_EVENT_EN, 0U);
     UkeWrite32(Ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
     UkeWrite32(Ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
@@ -1919,7 +1873,8 @@ static NTSTATUS UkeSpiSeDmaInit(PUKE_SPI_DEV_CTX Ctx)
         loopSeg.RxLen = 16U;
 
         UkeDmaCopyIn(Ctx->TxDmaBounce.Va, kPattern, sizeof(kPattern));
-        loopSt = UkeSpiSeDmaRunSegment(Ctx, &loopParams, &loopSeg, &Ctx->TxDmaBounce, &Ctx->RxDmaBounce, TRUE);
+        Ctx->UseSeDma = TRUE;
+        loopSt = UkeSpiCheckLoopback(Ctx, &loopParams, &loopSeg);
         if (NT_SUCCESS(loopSt)) {
             const volatile uke_u8 *rx = (const volatile uke_u8 *)Ctx->RxDmaBounce.Va;
             for (k = 0U; k < 16U; ++k) {
@@ -1942,29 +1897,57 @@ static NTSTATUS UkeSpiSeDmaInit(PUKE_SPI_DEV_CTX Ctx)
         Ctx->SeDmaLoopbackActive = FALSE;
         Ctx->SeDmaConfigValid = FALSE;
 
-        if (!NT_SUCCESS(loopSt) || match != 16U) {
-            UkeSpiSeDmaDeinit(Ctx);
-            return NT_SUCCESS(loopSt) ? STATUS_IO_DEVICE_ERROR : loopSt;
+        if (!NT_SUCCESS(loopSt) || match != sizeof(kPattern)) {
+            /* ReleaseHardware also runs after a failed PrepareHardware.
+             * A corrupt echo needs the same bounded reset as a timeout,
+             * even when the command is already idle. */
+            Ctx->DmaStopStatus = NT_SUCCESS(loopSt) ? STATUS_IO_DEVICE_ERROR : loopSt;
+            return Ctx->DmaStopStatus;
         }
     }
 
-    Ctx->UseSeDma = TRUE;
     return STATUS_SUCCESS;
 }
 
-static VOID UkeSpiSeDmaDeinit(PUKE_SPI_DEV_CTX Ctx)
+/* All SPB ownership is drained and IRQ delivery is off. Both a failed
+ * prepare and a normal D0 exit come through here exactly once per grant.
+ * Do not release a DMA allocation if the last reset was never confirmed. */
+static NTSTATUS UkeSpiStopDma(PUKE_SPI_DEV_CTX Ctx)
 {
-    if (Ctx->SeBase != NULL && Ctx->ClocksReady && Ctx->EngineUsable) {
-        UkeSpiSeDmaRecover(Ctx);
-        UkeWrite32(Ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(Ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
+    NTSTATUS release;
+    NTSTATUS stop = Ctx->DmaStopStatus;
+    UINT64 bytes = 0ULL;
+
+    if (!Ctx->SmmuBypassConfigured) return stop;
+    NT_ASSERT(Ctx->SmmuHandle != UKE_ARB_INVALID_SMMU);
+    if (Ctx->UseSeDma) {
+        if (!Ctx->ClocksReady || !Ctx->EngineUsable) {
+            if (NT_SUCCESS(stop)) stop = STATUS_DEVICE_NOT_READY;
+        } else {
+            if (!NT_SUCCESS(stop) || (UkeRead32(Ctx, UKE_GENI_STATUS) & UKE_GENI_STATUS_M_ACTIVE)) {
+                stop = UkeSpiSeDmaRecover(Ctx);
+            }
+            UkeWrite32(Ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(Ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
+            UkeDmaBarrier();
+        }
     }
-    /* S7 / ADR-005: Isolate SMMU strictly BEFORE freeing DMA bounce buffers. */
-    UkeSpiReleaseSmmuBypass(Ctx);
-    UkeFreeDmaBuf(&Ctx->TxDmaBounce);
-    UkeFreeDmaBuf(&Ctx->RxDmaBounce);
-    Ctx->UseSeDma = FALSE;
+    if (!NT_SUCCESS(stop)) {
+        bytes = Ctx->TxDmaBounce.Bytes + Ctx->RxDmaBounce.Bytes +
+                Ctx->DynTxDma.Bytes + Ctx->DynRxDma.Bytes;
+        UkeSpiWriteParamDword(L"SpiSeDmaResetStatus", (ULONG)stop);
+        UkeSpiWriteParamDword(L"SpiDmaQuarantinedBytes", (ULONG)bytes);
+        UKE_TRACE_ERROR(g_UkeSpiTrace, "DmaQuarantine", stop, Ctx->SmmuBank, (ULONG)bytes);
+    }
+    release = UkeArbSmmuRelease(&Ctx->Arb, Ctx->SmmuHandle, NT_SUCCESS(stop), bytes);
+    Ctx->SmmuBypassConfigured = FALSE;
+    Ctx->SmmuOwnedSlot = FALSE;
+    Ctx->SmmuHandle = UKE_ARB_INVALID_SMMU;
+    Ctx->SmmuSlot = 0xFFFFFFFFU;
+    Ctx->SmmuBank = 0xFFFFFFFFU;
     Ctx->SeDmaConfigValid = FALSE;
     Ctx->SeDmaLoopbackActive = FALSE;
+    Ctx->DmaStopStatus = stop;
+    return NT_SUCCESS(stop) ? release : stop;
 }
 
 static NTSTATUS UkeMapModifyPage32(uke_u64 PhysAddr, uke_u32 ClearMask, uke_u32 SetMask, uke_u32 *OutNewVal)
@@ -2048,22 +2031,28 @@ static NTSTATUS UkeSpiEnableClocksAndPins(PUKE_SPI_DEV_CTX Ctx)
             return status;
         }
         (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, &voteBefore);
-        (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + UKE_RCG2_DFS_CTRL_OFFSET, &dfsCtrl);
+        /* An unreadable DFS control register must never select the direct RCG write path. */
+        status = UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + UKE_RCG2_DFS_CTRL_OFFSET, &dfsCtrl);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
 
         if ((dfsCtrl & UKE_RCG2_DFS_EN) != 0U) {
             uke_u32 slot;
             Ctx->DfsEnabled = TRUE;
             Ctx->DfsCtrlVal = dfsCtrl;
             for (slot = 0U; slot < UKE_RCG2_DFS_SLOTS; ++slot) {
-                uke_u32 sCfg = 0U, sM = 0U, sN = 0U;
-                (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + UKE_RCG2_PERF_DFS_CFG_BASE + (slot * 4ULL), &sCfg);
-                (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + UKE_RCG2_PERF_DFS_M_BASE + (slot * 4ULL), &sM);
-                (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + UKE_RCG2_PERF_DFS_N_BASE + (slot * 4ULL), &sN);
-                Ctx->DfsSlots[slot].CfgRcgr = sCfg;
-                Ctx->DfsSlots[slot].MVal = sM;
-                Ctx->DfsSlots[slot].NVal = sN;
-                Ctx->DfsSlots[slot].RateHz = UkeSpiEstimateFreqFromRcg(sCfg, sM, sN);
-                if (UkeSpiRcgSrcNeedsGpll0(sCfg) != 0) {
+                const uke_u64 base = UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + (slot * 4ULL);
+                UKE_SPI_DFS_SLOT *entry = &Ctx->DfsSlots[slot];
+
+                status = UkeMapReadPage32(base + UKE_RCG2_PERF_DFS_CFG_BASE, &entry->CfgRcgr);
+                if (!NT_SUCCESS(status)) return status;
+                status = UkeMapReadPage32(base + UKE_RCG2_PERF_DFS_M_BASE, &entry->MVal);
+                if (!NT_SUCCESS(status)) return status;
+                status = UkeMapReadPage32(base + UKE_RCG2_PERF_DFS_N_BASE, &entry->NVal);
+                if (!NT_SUCCESS(status)) return status;
+                entry->RateHz = UkeSpiEstimateFreqFromRcg(entry->CfgRcgr, entry->MVal, entry->NVal);
+                if (UkeSpiRcgSrcNeedsGpll0(entry->CfgRcgr) != 0) {
                     needGpll0 = TRUE;
                 }
             }
@@ -2075,6 +2064,7 @@ static NTSTATUS UkeSpiEnableClocksAndPins(PUKE_SPI_DEV_CTX Ctx)
             if (!NT_SUCCESS(status)) {
                 return status;
             }
+            Ctx->Gpll0Voted = TRUE;
             (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + UKE_GCC_APCS_PLL_ENA_VOTE, &Ctx->ClkPllVoteAfter);
         }
         UkeSpiFlushStepFile("2_CLK_PLL_DONE");
@@ -2085,7 +2075,7 @@ static NTSTATUS UkeSpiEnableClocksAndPins(PUKE_SPI_DEV_CTX Ctx)
         }
         (void)UkeMapReadPage32(UKE_SM7675_GCC_BASE + cfg.VoteRegOffset, &voteAfter);
 
-        if ((dfsCtrl & 1U) == 0U) {
+        if ((dfsCtrl & UKE_RCG2_DFS_EN) == 0U) {
             /* Plain freq_tbl RCG (wrap0 S4 0x183C8): program exact F(19.2MHz, TCXO=0, div=1, M=0, N=0, D=0), then UPDATE */
             status = UkeMapModifyPage32(UKE_SM7675_GCC_BASE + cfg.CmdRcgrOffset + 8ULL, 0xFFFFFFFFU, 0U, NULL);
             if (!NT_SUCCESS(status)) {
@@ -2271,7 +2261,7 @@ static NTSTATUS UkeSpiCopyToMdlChain(PMDL Mdl, const uke_u8 *Src, uke_u32 Length
             chunk = Length - copied;
         }
         if (chunk > 0U) {
-            UkeDmaCopyOut(va, Src + copied, chunk);
+            UkeSpiCopyRx(va, Src + copied, chunk);
             copied += chunk;
         }
         cur = cur->Next;
@@ -2379,36 +2369,27 @@ static VOID UkeSpiDrainRxFifo(PUKE_SPI_DEV_CTX Ctx, const UKE_SPI_SEGMENT *Seg)
     }
 }
 
-static BOOLEAN UkeSpiKickSegmentSync(_In_ WDFINTERRUPT Interrupt, _In_ PVOID Context)
+static VOID UkeSpiStartFifo(PUKE_SPI_DEV_CTX ctx, const UKE_SPI_SEGMENT *seg)
 {
-    PUKE_SPI_DEV_CTX ctx = (PUKE_SPI_DEV_CTX)Context;
-    const UKE_SPI_SEGMENT *seg = &ctx->Segments[ctx->CurSegment];
     uke_u32 txCfg0, txCfg1, rxCfg0, rxCfg1;
     uke_u32 clkCfg, transLen, cpol;
-    BOOLEAN hasTx = (seg->Mode == UKE_SPI_M_CMD_TX_ONLY || seg->Mode == UKE_SPI_M_CMD_TX_AND_RX);
-    BOOLEAN hasRx = (seg->Mode == UKE_SPI_M_CMD_RX_ONLY || seg->Mode == UKE_SPI_M_CMD_TX_AND_RX);
-
-    UNREFERENCED_PARAMETER(Interrupt);
-
-    if (ctx->ActiveRequest == NULL || ctx->Completing) {
-        return FALSE;
-    }
+    BOOLEAN hasTx = (seg->Mode != UKE_SPI_M_CMD_RX_ONLY);
+    BOOLEAN hasRx = (seg->Mode != UKE_SPI_M_CMD_TX_ONLY);
+    uke_u32 mask = UKE_M_IRQ_CMD_DONE | UKE_SPI_M_IRQ_ERROR_MASK;
 
     ctx->CurTxPos = 0U;
     ctx->CurRxPos = 0U;
-    ctx->CurStatus = STATUS_SUCCESS;
-    ctx->SegmentFinished = FALSE;
-
-    if (seg->ByteLen == 0U) {
-        ctx->SegmentFinished = TRUE;
-        WdfInterruptQueueDpcForIsr(Interrupt);
-        return TRUE;
+    if (hasTx) {
+        mask |= UKE_M_IRQ_TX_FIFO_WM;
+    }
+    if (hasRx) {
+        mask |= UKE_M_IRQ_RX_FIFO_WM | UKE_M_IRQ_RX_FIFO_LAST;
     }
 
     UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
     UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
 
-    if (ctx->CurSegment == 0U) {
+    {
         UkeSpiCalcPacking(ctx->ActiveParams.DataBitLength, &txCfg0, &txCfg1, &rxCfg0, &rxCfg1);
         UkeWrite32(ctx, UKE_GENI_OUTPUT_CTRL, 0x7FU);
         UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, 0U);
@@ -2448,7 +2429,7 @@ static BOOLEAN UkeSpiKickSegmentSync(_In_ WDFINTERRUPT Interrupt, _In_ PVOID Con
     UkeWrite32(ctx, UKE_SPI_TX_TRANS_LEN, hasTx ? transLen : 0U);
     UkeWrite32(ctx, UKE_SPI_RX_TRANS_LEN, hasRx ? transLen : 0U);
     UkeWrite32(ctx, UKE_GENI_RX_WATERMARK, 0U);
-    UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, UKE_SPI_M_IRQ_ENABLE_ALL | UKE_GENI_INIT_M_IRQ_EN);
+    UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, mask);
     {
         uke_u32 mCmd0 = UkeSpiBuildMCmd0(seg->Mode, seg->Fragmentation);
         ctx->LastMCmd0 = mCmd0;
@@ -2463,14 +2444,13 @@ static BOOLEAN UkeSpiKickSegmentSync(_In_ WDFINTERRUPT Interrupt, _In_ PVOID Con
         ctx->LastKickGeniIos = UkeRead32(ctx, UKE_GENI_IOS);
         ctx->LastKickTxStat = UkeRead32(ctx, UKE_GENI_TX_FIFO_STATUS);
     }
-    return TRUE;
+    ctx->IrqArmed = TRUE;
+    UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, UKE_SE_IRQ_MASTER);
 }
 
-static BOOLEAN UkeSpiCancelSync(_In_ WDFINTERRUPT Interrupt, _In_ PVOID Context)
+static VOID UkeSpiRecoverFifo(PUKE_SPI_DEV_CTX ctx)
 {
-    PUKE_SPI_DEV_CTX ctx = (PUKE_SPI_DEV_CTX)Context;
     uke_u32 t;
-    UNREFERENCED_PARAMETER(Interrupt);
 
     UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
     UkeWrite32(ctx, UKE_GENI_S_IRQ_EN, 0U);
@@ -2494,7 +2474,6 @@ static BOOLEAN UkeSpiCancelSync(_In_ WDFINTERRUPT Interrupt, _In_ PVOID Context)
     }
     UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
     UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
-    return TRUE;
 }
 
 static VOID UkeSpiFinishRequest(
@@ -2522,7 +2501,10 @@ static VOID UkeSpiFinishRequest(
         }
     }
 
-    UkeSpiFreeDynamicBuffers(Ctx);
+    /* A failed reset keeps all buffers pinned for the final stop. */
+    if (NT_SUCCESS(Ctx->DmaStopStatus)) {
+        UkeSpiFreeDynamicBuffers(Ctx);
+    }
 
     if (NT_SUCCESS(FinalStatus)) {
         WdfRequestSetInformation((WDFREQUEST)Req, totalBytes);
@@ -2532,37 +2514,15 @@ static VOID UkeSpiFinishRequest(
     if (Ctx->RtTraceCount < 0xFFFFFFFFUL) {
         Ctx->RtTraceCount++;
     }
-    if (Ctx->TelemetryWorkItem != NULL) {
+    {
         ULONGLONG now100ns = KeQueryInterruptTime();
-        if (!NT_SUCCESS(FinalStatus) ||
-            Ctx->RtTraceCount <= 4U ||
+        if (Ctx->RtTraceCount <= 4U ||
             (now100ns - Ctx->LastTelemetryTime) >= UKE_SPI_TELEMETRY_INTERVAL_100NS) {
             Ctx->LastTelemetryTime = now100ns;
             WdfWorkItemEnqueue(Ctx->TelemetryWorkItem);
         }
     }
     SpbRequestComplete(Req, FinalStatus);
-}
-
-static VOID UkeSpiCompleteRequest(PUKE_SPI_DEV_CTX Ctx, uke_u32 ExpectedSeq, NTSTATUS FinalStatus)
-{
-    SPBREQUEST req = NULL;
-
-    WdfSpinLockAcquire(Ctx->ReqLock);
-    if (Ctx->ActiveRequest != NULL && Ctx->ActiveSeq == ExpectedSeq) {
-        req = Ctx->ActiveRequest;
-        Ctx->ActiveRequest = NULL;
-        Ctx->Completing = FALSE;
-        Ctx->Generation++;
-    }
-    WdfSpinLockRelease(Ctx->ReqLock);
-
-    if (req == NULL) {
-        return;
-    }
-
-    WdfTimerStop(Ctx->WatchdogTimer, FALSE);
-    UkeSpiFinishRequest(Ctx, req, Ctx->NumSegments, Ctx->Segments, FinalStatus);
 }
 
 static VOID UkeSpiSetOpenKeyDword(_In_ HANDLE ParamsKey, _In_ PCWSTR ValueName, _In_ ULONG Value)
@@ -2602,6 +2562,8 @@ static VOID EvtTelemetryWorkItem(_In_ WDFWORKITEM WorkItem)
         UkeSpiSetOpenKeyDword(paramsKey, L"DbgIsrFalseCount", ctx->IsrFalseCount);
         UkeSpiSetOpenKeyDword(paramsKey, L"DbgDpcCount", ctx->DpcCount);
         UkeSpiSetOpenKeyDword(paramsKey, L"DbgTmoCount", ctx->TmoCount);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgLastDeadlineD0", ctx->LastDeadlineD0);
+        UkeSpiSetOpenKeyDword(paramsKey, L"DbgLastIsrCpu", ctx->LastIsrCpu);
         UkeSpiSetOpenKeyDword(paramsKey, L"DbgLastMCmd0", ctx->LastMCmd0);
         UkeSpiSetOpenKeyDword(paramsKey, L"DbgLastSerClk", ctx->LastSerClk);
         UkeSpiSetOpenKeyDword(paramsKey, L"DbgKickMStat", ctx->LastKickMStat);
@@ -2637,6 +2599,7 @@ static VOID EvtTelemetryWorkItem(_In_ WDFWORKITEM WorkItem)
             UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaXferCount", ctx->SeDmaXferCount);
             UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaErrCount", ctx->SeDmaErrCount);
             UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaTmoCount", ctx->SeDmaTmoCount);
+            UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLateCompletions", ctx->SeDmaLateCompletions);
             UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLastStatus", ctx->SeDmaLastStatus);
             UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLastTxIn", ctx->SeDmaLastTxIn);
             UkeSpiSetOpenKeyDword(paramsKey, L"SpiSeDmaLastRxIn", ctx->SeDmaLastRxIn);
@@ -2664,15 +2627,39 @@ static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID
     if (ctx->SeBase == NULL || !ctx->ClocksReady || !ctx->EngineUsable) {
         return FALSE;
     }
-    if (ctx->UseSeDma) {
+    ctx->IsrTotal++;
+    ctx->LastIsrCpu = KeGetCurrentProcessorNumberEx(NULL);
+    if (!ctx->IrqArmed) {
+        ctx->IsrFalseCount++;
         if (UkeRead32(ctx, UKE_GENI_SE_IRQ_EN) != 0U) {
-            UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
+            UkeSpiMaskSources(ctx);
             return TRUE;
         }
         return FALSE;
     }
+    if (ctx->UseSeDma) {
+        UKE_SPI_DMA_RESULT result;
 
-    ctx->IsrTotal++;
+        /* SPI4 has an exclusive level interrupt. Mask first, then drain
+         * the latches. Never re-open an asserted, unrecognized source. */
+        UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
+        result = UkeSpiReadDmaStatus(ctx);
+        if (result == UkeSpiDmaProgress) {
+            UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, ctx->DmaSources.Master);
+            UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, UkeSpiDmaRoutes(&ctx->DmaSources));
+            UkeDmaBarrier();
+            return TRUE;
+        }
+        if (result == UkeSpiDmaNoSource) {
+            ctx->IsrFalseCount++;
+        }
+        UkeSpiMaskSources(ctx);
+        ctx->CurStatus = result == UkeSpiDmaComplete ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+        ctx->SegmentFinished = TRUE;
+        WdfDpcEnqueue(ctx->CompletionDpc);
+        return TRUE;
+    }
+
     rawM = UkeRead32(ctx, UKE_GENI_M_IRQ_STATUS);
     enabled = UkeRead32(ctx, UKE_GENI_M_IRQ_EN);
     rawS = UkeRead32(ctx, UKE_GENI_S_IRQ_STATUS);
@@ -2700,128 +2687,357 @@ static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID
     status = rawM & enabled;
     if (status == 0U && rawS == 0U && dmaTx == 0U && dmaRx == 0U) {
         ctx->IsrFalseCount++;
-        return FALSE;
+        UkeSpiMaskSources(ctx);
+        ctx->CurStatus = STATUS_IO_DEVICE_ERROR;
+        ctx->SegmentFinished = TRUE;
+        WdfDpcEnqueue(ctx->CompletionDpc);
+        return TRUE;
     }
 
     if (status != 0U) {
         UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, status);
     }
 
-    if (ctx->ActiveRequest != NULL && !ctx->Completing && ctx->CurSegment < ctx->NumSegments) {
-        const UKE_SPI_SEGMENT *seg = &ctx->Segments[ctx->CurSegment];
-
-        if ((status & UKE_SPI_M_IRQ_ERROR_MASK) != 0U) {
-            ctx->CurStatus = STATUS_IO_DEVICE_ERROR;
-            ctx->SegmentFinished = TRUE;
-            UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
-            WdfInterruptQueueDpcForIsr(Interrupt);
-            return TRUE;
-        }
-
-        if ((status & (UKE_M_IRQ_RX_FIFO_WM | UKE_M_IRQ_RX_FIFO_LAST | UKE_M_IRQ_CMD_DONE)) != 0U &&
-            (seg->Mode == UKE_SPI_M_CMD_RX_ONLY || seg->Mode == UKE_SPI_M_CMD_TX_AND_RX)) {
+    if ((status & UKE_SPI_M_IRQ_ERROR_MASK) != 0U) {
+        ctx->CurStatus = STATUS_IO_DEVICE_ERROR;
+    } else {
+        const UKE_SPI_SEGMENT *seg = &ctx->Segments[ctx->Sequence.CurSegment];
+        if ((status & (UKE_M_IRQ_RX_FIFO_WM | UKE_M_IRQ_RX_FIFO_LAST | UKE_M_IRQ_CMD_DONE)) &&
+            seg->Mode != UKE_SPI_M_CMD_TX_ONLY) {
             UkeSpiDrainRxFifo(ctx, seg);
         }
-
-        if ((status & UKE_M_IRQ_TX_FIFO_WM) != 0U &&
-            (seg->Mode == UKE_SPI_M_CMD_TX_ONLY || seg->Mode == UKE_SPI_M_CMD_TX_AND_RX)) {
+        if ((status & UKE_M_IRQ_TX_FIFO_WM) && seg->Mode != UKE_SPI_M_CMD_RX_ONLY) {
             UkeSpiPushTxFifo(ctx, seg);
         }
-
-        if ((status & UKE_M_IRQ_CMD_DONE) != 0U) {
-            ctx->CurStatus = STATUS_SUCCESS;
-            ctx->SegmentFinished = TRUE;
-            UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
-            WdfInterruptQueueDpcForIsr(Interrupt);
+        if (!(status & UKE_M_IRQ_CMD_DONE)) {
+            return TRUE;
         }
-    } else if (status != 0U) {
-        UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
+        ctx->CurStatus = STATUS_SUCCESS;
     }
-
+    UkeSpiMaskSources(ctx);
+    ctx->SegmentFinished = TRUE;
+    WdfDpcEnqueue(ctx->CompletionDpc);
     return TRUE;
 }
 
-static VOID EvtInterruptDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
+/* ReqLock serializes submissions, cancellation, timer callbacks and the DPC.
+ * The ISR only publishes a terminal segment under the interrupt lock. No
+ * request is completed under either lock. One rundown reference is held
+ * from publication through SpbRequestComplete, including passive recovery. */
+_Ret_notnull_
+static SPBREQUEST UkeSpiDetachLocked(_Inout_ PUKE_SPI_DEV_CTX Ctx)
 {
-    PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(WdfInterruptGetDevice(Interrupt));
-    NTSTATUS segSt = STATUS_SUCCESS;
-    uke_u32 seq = 0U;
-    uke_u32 nextDelayUs = 0U;
-    BOOLEAN advanceNext = FALSE;
-    BOOLEAN finishReq = FALSE;
+    SPBREQUEST request = Ctx->ActiveRequest;
+    NT_ASSERT(request != NULL && !Ctx->IrqArmed);
+    Ctx->ActiveRequest = NULL;
+    Ctx->Sequence.Phase = UkeSpiIdle;
+    return request;
+}
 
-    UNREFERENCED_PARAMETER(AssociatedObject);
+/* Only a detached request transfers completion and rundown ownership to
+ * this caller. A stale callback or deferred completion passes NULL. */
+static VOID UkeSpiFinishDetached(
+    _Inout_ PUKE_SPI_DEV_CTX Ctx,
+    _In_opt_ SPBREQUEST Request,
+    _In_ NTSTATUS Status
+)
+{
+    if (Request != NULL) {
+        UkeSpiFinishRequest(Ctx, Request, Ctx->Sequence.NumSegments, Ctx->Segments, Status);
+        ExReleaseRundownProtection(&Ctx->IoRundown);
+    }
+}
+
+static VOID EvtPassiveCompletionWorkItem(_In_ WDFWORKITEM WorkItem)
+{
+    PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(WdfWorkItemGetParentObject(WorkItem));
+    SPBREQUEST request;
+    NTSTATUS reason;
+    BOOLEAN recover;
+
+    /* The SPB queue remains blocked until we return this request.
+     * Large MDL copies and freeing contiguous allocations stay off DPC. */
+    WdfSpinLockAcquire(ctx->ReqLock);
+    NT_ASSERT(ctx->Sequence.Phase == UkeSpiRecovering ||
+              ctx->Sequence.Phase == UkeSpiFinishing);
+    reason = ctx->PassiveStatus;
+    recover = ctx->Sequence.Phase == UkeSpiRecovering;
+    WdfSpinLockRelease(ctx->ReqLock);
+    if (recover) {
+        if (ctx->UseSeDma) {
+            NTSTATUS reset = UkeSpiSeDmaRecover(ctx);
+            if (!NT_SUCCESS(reset)) {
+                ctx->DmaStopStatus = reset;
+                UkeSpiWriteParamDword(L"SpiSeDmaResetStatus", (ULONG)reset);
+                WdfDeviceSetFailed(ctx->Device, WdfDeviceFailedNoRestart);
+            }
+        } else {
+            UkeSpiRecoverFifo(ctx);
+        }
+    }
+    WdfSpinLockAcquire(ctx->ReqLock);
+    request = UkeSpiDetachLocked(ctx);
+    WdfSpinLockRelease(ctx->ReqLock);
+    UkeSpiFinishDetached(ctx, request, reason);
+}
+
+typedef enum _UKE_SPI_COMPLETION_SOURCE {
+    UkeSpiFromIsr,
+    UkeSpiAtTimeout,
+    UkeSpiCheckDma
+} UKE_SPI_COMPLETION_SOURCE;
+
+/* Under the interrupt lock. A missing ISR does not imply a missing
+ * transfer. An early check cannot consume partial status or mask the IRQ. */
+static NTSTATUS UkeSpiResolveDeadline(PUKE_SPI_DEV_CTX Ctx, BOOLEAN Final)
+{
+    UKE_SPI_DMA_RESULT result = UkeSpiDmaNoSource;
+    uke_u32 tx = 0U, rx = 0U;
+    uke_u32 master, geni;
+
+    if (Ctx->UseSeDma) {
+        tx = UkeRead32(Ctx, UKE_SE_DMA_TX_IRQ_STAT);
+        rx = UkeRead32(Ctx, UKE_SE_DMA_RX_IRQ_STAT);
+    }
+    master = UkeRead32(Ctx, UKE_GENI_M_IRQ_STATUS);
+    geni = UkeRead32(Ctx, UKE_GENI_STATUS);
+    if (Ctx->UseSeDma) {
+        result = UkeSpiDmaAtDeadline(Ctx->DmaSources, tx, rx, master, geni);
+    }
+    if (!Final && result != UkeSpiDmaComplete && result != UkeSpiDmaError) {
+        return STATUS_PENDING;
+    }
+
+    Ctx->LastDeadlineD0 = Ctx->D0Generation;
+    Ctx->LastTmoSeIrqEn = UkeRead32(Ctx, UKE_GENI_SE_IRQ_EN);
+    UkeSpiMaskSources(Ctx);
+    Ctx->LastTmoMStat = master;
+    Ctx->LastTmoSStat = UkeRead32(Ctx, UKE_GENI_S_IRQ_STATUS);
+    Ctx->LastTmoGeniStat = geni;
+    Ctx->LastTmoGeniIos = UkeRead32(Ctx, UKE_GENI_IOS);
+    Ctx->LastTmoDmaMode = UkeRead32(Ctx, UKE_GENI_DMA_MODE_EN);
+    Ctx->LastTmoTxStat = UkeRead32(Ctx, UKE_GENI_TX_FIFO_STATUS);
+    Ctx->LastTmoRxStat = UkeRead32(Ctx, UKE_GENI_RX_FIFO_STATUS);
+    Ctx->LastTmoMCmdCtrl = UkeRead32(Ctx, UKE_GENI_M_CMD_CTRL_REG);
+    if (Ctx->UseSeDma) {
+        Ctx->SeDmaLastDmaTxStat = tx;
+        Ctx->SeDmaLastDmaRxStat = rx;
+        Ctx->SeDmaLastMStat = Ctx->LastTmoMStat;
+        if (result == UkeSpiDmaComplete) {
+            UkeWrite32(Ctx, UKE_SE_DMA_TX_IRQ_CLR, tx);
+            UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_CLR, rx);
+            UkeWrite32(Ctx, UKE_GENI_M_IRQ_CLEAR, Ctx->LastTmoMStat);
+            UkeDmaBarrier();
+            Ctx->SeDmaLateCompletions++;
+            return STATUS_SUCCESS;
+        }
+        if (result == UkeSpiDmaError) {
+            return STATUS_IO_DEVICE_ERROR;
+        }
+        Ctx->SeDmaTmoCount++;
+    }
+    Ctx->TmoCount++;
+    return STATUS_IO_TIMEOUT;
+}
+
+_Ret_maybenull_
+static SPBREQUEST UkeSpiEndLocked(
+    _Inout_ PUKE_SPI_DEV_CTX Ctx,
+    _In_ NTSTATUS Status,
+    _In_ BOOLEAN CancelCallback
+)
+{
+    NTSTATUS unmark;
+
+    WdfTimerStop(Ctx->WatchdogTimer, FALSE);
+    unmark = CancelCallback ? STATUS_SUCCESS :
+        WdfRequestUnmarkCancelable((WDFREQUEST)Ctx->ActiveRequest);
+    NT_ASSERT(unmark == STATUS_CANCELLED || NT_SUCCESS(unmark));
+    UkeSpiSequenceEnd(&Ctx->Sequence, unmark == STATUS_CANCELLED, !NT_SUCCESS(Status));
+    if (Ctx->Sequence.Phase == UkeSpiCancelPending) {
+        /* The framework has committed to calling EvtRequestCancel. */
+        return NULL;
+    }
+    if (Ctx->Sequence.Phase == UkeSpiRecovering) {
+        WdfInterruptAcquireLock(Ctx->Interrupt);
+        UkeSpiMaskSources(Ctx);
+        WdfInterruptReleaseLock(Ctx->Interrupt);
+        if (Ctx->UseSeDma) {
+            Ctx->SeDmaLastStatus = (ULONG)Status;
+            if (Status == STATUS_IO_DEVICE_ERROR) {
+                Ctx->SeDmaErrCount++;
+            }
+        }
+    } else if (Ctx->DynRxDma.Va != NULL || Ctx->DynTxDma.Va != NULL ||
+               Ctx->DynRxBuf != NULL || Ctx->DynTxBuf != NULL) {
+        Ctx->Sequence.Phase = UkeSpiFinishing;
+    }
+    if (Ctx->Sequence.Phase != UkeSpiIdle) {
+        Ctx->PassiveStatus = Status;
+        WdfWorkItemEnqueue(Ctx->PassiveCompletionWorkItem);
+        return NULL;
+    }
+    return UkeSpiDetachLocked(Ctx);
+}
+
+static VOID EvtRequestCancel(_In_ WDFREQUEST Request)
+{
+    PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(SpbRequestGetController((SPBREQUEST)Request));
+    SPBREQUEST detached;
+
+    WdfSpinLockAcquire(ctx->ReqLock);
+    NT_ASSERT(ctx->ActiveRequest == (SPBREQUEST)Request);
+    detached = UkeSpiEndLocked(ctx, STATUS_CANCELLED, TRUE);
+    WdfSpinLockRelease(ctx->ReqLock);
+    UkeSpiFinishDetached(ctx, detached, STATUS_CANCELLED);
+}
+
+static ULONGLONG UkeSpiNow(VOID)
+{
+    ULONGLONG counter;
+    return KeQueryInterruptTimePrecise(&counter);
+}
+
+/* A callback already queued when the timer was stopped must check the
+ * current segment deadline. No timer callback owns a request pointer. */
+static VOID UkeSpiArmLocked(PUKE_SPI_DEV_CTX Ctx, UKE_SPI_PHASE Phase, ULONGLONG Interval)
+{
+    ULONGLONG now = UkeSpiNow();
+
+    UkeSpiSequenceArm(&Ctx->Sequence, Phase, now, Interval);
+    if (Phase == UkeSpiRunning && Ctx->UseSeDma) {
+        const UKE_SPI_SEGMENT *seg = &Ctx->Segments[Ctx->Sequence.CurSegment];
+        UkeSpiSequenceSetDmaCheck(&Ctx->Sequence, now, seg->ByteLen,
+                                  Ctx->ActiveParams.DataBitLength, Ctx->SeDmaSerialHz);
+    }
+    WdfTimerStart(Ctx->WatchdogTimer, -(LONGLONG)(Ctx->Sequence.TimerDue - now));
+}
+
+_Ret_maybenull_
+static SPBREQUEST UkeSpiAdvanceLocked(_Inout_ PUKE_SPI_DEV_CTX Ctx, _In_ BOOLEAN DelayElapsed)
+{
+    while (Ctx->Sequence.CurSegment < Ctx->Sequence.NumSegments) {
+        const UKE_SPI_SEGMENT *seg = &Ctx->Segments[Ctx->Sequence.CurSegment];
+
+        if (!DelayElapsed && seg->DelayInUs != 0U) {
+            UkeSpiArmLocked(Ctx, UkeSpiDelay, (ULONGLONG)seg->DelayInUs * 10ULL);
+            return NULL;
+        }
+        DelayElapsed = FALSE;
+        if (seg->ByteLen == 0U) {
+            Ctx->Sequence.CurSegment++;
+            continue;
+        }
+
+        WdfInterruptAcquireLock(Ctx->Interrupt);
+        Ctx->SegmentFinished = FALSE;
+        if (Ctx->UseSeDma) {
+            UkeSpiSeDmaStart(Ctx, &Ctx->ActiveParams, seg, UkeSpiActiveTxDma(Ctx),
+                             UkeSpiActiveRxDma(Ctx), FALSE);
+        } else {
+            UkeSpiStartFifo(Ctx, seg);
+        }
+        WdfInterruptReleaseLock(Ctx->Interrupt);
+        /* ReqLock keeps both the DPC and cancellation behind this arm. */
+        UkeSpiArmLocked(Ctx, UkeSpiRunning, UKE_SPI_TIMEOUT_MS * 10000ULL);
+        return NULL;
+    }
+    return UkeSpiEndLocked(Ctx, STATUS_SUCCESS, FALSE);
+}
+
+/* A stale DPC can only service a published completion for the current
+ * segment. The watchdog takes the same lock and honors a latched result
+ * even if the DPC has not run yet. */
+_Ret_maybenull_
+static SPBREQUEST UkeSpiServiceLocked(
+    _Inout_ PUKE_SPI_DEV_CTX Ctx,
+    _In_ UKE_SPI_COMPLETION_SOURCE Source,
+    _Inout_ NTSTATUS *Status
+)
+{
+    const UKE_SPI_SEGMENT *seg = &Ctx->Segments[Ctx->Sequence.CurSegment];
+
+    WdfInterruptAcquireLock(Ctx->Interrupt);
+    if (!Ctx->SegmentFinished) {
+        if (Source == UkeSpiFromIsr) {
+            WdfInterruptReleaseLock(Ctx->Interrupt);
+            return NULL;
+        }
+        *Status = UkeSpiResolveDeadline(Ctx, Source == UkeSpiAtTimeout);
+        if (*Status == STATUS_PENDING) {
+            WdfInterruptReleaseLock(Ctx->Interrupt);
+            return NULL;
+        }
+    } else {
+        *Status = Ctx->CurStatus;
+        Ctx->SegmentFinished = FALSE;
+    }
+    WdfInterruptReleaseLock(Ctx->Interrupt);
+
+    if (Ctx->UseSeDma) {
+        Ctx->SeDmaXferCount++;
+        Ctx->SeDmaLastStatus = (ULONG)*Status;
+        Ctx->SeDmaLastTxIn = seg->Mode == UKE_SPI_M_CMD_RX_ONLY ? 0U :
+            UkeRead32(Ctx, UKE_SE_DMA_TX_LEN_IN);
+        Ctx->SeDmaLastRxIn = seg->Mode == UKE_SPI_M_CMD_TX_ONLY ? 0U :
+            UkeRead32(Ctx, UKE_SE_DMA_RX_LEN_IN);
+        if (seg->RxLen != 0U && NT_SUCCESS(*Status)) {
+            UkeInvalidateDmaFromDevice(UkeSpiActiveRxDma(Ctx));
+        }
+    }
+    if (!NT_SUCCESS(*Status)) {
+        return UkeSpiEndLocked(Ctx, *Status, FALSE);
+    }
+    Ctx->Sequence.CurSegment++;
+    return UkeSpiAdvanceLocked(Ctx, FALSE);
+}
+
+static VOID EvtCompletionDpc(_In_ WDFDPC Dpc)
+{
+    PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(WdfDpcGetParentObject(Dpc));
+    SPBREQUEST detached = NULL;
+    NTSTATUS status = STATUS_SUCCESS;
 
     WdfSpinLockAcquire(ctx->ReqLock);
     ctx->DpcCount++;
-    if (ctx->ActiveRequest != NULL && !ctx->Completing && ctx->SegmentFinished) {
-        seq = ctx->ActiveSeq;
-        segSt = ctx->CurStatus;
-        if (!NT_SUCCESS(segSt)) {
-            ctx->Completing = TRUE;
-            finishReq = TRUE;
-        } else if ((ctx->CurSegment + 1U) < ctx->NumSegments) {
-            ctx->CurSegment++;
-            ctx->SegmentFinished = FALSE;
-            nextDelayUs = ctx->Segments[ctx->CurSegment].DelayInUs;
-            advanceNext = TRUE;
-        } else {
-            ctx->Completing = TRUE;
-            finishReq = TRUE;
-        }
+    if (ctx->Sequence.Phase == UkeSpiRunning) {
+        detached = UkeSpiServiceLocked(ctx, UkeSpiFromIsr, &status);
     }
     WdfSpinLockRelease(ctx->ReqLock);
-
-    if (finishReq) {
-        if (!NT_SUCCESS(segSt)) {
-            WdfInterruptSynchronize(ctx->Interrupt, UkeSpiCancelSync, ctx);
-        }
-        UkeSpiCompleteRequest(ctx, seq, segSt);
-        return;
-    }
-
-    if (advanceNext) {
-        if (nextDelayUs > 0U) {
-            uke_u32 d = (nextDelayUs > 500U) ? 500U : nextDelayUs;
-            KeStallExecutionProcessor(d);
-        }
-        WdfTimerStart(ctx->WatchdogTimer, WDF_REL_TIMEOUT_IN_MS(UKE_SPI_TIMEOUT_MS));
-        if (!WdfInterruptSynchronize(ctx->Interrupt, UkeSpiKickSegmentSync, ctx)) {
-            UkeSpiCompleteRequest(ctx, seq, STATUS_UNSUCCESSFUL);
-        }
-    }
+    UkeSpiFinishDetached(ctx, detached, status);
 }
 
 static VOID EvtWatchdogTimer(_In_ WDFTIMER Timer)
 {
     PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(WdfTimerGetParentObject(Timer));
-    uke_u32 seq = 0U;
-    BOOLEAN shouldTimeout = FALSE;
+    SPBREQUEST detached = NULL;
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONGLONG now;
 
     WdfSpinLockAcquire(ctx->ReqLock);
-    if (ctx->ActiveRequest != NULL && !ctx->Completing) {
-        ctx->Completing = TRUE;
-        seq = ctx->ActiveSeq;
-        ctx->TmoCount++;
-        shouldTimeout = TRUE;
+    now = UkeSpiNow();
+    switch (UkeSpiSequenceTimer(&ctx->Sequence, now)) {
+    case UkeSpiTimerRearm:
+        WdfTimerStart(Timer, -(LONGLONG)(ctx->Sequence.TimerDue - now));
+        break;
+    case UkeSpiTimerLaunch:
+        detached = UkeSpiAdvanceLocked(ctx, TRUE);
+        break;
+    case UkeSpiTimerCheckDma:
+        /* A still-running command gets only its original hard deadline.
+         * Completing or advancing a segment stops or replaces this arm. */
+        ctx->Sequence.TimerDue = ctx->Sequence.Deadline;
+        WdfTimerStart(Timer, -(LONGLONG)(ctx->Sequence.Deadline - now));
+        detached = UkeSpiServiceLocked(ctx, UkeSpiCheckDma, &status);
+        break;
+    case UkeSpiTimerExpire:
+        detached = UkeSpiServiceLocked(ctx, UkeSpiAtTimeout, &status);
+        break;
+    case UkeSpiTimerIgnore:
+        break;
     }
     WdfSpinLockRelease(ctx->ReqLock);
-
-    if (shouldTimeout) {
-        if (ctx->SeBase != NULL && ctx->ClocksReady) {
-            ctx->LastTmoMStat = UkeRead32(ctx, UKE_GENI_M_IRQ_STATUS);
-            ctx->LastTmoSStat = UkeRead32(ctx, UKE_GENI_S_IRQ_STATUS);
-            ctx->LastTmoGeniStat = UkeRead32(ctx, UKE_GENI_STATUS);
-            ctx->LastTmoGeniIos = UkeRead32(ctx, UKE_GENI_IOS);
-            ctx->LastTmoSeIrqEn = UkeRead32(ctx, UKE_GENI_SE_IRQ_EN);
-            ctx->LastTmoDmaMode = UkeRead32(ctx, UKE_GENI_DMA_MODE_EN);
-            ctx->LastTmoTxStat = UkeRead32(ctx, UKE_GENI_TX_FIFO_STATUS);
-            ctx->LastTmoRxStat = UkeRead32(ctx, UKE_GENI_RX_FIFO_STATUS);
-            ctx->LastTmoMCmdCtrl = UkeRead32(ctx, UKE_GENI_M_CMD_CTRL_REG);
-        }
-        WdfInterruptSynchronize(ctx->Interrupt, UkeSpiCancelSync, ctx);
-        UkeSpiCompleteRequest(ctx, seq, STATUS_IO_TIMEOUT);
-    }
+    UkeSpiFinishDetached(ctx, detached, status);
 }
 
 static NTSTATUS UkeSpiAllocateBounceIfNeeded(
@@ -2864,7 +3080,7 @@ static NTSTATUS UkeSpiAllocateBounceIfNeeded(
     return STATUS_SUCCESS;
 }
 
-static VOID UkeSpiExecuteSeDmaTransfer(
+static VOID UkeSpiSubmitSegments(
     PUKE_SPI_DEV_CTX Ctx,
     SPBTARGET Target,
     SPBREQUEST Request,
@@ -2872,64 +3088,32 @@ static VOID UkeSpiExecuteSeDmaTransfer(
     const UKE_SPI_SEGMENT *Segs
 )
 {
-    const UKE_SPI_TARGET_PARAMS params = UkeSpiGetTargetCtx(Target)->Params;
-    const UKE_DMA_BUF *txDma = UkeSpiActiveTxDma(Ctx);
-    const UKE_DMA_BUF *rxDma = UkeSpiActiveRxDma(Ctx);
-    NTSTATUS status = STATUS_SUCCESS;
-    uke_u32 i;
+    NTSTATUS status;
+    SPBREQUEST detached;
 
-    for (i = 0U; i < SegCount; ++i) {
-        status = UkeSpiSeDmaRunSegment(Ctx, &params, &Segs[i], txDma, rxDma, FALSE);
-        if (!NT_SUCCESS(status)) {
-            break;
-        }
-    }
-
-    UkeSpiFinishRequest(Ctx, Request, SegCount, Segs, status);
-}
-
-static NTSTATUS UkeSpiSubmitSegments(
-    PUKE_SPI_DEV_CTX Ctx,
-    SPBTARGET Target,
-    SPBREQUEST Request,
-    uke_u32 SegCount,
-    const UKE_SPI_SEGMENT *Segs
-)
-{
-    uke_u32 i;
-    uke_u32 seq;
-
+    /* The caller's rundown reference covers preparation. Hold a second
+     * one until the asynchronous request (including any reset) is done. */
     WdfSpinLockAcquire(Ctx->ReqLock);
-    if (Ctx->ActiveRequest != NULL) {
+    NT_ASSERT(Ctx->Sequence.Phase == UkeSpiIdle && Ctx->ActiveRequest == NULL);
+    if (!Ctx->InD0 || !ExAcquireRundownProtection(&Ctx->IoRundown)) {
         WdfSpinLockRelease(Ctx->ReqLock);
         UkeSpiFreeDynamicBuffers(Ctx);
-        return STATUS_DEVICE_BUSY;
+        SpbRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+        return;
     }
     Ctx->ActiveRequest = Request;
     Ctx->ActiveParams = UkeSpiGetTargetCtx(Target)->Params;
-    Ctx->NumSegments = SegCount;
-    Ctx->CurSegment = 0U;
-    Ctx->SegmentFinished = FALSE;
-    Ctx->Completing = FALSE;
-    Ctx->TotalTransferred = 0U;
-    seq = ++Ctx->Generation;
-    Ctx->ActiveSeq = seq;
-    for (i = 0U; i < SegCount; ++i) {
-        Ctx->Segments[i] = Segs[i];
+    UkeSpiSequenceBegin(&Ctx->Sequence, SegCount);
+    RtlCopyMemory(Ctx->Segments, Segs, SegCount * sizeof(*Segs));
+
+    status = WdfRequestMarkCancelableEx((WDFREQUEST)Request, EvtRequestCancel);
+    if (NT_SUCCESS(status)) {
+        detached = UkeSpiAdvanceLocked(Ctx, FALSE);
+    } else {
+        detached = UkeSpiDetachLocked(Ctx);
     }
     WdfSpinLockRelease(Ctx->ReqLock);
-
-    if (Segs[0].DelayInUs > 0U) {
-        KeStallExecutionProcessor((Segs[0].DelayInUs > 500U) ? 500U : Segs[0].DelayInUs);
-    }
-
-    WdfTimerStart(Ctx->WatchdogTimer, WDF_REL_TIMEOUT_IN_MS(UKE_SPI_TIMEOUT_MS));
-    if (!WdfInterruptSynchronize(Ctx->Interrupt, UkeSpiKickSegmentSync, Ctx)) {
-        UkeSpiCompleteRequest(Ctx, seq, STATUS_UNSUCCESSFUL);
-        return STATUS_UNSUCCESSFUL;
-    }
-
-    return STATUS_PENDING;
+    UkeSpiFinishDetached(Ctx, detached, status);
 }
 
 static VOID UkeSpiProcessTransferListImpl(
@@ -2944,6 +3128,7 @@ static VOID UkeSpiProcessTransferListImpl(
     UKE_SPI_SEGMENT segs[UKE_SPI_MAX_SEGMENTS];
     uke_u32 totalTx = 0U;
     uke_u32 totalRx = 0U;
+    ULONG lastWire = UKE_SPI_MAX_SEGMENTS;
     NTSTATUS st;
     ULONG i;
 
@@ -2959,6 +3144,10 @@ static VOID UkeSpiProcessTransferListImpl(
     }
     UkeSpiTraceStep(ctx, 10U, STATUS_SUCCESS);
 
+    if (!NT_SUCCESS(ctx->DmaStopStatus)) {
+        SpbRequestComplete(Request, ctx->DmaStopStatus);
+        return;
+    }
     if (!ctx->EngineUsable || !ctx->ClocksReady || ctx->SeBase == NULL) {
         UkeSpiTraceStep(ctx, 11U, STATUS_DEVICE_NOT_READY);
         SpbRequestComplete(Request, STATUS_DEVICE_NOT_READY);
@@ -2987,6 +3176,8 @@ static VOID UkeSpiProcessTransferListImpl(
         SpbRequestGetTransferParameters(Request, 1U, &rxDesc, &rxMdl);
         if (txDesc.Direction != SpbTransferDirectionToDevice ||
             rxDesc.Direction != SpbTransferDirectionFromDevice ||
+            (txDesc.TransferLength != 0U && txMdl == NULL) ||
+            (rxDesc.TransferLength != 0U && rxMdl == NULL) ||
             txDesc.TransferLength > 0x100000ULL || rxDesc.TransferLength > 0x100000ULL) {
             UkeSpiTraceStep(ctx, 14U, STATUS_INVALID_PARAMETER);
             SpbRequestComplete(Request, STATUS_INVALID_PARAMETER);
@@ -3007,7 +3198,7 @@ static VOID UkeSpiProcessTransferListImpl(
             SpbRequestComplete(Request, st);
             return;
         }
-        if (txDesc.TransferLength > 0U && txMdl != NULL) {
+        if (txDesc.TransferLength > 0U) {
             st = UkeSpiCopyFromMdlChain(txMdl, UkeSpiTxPtr(ctx), (uke_u32)txDesc.TransferLength);
             if (!NT_SUCCESS(st)) {
                 UkeSpiTraceStep(ctx, 16U, st);
@@ -3030,14 +3221,7 @@ static VOID UkeSpiProcessTransferListImpl(
         segs[0].RxMdl = rxMdl;
 
         UkeSpiTraceStep(ctx, 20U, STATUS_SUCCESS);
-        if (ctx->UseSeDma) {
-            UkeSpiExecuteSeDmaTransfer(ctx, Target, Request, 1U, segs);
-        } else {
-            st = UkeSpiSubmitSegments(ctx, Target, Request, 1U, segs);
-            if (st != STATUS_PENDING && st != STATUS_UNSUCCESSFUL) {
-                SpbRequestComplete(Request, st);
-            }
-        }
+        UkeSpiSubmitSegments(ctx, Target, Request, 1U, segs);
         return;
     }
 
@@ -3048,14 +3232,20 @@ static VOID UkeSpiProcessTransferListImpl(
 
         SPB_TRANSFER_DESCRIPTOR_INIT(&desc);
         SpbRequestGetTransferParameters(Request, i, &desc, &mdl);
-        if (desc.TransferLength > 0x100000ULL) {
+        if (desc.TransferLength > 0x100000ULL || (desc.TransferLength != 0U && mdl == NULL)) {
             SpbRequestComplete(Request, STATUS_INVALID_PARAMETER);
             return;
         }
         len = (uke_u32)desc.TransferLength;
+        /* Empty transfers can delay but cannot deassert chip select. */
+        if (len != 0U) {
+            if (lastWire != UKE_SPI_MAX_SEGMENTS) {
+                segs[lastWire].Fragmentation = 1U;
+            }
+            lastWire = i;
+        }
         segs[i].ByteLen = len;
         segs[i].DelayInUs = desc.DelayInUs;
-        segs[i].Fragmentation = (i + 1U < TransferCount) ? 1U : 0U;
         if (desc.Direction == SpbTransferDirectionToDevice) {
             segs[i].Mode = UKE_SPI_M_CMD_TX_ONLY;
             segs[i].TxOffset = totalTx;
@@ -3104,14 +3294,7 @@ static VOID UkeSpiProcessTransferListImpl(
     }
 
     UkeSpiTraceStep(ctx, 20U, STATUS_SUCCESS);
-    if (ctx->UseSeDma) {
-        UkeSpiExecuteSeDmaTransfer(ctx, Target, Request, (uke_u32)TransferCount, segs);
-    } else {
-        st = UkeSpiSubmitSegments(ctx, Target, Request, (uke_u32)TransferCount, segs);
-        if (st != STATUS_PENDING && st != STATUS_UNSUCCESSFUL) {
-            SpbRequestComplete(Request, st);
-        }
-    }
+    UkeSpiSubmitSegments(ctx, Target, Request, (uke_u32)TransferCount, segs);
 }
 
 static VOID UkeSpiProcessTransferList(
@@ -3279,6 +3462,29 @@ static NTSTATUS EvtInterruptDisable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE 
     return STATUS_SUCCESS;
 }
 
+static VOID UkeSpiProgramSeRegisters(_In_ PUKE_SPI_DEV_CTX ctx)
+{
+    /* Keep the CPU route masked until D0 entry knows the transfer mode. */
+    UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
+    UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
+    UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
+    UkeWrite32(ctx, UKE_GENI_CGC_CTRL, UkeRead32(ctx, UKE_GENI_CGC_CTRL) | 0x7FU);
+    UkeWrite32(ctx, UKE_SE_DMA_GENERAL_CFG, UkeRead32(ctx, UKE_SE_DMA_GENERAL_CFG) | 0xFU);
+    UkeWrite32(ctx, UKE_GENI_OUTPUT_CTRL, 0x7FU);
+    UkeWrite32(ctx, UKE_GENI_FORCE_DEFAULT_REG, 1U);
+    UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
+    UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
+    UkeWrite32(ctx, UKE_GENI_RX_WATERMARK, 0U);
+    UkeWrite32(ctx, UKE_GENI_RX_RFR_WATERMARK, (ctx->RxFifoDepth >= 2U) ? (ctx->RxFifoDepth - 2U) : 0U);
+    UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
+    UkeWrite32(ctx, UKE_GENI_S_IRQ_EN, 0U);
+    KeMemoryBarrier();
+    KeStallExecutionProcessor(10U);
+}
+
 static NTSTATUS EvtDevicePrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
@@ -3294,10 +3500,13 @@ static NTSTATUS EvtDevicePrepareHardware(
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
     ctx->EngineUsable = FALSE;
+    ctx->HasEnteredD0 = FALSE;
+    ctx->Gpll0Voted = FALSE;
     ctx->UseSeDma = FALSE;
     ctx->UseGpiDma = FALSE;
     ctx->GsiReady = FALSE;
     ctx->GsiGpii = UKE_GSI_INVALID_GPII;
+    if (!NT_SUCCESS(ctx->DmaStopStatus)) return ctx->DmaStopStatus;
     UkeSpiFlushStepFile("0_PREP_ENTER");
 
     for (i = 0U; i < count; ++i) {
@@ -3316,16 +3525,7 @@ static NTSTATUS EvtDevicePrepareHardware(
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             foundMem = TRUE;
-        } else if (desc->Type == CmResourceTypeInterrupt && !foundInt && ctx->Interrupt == NULL) {
-            WDF_INTERRUPT_CONFIG irqCfg;
-            WDF_INTERRUPT_CONFIG_INIT(&irqCfg, EvtInterruptIsr, EvtInterruptDpc);
-            irqCfg.EvtInterruptDisable = EvtInterruptDisable;
-            irqCfg.InterruptRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
-            irqCfg.InterruptTranslated = desc;
-            status = WdfInterruptCreate(Device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
-            if (!NT_SUCCESS(status)) {
-                return status;
-            }
+        } else if (desc->Type == CmResourceTypeInterrupt) {
             foundInt = TRUE;
         }
     }
@@ -3374,24 +3574,7 @@ static NTSTATUS EvtDevicePrepareHardware(
         ctx->EngineUsable = TRUE;
     }
 
-    /* Keep the CPU route masked until D0 entry knows the transfer mode. */
-    UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
-    UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
-    UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
-    UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
-    UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
-    UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
-    UkeWrite32(ctx, UKE_GENI_CGC_CTRL, UkeRead32(ctx, UKE_GENI_CGC_CTRL) | 0x7FU);
-    UkeWrite32(ctx, UKE_SE_DMA_GENERAL_CFG, UkeRead32(ctx, UKE_SE_DMA_GENERAL_CFG) | 0xFU);
-    UkeWrite32(ctx, UKE_GENI_OUTPUT_CTRL, 0x7FU);
-    UkeWrite32(ctx, UKE_GENI_FORCE_DEFAULT_REG, 1U);
-    UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
-    UkeWrite32(ctx, UKE_GENI_GSI_EVENT_EN, 0U);
-    UkeWrite32(ctx, UKE_GENI_RX_WATERMARK, 0U);
-    UkeWrite32(ctx, UKE_GENI_RX_RFR_WATERMARK, (ctx->RxFifoDepth >= 2U) ? (ctx->RxFifoDepth - 2U) : 0U);
-    UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
-    UkeWrite32(ctx, UKE_GENI_S_IRQ_EN, 0U);
-    KeStallExecutionProcessor(10U);
+    UkeSpiProgramSeRegisters(ctx);
     UkeSpiFlushStepFile("5_SE_INIT_DONE");
 
     ctx->BounceCapacity = UKE_SPI_DEFAULT_BOUNCE;
@@ -3409,6 +3592,8 @@ static NTSTATUS EvtDevicePrepareHardware(
         ctx->UseSeDma = FALSE;
     }
 
+    UkeSpiWriteParamDword(L"SpiSeDmaResetStatus", (ULONG)STATUS_SUCCESS);
+    UkeSpiWriteParamDword(L"SpiDmaQuarantinedBytes", 0U);
     UkeSpiWriteParamDword(L"SpiUseSeDma", ctx->UseSeDma ? 1U : 0U);
     UkeSpiWriteParamDword(L"SpiGpiUsedMode", 0U);
     UkeSpiWriteParamDword(L"PrepGeniStat", UkeRead32(ctx, UKE_GENI_STATUS));
@@ -3435,22 +3620,89 @@ static NTSTATUS EvtDevicePrepareHardware(
 static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(Device);
-    if (ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable) {
-        UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
-        UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
-        UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
-        /* SE_DMA polls DONE/ERR latches; only FIFO transfers need a CPU IRQ. */
-        if (!ctx->UseSeDma) {
-            UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0xFFFFFFFFU);
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (!NT_SUCCESS(ctx->DmaStopStatus)) return ctx->DmaStopStatus;
+    if (ctx->SeBase != NULL) {
+        if (!ctx->ClocksReady || ctx->HasEnteredD0) {
+            status = UkeSpiEnableClocksAndPins(ctx);
+            if (!NT_SUCCESS(status)) {
+                UKE_TRACE_POWER(g_UkeSpiTrace, "D0Entry", (ULONG)PreviousState, status);
+                return status;
+            }
+            if (ctx->EngineUsable) {
+                UkeSpiProgramSeRegisters(ctx);
+                if (ctx->UseSeDma && !ctx->SmmuBypassConfigured) {
+                    status = UkeSpiConfigureSmmuBypass(ctx);
+                    if (!NT_SUCCESS(status)) {
+                        UKE_TRACE_POWER(g_UkeSpiTrace, "D0Entry", (ULONG)PreviousState, status);
+                        return status;
+                    }
+                }
+            }
         }
-        UkeSpiWriteParamDword(L"SpiD0SeIrqEn", UkeRead32(ctx, UKE_GENI_SE_IRQ_EN));
-        ctx->SeDmaConfigValid = FALSE;
+        if (ctx->ClocksReady && ctx->EngineUsable) {
+            UkeWrite32(ctx, UKE_GENI_SE_IRQ_EN, 0U);
+            UkeWrite32(ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+            UkeWrite32(ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+            UkeWrite32(ctx, UKE_SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
+            UkeWrite32(ctx, UKE_SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
+            UkeWrite32(ctx, UKE_GENI_M_IRQ_EN, 0U);
+            UkeWrite32(ctx, UKE_GENI_S_IRQ_EN, 0U);
+            ctx->IrqArmed = FALSE;
+            ctx->SegmentFinished = FALSE;
+            UkeSpiWriteParamDword(L"SpiD0SeIrqEn", UkeRead32(ctx, UKE_GENI_SE_IRQ_EN));
+            ctx->SeDmaConfigValid = FALSE;
+        }
     }
+    ctx->HasEnteredD0 = TRUE;
+    UKE_TRACE_POWER(g_UkeSpiTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS EvtDeviceD0EntryPostInterruptsEnabled(
+    _In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(Device);
+    WDF_INTERRUPT_INFO info;
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    WDF_INTERRUPT_INFO_INIT(&info);
+    WdfInterruptGetInfo(ctx->Interrupt, &info);
+    ctx->D0Generation++;
+    UkeSpiWriteParamDword(L"SpiD0Generation", ctx->D0Generation);
+    UkeSpiWriteParamDword(L"SpiD0IrqTargets", (ULONG)info.TargetProcessorSet);
+    UkeSpiWriteParamDword(L"SpiD0IsrBaseline", ctx->IsrTotal);
+    UkeSpiWriteParamDword(L"SpiD0TimeoutBaseline", ctx->SeDmaTmoCount);
+    UkeSpiWriteParamDword(L"SpiD0LateBaseline", ctx->SeDmaLateCompletions);
+    NT_ASSERT(ctx->Sequence.Phase == UkeSpiIdle);
     ExReInitializeRundownProtection(&ctx->IoRundown);
     InterlockedExchange(&ctx->InD0, 1);
-    UKE_TRACE_POWER(g_UkeSpiTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS EvtDeviceD0ExitPreInterruptsDisabled(
+    _In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(Device);
+    SPBREQUEST detached = NULL;
+    UNREFERENCED_PARAMETER(TargetState);
+
+    /* Stop admission while the interrupt lock is still usable. A running
+     * cancel callback or recovery worker retains its own rundown reference. */
+    WdfSpinLockAcquire(ctx->ReqLock);
+    InterlockedExchange(&ctx->InD0, 0);
+    if (ctx->Sequence.Phase == UkeSpiRunning || ctx->Sequence.Phase == UkeSpiDelay) {
+        detached = UkeSpiEndLocked(ctx, STATUS_DEVICE_POWER_FAILURE, FALSE);
+    }
+    WdfSpinLockRelease(ctx->ReqLock);
+    UkeSpiFinishDetached(ctx, detached, STATUS_DEVICE_POWER_FAILURE);
+    ExWaitForRundownProtectionRelease(&ctx->IoRundown);
+    WdfTimerStop(ctx->WatchdogTimer, TRUE);
+    WdfDpcCancel(ctx->CompletionDpc, TRUE);
+    WdfWorkItemFlush(ctx->PassiveCompletionWorkItem);
+    WdfWorkItemFlush(ctx->TelemetryWorkItem);
+    NT_ASSERT(ctx->Sequence.Phase == UkeSpiIdle && !ctx->IrqArmed);
     return STATUS_SUCCESS;
 }
 
@@ -3458,42 +3710,48 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
 {
     PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(Device);
 
-    InterlockedExchange(&ctx->InD0, 0);
-    ExWaitForRundownProtectionRelease(&ctx->IoRundown);
+    NTSTATUS status;
+    NTSTATUS vote;
 
-    WdfTimerStop(ctx->WatchdogTimer, TRUE);
-    if (ctx->TelemetryWorkItem != NULL) {
-        WdfWorkItemFlush(ctx->TelemetryWorkItem);
-    }
-    /* EvtDeviceD0Exit runs after KMDF EvtInterruptDisable; never call WdfInterruptSynchronize here. */
+    /* The interrupt is already disconnected. Drain DMA before unvoting. */
     (void)UkeSpiMaskIrqsSynced(NULL, ctx);
-    if (ctx->SeBase != NULL && ctx->ClocksReady && ctx->EngineUsable && ctx->UseSeDma) {
-        UkeSpiSeDmaRecover(ctx);
-        UkeWrite32(ctx, UKE_GENI_DMA_MODE_EN, UkeRead32(ctx, UKE_GENI_DMA_MODE_EN) & ~1U);
+    status = UkeSpiStopDma(ctx);
+    if (ctx->ClocksReady) {
+        vote = UkeArbClkVoteByGccOffset(&ctx->Arb, ctx->HwCfg.VoteRegOffset, ctx->HwCfg.VoteMask, FALSE);
+        if (NT_SUCCESS(status)) status = vote;
+        ctx->ClocksReady = FALSE;
     }
-    UKE_TRACE_POWER(g_UkeSpiTrace, "D0Exit", (ULONG)TargetState, STATUS_SUCCESS);
-    return STATUS_SUCCESS;
+    if (ctx->Gpll0Voted) {
+        vote = UkeArbClkVoteByGccOffset(&ctx->Arb, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT, FALSE);
+        if (NT_SUCCESS(status)) status = vote;
+        ctx->Gpll0Voted = FALSE;
+    }
+    UKE_TRACE_POWER(g_UkeSpiTrace, "D0Exit", (ULONG)TargetState, status);
+    return status;
 }
 
 static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)
 {
     PUKE_SPI_DEV_CTX ctx = UkeSpiGetDevCtx(Device);
 
+    NTSTATUS status;
+    NTSTATUS disconnect;
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     WdfTimerStop(ctx->WatchdogTimer, TRUE);
-    if (ctx->TelemetryWorkItem != NULL) {
-        WdfWorkItemFlush(ctx->TelemetryWorkItem);
-    }
+    WdfDpcCancel(ctx->CompletionDpc, TRUE);
+    WdfWorkItemFlush(ctx->PassiveCompletionWorkItem);
+    WdfWorkItemFlush(ctx->TelemetryWorkItem);
 
     /* S7: Mask IRQs (interrupt already disconnected) -> halt DMA & release SMMU -> free DMA buffers -> unmap MMIO. */
     (void)UkeSpiMaskIrqsSynced(NULL, ctx);
 
-    if (ctx->UseSeDma || ctx->SmmuBypassConfigured ||
-        ctx->TxDmaBounce.Va != NULL || ctx->RxDmaBounce.Va != NULL) {
-        UkeSpiSeDmaDeinit(ctx);
+    status = UkeSpiStopDma(ctx);
+    if (NT_SUCCESS(ctx->DmaStopStatus)) {
+        UkeFreeDmaBuf(&ctx->TxDmaBounce);
+        UkeFreeDmaBuf(&ctx->RxDmaBounce);
+        UkeSpiFreeDynamicBuffers(ctx);
     }
-    UkeSpiFreeDynamicBuffers(ctx);
 
     if (ctx->TxBounce != NULL) {
         ExFreePoolWithTag(ctx->TxBounce, UKE_SPI_POOL_TAG);
@@ -3513,17 +3771,22 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     ctx->UseGpiDma = FALSE;
     ctx->ClocksReady = FALSE;
     ctx->EngineUsable = FALSE;
-    UkeArbClientDisconnect(&ctx->Arb, TRUE);
-    UKE_TRACE_LIFECYCLE(g_UkeSpiTrace, "ReleaseHardware", STATUS_SUCCESS, 0U);
-    return STATUS_SUCCESS;
+    ctx->HasEnteredD0 = FALSE;
+    ctx->Gpll0Voted = FALSE;
+    disconnect = UkeArbClientDisconnect(&ctx->Arb, NT_SUCCESS(ctx->DmaStopStatus));
+    if (NT_SUCCESS(status)) status = disconnect;
+    UKE_TRACE_LIFECYCLE(g_UkeSpiTrace, "ReleaseHardware", status, 0U);
+    return status;
 }
 
 static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
 {
     NTSTATUS status;
     WDF_PNPPOWER_EVENT_CALLBACKS pnpCfg;
-    WDF_OBJECT_ATTRIBUTES devAttrs, targetAttrs, lockAttrs, timerAttrs;
+    WDF_OBJECT_ATTRIBUTES devAttrs, targetAttrs, childAttrs;
     WDF_TIMER_CONFIG timerCfg;
+    WDF_DPC_CONFIG dpcCfg;
+    WDF_INTERRUPT_CONFIG irqCfg;
     SPB_CONTROLLER_CONFIG spbCfg;
     WDFDEVICE device;
     PUKE_SPI_DEV_CTX ctx;
@@ -3539,6 +3802,8 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     pnpCfg.EvtDevicePrepareHardware = EvtDevicePrepareHardware;
     pnpCfg.EvtDeviceReleaseHardware = EvtDeviceReleaseHardware;
     pnpCfg.EvtDeviceD0Entry = EvtDeviceD0Entry;
+    pnpCfg.EvtDeviceD0EntryPostInterruptsEnabled = EvtDeviceD0EntryPostInterruptsEnabled;
+    pnpCfg.EvtDeviceD0ExitPreInterruptsDisabled = EvtDeviceD0ExitPreInterruptsDisabled;
     pnpCfg.EvtDeviceD0Exit = EvtDeviceD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCfg);
 
@@ -3554,30 +3819,47 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     ExInitializeRundownProtection(&ctx->IoRundown);
     ExRundownCompleted(&ctx->IoRundown);
 
-    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
-    lockAttrs.ParentObject = device;
-    status = WdfSpinLockCreate(&lockAttrs, &ctx->ReqLock);
+    WDF_OBJECT_ATTRIBUTES_INIT(&childAttrs);
+    childAttrs.ParentObject = device;
+    status = WdfSpinLockCreate(&childAttrs, &ctx->ReqLock);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    /* SPI4 has one fixed, exclusive interrupt, reused across rebalances. */
+    WDF_INTERRUPT_CONFIG_INIT(&irqCfg, EvtInterruptIsr, NULL);
+    irqCfg.EvtInterruptDisable = EvtInterruptDisable;
+    status = WdfInterruptCreate(device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    WDF_DPC_CONFIG_INIT(&dpcCfg, EvtCompletionDpc);
+    dpcCfg.AutomaticSerialization = FALSE;
+    status = WdfDpcCreate(&dpcCfg, &childAttrs, &ctx->CompletionDpc);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
     WDF_TIMER_CONFIG_INIT(&timerCfg, EvtWatchdogTimer);
+    timerCfg.UseHighResolutionTimer = TRUE;
     timerCfg.AutomaticSerialization = FALSE;
-    WDF_OBJECT_ATTRIBUTES_INIT(&timerAttrs);
-    timerAttrs.ParentObject = device;
-    status = WdfTimerCreate(&timerCfg, &timerAttrs, &ctx->WatchdogTimer);
+    status = WdfTimerCreate(&timerCfg, &childAttrs, &ctx->WatchdogTimer);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
     {
         WDF_WORKITEM_CONFIG wiCfg;
-        WDF_OBJECT_ATTRIBUTES wiAttrs;
+        WDF_WORKITEM_CONFIG_INIT(&wiCfg, EvtPassiveCompletionWorkItem);
+        wiCfg.AutomaticSerialization = FALSE;
+        status = WdfWorkItemCreate(&wiCfg, &childAttrs, &ctx->PassiveCompletionWorkItem);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
         WDF_WORKITEM_CONFIG_INIT(&wiCfg, EvtTelemetryWorkItem);
         wiCfg.AutomaticSerialization = FALSE;
-        WDF_OBJECT_ATTRIBUTES_INIT(&wiAttrs);
-        wiAttrs.ParentObject = device;
-        status = WdfWorkItemCreate(&wiCfg, &wiAttrs, &ctx->TelemetryWorkItem);
+        status = WdfWorkItemCreate(&wiCfg, &childAttrs, &ctx->TelemetryWorkItem);
         if (!NT_SUCCESS(status)) {
             return status;
         }

@@ -12,7 +12,7 @@ static const UKE_I2C_HW_CONFIG g_UkeI2cInstances[] = {
     },
     /* I2C3: QUPv3_0 SE3 @ 0x00A8C000 (Nanosic KBD @ 0x4c), GPIO 12/13 func 2 bias-disable */
     {
-        0x00A8C000ULL, 0x52008U,
+        UKE_I2C_POGO_BASE, 0x52008U,
         (1U << 18) | (1U << 19) | (1U << 20) | (1U << 21) | (1U << 25),
         0x18284U, 0x18290U,
         { { 12U, 2U, 0U, 0U }, { 13U, 2U, 0U, 0U } }
@@ -51,6 +51,14 @@ static uke_u32 ReadLe32(const uke_u8 *p)
            ((uke_u32)p[1] << 8) |
            ((uke_u32)p[2] << 16) |
            ((uke_u32)p[3] << 24);
+}
+
+/* Retrying a timed-out Pogo transaction can consume the next report or
+ * duplicate a firmware command. Let the protocol owner handle the timeout. */
+int UkeI2cCanRetryPolled(uke_u64 sePhysBase, uke_u32 startIsr, uke_u32 currentIsr, uke_u32 pending)
+{
+    return sePhysBase != UKE_I2C_POGO_BASE && startIsr == currentIsr &&
+           (pending & UkeI2cSelectMIrqMask(0)) != 0U;
 }
 
 int UkeI2cLookupHardwareConfig(uke_u64 sePhysBase, UKE_I2C_HW_CONFIG *outCfg)

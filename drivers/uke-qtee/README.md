@@ -7,6 +7,31 @@
 
 ## Verification
 
+### S4 lifecycle in 1.0.0.6
+
+The restored OS image can contain cached application handles from the
+previous secure environment. On the Pad, 1.0.0.5 returned `-92` at keyboard
+authentication step 2 after S4 even with a complete MCU upload.
+
+The IOCTL and kernel interface paths share a rundown gate. D0 exit closes
+the gate, drains users and retires applications, listeners and shared
+memory bindings. Open RAM file descriptors expire while file contents
+survive. The first request in the next D0 recreates the session. PnP
+still owns the backing allocations.
+
+With the keyboard attached, compare `QteeD0Count`, `QteeSessionStarts`
+and `QteeSessionStops` under `Parameters\Diag` before and after S4.
+Each full cycle should add one entry, one session start and one stop.
+Verify the keyboard completed step 5 and check that the counters stay
+stable at idle. The host suite includes descriptor closure and reopening
+across a session boundary.
+
+With uke-kbd 1.0.0.29, one boot and two S4 resumes produced three
+session starts and two stops on Pad 7. All three keyboard authentication
+exchanges reached step 5 with no failed attempts.
+
+### Earlier verification
+
 v1.0.0.4: 52/52 host tests pass; ARM64 KMDF 1.33 `/W4 /WX` + InfVerif pass; live-verified on Pad 7 (SM7675) with lazy zero-SMC boot, stale UEFI RPMB `0x2000` deregistration, read-only UFS WLUN `0xC4` RPMB listener (`0x2000`), RAM VFS `FILE_SERVICE` (`0x000A`), `devauth` `0x2008`/`0x2003` (`"00000002"`)/`0x2020` (`TaSt=0`), and `uke-kbd` 5-step mutual auth (`LastAuthStep=5`, `AuthSuccessCount=7`).
 
 ## Limits

@@ -87,6 +87,8 @@ def main() -> int:
             str(ROOT / "test/uke_soc_arb_host_test.c"),
             str(ROOT / "src/uke_soc_arb_hw.c"),
             str(COMMON / "tier1_proto/uke_rpmh_agg.c"),
+            str(COMMON / "tier1_proto/uke_clk_agg.c"),
+            str(COMMON / "tier1_proto/uke_smmu_alloc.c"),
         ],
         env_x64,
         "compile host test",

@@ -190,6 +190,9 @@ UKE_STATUS UkeRpmhVoteBcm(
     uke_u32 voteY
 );
 
+/* Replay all active VRM, ARC, and BCM votes to hardware (e.g., after S4 D3cold -> D0). */
+UKE_STATUS UkeRpmhReplay(UKE_RPMH_AGG *agg);
+
 #ifdef __cplusplus
 }
 #endif

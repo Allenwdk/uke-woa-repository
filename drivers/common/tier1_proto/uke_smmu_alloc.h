@@ -68,6 +68,7 @@ typedef struct _UKE_SMMU_HW_OPS {
     uke_u32 (*ReadCb)(void *ctx, uke_u32 cbIdx, uke_u32 off);
     void    (*WriteCb)(void *ctx, uke_u32 cbIdx, uke_u32 off, uke_u32 val);
     void    (*Barrier)(void *ctx);
+    UKE_STATUS (*MapCb)(void *ctx, uke_u32 cbIdx); /* Map only, before the first register write. */
 } UKE_SMMU_HW_OPS;
 
 typedef struct _UKE_SMMU_ALLOC_REQ {
@@ -97,6 +98,7 @@ typedef struct _UKE_SMMU_HANDLE_REC {
     uke_u32             ClientId;
     uke_u32             SmrIdx;
     uke_u32             ExtraSmrIdx[4];
+    uke_u32             ExtraSmrVal[4];
     uke_u32             CbIdx;
     UKE_SMMU_ALLOC_MODE TransMode;
     uke_u64             IovaBase;
@@ -117,6 +119,7 @@ typedef struct _UKE_SMMU_ALLOC {
     uke_u8              CbQuarantined[UKE_SMMU_MAX_CBS];
     uke_u8              CbRefCount[UKE_SMMU_MAX_CBS];
     uke_u8              SmrRefCount[UKE_SMMU_MAX_SMRS];
+    uke_u32             QuarantinedSmr[UKE_SMMU_MAX_SMRS]; /* SID and mask survive S4 register loss */
     UKE_SMMU_HANDLE_REC Handles[UKE_SMMU_MAX_HANDLES];
     uke_u32             ActiveHandleCount;
     uke_u32             QuarantinedRegions;
@@ -159,6 +162,9 @@ UKE_STATUS UkeSmmuReleaseClient(
     uke_u32 clientId,
     uke_bool dmaConfirmedStopped
 );
+
+/* Replay all active managed CB/S2CR/SMR mappings to hardware (e.g., after S4 D3cold -> D0). */
+UKE_STATUS UkeSmmuReplay(UKE_SMMU_ALLOC *alloc);
 
 #ifdef __cplusplus
 }

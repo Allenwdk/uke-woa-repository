@@ -9,7 +9,7 @@ Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
-DriverVer   = 12/12/2026,1.0.0.11
+DriverVer   = 12/14/2026,1.0.0.20
 CatalogFile = uke_qup_spi.cat
 PnpLockdown = 1
 
@@ -45,6 +45,10 @@ uke_qup_spi.sys,,,0x00000100
 AddReg = UkeQupSpi_HW_AddReg
 
 [UkeQupSpi_HW_AddReg]
+; SPI4 GSIV 389 is the GENI completion interrupt, separate from TLMM.
+; Keep it on the boot CPU across idle and hibernate transitions.
+HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 4
+HKR, "Interrupt Management\Affinity Policy", AssignmentSetOverride, 0x00010001, 1
 HKR,"WDF","WdfDirectedPowerTransitionEnable",0x00010001,1
 HKR,"WDF","WdfDirectedPowerTransitionChildrenOptional",0x00010001,1
 

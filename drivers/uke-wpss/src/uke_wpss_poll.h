@@ -1,6 +1,22 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
+#include "../../common/include/uke/ipcc_lpass.h"
+
+/* One shared interrupt, two consumers. Preserve the original wake for
+ * non-LPASS doorbells, including AOP and unknown control messages. */
+#define UKE_WPSS_IPCC_LPASS_MASK (UKE_IPCC_LPASS_GLINK | UKE_IPCC_LPASS_SMP2P)
+#define UKE_WPSS_IPCC_WIFI       (1U << 2U)
+
+static inline unsigned int UkeWpssIpccRoute(unsigned int id, int lpassArmed)
+{
+    unsigned int signal = UkeIpccLpassPending(id);
+    if (signal != 0U) {
+        return lpassArmed ? signal : 0U;
+    }
+    return UKE_WPSS_IPCC_WIFI;
+}
+
 /* 100 ns units. DP has no MSI; even the deepest idle tier remains timed. */
 #define UKE_WPSS_POLL_IMMEDIATE 2000U
 #define UKE_WPSS_POLL_ACTIVE    15000U

@@ -24,10 +24,36 @@ typedef wchar_t UKE_AUDIO_WCHAR;
 extern "C" {
 #endif
 
+/* D0 received during a pending drain records intent, never permission
+ * to reuse the old graph. Only the owner of HwMutex completes a drain. */
+typedef enum _UKE_AUDIO_POWER_STATE {
+    UkeAudioActive = 0,
+    UkeAudioSuspended,
+    UkeAudioQuiescing,
+    UkeAudioResumePending,
+    UkeAudioFaulted
+} UKE_AUDIO_POWER_STATE;
+
+typedef enum _UKE_AUDIO_POWER_EVENT {
+    UkeAudioEnterD3,
+    UkeAudioEnterD0,
+    UkeAudioTargetLost,
+    UkeAudioDrained,
+    UkeAudioDrainFailed
+} UKE_AUDIO_POWER_EVENT;
+
+UKE_AUDIO_POWER_STATE UkeAudioNextPowerState(UKE_AUDIO_POWER_STATE State, UKE_AUDIO_POWER_EVENT Event);
+int UkeAudioCommandAllowed(UKE_AUDIO_POWER_STATE State, UINT32 Opcode);
+
 /* =========================================================================
  * FourSemi FS19xx Smart Speaker Amplifier (I2C9 0x0088C000, 0x34..0x37)
  * Reset GPIOs (active-low): TL=30, TR=149, BL=124, BR=123
  * ========================================================================= */
+
+#define UKE_AUDIO_SMMU_SMR_VAL0     0x80801001U /* VALID=1 | MASK=0x0080 | SID=0x1001 */
+#define UKE_AUDIO_SMMU_SMR_VAL1     0x80001061U /* VALID=1 | MASK=0x0000 | SID=0x1061 */
+
+int UkeAudioRoutesMatch(UINT32 Smr0, UINT32 S2cr0, UINT32 Smr1, UINT32 S2cr1, UINT32 Bank);
 
 #define UKE_FS19XX_AMP_COUNT            4U
 #define UKE_FS19XX_ADDR_TL              0x34U

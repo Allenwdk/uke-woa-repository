@@ -174,7 +174,7 @@ UINT32 UkeGlinkTxWrite(
         return UKE_QMI_ERR_GLINK_TX_FULL;
     }
 
-    head = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + 0x04U);
+    head = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + UKE_GLINK_TX_HEAD);
     if (head >= glink->TxFifoSize) {
         head %= glink->TxFifoSize;
     }
@@ -219,7 +219,7 @@ UINT32 UkeGlinkTxWrite(
 
     /* dsb st BEFORE publishing tx_head, then ring IPCC (0x18, 0) */
     UkeQmiBarrier();
-    UkeQmiWriteU32(glink->SmemBase, glink->DescOffset + 0x04U, head);
+    UkeQmiWriteU32(glink->SmemBase, glink->DescOffset + UKE_GLINK_TX_HEAD, head);
     glink->TxPackets++;
     return UkeGlinkKickIpcc(glink);
 }
@@ -243,7 +243,7 @@ static void UkeGlinkRxPeek(
         return;
     }
 
-    tail = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + 0x08U);
+    tail = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + UKE_GLINK_RX_TAIL);
     pos  = (tail + offset) % glink->RxFifoSize;
     first = glink->RxFifoSize - pos;
     if (first > count) {
@@ -263,10 +263,10 @@ static void UkeGlinkRxAdvance(UKE_GLINK_CTX *glink, UINT32 count)
     if (glink->RxFifoSize == 0U) {
         return;
     }
-    tail = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + 0x08U);
+    tail = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + UKE_GLINK_RX_TAIL);
     tail = (tail + aligned) % glink->RxFifoSize;
     UkeQmiBarrier();
-    UkeQmiWriteU32(glink->SmemBase, glink->DescOffset + 0x08U, tail);
+    UkeQmiWriteU32(glink->SmemBase, glink->DescOffset + UKE_GLINK_RX_TAIL, tail);
     UkeQmiBarrier();
 }
 
@@ -423,10 +423,18 @@ UINT32 UkeGlinkInit(
     glink->RxFifoOffset = 0U; /* Lazily discovered from 0x1E0 on first RX */
     glink->RxFifoSize   = 0U;
 
-    /* Spec 02 Sec 3.1: zero APSS-owned tx_head (+0x04) and rx_tail (+0x08) */
-    UkeQmiWriteU32(smemBase, descOff + 0x04U, 0U);
-    UkeQmiWriteU32(smemBase, descOff + 0x08U, 0U);
-    UkeQmiBarrier();
+    /* PAS restart owns the reset for retained descriptors. Never rewind a
+     * live FIFO a second time when QMI attaches. */
+    if (glink->Ops.PreparedDesc == 0U) {
+        UkeQmiWriteU32(smemBase, descOff + UKE_GLINK_TX_HEAD, 0U);
+        UkeQmiWriteU32(smemBase, descOff + UKE_GLINK_RX_TAIL, 0U);
+        UkeQmiBarrier();
+    } else if (glink->Ops.PreparedDesc != descOff ||
+               UkeQmiReadU32(smemBase, descOff + UKE_GLINK_TX_HEAD) != 0U ||
+               UkeQmiReadU32(smemBase, descOff + UKE_GLINK_RX_TAIL) != 0U ||
+               UkeQmiReadU32(smemBase, descOff + UKE_GLINK_TX_TAIL) != 0U) {
+        return UKE_QMI_ERR_GLINK_PROTOCOL;
+    }
 
     /* Immediately advertise CMD_VERSION (version=1, features=0x9) */
     err = UkeGlinkSendSimpleCmd(
@@ -451,8 +459,8 @@ UINT32 UkeGlinkTxAvail(const UKE_GLINK_CTX *glink)
     if (glink == 0 || glink->SmemBase == 0 || glink->TxFifoSize <= UKE_GLINK_FIFO_FULL_RESERVE) {
         return 0U;
     }
-    tail = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + 0x00U);
-    head = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + 0x04U);
+    tail = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + UKE_GLINK_TX_TAIL);
+    head = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + UKE_GLINK_TX_HEAD);
     if (tail > head) {
         avail = tail - head;
     } else {
@@ -492,8 +500,8 @@ UINT32 UkeGlinkRxAvail(UKE_GLINK_CTX *glink)
         glink->RxFifoSize   = rxSz;
     }
 
-    tail = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + 0x08U);
-    head = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + 0x0CU);
+    tail = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + UKE_GLINK_RX_TAIL);
+    head = UkeQmiReadU32(glink->SmemBase, glink->DescOffset + UKE_GLINK_RX_HEAD);
     if (tail >= glink->RxFifoSize || head >= glink->RxFifoSize) {
         return 0U;
     }
@@ -547,6 +555,9 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
         return UKE_QMI_ERR_INVALID_PARAM;
     }
 
+    if (glink->Ops.Cancelled && glink->Ops.Cancelled(glink->Ops.UserCtx)) {
+        return UKE_QMI_ERR_CANCELLED;
+    }
     for (processed = 0U; processed < 64U; ++processed) {
         UINT32 avail = UkeGlinkRxAvail(glink);
         UINT8 hdr[8] = { 0 };
@@ -569,15 +580,23 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
             UkeGlinkRxAdvance(glink, 8U);
             glink->RxVersionSeen      = 1U;
             glink->NegotiatedFeatures = param2 & UKE_GLINK_LOCAL_FEATURES;
-            (void)UkeGlinkSendSimpleCmd(
-                glink,
-                (UINT16)UKE_GLINK_CMD_VERSION_ACK,
-                (UINT16)UKE_GLINK_VERSION_1,
-                glink->NegotiatedFeatures
-            );
+            {
+                UINT32 result = UkeGlinkSendSimpleCmd(
+                    glink,
+                    (UINT16)UKE_GLINK_CMD_VERSION_ACK,
+                    (UINT16)UKE_GLINK_VERSION_1,
+                    glink->NegotiatedFeatures
+                );
+                if (result != UKE_QMI_OK) {
+                    return result;
+                }
+            }
             break;
 
         case UKE_GLINK_CMD_VERSION_ACK:
+            if (!glink->VersionSent || param1 != UKE_GLINK_VERSION_1) {
+                return UKE_QMI_ERR_GLINK_PROTOCOL;
+            }
             UkeGlinkRxAdvance(glink, 8U);
             glink->VersionAcked       = 1U;
             glink->NegotiatedFeatures = param2 & UKE_GLINK_LOCAL_FEATURES;
@@ -589,8 +608,8 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
             char nameBuf[68];
             UINT32 readLen;
 
-            if (nameLen > 64U) {
-                nameLen = 64U;
+            if (nameLen > glink->RxFifoSize - 8U) {
+                return UKE_QMI_ERR_GLINK_PROTOCOL;
             }
             msgLen = (8U + param2 + 7U) & ~7U;
             if (avail < msgLen) {
@@ -607,9 +626,19 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
             if (UkeQmiStrEq(nameBuf, "IPCRTR") != 0) {
                 glink->RemoteIpcrtrCid  = (UINT32)param1;
                 glink->RemoteIpcrtrOpen = 1U;
-                (void)UkeGlinkSendSimpleCmd(glink, (UINT16)UKE_GLINK_CMD_OPEN_ACK, param1, 0U);
+                {
+                    UINT32 result = UkeGlinkSendSimpleCmd(glink, (UINT16)UKE_GLINK_CMD_OPEN_ACK, param1, 0U);
+                    if (result != UKE_QMI_OK) {
+                        return result;
+                    }
+                }
                 if (glink->LocalIpcrtrOpenSent == 0U) {
-                    (void)UkeGlinkSendOpenIpcrtr(glink);
+                    {
+                        UINT32 result = UkeGlinkSendOpenIpcrtr(glink);
+                        if (result != UKE_QMI_OK) {
+                            return result;
+                        }
+                    }
                 }
             }
             break;
@@ -620,14 +649,24 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
             if ((UINT32)param1 == glink->RemoteIpcrtrCid) {
                 glink->RemoteIpcrtrOpen = 0U;
             }
-            (void)UkeGlinkSendSimpleCmd(glink, (UINT16)UKE_GLINK_CMD_CLOSE_ACK, param1, 0U);
+            {
+                UINT32 result = UkeGlinkSendSimpleCmd(glink, (UINT16)UKE_GLINK_CMD_CLOSE_ACK, param1, 0U);
+                if (result != UKE_QMI_OK) {
+                    return result;
+                }
+            }
             break;
 
         case UKE_GLINK_CMD_OPEN_ACK:
             UkeGlinkRxAdvance(glink, 8U);
             if ((UINT32)param1 == UKE_GLINK_LOCAL_IPCRTR_CID) {
                 glink->LocalIpcrtrAcked = 1U;
-                (void)UkeGlinkPostLocalIntents(glink);
+                {
+                    UINT32 result = UkeGlinkPostLocalIntents(glink);
+                    if (result != UKE_QMI_OK) {
+                        return result;
+                    }
+                }
             }
             break;
 
@@ -684,12 +723,17 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
                         break;
                     }
                 }
-                (void)UkeGlinkSendSimpleCmd(
-                    glink,
-                    (UINT16)UKE_GLINK_CMD_RX_INTENT_REQ_ACK,
-                    (UINT16)UKE_GLINK_LOCAL_IPCRTR_CID,
-                    granted
-                );
+                {
+                    UINT32 result = UkeGlinkSendSimpleCmd(
+                        glink,
+                        (UINT16)UKE_GLINK_CMD_RX_INTENT_REQ_ACK,
+                        (UINT16)UKE_GLINK_LOCAL_IPCRTR_CID,
+                        granted
+                    );
+                    if (result != UKE_QMI_OK) {
+                        return result;
+                    }
+                }
             }
             break;
         }
@@ -714,6 +758,9 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
             UkeGlinkRxPeek(glink, ext, 8U, 8U);
             chunkSize = UkeRdLe32(ext + 0U);
             leftSize  = UkeRdLe32(ext + 4U);
+            if (chunkSize > glink->RxFifoSize - 16U) {
+                return UKE_QMI_ERR_GLINK_PROTOCOL;
+            }
             wireLen   = (16U + chunkSize + 7U) & ~7U;
             if (avail < wireLen) {
                 return UKE_QMI_OK;
@@ -729,7 +776,13 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
                 if (cmd == UKE_GLINK_CMD_TX_DATA) {
                     intent->ReceivedLen = 0U;
                 }
-                if (((UINT64)intent->ReceivedLen + (UINT64)chunkSize) <= (UINT64)intent->Size) {
+                if ((cmd == UKE_GLINK_CMD_TX_DATA_CONT &&
+                     (UINT64)intent->Remaining != (UINT64)chunkSize + leftSize) ||
+                    (UINT64)intent->ReceivedLen + chunkSize + leftSize > intent->Size) {
+                    return UKE_QMI_ERR_GLINK_PROTOCOL;
+                }
+                intent->Remaining = leftSize;
+                if (chunkSize != 0U) {
                     UkeGlinkRxPeek(
                         glink,
                         glink->RxPool + intent->PoolOffset + intent->ReceivedLen,
@@ -754,12 +807,17 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
                 if (glink->OnRxPacket != 0 && pktLen > 0U) {
                     glink->OnRxPacket(glink->OnRxCtx, glink->RxPool + intent->PoolOffset, pktLen);
                 }
-                (void)UkeGlinkSendSimpleCmd(
-                    glink,
-                    doneCmd,
-                    (UINT16)UKE_GLINK_LOCAL_IPCRTR_CID,
-                    intent->Liid
-                );
+                {
+                    UINT32 result = UkeGlinkSendSimpleCmd(
+                        glink,
+                        doneCmd,
+                        (UINT16)UKE_GLINK_LOCAL_IPCRTR_CID,
+                        intent->Liid
+                    );
+                    if (result != UKE_QMI_OK) {
+                        return result;
+                    }
+                }
                 if ((glink->NegotiatedFeatures & UKE_GLINK_FEATURE_INTENT_REUSE) == 0U) {
                     UINT8 intentMsg[16];
                     UkeWrLe16(intentMsg + 0U, (UINT16)UKE_GLINK_CMD_RX_INTENT);
@@ -767,7 +825,12 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
                     UkeWrLe32(intentMsg + 4U, 1U);
                     UkeWrLe32(intentMsg + 8U, intent->Size);
                     UkeWrLe32(intentMsg + 12U, intent->Liid);
-                    (void)UkeGlinkTxWrite(glink, intentMsg, 16U, 0, 0U);
+                    {
+                        UINT32 result = UkeGlinkTxWrite(glink, intentMsg, 16U, 0, 0U);
+                        if (result != UKE_QMI_OK) {
+                            return result;
+                        }
+                    }
                 }
             }
             break;
@@ -787,7 +850,12 @@ UINT32 UkeGlinkPollRx(UKE_GLINK_CTX *glink)
 
         case UKE_GLINK_CMD_READ_NOTIF:
             UkeGlinkRxAdvance(glink, 8U);
-            (void)UkeGlinkKickIpcc(glink);
+            {
+                UINT32 result = UkeGlinkKickIpcc(glink);
+                if (result != UKE_QMI_OK) {
+                    return result;
+                }
+            }
             break;
 
         default:
@@ -811,8 +879,14 @@ UINT32 UkeGlinkOpenIpcrtr(UKE_GLINK_CTX *glink, UINT32 timeoutMs)
 
     deadlineUs = UkeGlinkNowUs(glink, fallbackUs) + ((UINT64)effMs * 1000ULL);
     for (;;) {
-        (void)UkeGlinkPollRx(glink);
-        if (glink->RemoteIpcrtrOpen != 0U &&
+        {
+            UINT32 result = UkeGlinkPollRx(glink);
+            if (result != UKE_QMI_OK) {
+                return result;
+            }
+        }
+        if (glink->VersionAcked != 0U &&
+            glink->RemoteIpcrtrOpen != 0U &&
             glink->LocalIpcrtrAcked != 0U &&
             glink->IntentsPosted != 0U) {
             return UKE_QMI_OK;
@@ -875,15 +949,25 @@ UINT32 UkeGlinkSendIpcrtr(
         if (reqSent == 0U) {
             glink->IntentReqAcked   = 0U;
             glink->IntentReqGranted = 0U;
-            (void)UkeGlinkSendSimpleCmd(
-                glink,
-                (UINT16)UKE_GLINK_CMD_RX_INTENT_REQ,
-                (UINT16)UKE_GLINK_LOCAL_IPCRTR_CID,
-                payloadLen
-            );
+            {
+                UINT32 result = UkeGlinkSendSimpleCmd(
+                    glink,
+                    (UINT16)UKE_GLINK_CMD_RX_INTENT_REQ,
+                    (UINT16)UKE_GLINK_LOCAL_IPCRTR_CID,
+                    payloadLen
+                );
+                if (result != UKE_QMI_OK) {
+                    return result;
+                }
+            }
             reqSent = 1U;
         }
-        (void)UkeGlinkPollRx(glink);
+        {
+            UINT32 result = UkeGlinkPollRx(glink);
+            if (result != UKE_QMI_OK) {
+                return result;
+            }
+        }
         if (UkeGlinkNowUs(glink, fallbackUs) >= deadlineUs) {
             return UKE_QMI_ERR_GLINK_NO_INTENT;
         }
@@ -907,7 +991,12 @@ UINT32 UkeGlinkSendIpcrtr(
         UkeWrLe32(hdr + 12U, leftSize);
 
         while (UkeGlinkTxAvail(glink) < needed) {
-            (void)UkeGlinkPollRx(glink);
+            {
+                UINT32 result = UkeGlinkPollRx(glink);
+                if (result != UKE_QMI_OK) {
+                    return result;
+                }
+            }
             if (UkeGlinkNowUs(glink, fallbackUs) >= deadlineUs) {
                 if (sent == 0U) {
                     intent->InUse = 0U;

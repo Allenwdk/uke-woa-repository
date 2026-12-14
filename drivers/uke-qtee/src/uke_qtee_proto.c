@@ -446,6 +446,16 @@ static int MemFsFindFile(const UKE_QTEE_MEMFS *fs, const char *path)
     return -1;
 }
 
+void UkeQteeMemFsCloseSession(UKE_QTEE_MEMFS *fs)
+{
+    uke_u32 i;
+    const UKE_QTEE_MEMFS_FD closed = { 0 };
+    fs->LastErrno = 0;
+    for (i = 0U; i < UKE_MEMFS_MAX_FDS; ++i) {
+        fs->Fds[i] = closed;
+    }
+}
+
 uke_i32 UkeQteeMemFsDispatch(
     UKE_QTEE_MEMFS *fs,
     uke_u8 *sharedBuf,

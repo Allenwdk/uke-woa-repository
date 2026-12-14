@@ -153,6 +153,11 @@ typedef struct _TEST_GENI_RX {
     uke_bt_u32 Status;
     uke_bt_u32 Irq;
     uke_bt_u32 Enable;
+    uke_bt_u32 Route;
+    uke_bt_u32 Events;
+    uke_bt_u32 MainEnable;
+    uke_bt_u32 StuckRegister;
+    unsigned RouteWrites;
     uke_bt_u32 Words[UKE_BT_RX_WORD_BUDGET + 1U];
     uke_bt_u32 Read;
     uke_bt_u32 Depth;
@@ -190,7 +195,14 @@ static void TestInjectSleepInd(TEST_GENI_RX *Geni, int RaiseLast)
 static uke_bt_u32 TestGeniRead(void *Context, uke_bt_u32 Register)
 {
     TEST_GENI_RX *geni = Context;
+    uke_bt_u32 stuck = geni->StuckRegister == Register ? 1U : 0U;
     switch (Register) {
+    case UKE_SE_IRQ_EN:
+        return geni->Route | stuck;
+    case UKE_SE_GSI_EVENT_EN:
+        return geni->Events | stuck;
+    case UKE_GENI_M_IRQ_EN:
+        return geni->MainEnable | stuck;
     case UKE_GENI_STATUS:
         return geni->Status;
     case UKE_GENI_S_IRQ_STATUS:
@@ -201,7 +213,7 @@ static uke_bt_u32 TestGeniRead(void *Context, uke_bt_u32 Register)
             geni->MaskReadbackPending = 0;
             ++geni->MaskReadbacks;
         }
-        return geni->Enable;
+        return geni->Enable | stuck;
     case UKE_GENI_RX_FIFO_STATUS: {
         uke_bt_u32 words = geni->Depth - geni->Read;
         if (words == 0U && geni->InjectAfterEmptyRead) {
@@ -226,6 +238,18 @@ static void TestGeniWrite(void *Context, uke_bt_u32 Register, uke_bt_u32 Value)
 {
     TEST_GENI_RX *geni = Context;
     switch (Register) {
+    case UKE_SE_IRQ_EN:
+        geni->Route = Value;
+        ++geni->RouteWrites;
+        break;
+    case UKE_SE_GSI_EVENT_EN:
+        assert(geni->Route == 0U);
+        geni->Events = Value;
+        break;
+    case UKE_GENI_M_IRQ_EN:
+        assert(geni->Route == 0U);
+        geni->MainEnable = Value;
+        break;
     case UKE_GENI_S_IRQ_CLEAR:
         if (geni->Clears++ == 0U) {
             geni->FirstClear = Value;
@@ -295,6 +319,63 @@ static void TestGeniStall(void *Context)
 }
 
 static const UKE_BT_RX_IO g_TestGeniIo = {TestGeniRead, TestGeniWrite, TestGeniStall};
+
+static int TestD0InterruptWindow(void)
+{
+    static const uke_bt_u32 gates[] = {
+        UKE_SE_IRQ_EN, UKE_SE_GSI_EVENT_EN, UKE_GENI_M_IRQ_EN, UKE_GENI_S_IRQ_EN
+    };
+    TEST_GENI_RX geni = {0};
+    uke_bt_u32 sources;
+    int checks = 0;
+
+    /* Simulate a warm reset with RX still active and a level held high.
+     * Both the first boot and a subsequent D0 entry must isolate it before
+     * KMDF connects the line, even if the async work item never runs. */
+    TestInjectSleepInd(&geni, 1);
+    geni.Status = UKE_GENI_S_ACTIVE;
+    for (unsigned entry = 1U; entry <= 2U; ++entry) {
+        geni.Route = UKE_SE_IRQ_EN_ALL;
+        geni.Events = UKE_SE_IRQ_EN_ALL;
+        geni.MainEnable = UKE_M_IRQ_DEFAULT_EN;
+        geni.Enable = UKE_BT_RX_IRQ_MASK;
+        assert((geni.Irq & geni.Enable) != 0U); checks++;
+        assert(UkeBtQuiesceUartIrqs(&g_TestGeniIo, &geni)); checks++;
+        assert(geni.Route == 0U && geni.Events == 0U && geni.MainEnable == 0U && geni.Enable == 0U); checks++;
+        assert(geni.MaskReadbacks == entry && !geni.MaskReadbackPending); checks++;
+        assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 0, &sources) == UkeBtIrqNotPending); checks++;
+        assert(geni.RouteWrites == entry && sources == 0U); checks++;
+        assert(geni.Clears == 0U && geni.Read == 0U && geni.Stalls == 0U); checks++;
+    }
+
+    /* An inherited route that reappears before RX is ready is masked on
+     * the first delivery. A stale delivery cannot consume the byte. */
+    geni.Route = UKE_SE_IRQ_EN_S_ONLY;
+    geni.Enable = UKE_BT_RX_IRQ_MASK;
+    assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 0, &sources) == UkeBtIrqQuiesced); checks++;
+    assert(geni.Route == 0U && geni.Enable == 0U && geni.RouteWrites == 3U); checks++;
+    assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 0, &sources) == UkeBtIrqNotPending); checks++;
+    assert(geni.Read == 0U && geni.Clears == 0U && geni.Irq == UKE_S_IRQ_RX_FIFO_LAST); checks++;
+
+    geni.Route = UKE_SE_IRQ_EN_S_ONLY;
+    geni.Enable = UKE_BT_RX_IRQ_MASK;
+    assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 1, &sources) == UkeBtIrqReceive); checks++;
+    assert(sources == UKE_S_IRQ_RX_FIFO_LAST && geni.RouteWrites == 3U); checks++;
+    geni.Irq = 0U;
+    assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 1, &sources) == UkeBtIrqNotPending); checks++;
+    assert(geni.RouteWrites == 3U && geni.Enable == UKE_BT_RX_IRQ_MASK); checks++;
+    geni.Route = UKE_SE_IRQ_EN_ALL;
+    assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 1, &sources) == UkeBtIrqQuiesced); checks++;
+    assert(geni.Route == 0U && geni.Enable == 0U); checks++;
+
+    for (unsigned i = 0U; i < sizeof(gates) / sizeof(gates[0]); ++i) {
+        geni.StuckRegister = gates[i];
+        assert(!UkeBtQuiesceUartIrqs(&g_TestGeniIo, &geni)); checks++;
+        geni.Route = UKE_SE_IRQ_EN_S_ONLY;
+        assert(UkeBtUartClaimIrq(&g_TestGeniIo, &geni, 0, &sources) == UkeBtIrqMaskFailed); checks++;
+    }
+    return checks;
+}
 
 static int TestGeniRxIrq(void)
 {
@@ -549,17 +630,24 @@ static int TestD0Recovery(void)
 {
     RESUME_FAKE recover = {{-1, 0}, 0U, 0U, 1};
     RESUME_FAKE fail = {{-1, -2}, 0U, 0U, 0};
+    const uke_bt_s32 cancelled = -3;
+    RESUME_FAKE cancel = {{-3, 0}, 0U, 0U, 0};
+    RESUME_FAKE cancelRetry = {{-1, -3}, 0U, 0U, 0};
     RESUME_FAKE first = {{0, -1}, 0U, 0U, 0};
     UKE_BT_IBS_STATE ibs = {UkeBtIbsHostAsleep, 0};
 
     ResetForResume(&recover); /* D0Exit */
     assert(recover.Powered == 0 && recover.Resets == 1U);
-    assert(UkeBtStartRadio(&recover, TryResume, ResetForResume) == 0);
+    assert(UkeBtStartRadio(&recover, TryResume, ResetForResume, cancelled) == 0);
     assert(recover.Starts == 2U && recover.Resets == 2U && recover.Powered == 1);
-    assert(UkeBtStartRadio(&fail, TryResume, ResetForResume) == -2);
+    assert(UkeBtStartRadio(&fail, TryResume, ResetForResume, cancelled) == -2);
     assert(fail.Starts == 2U && fail.Resets == 2U && fail.Powered == 0);
-    assert(UkeBtStartRadio(&first, TryResume, ResetForResume) == 0);
+    assert(UkeBtStartRadio(&first, TryResume, ResetForResume, cancelled) == 0);
     assert(first.Starts == 1U && first.Resets == 0U);
+    assert(UkeBtStartRadio(&cancel, TryResume, ResetForResume, cancelled) == cancelled);
+    assert(cancel.Starts == 1U && cancel.Resets == 0U);
+    assert(UkeBtStartRadio(&cancelRetry, TryResume, ResetForResume, cancelled) == cancelled);
+    assert(cancelRetry.Starts == 2U && cancelRetry.Resets == 1U);
     assert(UkeBtRxWatchdogDelay(&ibs, 1, 0) == 1500U);
     assert(UkeBtRxWatchdogDelay(&ibs, 0, 0) == 500U);
     assert(UkeBtRxWatchdogDelay(&ibs, 1, 1) == 500U);
@@ -569,6 +657,115 @@ static int TestD0Recovery(void)
     ibs.PeerTxAwake = 1;
     assert(UkeBtRxWatchdogDelay(&ibs, 1, 0) == 500U);
     return 12;
+}
+
+static int TestInitReplies(void)
+{
+    const uke_bt_u8 reset[] = {0x0E, 4, 1, 3, 0x0C, 0};
+    const uke_bt_u8 noStatus[] = {0x0E, 3, 1, 3, 0x0C};
+    const uke_bt_u8 sent[] = {0x0F, 4, 0, 1, 3, 0x0C};
+    const uke_bt_u8 denied[] = {0x0F, 4, 0x0C, 1, 3, 0x0C};
+    const uke_bt_u8 version[] = {0xFF, 14, 0, 2, 1, 2, 3, 4, 0, 0, 2, 1, 1, 0, 0, 0};
+    const uke_bt_u8 tlv[] = {0x0E, 5, 1, 0, 0xFC, 0, 0x1E};
+    const uke_bt_u8 failed[] = {0x0E, 5, 1, 0, 0xFC, 1, 0x1E};
+    const uke_bt_u8 bd[] = {0x0E, 10, 1, 9, 0x10, 0, 1, 2, 3, 4, 5, 6};
+    const uke_bt_u8 wrong[] = {6, 5, 4, 3, 2, 1};
+    uke_bt_u8 malformed[sizeof(version)];
+    uke_bt_u8 maxEvent[257] = {0x0E, 255, 1, 0x17, 0xFC, 0};
+    uke_bt_u32 n;
+    UKE_BT_SOC_VER ver;
+    int asserts = 0;
+
+    assert(UkeBtMatchReply(UKE_BT_OP_HCI_RESET, 0, sent, sizeof(sent)) == UkeBtReplyPending); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_HCI_RESET, 0, denied, sizeof(denied)) == UkeBtReplyRejected); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_READ_FEATURES, 0, denied, sizeof(denied)) == UkeBtReplyPending); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_HCI_RESET, 0, noStatus, sizeof(noStatus)) == UkeBtReplyRejected); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_HCI_RESET, 0, reset, sizeof(reset)) == UkeBtReplySuccess); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_QCA_EDL, 0x28, tlv, sizeof(tlv)) == UkeBtReplyPending); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_QCA_EDL, 0x1E, tlv, sizeof(tlv)) == UkeBtReplySuccess); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_QCA_EDL, 0x1E, failed, sizeof(failed)) == UkeBtReplyRejected); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_QCA_EDL, 0x19, version, sizeof(version)) == UkeBtReplySuccess); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_QCA_EDL, 0x28, version, sizeof(version)) == UkeBtReplyPending); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_QCA_DISABLE_LOG, 0, maxEvent, sizeof(maxEvent)) == UkeBtReplySuccess); asserts++;
+    assert(UkeBtParseCmdComplete(maxEvent, sizeof(maxEvent), UKE_BT_OP_QCA_DISABLE_LOG, NULL, &n) && n == 252U); asserts++;
+    assert(UkeBtVerifyAddress(bd, sizeof(bd), bd + 6) == 1); asserts++;
+    assert(UkeBtVerifyAddress(bd, sizeof(bd), wrong) == 0); asserts++;
+    assert(UkeBtVerifyAddress(bd, sizeof(bd) - 1U, bd + 6) == 0); asserts++;
+    memcpy(malformed, version, sizeof(version));
+    malformed[1] = 2U;
+    assert(UkeBtParseSocVersionResp(malformed, sizeof(malformed), &ver) == 0); asserts++;
+    memcpy(malformed, reset, sizeof(reset));
+    for (n = 0U; n <= 255U; ++n) {
+        malformed[1] = (uke_bt_u8)n;
+        assert(UkeBtParseCmdComplete(malformed, sizeof(reset), UKE_BT_OP_HCI_RESET, NULL, NULL) == (n == 4U)); asserts++;
+    }
+    for (n = 0U; n < sizeof(tlv); ++n) {
+        assert(UkeBtMatchReply(UKE_BT_OP_QCA_EDL, 0x1E, tlv, n) == UkeBtReplyPending); asserts++;
+    }
+    return asserts;
+}
+
+static int TestStartupDiagnostics(void)
+{
+    UKE_BT_STARTUP log = {0};
+    const uke_bt_u8 features[] = {3, 0x10, 0};
+    const uke_bt_u8 write[] = {0x6D, 0x0C, 2, 1, 0};
+    const uke_bt_u8 success[] = {0x0E, 4, 1, 0x6D, 0x0C, 0};
+    const uke_bt_u8 failure[] = {0x0F, 4, 0x0C, 1, 0x6D, 0x0C};
+    uke_bt_u8 mask[] = {0x0E, 12, 1, 3, 0x10, 0, 0, 0, 0, 0, 0x40, 0, 0, 0};
+    uke_bt_u32 i;
+    int asserts = 0;
+
+    UkeBtRecordCommand(&log, features, 2U);
+    UkeBtRecordCommand(&log, write, 3U);
+    assert(log.Count == 0U); asserts++;
+    UkeBtRecordCommand(&log, features, sizeof(features));
+    UkeBtRecordCommand(&log, write, sizeof(write));
+    UkeBtRecordCommand(&log, write, sizeof(write));
+    UkeBtRecordReply(&log, success, sizeof(success));
+    UkeBtRecordReply(&log, failure, sizeof(failure));
+    assert(log.Responses == 2U && log.Commands[0].Event == 0U); asserts++;
+    assert(log.Commands[1].Opcode == UKE_BT_OP_WRITE_LE_HOST && log.Commands[1].Event == 0x0EU); asserts++;
+    assert(log.Commands[2].Event == 0x0FU && log.Commands[2].Status == 0x0CU); asserts++;
+    assert(log.LeFlags == (UKE_BT_LE_HOST_REQUESTED | UKE_BT_LE_HOST_ACCEPTED)); asserts++;
+    assert(UkeBtHasLeController(mask, sizeof(mask) - 1U) == 0); asserts++;
+    assert(UkeBtHasLeController(mask, sizeof(mask)) == 1); asserts++;
+    UkeBtRecordReply(&log, mask, sizeof(mask));
+    assert(log.Responses == 3U && (log.LeFlags & UKE_BT_LE_CONTROLLER) != 0U); asserts++;
+    mask[10] = 0;
+    assert(UkeBtHasLeController(mask, sizeof(mask)) == 0); asserts++;
+    for (i = 0U; i <= UKE_BT_STARTUP_COMMANDS; ++i) {
+        UkeBtRecordCommand(&log, features, sizeof(features));
+        UkeBtRecordReply(&log, mask, sizeof(mask));
+    }
+    assert(log.Count == UKE_BT_STARTUP_COMMANDS && log.Responses == log.Count); asserts++;
+
+    /* Capability discovery in a fresh D0 must not inherit a prior attempt.
+     * Only a page-one reply carries the LE Host Supported flag. */
+    {
+        const uke_bt_u8 ext[] = {4, 0x10, 1, 1};
+        const uke_bt_u8 le[] = {3, 0x20, 0};
+        const uke_bt_u8 leReply[] = {0x0E, 12, 1, 3, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        uke_bt_u8 page[] = {0x0E, 14, 1, 4, 0x10, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0};
+        memset(&log, 0, sizeof(log));
+        UkeBtRecordCommand(&log, ext, sizeof(ext));
+        UkeBtRecordReply(&log, page, sizeof(page));
+        assert(log.LeFlags == 0U); asserts++;
+        page[6] = 1;
+        UkeBtRecordCommand(&log, ext, sizeof(ext));
+        UkeBtRecordReply(&log, page, sizeof(page));
+        assert(log.LeFlags == UKE_BT_LE_HOST_REPORTED); asserts++;
+        UkeBtRecordCommand(&log, le, sizeof(le));
+        UkeBtRecordReply(&log, success, sizeof(success));
+        UkeBtRecordReply(&log, leReply, sizeof(leReply) - 1U);
+        assert(log.Count == 3U && log.Responses == 2U && log.Commands[2].Event == 0U); asserts++;
+        UkeBtRecordReply(&log, leReply, sizeof(leReply));
+        assert(log.LeFlags == (UKE_BT_LE_HOST_REPORTED | UKE_BT_LE_FEATURES_READ)); asserts++;
+        UkeBtRecordCommand(&log, write, sizeof(write));
+        UkeBtRecordReply(&log, failure, sizeof(failure));
+        assert((log.LeFlags & UKE_BT_LE_HOST_ACCEPTED) == 0U && log.Commands[3].Status == 0x0CU); asserts++;
+    }
+    return asserts;
 }
 
 int main(void)
@@ -705,6 +902,7 @@ int main(void)
     assert(UkeBtRxUsesIrq(1) && !UkeBtRxUsesIrq(0));
     asserts += 5;
     asserts += TestRxDrainContinuations();
+    asserts += TestD0InterruptWindow();
     asserts += TestGeniRxIrq();
     asserts += TestLevelLatchedWatermark();
     asserts += TestWatchdogPollFallback();
@@ -712,6 +910,8 @@ int main(void)
     asserts += TestIbsDirections();
     asserts += TestH4ResetFrame();
     asserts += TestD0Recovery();
+    asserts += TestInitReplies();
+    asserts += TestStartupDiagnostics();
     printf("UKE_BT_HOST_TEST=PASS (%d assertions passed)\n", asserts);
     return 0;
 }

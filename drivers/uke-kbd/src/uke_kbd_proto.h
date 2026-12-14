@@ -95,6 +95,18 @@ static inline int UkeKbdIrqGuardStep(uke_u32 *remaining, int current, int unheal
 #define UKE_KBD_BOOT_CMD_START      0x09U
 #define UKE_KBD_BOOT_EXPECTED_ID    0xC8U
 
+/* A failed ROM transfer leaves the MCU at an unknown packet boundary. */
+#define UKE_KBD_FW_MAX_ATTEMPTS 3U
+typedef enum _UKE_KBD_FW_PHASE {
+    UkeKbdFwProbe,
+    UkeKbdFwReset,
+    UkeKbdFwRunning,
+    UkeKbdFwStopped
+} UKE_KBD_FW_PHASE;
+
+int UkeKbdBootTransferComplete(uke_u64 transferred, uke_u32 expected);
+UKE_KBD_FW_PHASE UkeKbdFirmwareResult(uke_u32 attempts, int success, int retryable, int inD0);
+
 #define UKE_KBD_FW_SLICE_OFFSET     0x7FC0U
 #define UKE_KBD_FW_HDR_LEN          64U
 #define UKE_KBD_BOOT_HDR_PAYLOAD    65U
@@ -139,17 +151,8 @@ static inline int UkeKbdIrqGuardStep(uke_u32 *remaining, int current, int unheal
 #define UKE_KBD_HEALTH_ACTION_REACTIVATE             0x00000004U
 #define UKE_KBD_HEALTH_ACTION_POWER_CYCLE            0x00000008U
 
-/*
- * Idle / Modern Standby (DRIPS) recovery gate.
- *
- * The MCU can silently lose its authenticated state, or stop answering at all,
- * while the driver still believes the pogo link is connected: no
- * Disconnected -> Connected transition is observed, so the hot-plug
- * reactivation path never arms. An idle keyboard must stay untouched (no
- * probe, no power cycle), therefore the gate only opens on hard evidence that
- * the link is dead: a dropped Auth bit in PogoRawStatus, or a complete absence
- * of frames and interrupts.
- */
+/* A quiet authenticated keyboard is normal. Silence is evidence only
+ * during a silent display wake or recovery of an incomplete handshake. */
 #define UKE_KBD_IDLE_LINK_SILENT_SECONDS 10U
 #define UKE_KBD_IDLE_AUTH_LOST_SECONDS   3U
 
@@ -181,10 +184,28 @@ static inline unsigned UkeKbdLiveHall(unsigned sample, unsigned prior, unsigned 
     return *misses < 4U && prior != 0U;
 }
 
-/* Successful host authentication supersedes an older unauthenticated status. */
-static inline unsigned UkeKbdStatusAfterAuth(unsigned rawStatus)
+/* Do not consume or settle an attempt while a previous handshake is cooling down. */
+#define UKE_KBD_AUTH_RETRY_INTERVAL_100NS (15ULL * 10000000ULL)
+
+static inline int UkeKbdAuthDue(uke_u64 lastAttempt, uke_u64 now)
 {
-    return rawStatus | 0x04U;
+    return lastAttempt == 0U || (now >= lastAttempt && now - lastAttempt >= UKE_KBD_AUTH_RETRY_INTERVAL_100NS);
+}
+
+/* Ignore pre-wake silence. A real interrupt/frame after wake supersedes
+ * the one-shot wake check. Subsequent idle time cannot re-arm that check. */
+static inline uke_u64 UkeKbdSilenceOrigin(int authenticated, uke_u64 lastActivity,
+                                          uke_u64 wakeTick)
+{
+    if (wakeTick != 0U && lastActivity < wakeTick) {
+        return wakeTick;
+    }
+    return authenticated ? 0U : lastActivity;
+}
+
+static inline int UkeKbdFreshAuthStatus(uke_u32 before, uke_u32 after, unsigned pogo)
+{
+    return before != after && (pogo & 0x05U) == 0x05U;
 }
 
 static inline int UkeKbdIdleRecoveryArmed(int connected, int hostInitDone, int authBitLost,
@@ -197,6 +218,17 @@ static inline int UkeKbdIdleRecoveryArmed(int connected, int hostInitDone, int a
         return UKE_KBD_IDLE_REC_ARM;
     }
     return silentSeconds >= UKE_KBD_IDLE_LINK_SILENT_SECONDS ? UKE_KBD_IDLE_REC_ARM : UKE_KBD_IDLE_REC_NONE;
+}
+
+/* A ROM notification already owns its retry deadline. Only an idle reset
+ * of a running MCU may start a new, bounded firmware upload. */
+static inline UKE_KBD_FW_PHASE UkeKbdRunningFirmwareAction(
+    uke_u64 retryDue, uke_u64 now, int idleReset)
+{
+    if (retryDue != 0U) {
+        return now >= retryDue ? UkeKbdFwProbe : UkeKbdFwRunning;
+    }
+    return idleReset ? UkeKbdFwReset : UkeKbdFwRunning;
 }
 
 /*

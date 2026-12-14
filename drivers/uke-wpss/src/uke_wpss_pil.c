@@ -878,6 +878,24 @@ UINT32 UkeSmp2pUpdateOutboundBits(
     return UKE_PIL_OK;
 }
 
+/* SSR is a toggle handshake independent of the slave-kernel STOP_ACK.
+ * Both flag words outlive the WDF device. Compare against the published
+ * APSS bit so a new context neither loses nor repeats an acknowledgement. */
+static UINT32 UkeSmp2pAckRestart(UKE_PIL_CTX *ctx)
+{
+    UINT32 inFlags = UkePilReadU32(ctx->SmemBase, ctx->Smp2pInOffset + 0x10U);
+    UINT32 outFlags = UkePilReadU32(ctx->SmemBase, ctx->Smp2pOutOffset + 0x10U);
+    UINT32 ack = (inFlags & UKE_SMP2P_FLAGS_RESTART_DONE) != 0U ? UKE_SMP2P_FLAGS_RESTART_ACK : 0U;
+
+    if ((outFlags & UKE_SMP2P_FLAGS_RESTART_ACK) == ack) {
+        return UKE_PIL_OK;
+    }
+    outFlags = (outFlags & ~UKE_SMP2P_FLAGS_RESTART_ACK) | ack;
+    UkePilWriteU32(ctx->SmemBase, ctx->Smp2pOutOffset + 0x10U, outFlags);
+    ctx->Diag.RestartAcks++;
+    return UkePilKickIpcc(ctx, UKE_IPCC_CLIENT_WPSS, UKE_IPCC_SIG_WPSS_SMP2P);
+}
+
 UINT32 UkeSmp2pPollInbound(
     UKE_PIL_CTX *ctx,
     UKE_SMP2P_IN_STATE *outState
@@ -945,6 +963,7 @@ UINT32 UkeSmp2pPollInbound(
             ((UINT32)UKE_SMP2P_VERSION) | (negotiated << 8U)
         );
         UkePilBarrier();
+        ctx->Smp2pFeatures = negotiated;
         ctx->Smp2pNegotiated = 1U;
     }
     outState->Negotiated = ctx->Smp2pNegotiated;
@@ -980,6 +999,9 @@ UINT32 UkeSmp2pPollInbound(
         }
     }
 
+    if ((ctx->Smp2pFeatures & UKE_SMP2P_FEATURE_SSR_ACK) != 0U) {
+        return UkeSmp2pAckRestart(ctx);
+    }
     return UKE_PIL_OK;
 }
 
@@ -1186,6 +1208,24 @@ UINT32 UkePilLoadSegments(
  * TZ PAS SMC64 Sequence & Full WPSS Boot / Shutdown (Spec 01 Sec 3 & 4.4)
  * ========================================================================= */
 
+/* No SCM interrupt resource is assigned to WPSS. Consume an already
+ * pending wake only for the queue named by this sleeping transaction.
+ * A missing or foreign wake cannot authorize WAITQ_RESUME. */
+static int UkePilWakePending(UKE_PIL_CTX *ctx, UINT32 queue)
+{
+    UKE_SMC_RESULT wake;
+    UkePilZeroMem(&wake, (UINT32)sizeof(wake));
+    wake.R0 = UKE_SMC_NOT_SUPPORTED;
+    ctx->Ops.SmcInvoke(UKE_SCM_WAITQ_GET_CONTEXT, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, &wake);
+    ctx->Diag.WakeQueryStatus = (UINT32)wake.R0;
+    if (wake.R0 || wake.R1 != queue ||
+        (wake.R2 != UKE_SCM_WAKE_ONE && wake.R2 != UKE_SCM_WAKE_ALL)) {
+        return 0;
+    }
+    ctx->Diag.LastWakeFlags = (UINT32)wake.R2;
+    return 1;
+}
+
 UINT32 UkePilSmcCall(
     UKE_PIL_CTX *ctx,
     UINT32 cmdId,
@@ -1197,6 +1237,7 @@ UINT32 UkePilSmcCall(
 )
 {
     UINT64 fn64 = UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, cmdId);
+    UINT32 continuations = 0U;
     UKE_SMC_RESULT res;
     UINT32 attempt;
 
@@ -1204,21 +1245,59 @@ UINT32 UkePilSmcCall(
         return UKE_PIL_ERR_INVALID_PARAM;
     }
 
-    for (attempt = 0U; attempt <= UKE_SCM_EBUSY_MAX_RETRIES; ++attempt) {
+    attempt = 0U;
+    for (;;) {
         UkePilZeroMem(&res, (UINT32)sizeof(res));
         res.R0 = UKE_SMC_NOT_SUPPORTED;
 
         ctx->Ops.SmcInvoke(fn64, paramId, arg0, arg1, arg2, 0ULL, &res);
         ctx->Diag.LastSmcResult = res;
+        ctx->Diag.SmcPending = res.R0 == UKE_SCM_INTERRUPTED ||
+            res.R0 == UKE_SCM_WAITQ_SLEEP || res.R0 == UKE_SCM_WAITQ_WAKE ||
+            (continuations && (INT64)res.R0 == UKE_SCM_V2_EBUSY);
         if (outRes != 0) {
             *outRes = res;
         }
 
+        /* X1 identifies the queue, X2 identifies the suspended call.
+         * Continue that call under the same gate with metadata still pinned.
+         * Only a terminal return carries a PAS result in X1. */
+        if (res.R0 == UKE_SCM_WAITQ_WAKE || res.R0 == UKE_SCM_WAITQ_SLEEP) {
+            UINT32 command;
+            ctx->Diag.LastWakeQueue = (UINT32)res.R1;
+            if (continuations == UKE_SCM_MAX_CONTINUATIONS) {
+                break;
+            }
+            ++continuations;
+            if (res.R0 == UKE_SCM_WAITQ_SLEEP) {
+                ++ctx->Diag.SmcSleeps;
+                if (!UkePilWakePending(ctx, (UINT32)res.R1)) {
+                    break;
+                }
+                ++ctx->Diag.SmcResumes;
+                command = UKE_SCM_WAITQ_RESUME;
+            } else {
+                ctx->Diag.LastWakeFlags = (UINT32)res.R3;
+                ++ctx->Diag.SmcWakeAcks;
+                command = UKE_SCM_WAITQ_ACK;
+            }
+            fn64 = UkeSmcMakeFnId64(UKE_SCM_SVC_WAITQ, command);
+            paramId = UkeSmcMakeParamId(1U, UKE_SCM_ARG_VAL, 0U, 0U, 0U);
+            arg0 = (UINT32)res.R2;
+            arg1 = 0ULL;
+            arg2 = 0ULL;
+            continue;
+        }
         if ((INT64)res.R0 != UKE_SCM_V2_EBUSY) {
-            return (res.R0 == 0ULL) ? UKE_PIL_OK : UKE_PIL_ERR_SMC_AUTH_RESET;
+            /* SCM transport and the PAS operation have independent status. */
+            return (res.R0 == 0ULL && res.R1 == 0ULL) ? UKE_PIL_OK : UKE_PIL_ERR_SMC_AUTH_RESET;
         }
 
-        if (attempt < UKE_SCM_EBUSY_MAX_RETRIES) {
+        if (attempt == UKE_SCM_EBUSY_MAX_RETRIES) {
+            break;
+        }
+        ++attempt;
+        {
             UINT64 dummyUs = 0ULL;
             ctx->Diag.SmcEbusyRetries++;
             UkePilDelayStep(&ctx->Ops, UKE_SCM_EBUSY_DELAY_MS * 1000U, &dummyUs);
@@ -1228,7 +1307,34 @@ UINT32 UkePilSmcCall(
     return UKE_PIL_ERR_SMC_AUTH_RESET;
 }
 
-UINT32 UkePilBoot(
+/* PAS stops the processor, but its SMEM partition survives a PnP restart.
+ * Withdraw old TX data before WPSS can read it. The peer resets the other
+ * two cursors itself. A first boot has no descriptor until GLINK init. */
+static UINT32 UkePilPrepareGlink(UKE_PIL_CTX *ctx, UINT32 *descOffset)
+{
+    UINT32 size;
+    UINT32 cached;
+    UINT32 err = UkeSmemGetItem(ctx->SmemBase, ctx->SmemSize, UKE_SMEM_ITEM_GLINK_DESC,
+                                0U, descOffset, &size, &cached);
+    if (err == UKE_PIL_ERR_SMEM_NOT_FOUND) {
+        *descOffset = 0U;
+        return UKE_PIL_OK;
+    }
+    if (err != UKE_PIL_OK) {
+        return err;
+    }
+    if (size < UKE_GLINK_DESC_SIZE || cached != 0U) {
+        return UKE_PIL_ERR_SMEM_CORRUPT;
+    }
+    ctx->Diag.PreviousTxTail = UkePilReadU32(ctx->SmemBase, *descOffset + UKE_GLINK_TX_TAIL);
+    ctx->Diag.PreviousRxHead = UkePilReadU32(ctx->SmemBase, *descOffset + UKE_GLINK_RX_HEAD);
+    UkePilWriteU32(ctx->SmemBase, *descOffset + UKE_GLINK_TX_HEAD, 0U);
+    UkePilWriteU32(ctx->SmemBase, *descOffset + UKE_GLINK_RX_TAIL, 0U);
+    UkePilBarrier();
+    return UKE_PIL_OK;
+}
+
+static UINT32 UkePilStartImage(
     UKE_PIL_CTX *ctx,
     const UINT8 *mdtData,
     UINT32 mdtSize
@@ -1240,13 +1346,9 @@ UINT32 UkePilBoot(
     volatile UINT8 *pilRamVa = 0;
     UKE_SMC_RESULT smcRes;
     UINT32 err;
-    UINT32 bootTimeoutMs;
-    UINT64 fallbackUs = 0ULL;
-    UINT64 startUs;
-    UINT64 deadlineUs;
-    UINT64 readyTimeUs = 0ULL;
+    UINT32 glinkDesc = 0U;
 
-    if (ctx == 0 || mdtData == 0 || mdtSize < 52U ||
+    if (ctx == 0 || ctx->FirmwareRunning != 0U || mdtData == 0 || mdtSize < 52U ||
         ctx->Ops.SmcInvoke == 0 ||
         ctx->Ops.AllocMetaBuf == 0 ||
         ctx->Ops.FreeMetaBuf == 0 ||
@@ -1259,6 +1361,7 @@ UINT32 UkePilBoot(
     UkePilZeroMem(&ctx->Diag, (UINT32)sizeof(ctx->Diag));
     ctx->Smp2pInOffset      = 0U;
     ctx->Smp2pNegotiated    = 0U;
+    ctx->Smp2pFeatures      = 0U;
     ctx->PrevSlaveKernelVal = 0U;
     ctx->HandoverDelivered  = 0U;
 
@@ -1268,6 +1371,12 @@ UINT32 UkePilBoot(
         return UkePilFail(ctx, 11U, err);
     }
 
+    err = UkePilPrepareGlink(ctx, &glinkDesc);
+    if (err != UKE_PIL_OK) {
+        return UkePilFail(ctx, 22U, err);
+    }
+
+    ctx->PreparedDesc = glinkDesc;
     /* Step 2: Allocate & initialize outbound SMP2P 0x268 BEFORE WPSS boots */
     err = UkeSmp2pInitOutbound(ctx);
     if (err != UKE_PIL_OK) {
@@ -1375,6 +1484,39 @@ UINT32 UkePilBoot(
         return UkePilFail(ctx, 18U, UKE_PIL_ERR_SMC_AUTH_RESET);
     }
 
+    ctx->FirmwareRunning = 1U;
+
+    return UKE_PIL_OK;
+}
+
+UINT32 UkePilBoot(UKE_PIL_CTX *ctx, const UINT8 *mdtData, UINT32 mdtSize)
+{
+    UINT32 err;
+    UINT32 bootTimeoutMs;
+    UINT32 glinkDesc = 0U;
+    UINT64 fallbackUs = 0ULL;
+    UINT64 startUs;
+    UINT64 deadlineUs;
+    UINT64 readyTimeUs = 0ULL;
+
+    if (!ctx || !ctx->Ops.AcquirePas || !ctx->Ops.ReleasePas || ctx->FirmwareRunning) {
+        return UkePilFail(ctx, 10U, UKE_PIL_ERR_INVALID_PARAM);
+    }
+    err = ctx->Ops.AcquirePas(ctx->Ops.UserCtx, UKE_PIL_PAS_WAIT_MS);
+    if (err != UKE_PIL_OK) {
+        return UkePilFail(ctx, 24U, err);
+    }
+    if (ctx->Ops.Cancelled && ctx->Ops.Cancelled(ctx->Ops.UserCtx)) {
+        ctx->Ops.ReleasePas(ctx->Ops.UserCtx);
+        return UkePilFail(ctx, 24U, UKE_PIL_ERR_CANCELLED);
+    }
+    err = UkePilStartImage(ctx, mdtData, mdtSize);
+    ctx->Ops.ReleasePas(ctx->Ops.UserCtx);
+    if (err != UKE_PIL_OK) {
+        return err;
+    }
+    glinkDesc = ctx->PreparedDesc;
+
     /* Step 10: Wait up to 5000 ms for inbound SMP2P 0x269 "slave-kernel" ready & handover */
     bootTimeoutMs = (ctx->BootTimeoutMs == 0U || ctx->BootTimeoutMs > UKE_PIL_BOOT_TIMEOUT_MS)
         ? UKE_PIL_BOOT_TIMEOUT_MS
@@ -1397,7 +1539,13 @@ UINT32 UkePilBoot(
             return UkePilFail(ctx, 19U, UKE_PIL_ERR_WDOG_FIRED);
         }
 
-        (void)UkeSmp2pPollInbound(ctx, &inSt);
+        if (ctx->Ops.Cancelled && ctx->Ops.Cancelled(ctx->Ops.UserCtx)) {
+            return UkePilFail(ctx, 24U, UKE_PIL_ERR_CANCELLED);
+        }
+        err = UkeSmp2pPollInbound(ctx, &inSt);
+        if (err != UKE_PIL_OK) {
+            return UkePilFail(ctx, 23U, err);
+        }
 
         if (inSt.Fatal != 0U) {
             (void)UkePilReadCrashReason(
@@ -1410,22 +1558,30 @@ UINT32 UkePilBoot(
             return UkePilFail(ctx, 20U, UKE_PIL_ERR_WPSS_FATAL);
         }
 
-        if (inSt.Handover != 0U && ctx->HandoverDelivered == 0U) {
-            ctx->HandoverDelivered     = 1U;
-            ctx->Diag.HandoverReceived = 1U;
-            if (ctx->Ops.OnHandover != 0) {
-                ctx->Ops.OnHandover(ctx->Ops.UserCtx);
-                ctx->Diag.HandoverCallbackRan = 1U;
+        /* A retained READY + HANDOVER can coexist with the old STOP_ACK.
+         * No TX is pending before VERSION, so a nonzero peer tail still
+         * belongs to the previous boot. Do not replay that FIFO as WLFW. */
+        if (inSt.StopAck != 0U || inSt.ShutdownAck != 0U ||
+            (glinkDesc != 0U && UkePilReadU32(ctx->SmemBase, glinkDesc + UKE_GLINK_TX_TAIL) != 0U)) {
+            ctx->Diag.RestartWaitPolls++;
+        } else {
+            if (inSt.Handover != 0U && ctx->HandoverDelivered == 0U) {
+                ctx->HandoverDelivered     = 1U;
+                ctx->Diag.HandoverReceived = 1U;
+                if (ctx->Ops.OnHandover != 0) {
+                    ctx->Ops.OnHandover(ctx->Ops.UserCtx);
+                    ctx->Diag.HandoverCallbackRan = 1U;
+                }
             }
-        }
 
-        if (inSt.Ready != 0U && ctx->Diag.ReadyReceived == 0U) {
-            ctx->Diag.ReadyReceived = 1U;
-            readyTimeUs = UkePilNowUs(&ctx->Ops, fallbackUs);
-        }
+            if (inSt.Ready != 0U && ctx->Diag.ReadyReceived == 0U) {
+                ctx->Diag.ReadyReceived = 1U;
+                readyTimeUs = UkePilNowUs(&ctx->Ops, fallbackUs);
+            }
 
-        if (ctx->Diag.ReadyReceived != 0U && ctx->Diag.HandoverReceived != 0U) {
-            break;
+            if (ctx->Diag.ReadyReceived != 0U && ctx->Diag.HandoverReceived != 0U) {
+                break;
+            }
         }
 
         nowUs = UkePilNowUs(&ctx->Ops, fallbackUs);
@@ -1602,6 +1758,15 @@ UINT32 UkePilPasShutdown(UKE_PIL_CTX *ctx)
         return UkePilFail(ctx, 33U, UKE_PIL_ERR_STOP_TIMEOUT);
     }
 
+    if (!ctx->Ops.AcquirePas || !ctx->Ops.ReleasePas) {
+        return UkePilFail(ctx, 30U, UKE_PIL_ERR_INVALID_PARAM);
+    }
+    err = ctx->Ops.AcquirePas(ctx->Ops.UserCtx,
+        ctx->PasStopBudgetMs && ctx->PasStopBudgetMs < UKE_PIL_PAS_WAIT_MS
+            ? ctx->PasStopBudgetMs : UKE_PIL_PAS_WAIT_MS);
+    if (err != UKE_PIL_OK) {
+        return UkePilFail(ctx, 34U, err);
+    }
     err = UkePilSmcCall(
         ctx,
         UKE_SCM_PIL_PAS_SHUTDOWN,
@@ -1611,11 +1776,13 @@ UINT32 UkePilPasShutdown(UKE_PIL_CTX *ctx)
         0ULL,
         &smcRes
     );
+    ctx->Ops.ReleasePas(ctx->Ops.UserCtx);
     if (err != UKE_PIL_OK) {
         return UkePilFail(ctx, 31U, UKE_PIL_ERR_SMC_SHUTDOWN);
     }
 
     ctx->Diag.LastError = UKE_PIL_OK;
+    ctx->FirmwareRunning = 0U;
     return UKE_PIL_OK;
 }
 

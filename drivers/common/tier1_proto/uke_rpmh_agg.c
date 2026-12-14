@@ -634,3 +634,74 @@ UKE_STATUS UkeRpmhUnregisterClient(UKE_RPMH_AGG *agg, uke_u32 clientId)
     agg->ClientUsed[clientId] = 0U;
     return firstErr;
 }
+
+UKE_STATUS UkeRpmhReplay(UKE_RPMH_AGG *agg)
+{
+    uke_u32 i;
+    uke_u32 c;
+    UKE_STATUS firstErr = UKE_STATUS_OK;
+    UKE_STATUS err;
+
+    if (agg == NULL || agg->Ops.EmitBatch == NULL) {
+        return UKE_STATUS_INVALID_PARAM;
+    }
+
+    for (i = 0U; i < UKE_RPMH_MAX_VRM_RAILS; ++i) {
+        uke_bool hasActive = UKE_FALSE;
+        if (agg->Vrm[i].Resolved == 0U) {
+            continue;
+        }
+        for (c = 0U; c < UKE_RPMH_MAX_CLIENTS; ++c) {
+            if (agg->Vrm[i].Votes[c].Active != 0U && agg->Vrm[i].Votes[c].Enabled != 0U) {
+                hasActive = UKE_TRUE;
+                break;
+            }
+        }
+        if (hasActive != UKE_FALSE) {
+            err = RecomputeAndEmitVrm(agg, i);
+            if (err != UKE_STATUS_OK && firstErr == UKE_STATUS_OK) {
+                firstErr = err;
+            }
+        }
+    }
+
+    for (i = 0U; i < UKE_RPMH_MAX_ARC_RAILS; ++i) {
+        uke_bool hasActive = (agg->Arc[i].HwVlvl != 0U || agg->Arc[i].StickyEngaged != 0U)
+                             ? UKE_TRUE : UKE_FALSE;
+        if (agg->Arc[i].Resolved == 0U) {
+            continue;
+        }
+        for (c = 0U; c < UKE_RPMH_MAX_CLIENTS && hasActive == UKE_FALSE; ++c) {
+            if (agg->Arc[i].ClientVlvl[c] != 0U) {
+                hasActive = UKE_TRUE;
+            }
+        }
+        if (hasActive != UKE_FALSE) {
+            err = RecomputeAndEmitArc(agg, i);
+            if (err != UKE_STATUS_OK && firstErr == UKE_STATUS_OK) {
+                firstErr = err;
+            }
+        }
+    }
+
+    for (i = 0U; i < UKE_RPMH_MAX_BCM_NODES; ++i) {
+        uke_bool hasActive = (agg->Bcm[i].HwVoteX != 0U || agg->Bcm[i].HwVoteY != 0U)
+                             ? UKE_TRUE : UKE_FALSE;
+        if (agg->Bcm[i].Resolved == 0U) {
+            continue;
+        }
+        for (c = 0U; c < UKE_RPMH_MAX_CLIENTS && hasActive == UKE_FALSE; ++c) {
+            if (agg->Bcm[i].Votes[c].Active != 0U) {
+                hasActive = UKE_TRUE;
+            }
+        }
+        if (hasActive != UKE_FALSE) {
+            err = RecomputeAndEmitBcm(agg, i);
+            if (err != UKE_STATUS_OK && firstErr == UKE_STATUS_OK) {
+                firstErr = err;
+            }
+        }
+    }
+
+    return firstErr;
+}

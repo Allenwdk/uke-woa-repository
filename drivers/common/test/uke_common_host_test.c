@@ -190,6 +190,7 @@ typedef struct _MOCK_SMMU {
     uke_u32 Cb[128][0x400];
     uke_u32 WriteSeq[64];
     uke_u32 WriteSeqCnt;
+    UKE_STATUS MapStatus;
 } MOCK_SMMU;
 
 static uke_u32 MockReadGr0(void *ctx, uke_u32 off) { return ((MOCK_SMMU *)ctx)->Gr0[off / 4U]; }
@@ -209,6 +210,11 @@ static void MockWriteGr1(void *ctx, uke_u32 off, uke_u32 val)
     if (m->WriteSeqCnt < 64U) {
         m->WriteSeq[m->WriteSeqCnt++] = 0x20000000U | off;
     }
+}
+static UKE_STATUS MockMapCb(void *ctx, uke_u32 cb)
+{
+    (void)cb;
+    return ((MOCK_SMMU *)ctx)->MapStatus;
 }
 static uke_u32 MockReadCb(void *ctx, uke_u32 cb, uke_u32 off) { return ((MOCK_SMMU *)ctx)->Cb[cb][off / 4U]; }
 static void MockWriteCb(void *ctx, uke_u32 cb, uke_u32 off, uke_u32 val)
@@ -249,6 +255,7 @@ static void TestSmmuAllocator(void)
     ops.WriteGr0 = MockWriteGr0;
     ops.ReadGr1 = MockReadGr1;
     ops.WriteGr1 = MockWriteGr1;
+    ops.MapCb = MockMapCb;
     ops.ReadCb = MockReadCb;
     ops.WriteCb = MockWriteCb;
     ops.Barrier = MockBarrier;
@@ -271,6 +278,11 @@ static void TestSmmuAllocator(void)
     req.PreferCbHint = 3U;
 
     hw.WriteSeqCnt = 0U;
+    hw.MapStatus = UKE_STATUS_NO_RESOURCES;
+    CHECK(UkeSmmuAcquire(&alloc, &req, &h1, &smr1, &cb1, &sh1) == UKE_STATUS_NO_RESOURCES,
+          "Failed CB mapping is reported before hardware programming");
+    CHECK(hw.WriteSeqCnt == 0U && alloc.ActiveHandleCount == 0U, "No partial grant after mapping failure");
+    hw.MapStatus = UKE_STATUS_OK;
     CHECK(UkeSmmuAcquire(&alloc, &req, &h1, &smr1, &cb1, &sh1) == UKE_STATUS_OK, "Acquire h1");
     CHECK(cb1 != 0U && cb1 != 3U && sh1 == 0U, "CB 0 & CB 3 untouched; EL2 sticky CB reclaimed");
     for (i = 0U; i < hw.WriteSeqCnt; ++i) {
@@ -306,6 +318,17 @@ static void TestSmmuAllocator(void)
     CHECK((hw.Gr0[UKE_SMMU_GR0_S2CR(smr1) / 4U] & UKE_SMMU_S2CR_TYPE_MASK) == UKE_SMMU_S2CR_TYPE_FAULT,
           "Quarantine forced S2CR=FAULT");
 
+    CHECK(UkeSmmuAcquire(&alloc, &req, &h2, &smr2, &cb2, &sh2) == UKE_STATUS_QUARANTINED,
+          "Quarantined SID cannot move to a new CB");
+    req.SidMask = 1U;
+    CHECK(UkeSmmuAcquire(&alloc, &req, &h2, &smr2, &cb2, &sh2) == UKE_STATUS_QUARANTINED,
+          "A wildcard cannot overlap a quarantined SID");
+    req.SidMask = 0U;
+    hw.Gr0[UKE_SMMU_GR0_SMR(smr1) / 4U] = 0U;
+    CHECK(UkeSmmuReplay(&alloc) == UKE_STATUS_OK, "S4 after quarantine");
+    CHECK(UkeSmmuAcquire(&alloc, &req, &h2, &smr2, &cb2, &sh2) == UKE_STATUS_QUARANTINED,
+          "S4 loss of live SMR cannot erase quarantine");
+
     /* Subsequent acquire must NOT reuse quarantined CB cb1 */
     req.ClientId = 3U;
     req.Sid = 0x0081U;
@@ -316,12 +339,26 @@ static void TestSmmuAllocator(void)
     /* Multi-SID binding onto h3 (ADSP/Audio/WPSS pattern) */
     {
         uke_u32 extraSmr = 0U;
+        CHECK(smr3 != smr1, "S4 does not free a quarantined SMR slot");
+        CHECK(UkeSmmuBindExtraSid(&alloc, 3U, h3, 0x0080U, 0U, &extraSmr) == UKE_STATUS_QUARANTINED,
+              "An extra binding cannot bypass quarantine");
         CHECK(UkeSmmuBindExtraSid(&alloc, 3U, h3, 0x0082U, 0x0000U, &extraSmr) == UKE_STATUS_OK,
               "BindExtraSid 0x0082 onto h3");
         CHECK(extraSmr != smr3 &&
               (hw.Gr0[UKE_SMMU_GR0_SMR(extraSmr) / 4U] & UKE_SMMU_SMR_VALID) != 0U &&
               (hw.Gr0[UKE_SMMU_GR0_S2CR(extraSmr) / 4U] & 0xFFU) == cb3,
               "Extra SMR points to same CB");
+        {
+            uke_u32 alias = 0U;
+            CHECK(UkeSmmuBindExtraSid(&alloc, 3U, h3, 0x0082U, 0U, &alias) == UKE_STATUS_OK &&
+                  alias == extraSmr && alloc.SmrRefCount[extraSmr] == 1U, "Repeated binding is idempotent");
+            req.AllowReuseExisting = 1U;
+            req.Sid = 0x0082U;
+            CHECK(UkeSmmuAcquire(&alloc, &req, &h2, &smr2, &cb2, &sh2) == UKE_STATUS_BUSY,
+                  "Driver-owned secondary match cannot be adopted as firmware-owned");
+            req.AllowReuseExisting = 0U;
+            req.Sid = 0x0081U;
+        }
         CHECK(UkeSmmuRelease(&alloc, 3U, h3, UKE_TRUE, 0U) == UKE_STATUS_OK, "Clean EL2 teardown h3 + extra");
         CHECK(hw.Gr0[UKE_SMMU_GR0_SMR(smr3) / 4U] == 0U &&
               hw.Gr0[UKE_SMMU_GR0_SMR(extraSmr) / 4U] == 0U &&
@@ -342,10 +379,59 @@ static void TestSmmuAllocator(void)
         hw.WriteSeqCnt = 0U;
         CHECK(UkeSmmuAcquire(&alloc, &usbReq, &hUsb, &smrUsb, &cbUsb, &shUsb) == UKE_STATUS_OK,
               "AllowReuseExisting adopts pre-existing UEFI SMR/CB");
+        CHECK(UkeSmmuTlbiSync(&alloc, 4U, hUsb) == UKE_STATUS_ACCESS_DENIED,
+              "No invalidation of an externally owned bank");
         CHECK(smrUsb == 0U && cbUsb == 3U && hw.WriteSeqCnt == 0U,
               "Adopted UEFI SMR 0 / CB 3 with zero HW mutations");
+        {
+            uke_u32 alias = 0U;
+            CHECK(UkeSmmuBindExtraSid(&alloc, 4U, hUsb, usbReq.Sid, 0U, &alias) == UKE_STATUS_OK &&
+                  alias == smrUsb && alloc.SmrRefCount[smrUsb] == 1U,
+                  "Adopted primary cannot be removed by an extra SID release");
+        }
         CHECK(UkeSmmuRelease(&alloc, 4U, hUsb, UKE_TRUE, 0U) == UKE_STATUS_OK,
               "Release adopted UEFI handle cleanly");
+        CHECK(UkeSmmuAcquire(&alloc, &usbReq, &hUsb, &smrUsb, &cbUsb, &shUsb) == UKE_STATUS_OK,
+              "Readopt a clean firmware-owned route");
+        CHECK(UkeSmmuRelease(&alloc, 4U, hUsb, UKE_FALSE, 256ULL) == UKE_STATUS_QUARANTINED,
+              "Unstopped DMA on an adopted route cannot be reported clean");
+        CHECK(hw.WriteSeqCnt == 0U && alloc.CbQuarantined[3U] && alloc.QuarantinedBytes == 65792ULL,
+              "Quarantine preserves firmware-owned primary registers and accounts memory");
+        CHECK(UkeSmmuAcquire(&alloc, &usbReq, &hUsb, &smrUsb, &cbUsb, &shUsb) == UKE_STATUS_QUARANTINED,
+              "Adopted route remains unavailable");
+    }
+
+    {
+        uke_u32 extra = 0U;
+        req.Sid = 0x0090U;
+        CHECK(UkeSmmuAcquire(&alloc, &req, &h3, &smr3, &cb3, &sh3) == UKE_STATUS_OK, "Acquire for timeout");
+        CHECK(UkeSmmuBindExtraSid(&alloc, 3U, h3, 0x0092U, 1U, &extra) == UKE_STATUS_OK,
+              "Attach a masked extra SID");
+        hw.Cb[cb3][UKE_SMMU_CB_TLBSTATUS / 4U] = 1U;
+        CHECK(UkeSmmuTlbiSync(&alloc, 3U, h3) == UKE_STATUS_TIMEOUT, "Busy TLB reported to caller");
+        CHECK(UkeSmmuReleaseClient(&alloc, 3U, UKE_TRUE) == UKE_STATUS_TIMEOUT,
+              "Unregister propagates a failed TLB sync");
+        CHECK(alloc.CbQuarantined[cb3] && hw.Gr0[UKE_SMMU_GR0_S2CR(smr3) / 4U] == UKE_SMMU_S2CR_TYPE_FAULT,
+              "A stale TLB prevents reusing the CB");
+        CHECK(hw.Gr1[UKE_SMMU_GR1_CBA2R(cb3) / 4U] != 0U, "No clean teardown after a TLB timeout");
+        req.Sid = 0x0093U;
+        CHECK(UkeSmmuAcquire(&alloc, &req, &h2, &smr2, &cb2, &sh2) == UKE_STATUS_QUARANTINED,
+              "Quarantined masked extra SID is reserved too");
+    }
+
+    {
+        req.Sid = 0x0094U;
+        CHECK(UkeSmmuAcquire(&alloc, &req, &h3, &smr3, &cb3, &sh3) == UKE_STATUS_OK, "Shared quarantine primary");
+        req.ClientId = 2U;
+        req.IovaBase = 0x30000000ULL;
+        CHECK(UkeSmmuAcquire(&alloc, &req, &h2, &smr2, &cb2, &sh2) == UKE_STATUS_OK, "Shared quarantine peer");
+        CHECK(UkeSmmuRelease(&alloc, 3U, h3, UKE_FALSE, 256ULL) == UKE_STATUS_QUARANTINED,
+              "Unconfirmed peer quarantines the bank");
+        CHECK(hw.Gr0[UKE_SMMU_GR0_S2CR(smr3) / 4U] == cb3, "Keep the live peer route");
+        CHECK(UkeSmmuRelease(&alloc, 2U, h2, UKE_TRUE, 0ULL) == UKE_STATUS_OK,
+              "Last peer can close normally");
+        CHECK(hw.Gr0[UKE_SMMU_GR0_S2CR(smr3) / 4U] == UKE_SMMU_S2CR_TYPE_FAULT,
+              "Last peer must close the quarantined route");
     }
 }
 

@@ -522,6 +522,37 @@ void TestInitialSightingAndPairFlow() {
     CHECK(core.phase() == Phase::Paired);
 }
 
+void TestQuietPairedIntervals() {
+    AutoPairCore core(MakeConfig());
+    Presence dock;
+    dock.address = kPenAddress;
+    dock.trustedAttach = dock.attachReported = dock.attached = true;
+    dock.timestampMs = 1000;
+    CHECK(!core.WaitingForRecheck(dock.timestampMs));
+    CHECK(core.OnPresence(dock).action == Action::ProbePairingState);
+    CHECK(core.OnPairingState(true, 1100, true).action == Action::VerifyHid);
+    CHECK(!core.OnHidVerification(true, 1200).degraded);
+    CHECK(core.WaitingForRecheck(11200));
+    CHECK(core.WaitingForRecheck(301199));
+    CHECK(!core.WaitingForRecheck(301200));
+
+    dock.timestampMs = 301200;
+    CHECK(core.OnPresence(dock).action == Action::ProbePairingState);
+    CHECK(core.OnPairingState(true, 301300, true).action == Action::VerifyHid);
+    CHECK(core.OnHidVerification(false, 301400).degraded);
+    CHECK(core.WaitingForRecheck(361399));
+    CHECK(!core.WaitingForRecheck(361400));
+
+    // A different dock identity must not inherit the previous pen's delay.
+    CHECK(!core.SetTargetAddress(kPenAddress));
+    CHECK(core.WaitingForRecheck(310000));
+    CHECK(core.SetTargetAddress(kRotatedAddress));
+    dock.address = kRotatedAddress;
+    dock.timestampMs = 310000;
+    CHECK(!core.WaitingForRecheck(dock.timestampMs));
+    CHECK(core.OnPresence(dock).action == Action::ProbePairingState);
+}
+
 void TestAlreadyPairedAndRecheck() {
     AutoPairCore core(MakeConfig());
 
@@ -1034,13 +1065,40 @@ void TestFocusPenProDefaultAndDynamicSwap() {
 
 }  // namespace
 
+static void TestDockIdentity() {
+    ChargerPenState dock;
+    CHECK(!dock.MatchesDock(1));
+    dock.available = dock.attachKnown = dock.attached = true;
+    dock.macValid = true;
+    dock.mac = 1;
+    CHECK(!dock.MatchesDock(1));
+    dock.hall3Known = dock.hall4Known = true;
+    dock.hall4 = 1;
+    CHECK(dock.MatchesDock(1));
+    CHECK(!dock.MatchesDock(2));
+    dock.chargeConnectKnown = true;
+    CHECK(!dock.MatchesDock(1));
+    dock.chargeConnect = 1;
+    CHECK(dock.MatchesDock(1));
+    dock.hall3 = 1;
+    CHECK(!dock.MatchesDock(1));
+    dock.hall3 = 0;
+    dock.attached = false;
+    CHECK(!dock.MatchesDock(1));
+    dock.attached = true;
+    dock.available = false;
+    CHECK(!dock.MatchesDock(1));
+}
+
 int main() {
+    TestDockIdentity();
     TestAddressParsing();
     TestNameNormalization();
     TestAdvertisementMatchingEvidence();
     TestPresenceMatching();
     TestInitialSightingAndPairFlow();
     TestPairedSightingDoesNotStartAnotherPair();
+    TestQuietPairedIntervals();
     TestAlreadyPairedAndRecheck();
     TestRetainedBonds();
     TestProbeFailureAndTimeout();

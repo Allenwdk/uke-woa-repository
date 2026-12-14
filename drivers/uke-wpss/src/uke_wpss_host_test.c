@@ -735,8 +735,29 @@ typedef struct _MOCK_PIL_ENV {
     int    Seg11Opened;
     int    AuthEbusyLeft;
     int    SuppressStopAck;
+    int    FailPasShutdown;
+    UINT32 GateOwned;
+    UINT32 GateBusy;
+    UINT32 GateEntries;
+    UINT32 RejectPasCommand;
+    UINT32 WakeCommand;
+    UINT32 WakeCount;
+    UINT32 WakeAcks;
+    UINT32 WakeRequests;
+    UINT32 AckBusy;
+    UINT32 AckRejected;
+    UINT32 WaitSleep;
+    UINT32 SignalQueue;
+    UINT32 SignalFlags;
+    UINT32 Resumed;
+    UINT32 WatchdogFired;
     int    PasShutdownCount;
     UINT32 In269Offset;
+    UINT32 Out268Offset;
+    UINT32 Smp2pKicks;
+    UINT32 DescOffset;
+    UINT32 RestartDelayUs;
+    int    CursorsReadyAtAuth;
 } MOCK_PIL_ENV;
 
 static MOCK_PIL_ENV *g_MockPilEnv = NULL;
@@ -746,6 +767,17 @@ static void MockPilDelayUs(void *ctx, UINT32 us)
 {
     MOCK_PIL_ENV *e = (MOCK_PIL_ENV *)ctx;
     e->TimeUs += (UINT64)us;
+    if (e->RestartDelayUs != 0U) {
+        e->RestartDelayUs = us < e->RestartDelayUs ? e->RestartDelayUs - us : 0U;
+        if (e->RestartDelayUs == UKE_PIL_POLL_STEP_US) {
+            WriteLe32(e->Smem, e->In269Offset + 0x24U,
+                      UKE_SMP2P_IN_BIT_READY | UKE_SMP2P_IN_BIT_HANDOVER);
+        }
+        if (e->RestartDelayUs == 0U) {
+            WriteLe32(e->Smem, e->DescOffset, 0U);
+            WriteLe32(e->Smem, e->DescOffset + 0x0CU, 8U);
+        }
+    }
 }
 
 static void MockPilDcCivac(void *ctx, void *va, UINT64 len)
@@ -802,7 +834,27 @@ static UINT32 MockPilReadSeg(void *ctx, UINT32 segIdx, UINT8 *dst, UINT32 expect
 
 static void MockPilOnHandover(void *ctx)
 {
+    CHECK(!((MOCK_PIL_ENV *)ctx)->GateOwned, "handover never blocks other PAS clients");
     ((MOCK_PIL_ENV *)ctx)->HandoverCallbackRan = 1;
+}
+
+static UINT32 MockAcquirePas(void *user, UINT32 timeoutMs)
+{
+    MOCK_PIL_ENV *env = (MOCK_PIL_ENV *)user;
+    CHECK(!env->GateOwned && timeoutMs && timeoutMs <= UKE_PIL_PAS_WAIT_MS, "bounded PAS exclusion");
+    if (env->GateBusy) {
+        return UKE_PIL_ERR_PAS_GATE;
+    }
+    ++env->GateEntries;
+    env->GateOwned = 1U;
+    return UKE_PIL_OK;
+}
+
+static void MockReleasePas(void *user)
+{
+    MOCK_PIL_ENV *env = (MOCK_PIL_ENV *)user;
+    CHECK(env->GateOwned && !env->MetaPinned && !env->PilRamMapped, "release after metadata retirement");
+    env->GateOwned = 0U;
 }
 
 static void MockPilSmcInvoker(
@@ -813,8 +865,56 @@ static void MockPilSmcInvoker(
     MOCK_PIL_ENV *e = g_MockPilEnv;
     (void)x1; (void)x2; (void)x3; (void)x4; (void)x5;
     memset(out, 0, sizeof(*out));
+    if (x0 == 0xC2002403ULL) {
+        CHECK(!x1 && !x2 && !x3 && !x4 && !x5, "FAST wake query has no arguments");
+        out->R1 = e->SignalQueue;
+        out->R2 = e->SignalFlags;
+        return;
+    }
+    if (x0 == 0x42002402ULL) {
+        CHECK(x1 == 1U && x2 == 0x153U + e->WakeAcks && !x3 && !x4 && !x5,
+              "resume uses the sleeping call context");
+        ++e->Resumed;
+        return;
+    }
+    if (x0 == 0x42002401ULL) {
+        CHECK(x1 == 1U && x2 == 0x153U + e->WakeAcks && x3 == 0U && x4 == 0U && x5 == 0U,
+              "WAITQ_ACK passes only the current SCM call context");
+        if (e->AckBusy) {
+            --e->AckBusy;
+            out->R0 = (UINT64)(INT64)UKE_SCM_V2_EBUSY;
+            return;
+        }
+        ++e->WakeAcks;
+        if (e->AckRejected) {
+            out->R1 = 7U;
+            return;
+        }
+    } else if (e->WakeCommand && x0 == UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, e->WakeCommand)) {
+        ++e->WakeRequests;
+    } else {
+        goto normal;
+    }
+    if (e->WakeCount) {
+        --e->WakeCount;
+        out->R0 = e->WaitSleep ? 2U : 3U;
+        out->R1 = 1U;
+        out->R2 = 0x153U + e->WakeAcks;
+        out->R3 = 1U;
+    }
+    return;
+
+normal:
+    if (e->RejectPasCommand != 0U &&
+        x0 == UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, e->RejectPasCommand)) {
+        out->R1 = 9U;
+        return;
+    }
     if (x0 == UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, UKE_SCM_PIL_PAS_SHUTDOWN)) {
         e->PasShutdownCount++;
+        if (e->FailPasShutdown != 0) {
+            out->R0 = (UINT64)(INT64)-1;
+        }
         return;
     }
     if (x0 == UkeSmcMakeFnId64(UKE_SCM_SVC_PIL, UKE_SCM_PIL_PAS_AUTH_AND_RESET)) {
@@ -825,6 +925,14 @@ static void MockPilSmcInvoker(
         }
         e->UnmappedBeforeAuth = (e->PilRamMapped == 0) ? 1 : 0;
         e->MetaPinnedAtAuth   = (e->MetaPinned == 1) ? 1 : 0;
+        if (e->RestartDelayUs != 0U) {
+            e->CursorsReadyAtAuth =
+                ReadLe32(e->Smem, e->DescOffset + 0x04U) == 0U &&
+                ReadLe32(e->Smem, e->DescOffset + 0x08U) == 0U &&
+                ReadLe32(e->Smem, e->DescOffset) == 0x300U &&
+                ReadLe32(e->Smem, e->DescOffset + 0x0CU) == 0x800U;
+            return;
+        }
         /* Simulate WPSS publishing SMP2P 0x269 "slave-kernel" ready(bit1) + handover(bit2) */
         if (e->In269Offset != 0U) {
             WriteLe32(e->Smem, e->In269Offset + 0x00U, UKE_SMP2P_MAGIC);
@@ -842,7 +950,12 @@ static void MockPilIpccKick(void *ctx, UINT16 client, UINT16 sig)
 {
     MOCK_PIL_ENV *e = (MOCK_PIL_ENV *)ctx;
     if (client == UKE_IPCC_CLIENT_WPSS && sig == UKE_IPCC_SIG_WPSS_SMP2P && e->In269Offset != 0U) {
-        /* If stop bit was set on outbound 0x268, raise stop-ack (bit 3) on inbound 0x269 */
+        e->Smp2pKicks++;
+        if (e->Out268Offset == 0U ||
+            (ReadLe32(e->Smem, e->Out268Offset + 0x24U) & UKE_SMP2P_OUT_BIT_STOP) == 0U) {
+            return;
+        }
+        /* Only the master-kernel stop request can trigger a stop-ack. */
         UINT32 cur = ReadLe32(e->Smem, e->In269Offset + 0x24U);
         if ((cur & UKE_SMP2P_IN_BIT_READY) != 0U && e->SuppressStopAck == 0) {
             WriteLe32(e->Smem, e->In269Offset + 0x24U, cur | UKE_SMP2P_IN_BIT_STOP_ACK);
@@ -907,6 +1020,11 @@ static void BuildSyntheticWpssMdt(UINT8 *mdt, UINT32 *outSize)
     *outSize = total;
 }
 
+static UINT32 MockPilCheckWdog(void *context)
+{
+    return ((const MOCK_PIL_ENV *)context)->WatchdogFired;
+}
+
 static void TestF2bPil(void)
 {
     UINT8 *smem   = (UINT8 *)malloc(UKE_WPSS_SMEM_SPAN);
@@ -942,6 +1060,8 @@ static void TestF2bPil(void)
     ops.GetTimeUs     = MockPilGetTimeUs;
     ops.IpccKick      = MockPilIpccKick;
     ops.SmcInvoke     = MockPilSmcInvoker;
+    ops.AcquirePas    = MockAcquirePas;
+    ops.ReleasePas    = MockReleasePas;
     ops.DcCivacRange  = MockPilDcCivac;
     ops.AllocMetaBuf  = MockPilAllocMeta;
     ops.FreeMetaBuf   = MockPilFreeMeta;
@@ -949,6 +1069,7 @@ static void TestF2bPil(void)
     ops.UnmapPilRam   = MockPilUnmapRam;
     ops.ReadSegment   = MockPilReadSeg;
     ops.OnHandover    = MockPilOnHandover;
+    ops.CheckWdogFired = MockPilCheckWdog;
     ops.UserCtx       = &env;
 
     /* Pre-allocate 0x269 slot in SMEM (left blank until MockPilSmcInvoker populates it on AUTH_AND_RESET) */
@@ -964,8 +1085,13 @@ static void TestF2bPil(void)
     CHECK(plan.Segments[1].Index == 11U && plan.Segments[1].NeedsFile == 0U, "seg 11 marked BSS no-file");
 
     UkePilCtxInit(&pil, smem, UKE_WPSS_SMEM_SPAN, tcsr, 0x1000U, ipcc, 0x1000U, &ops);
+    env.GateBusy = 1U;
+    CHECK(UkePilBoot(&pil, mdt, mdtSz) == UKE_PIL_ERR_PAS_GATE && !env.GateEntries &&
+          !env.MetaPinned && env.AuthEbusyLeft == 2, "busy GPU prevents PAS and metadata allocation");
+    env.GateBusy = 0U;
     err = UkePilBoot(&pil, mdt, mdtSz);
-    CHECK(err == UKE_PIL_OK, "UkePilBoot full sequence passes");
+    CHECK(!env.GateOwned && env.GateEntries == 1U, "one gate per firmware image");
+    CHECK(err == UKE_PIL_OK && pil.FirmwareRunning == 1U, "successful PIL boot retains firmware ownership");
     CHECK(env.Seg11Opened == 0, "seg 11 never attempted file open");
     CHECK(env.DcCivacCalledBeforeAuth == 1, "DcCivacRange called before PAS_AUTH_AND_RESET");
     CHECK(env.UnmappedBeforeAuth == 1, "PIL RAM unmapped before PAS_AUTH_AND_RESET");
@@ -976,8 +1102,61 @@ static void TestF2bPil(void)
     CHECK(pilRam[0] == 0xA1U && pilRam[0x1000] == 0x00U && pilRam[0x16DE000U] == 0x00U,
           "seg 1 copied & BSS tail + seg 11 zero-filled");
 
+    env.Out268Offset = pil.Smp2pOutOffset;
+    {
+        UKE_SMP2P_IN_STATE state;
+        UINT32 kicks = env.Smp2pKicks;
+        UINT32 outFlags = env.Out268Offset + 0x10U;
+        UINT32 inFlags = inOff + 0x10U;
+        WriteLe32(smem, outFlags, 0x80U);
+        WriteLe32(smem, inFlags, UKE_SMP2P_FLAGS_RESTART_DONE);
+        CHECK(UkeSmp2pPollInbound(&pil, &state) == UKE_PIL_OK &&
+              ReadLe32(smem, outFlags) == (0x80U | UKE_SMP2P_FLAGS_RESTART_ACK) &&
+              env.Smp2pKicks == kicks + 1U, "acknowledge restart without changing other flags");
+        CHECK(UkeSmp2pPollInbound(&pil, &state) == UKE_PIL_OK &&
+              env.Smp2pKicks == kicks + 1U && state.StopAck == 0U, "no duplicate restart kick or false stop");
+        WriteLe32(smem, inFlags, 0U);
+        CHECK(UkeSmp2pPollInbound(&pil, &state) == UKE_PIL_OK &&
+              ReadLe32(smem, outFlags) == 0x80U && env.Smp2pKicks == kicks + 2U,
+              "acknowledge the falling restart toggle");
+        pil.Smp2pFeatures = 0U;
+        WriteLe32(smem, inFlags, UKE_SMP2P_FLAGS_RESTART_DONE);
+        CHECK(UkeSmp2pPollInbound(&pil, &state) == UKE_PIL_OK &&
+              ReadLe32(smem, outFlags) == 0x80U && env.Smp2pKicks == kicks + 2U,
+              "no restart acknowledgement without negotiation");
+        WriteLe32(smem, inFlags, 0U);
+        pil.Smp2pFeatures = UKE_SMP2P_FEATURE_SSR_ACK;
+    }
     err = UkePilShutdown(&pil);
     CHECK(err == UKE_PIL_OK && pil.Diag.StopAckReceived == 1U, "UkePilShutdown stop -> stop-ack -> PAS_SHUTDOWN");
+
+    CHECK(pil.FirmwareRunning == 0U, "successful PAS shutdown releases firmware ownership");
+
+    /* Re-enumeration replaces the host context but retains SMEM, including
+     * the previous READY, HANDOVER, STOP_ACK and both FIFO positions. */
+    err = UkeSmemGetItem(smem, UKE_WPSS_SMEM_SPAN, UKE_SMEM_ITEM_GLINK_DESC,
+                         0U, &env.DescOffset, &inSz, &existed);
+    CHECK(err == UKE_PIL_OK && inSz >= UKE_GLINK_DESC_SIZE, "retained GLINK descriptor");
+    WriteLe32(smem, env.DescOffset, 0x300U);
+    WriteLe32(smem, env.DescOffset + 0x04U, 0x300U);
+    WriteLe32(smem, env.DescOffset + 0x08U, 0x800U);
+    WriteLe32(smem, env.DescOffset + 0x0CU, 0x800U);
+    env.RestartDelayUs = 3U * UKE_PIL_POLL_STEP_US;
+    env.HandoverCallbackRan = 0;
+    UkePilCtxInit(&pil, smem, UKE_WPSS_SMEM_SPAN, tcsr, 0x1000U, ipcc, 0x1000U, &ops);
+    err = UkePilBoot(&pil, mdt, mdtSz);
+    CHECK(err == UKE_PIL_OK && env.RestartDelayUs == 0U && env.HandoverCallbackRan == 1,
+          "warm boot must wait for fresh WPSS state before dropping proxy votes");
+    CHECK(env.CursorsReadyAtAuth, "only APSS FIFO cursors reset before AUTH_AND_RESET");
+    CHECK(pil.Diag.RestartWaitPolls == 3U && pil.Diag.PreviousTxTail == 0x300U &&
+          pil.Diag.PreviousRxHead == 0x800U, "peer TX tail must reset even after STOP_ACK clears");
+    CHECK(UkePilShutdown(&pil) == UKE_PIL_OK, "warm boot can stop again");
+
+    env.WatchdogFired = 1U;
+    err = UkePilBoot(&pil, mdt, mdtSz);
+    CHECK(err == UKE_PIL_ERR_WDOG_FIRED && pil.FirmwareRunning == 1U,
+          "an IRQ after AUTH_AND_RESET fails the boot and retains firmware ownership");
+    env.WatchdogFired = 0U;
 
     /* Stop-ack timeout: the PAS_SHUTDOWN SMC can block inside EL3, so it must
      * be skipped entirely and the error reported to the caller. */
@@ -993,6 +1172,7 @@ static void TestF2bPil(void)
         err = UkePilShutdown(&pil);
         CHECK(err == UKE_PIL_ERR_STOP_TIMEOUT, "UkePilShutdown reports stop-ack timeout");
         CHECK(pil.Diag.StopAckReceived == 0U, "stop-ack not latched on timeout");
+        CHECK(pil.FirmwareRunning == 1U, "stop timeout keeps firmware ownership for a later attempt");
         CHECK(pil.Diag.LastStep == 32U && pil.Diag.LastError == UKE_PIL_ERR_STOP_TIMEOUT,
               "stop-ack timeout records LastStep=32 / LastError=STOP_TIMEOUT");
         CHECK(env.PasShutdownCount == 0, "PAS_SHUTDOWN skipped when stop-ack timed out");
@@ -1024,6 +1204,7 @@ static void TestF2bPil(void)
         CHECK(pil.Diag.LastStep == 35U && pil.Diag.LastError == UKE_PIL_ERR_STOP_ACK_UNKNOWN,
               "unknown pre-state records LastStep=35 / LastError=STOP_ACK_UNKNOWN");
         CHECK(env.PasShutdownCount == 0, "PAS_SHUTDOWN skipped when 0x269 was never visible");
+        CHECK(pil.FirmwareRunning == 1U, "invisible StopAck keeps firmware ownership");
         CHECK(env.TimeUs == beforeUs, "unknown pre-state fails without waiting for an edge");
 
         WriteLe32(env.Smem, env.In269Offset + 0x00U, savedMagic);
@@ -1047,9 +1228,32 @@ static void TestF2bPil(void)
         CHECK(pil.Diag.LastStep == 34U && pil.Diag.LastError == UKE_PIL_ERR_STOP_ACK_STALE,
               "stale stop-ack records LastStep=34 / LastError=STOP_ACK_STALE");
         CHECK(env.PasShutdownCount == 0, "PAS_SHUTDOWN skipped for stale stop-ack");
+        CHECK(pil.FirmwareRunning == 1U, "stale StopAck keeps firmware ownership");
         CHECK(env.TimeUs == beforeUs,
               "stale pre-state fails without a 5 s fall->rise wait");
     }
+
+    WriteLe32(env.Smem, env.In269Offset + 0x24U,
+              ReadLe32(env.Smem, env.In269Offset + 0x24U) & ~UKE_SMP2P_IN_BIT_STOP_ACK);
+    env.SuppressStopAck = 0;
+    env.FailPasShutdown = 1;
+    err = UkePilShutdown(&pil);
+    CHECK(err == UKE_PIL_ERR_SMC_SHUTDOWN && pil.FirmwareRunning == 1U,
+          "PAS failure after a valid StopAck keeps firmware ownership");
+    env.FailPasShutdown = 0;
+
+    env.GateBusy = 1U;
+    pil.Diag.StopAckReceived = 1U;
+    CHECK(UkePilPasShutdown(&pil) == UKE_PIL_ERR_PAS_GATE && pil.FirmwareRunning &&
+          !env.GateOwned, "busy gate keeps PAS ownership after stop ack");
+    env.GateBusy = 0U;
+    env.RejectPasCommand = UKE_SCM_PIL_PAS_SHUTDOWN;
+    pil.Diag.StopAckReceived = 1U;
+    CHECK(UkePilPasShutdown(&pil) == UKE_PIL_ERR_SMC_SHUTDOWN &&
+          pil.Diag.LastSmcResult.R1 == 9U && pil.FirmwareRunning != 0U,
+          "successful transport does not release DMA if PAS rejects shutdown");
+    env.RejectPasCommand = 0U;
+    pil.Diag.StopAckReceived = 0U;
 
     /* A genuine visible 0 -> visible 1 edge after the request is accepted. */
     WriteLe32(env.Smem, env.In269Offset + 0x24U,
@@ -1060,6 +1264,7 @@ static void TestF2bPil(void)
     CHECK(err == UKE_PIL_OK && pil.Diag.StopAckReceived == 1U && pil.Diag.StopAckStale == 0U,
           "visible 0->1 stop-ack edge accepted after the stale bit cleared");
     CHECK(env.PasShutdownCount == 1, "PAS_SHUTDOWN issued exactly once for a valid edge");
+    CHECK(pil.FirmwareRunning == 0U, "a confirmed retry releases firmware ownership");
 
     /* PIL auth/reset failure: NO PAS_SHUTDOWN on the failure path (it would be
      * an SMC issued under the caller's ctx->Lock). The caller marks the PIL
@@ -1072,6 +1277,67 @@ static void TestF2bPil(void)
           "auth/reset failure records LastStep=18 / LastError=SMC_AUTH_RESET");
     CHECK(env.PasShutdownCount == 0, "auth/reset failure issues NO PAS_SHUTDOWN cleanup SMC");
     env.AuthEbusyLeft = 0;
+
+    env.RejectPasCommand = UKE_SCM_PIL_PAS_AUTH_AND_RESET;
+    CHECK(UkePilBoot(&pil, mdt, mdtSz) == UKE_PIL_ERR_SMC_AUTH_RESET &&
+          pil.Diag.LastSmcResult.R0 == 0U && pil.Diag.LastSmcResult.R1 == 9U &&
+          !pil.FirmwareRunning && !env.MetaPinned && !env.PilRamMapped &&
+          env.PasShutdownCount == 0, "PAS service rejection cannot publish a running target");
+    env.RejectPasCommand = 0U;
+
+    {
+        UKE_SMC_RESULT result;
+        env.WakeCommand = UKE_SCM_PIL_PAS_AUTH_AND_RESET;
+        env.WakeCount = 2U;
+        env.AckBusy = 1U;
+        err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
+        CHECK(err == UKE_PIL_OK && !result.R0 && !result.R1 &&
+              env.WakeRequests == 1U && env.WakeAcks == 2U && !env.AckBusy && !pil.Diag.SmcPending,
+              "WAITQ_WAKE chain with busy ACK does not replay PAS");
+        env.WakeCount = 1U;
+        env.AckRejected = 1U;
+        err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
+        CHECK(err != UKE_PIL_OK && result.R1 == 7U && env.WakeRequests == 2U &&
+              env.WakeAcks == 3U, "ACK carries final PAS result");
+        env.AckRejected = 0U;
+        env.WaitSleep = 1U;
+        env.WakeCount = 1U;
+        err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
+        CHECK(err != UKE_PIL_OK && result.R0 == 2U && pil.Diag.SmcPending && env.WakeAcks == 3U,
+              "unsignalled WAITQ_SLEEP never acknowledged as a wake");
+        env.SignalQueue = 2U;
+        env.SignalFlags = 1U;
+        env.WakeCount = 1U;
+        err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
+        CHECK(err != UKE_PIL_OK && pil.Diag.SmcPending && !env.Resumed, "foreign wake ignored");
+        env.SignalQueue = 1U;
+        env.WakeCount = 1U;
+        err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
+        CHECK(!err && !pil.Diag.SmcPending && env.Resumed == 1U && env.WakeAcks == 3U &&
+              env.WakeRequests == 5U, "matching wake resumes exactly once without new PAS");
+        env.WaitSleep = 0U;
+        env.WakeCount = 100U;
+        err = UkePilSmcCall(&pil, env.WakeCommand, 1U, UKE_PAS_ID_WPSS, 0U, 0U, &result);
+        CHECK(err != UKE_PIL_OK && result.R0 == 3U && env.WakeCount > 0U &&
+              env.WakeRequests == 6U && env.WakeAcks > 3U, "bounded wake continuation chain");
+        env.WakeCommand = 0U;
+    }
+
+    /* A peer that never clears STOP_ACK cannot release boot votes, even
+     * when its GLINK cursors are already at zero. */
+    env.RestartDelayUs = 10U * UKE_PIL_POLL_STEP_US;
+    env.HandoverCallbackRan = 0;
+    pil.BootTimeoutMs = 3U;
+    err = UkePilBoot(&pil, mdt, mdtSz);
+    CHECK(err == UKE_PIL_ERR_BOOT_TIMEOUT && pil.Diag.RestartWaitPolls == 4U,
+          "retained stop acknowledgement cannot satisfy the boot deadline");
+    CHECK(pil.FirmwareRunning == 1U && env.HandoverCallbackRan == 0 &&
+          pil.Diag.ReadyReceived == 0U && pil.Diag.HandoverReceived == 0U,
+          "timeout retains ownership without accepting stale readiness");
+    WriteLe32(smem, env.DescOffset + 0x04U, 8U);
+    CHECK(UkePilBoot(&pil, mdt, mdtSz) == UKE_PIL_ERR_INVALID_PARAM &&
+          ReadLe32(smem, env.DescOffset + 0x04U) == 8U,
+          "a live firmware owner prevents resetting the host cursor");
 
     g_MockPilEnv = NULL;
     free(smem); free(tcsr); free(ipcc); free(pilRam); free(meta);
@@ -1216,6 +1482,10 @@ static void TestF2bQmiAndQrtr(void)
             pos += 16U;
             WriteLe32(smem, descOff + 0x0CU, pos); /* rx_head */
 
+            WriteLe32(smem, descOff + 0x0CU, 24U);
+            CHECK(UkeGlinkPollRx(&qmi->Glink) == UKE_QMI_OK &&
+                  ReadLe32(smem, descOff + 0x08U) == 16U, "partial OPEN remains at RX tail");
+            WriteLe32(smem, descOff + 0x0CU, pos);
             CHECK(UkeGlinkOpenIpcrtr(&qmi->Glink, 500U) == UKE_QMI_OK, "GLINK IPCRTR open + 10 reusable intents posted");
             CHECK(qmi->Glink.RemoteIpcrtrOpen == 1U && qmi->Glink.LocalIpcrtrAcked == 1U &&
                   qmi->Glink.IntentsPosted == 1U && qmi->Glink.RemoteIntents[0].Riid == 7U,
@@ -1257,6 +1527,47 @@ static void TestF2bQmiAndQrtr(void)
                 CHECK(UkeQrtrWaitForWlfw(&qmi->Qrtr, 500U) == UKE_QMI_OK, "QRTR discovers WLFW(0x45, 0x0301)");
                 CHECK(qmi->Qrtr.WlfwFound == 1U && qmi->Qrtr.WlfwNode == 13U && qmi->Qrtr.WlfwPort == 0x0123U,
                       "QRTR captured WLFW node=13 port=0x123");
+
+                {
+                    UINT8 ready[] = { UKE_QMI_TYPE_INDICATION, 0, 0, UKE_QMI_WLFW_FW_READY_IND, 0, 0, 0 };
+                    qh.Type = UKE_QRTR_TYPE_DATA;
+                    qh.SrcPortId = 0x122U;
+                    qh.DstPortId = UKE_QRTR_LOCAL_PORT_WLFW;
+                    CHECK(UkeQrtrEncodeV1(&qh, ready, sizeof(ready), qWire, sizeof(qWire), &qWireLen) == UKE_QMI_OK,
+                          "encode retired WLFW endpoint");
+                    qmi->Glink.OnRxPacket(qmi->Glink.OnRxCtx, qWire, qWireLen);
+                    CHECK(qmi->Diag.FwReadyReceived == 0U, "retired endpoint cannot publish FW_READY");
+                    qh.SrcPortId = 0x123U;
+                    qh.DstPortId++;
+                    qmi->Qrtr.OnData(qmi->Qrtr.OnDataCtx, &qh, ready, sizeof(ready));
+                    CHECK(qmi->Diag.FwReadyReceived == 0U, "wrong local port cannot publish FW_READY");
+                    CHECK(qmi->RejectedEndpoints == 2U, "record rejected endpoints");
+                    qh.DstPortId = UKE_QRTR_LOCAL_PORT_WLFW;
+                    ready[0] = UKE_QMI_TYPE_RESPONSE;
+                    ready[1] = 1U;
+                    ready[3] = 0x20U;
+                    qmi->PendingTxnId = 1U;
+                    qmi->PendingMsgId = 0x20U;
+                    qh.SrcPortId = 0x122U;
+                    qmi->Qrtr.OnData(qmi->Qrtr.OnDataCtx, &qh, ready, sizeof(ready));
+                    CHECK(!qmi->RespReceived, "same transaction from stale port is rejected");
+                    qh.SrcPortId = 0x123U;
+                    qmi->Qrtr.OnData(qmi->Qrtr.OnDataCtx, &qh, ready, sizeof(ready));
+                    CHECK(qmi->RespReceived, "live endpoint completes pending transaction");
+                    qmi->PendingTxnId = 0U;
+                    qmi->RespReceived = 0U;
+                    qmi->Qrtr.OnData(qmi->Qrtr.OnDataCtx, &qh, ready, sizeof(ready));
+                    CHECK(!qmi->RespReceived, "late reply cannot finish a retired transaction");
+                    qh.Type = UKE_QRTR_TYPE_DEL_SERVER;
+                    qh.SrcPortId = UKE_QRTR_PORT_CTRL;
+                    qh.DstPortId = UKE_QRTR_PORT_CTRL;
+                    WriteLe32(ctrl, 0U, qh.Type);
+                    WriteLe32(ctrl, 16U, 0x122U);
+                    CHECK(UkeQrtrEncodeV1(&qh, ctrl, sizeof(ctrl), qWire, sizeof(qWire), &qWireLen) == UKE_QMI_OK,
+                          "encode stale DEL_SERVER");
+                    qmi->Glink.OnRxPacket(qmi->Glink.OnRxCtx, qWire, qWireLen);
+                    CHECK(qmi->Qrtr.WlfwFound == 1U, "stale DEL_SERVER cannot invalidate live WLFW");
+                }
 
                 /* Verify QRTR RESUME_TX addresses remote=hdr.SrcNodeId(13) with client.node=hdr.DstNodeId(1) & client.port=hdr.DstPortId(0x4001) */
                 {
@@ -1341,7 +1652,7 @@ static void TestF2bQmiAndQrtr(void)
                         qh.Version   = UKE_QRTR_PROTO_VER_1;
                         qh.Type      = UKE_QRTR_TYPE_DATA;
                         qh.SrcNodeId = 13U;
-                        qh.SrcPortId = 8U;
+                        qh.SrcPortId = 0x123U;
                         qh.DstNodeId = 1U;
                         qh.DstPortId = 0x4001U;
                         CHECK(UkeQrtrEncodeV1(&qh, qmiInd, sizeof(qmiInd), dataWire, sizeof(dataWire), &dataWireLen) == UKE_QMI_OK,
@@ -1361,6 +1672,21 @@ static void TestF2bQmiAndQrtr(void)
                           "QMI Diag records CalDoneReceived=1 & FwReadyReceived=1");
                     CHECK(sizeof(UKE_WPSS_F2B_MISSION_REPORT) == 328U,
                           "UKE_WPSS_F2B_MISSION_REPORT ABI size unchanged (328 B)");
+                    qmi->Glink.VersionAcked = 0U;
+                    CHECK(UkeGlinkOpenIpcrtr(&qmi->Glink, 1U) == UKE_QMI_ERR_GLINK_TIMEOUT,
+                          "old channel without current version acknowledgement cannot open");
+                    qmi->Glink.VersionAcked = 1U;
+                    qh.Type = UKE_QRTR_TYPE_BYE;
+                    qh.SrcPortId = UKE_QRTR_PORT_CTRL;
+                    qh.DstPortId = UKE_QRTR_PORT_CTRL;
+                    WriteLe32(ctrl, 0U, qh.Type);
+                    CHECK(UkeQrtrEncodeV1(&qh, ctrl, sizeof(ctrl), qWire, sizeof(qWire), &qWireLen) == UKE_QMI_OK,
+                          "encode remote BYE");
+                    qmi->Glink.OnRxPacket(qmi->Glink.OnRxCtx, qWire, qWireLen);
+                    CHECK(!qmi->Qrtr.WlfwFound && UkeQmiShutdownMission(qmi) == UKE_QMI_OK, "no OFF required before mission");
+                    qmi->Diag.MissionModeActive = 1U;
+                    CHECK(UkeQmiShutdownMission(qmi) == UKE_QMI_ERR_REMOTE_BYE && qmi->Diag.MissionModeActive,
+                          "missing WLFW cannot acknowledge OFF");
                 }
             }
         }
@@ -1445,7 +1771,12 @@ static void TestF2bSmmuLpae(void)
     CHECK(UkeSmmuReadFsr(&st, &fault) == UKE_SMMU_OK && fault.Fsr == 0x40000002U &&
           (fault.Fsr & UKE_SMMU_CB_FSR_FAULT_MASK) != 0U, "UkeSmmuReadFsr works");
 
-    UkeSmmuTeardown(&st);
+    WriteLe32(cb, UKE_SMMU_CB_TLBSTATUS, UKE_SMMU_TLBSTATUS_SACTIVE);
+    CHECK(UkeSmmuTeardown(&st) == UKE_SMMU_ERR_TLB_TIMEOUT && st.Initialized &&
+          st.TlbSyncTimedOut && ReadLe32(gr, UKE_SMMU_GR0_SMR_BASE + 4U * 4U) != 0U,
+          "failed TLB sync preserves stream ownership");
+    WriteLe32(cb, UKE_SMMU_CB_TLBSTATUS, 0U);
+    CHECK(UkeSmmuTeardown(&st) == UKE_SMMU_OK && !st.Initialized, "retry can finish detach");
     CHECK(ReadLe32(gr, UKE_SMMU_GR0_SMR_BASE + 4U * 4U) == 0U &&
           ReadLe32(gr, UKE_SMMU_GR0_S2CR_BASE + 4U * 4U) == UKE_SMMU_S2CR_TYPE_FAULT &&
           ReadLe32(gr, UKE_SMMU_GR0_SMR_BASE + 2U * 4U) == 0x80021C00U,
@@ -1682,6 +2013,7 @@ typedef struct _MOCK_FW_LOOPBACK {
     UINT32          WmiStartScanSeen;
     UINT32          HoldScanCompletion;
     UINT64          ScanQuiesceAtUs;
+    UINT32          AbortScanTask;
     UINT32          WmiRegdomainSeen;
     UINT32          WmiStopScanSeen;
     UINT32          WmiPdevParamSeen;
@@ -2251,7 +2583,10 @@ static UINT64 MockFwGetTimeUs(void *userCtx)
 static UINT32 MockFwScanQuiescing(void *userCtx)
 {
     MOCK_FW_LOOPBACK *fw = (MOCK_FW_LOOPBACK *)userCtx;
-    return fw->ScanQuiesceAtUs != 0ULL && fw->TimeUs >= fw->ScanQuiesceAtUs;
+    if (fw->ScanQuiesceAtUs == 0ULL || fw->TimeUs < fw->ScanQuiesceAtUs) {
+        return 0U;
+    }
+    return fw->AbortScanTask ? UKE_WMI_CANCEL_TASK : UKE_WMI_CANCEL_POWER;
 }
 
 static void MockFwDelayUs(void *userCtx, UINT32 us)
@@ -2427,6 +2762,18 @@ static void TestF3HtcWmiScanLoopback(void)
               "already quiescing refuses another scan without sending START_SCAN");
     }
 
+    CHECK(UkeWmiStopScan(wmi, 1U) == UKE_WMI_OK, "owner retires the suspended scan");
+    MockFwProcessTxRings(&fw);
+    fw.AbortScanTask = 1U;
+    fw.ScanQuiesceAtUs = fw.TimeUs + 25000ULL;
+    {
+        UINT32 stopped = fw.WmiStopScanSeen;
+        rc = UkeWmiRunScan(wmi, NULL, 0U, 0U, UKE_WMI_DEFAULT_SCAN_TIMEOUT_MS);
+        MockFwProcessTxRings(&fw);
+        CHECK(rc == UKE_WMI_ERR_SCAN_QUIESCED && !wmi->ScanActive &&
+              fw.WmiStopScanSeen == stopped + 1U && wmi->ScanStopped,
+              "in-D0 abort stops exactly the current scan without waiting for D0 exit");
+    }
     CHECK(UKE_WMI_SCAN_CTRL_PASSIVE == 0x0001002DU && UKE_WMI_DEFAULT_SCAN_TIMEOUT_MS == 15000U,
           "strict passive scan flags 0x0001002D & 15000 ms timeout");
 
@@ -3442,6 +3789,7 @@ typedef struct _MOCK_STAGE1_ENV {
     UINT32         VdevStartSeen;
     UINT32         VdevUpSeen;
     UINT32         VdevDownSeen;
+    UINT32        DropStopResponse;
     UINT32         VdevStopSeen;
     UINT32         PeerCreateSeen;
     UINT32         PeerDeleteSeen;
@@ -3622,7 +3970,9 @@ static void MockS1ProcessCe3(MOCK_STAGE1_ENV *env)
                   "WMI_VDEV_STOP_CMDID 12 B exact TLV");
             WriteLe32(stopped, 0U, UKE_WMITLV_SET_HDR(0x0026U, 4U));
             WriteLe32(stopped, 4U, 0U);
-            MockS1InjectWmiEvt(env, UKE_WMI_VDEV_STOPPED_EVENTID, stopped, sizeof(stopped));
+            if (!env->DropStopResponse) {
+                MockS1InjectWmiEvt(env, UKE_WMI_VDEV_STOPPED_EVENTID, stopped, sizeof(stopped));
+            }
         } else if (cmdId == UKE_WMI_PEER_ASSOC_CMDID) {
             UINT32 nLeg = ReadLe32(body, 72U);
             UINT32 nHt  = ReadLe32(body, 76U);
@@ -4607,6 +4957,16 @@ static void TestStage1StaWmiAndDp(void)
             cp.IsMfp = 0U;
         }
 
+        /* A STOPPED from a previous operation cannot authorize peer deletion. */
+        {
+            UINT32 deletes = env.PeerDeleteSeen;
+            env.DropStopResponse = 1U;
+            wmi->VdevStoppedReceived = 1U;
+            rc = UkeWmiDisconnectSta(wmi, 0U, kTargetBssid, 3U);
+            MockS1ProcessCe3(&env);
+            CHECK(rc == UKE_WMI_ERR_VDEV_STOP_TIMEOUT && env.PeerDeleteSeen == deletes,
+                  "disconnect propagates a missing STOPPED before peer delete");
+        }
         /* Invalid arg checks */
         CHECK(UkeWmiSendInstallKey(wmi, NULL) == UKE_WMI_ERR_INVALID_ARG &&
               UkeDpTransmitEthFrame(dp, 0U, NULL, 0U, 7U, 0U, 0U, 0U, NULL) == UKE_DP_ERR_INVALID_ARG &&
@@ -6392,8 +6752,84 @@ static void TestStage8DfsCsaAndAntiDisconnect(void)
 #include "../../common/include/uke/ipcc_lpass.h"
 #include "uke_wpss_poll.h"
 
+#include "uke_wpss_lifecycle.h"
+
+static void TestPowerTransitions(void)
+{
+    UKE_WIFI_LIFETIME life = {0};
+    CHECK(UkeWifiAbortMatches(4U, 0xe4400004U, 22U, 0U, 4U, 22U, 0U),
+          "match WiFiCx scan abort with message ID");
+    CHECK(UkeWifiAbortMatches(4U, 0xe4400004U, 22U, 0U, 0xe4400004U, 22U, 0U),
+          "match WDI task OID");
+    CHECK(!UkeWifiAbortMatches(4U, 0xe4400004U, 22U, 0U, 0xf4400004U, 22U, 0U) &&
+          !UkeWifiAbortMatches(4U, 0xe4400004U, 22U, 0U, 4U, 23U, 0U) &&
+          !UkeWifiAbortMatches(4U, 0xe4400004U, 22U, 0U, 4U, 22U, 1U),
+          "wrong OID namespace, transaction or port cannot abort another task");
+    {
+        UKE_WIFI_LIFETIME cold = {0};
+        CHECK(UkeLifeEnter(&cold) && UkeLifeStart(&cold), "initial boot");
+        UkeLifeQuiesce(&cold, 0, 15U);
+        UkeLifeStopped(&cold, 1, 0);
+        CHECK(!UkeLifeClaimRecovery(&cold, cold.Attempt), "never restart failed cold boot");
+    }
+    {
+        UKE_WIFI_PENDING_LOSS pending = {0};
+        UKE_WIFI_LOST_LINK peer = {1, 0x1234, {2, 1, 2, 3, 4, 5}};
+        UKE_WIFI_LOST_LINK empty = {0}, out = {0};
+        UkeWifiSaveLoss(&pending, 7U, &peer);
+        UkeWifiSaveLoss(&pending, 7U, &empty);
+        UkeWifiSaveLoss(&pending, 7U, &empty);
+        CHECK(UkeWifiTakeLoss(&pending, 7U, &out) && out.PortId == peer.PortId &&
+              !memcmp(out.Bssid, peer.Bssid, sizeof(peer.Bssid)),
+              "interrupted S0 idle to S4 retains original peer");
+        CHECK(!UkeWifiTakeLoss(&pending, 7U, &out), "loss consumed only once");
+        UkeWifiSaveLoss(&pending, 7U, &peer);
+        CHECK(!UkeWifiTakeLoss(&pending, 8U, &out), "adapter replacement discards old loss");
+        UkeWifiSaveLoss(&pending, 8U, &peer);
+        UkeWifiForgetLoss(&pending);
+        CHECK(!UkeWifiTakeLoss(&pending, 8U, &out), "close cancels pending loss");
+        UkeWifiSaveLoss(&pending, 8U, &empty);
+        CHECK(!UkeWifiTakeLoss(&pending, 8U, &out), "hibernate already notified peer");
+    }
+    CHECK(!UkeLifeStart(&life), "no boot outside D0");
+    for (unsigned int round = 0; round < 4U; ++round) {
+        CHECK(UkeLifeEnter(&life) && life.D0 == round + 1U, "new D0");
+        CHECK(UkeLifeStart(&life) && !UkeLifeStart(&life), "single firmware owner");
+        CHECK(!UkeLifePublish(&life, life.Attempt - 1U), "reject stale readiness");
+        CHECK(UkeLifePublish(&life, life.Attempt) && life.Phase == UkeWifiOnline, "publish once");
+        CHECK(!UkeLifeStart(&life) && !UkeLifePublish(&life, life.Attempt), "no duplicate publication");
+        UkeLifeQuiesce(&life, 1, 0U);
+        CHECK(!UkeLifePublish(&life, life.Attempt), "exit revokes publication");
+        UkeLifeStopped(&life, 1, 0);
+    }
+    CHECK(UkeLifeEnter(&life) && UkeLifeStart(&life), "partial boot");
+    UkeLifeQuiesce(&life, 0, 13U);
+    UkeLifeQuiesce(&life, 0, 22U);
+    UkeLifeStopped(&life, 0, 0);
+    CHECK(!UkeLifeClaimRecovery(&life, life.Attempt), "no restart during incomplete shutdown");
+    CHECK(life.Phase == UkeWifiStopPending && !UkeLifeStart(&life) && life.Fault == 13U,
+          "unconfirmed stop prevents reuse and preserves first failure");
+    UkeLifeStopped(&life, 1, 0);
+    CHECK(!UkeLifeStart(&life), "no implicit retries after a failed start");
+    {
+        UKE_WIFI_LIFETIME leaving = life;
+        UkeLifeQuiesce(&leaving, 1, 0U);
+        CHECK(!UkeLifeClaimRecovery(&leaving, leaving.Attempt), "exit owns recovery");
+    }
+    CHECK(!UkeLifeClaimRecovery(&life, life.Attempt - 1U), "stale failure");
+    CHECK(UkeLifeClaimRecovery(&life, life.Attempt), "report rolled back resume failure");
+    CHECK(!UkeLifeClaimRecovery(&life, life.Attempt), "no duplicate restart");
+    UkeLifeStopped(&life, 1, 1);
+    CHECK(UkeLifeStart(&life), "explicit reopen gets a fresh ticket");
+    UkeLifeRemove(&life);
+    UkeLifeStopped(&life, 1, 1);
+    CHECK(!UkeLifeStart(&life) && !UkeLifePublish(&life, life.Attempt) &&
+          !UkeLifeEnter(&life) && life.Phase == UkeWifiRemoved, "late completion cannot revive a removed instance");
+}
+
 int main(void)
 {
+    TestPowerTransitions();
     {
         const unsigned int ids[] = {0, 0x00180000U, UKE_IPCC_LPASS_GLINK_ID,
                                      0x00180002U, UKE_IPCC_LPASS_SMP2P_ID, 0xFFFFFFFFU};
@@ -6405,6 +6841,19 @@ int main(void)
         CHECK(pending == (UKE_IPCC_LPASS_GLINK | UKE_IPCC_LPASS_SMP2P), "mixed doorbells coalesce LPASS only");
         CHECK(UkeIpccLpassPending(0x00030001U) == 0U, "unknown LPASS signal stays outside subscription");
         CHECK(UKE_IPCC_DRAIN_BUDGET == 32U, "IPCC bounded drain");
+        pending = UkeWpssIpccRoute(UKE_IPCC_LPASS_GLINK_ID, 1);
+        pending |= UkeWpssIpccRoute(UKE_IPCC_LPASS_SMP2P_ID, 1);
+        CHECK(pending == UKE_WPSS_IPCC_LPASS_MASK && !(pending & UKE_WPSS_IPCC_WIFI),
+              "pure DSP activity never wakes Wi-Fi");
+        pending |= UkeWpssIpccRoute((UKE_IPCC_CLIENT_WPSS << 16U) | UKE_IPCC_SIG_WPSS_GLINK, 1);
+        CHECK((pending & UKE_WPSS_IPCC_LPASS_MASK) == UKE_WPSS_IPCC_LPASS_MASK &&
+              (pending & UKE_WPSS_IPCC_WIFI), "coalesced IPCC wakes both consumers");
+        CHECK(UkeWpssIpccRoute(UKE_IPCC_LPASS_GLINK_ID, 0) == 0U &&
+              UkeWpssIpccRoute(UKE_IPCC_LPASS_SMP2P_ID, 0) == 0U,
+              "discard disarmed LPASS without a radio wake");
+        CHECK(UkeWpssIpccRoute((UKE_IPCC_CLIENT_WPSS << 16U) | UKE_IPCC_SIG_WPSS_SMP2P, 0) == UKE_WPSS_IPCC_WIFI &&
+              UkeWpssIpccRoute(0U, 1) == UKE_WPSS_IPCC_WIFI, "WPSS and AOP retain wake");
+
     }
 
     UINT8 *smem = (UINT8 *)malloc(UKE_WPSS_SMEM_SPAN);

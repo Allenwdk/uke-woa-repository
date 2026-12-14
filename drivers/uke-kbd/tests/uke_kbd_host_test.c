@@ -4,6 +4,26 @@
 #include <string.h>
 #include "uke_kbd_proto.h"
 
+static void TestFirmwareRestart(void)
+{
+    assert(UkeKbdRunningFirmwareAction(0, 100, 0) == UkeKbdFwRunning);
+    assert(UkeKbdRunningFirmwareAction(0, 100, 1) == UkeKbdFwReset);
+    assert(UkeKbdRunningFirmwareAction(150, 100, 1) == UkeKbdFwRunning);
+    assert(UkeKbdRunningFirmwareAction(150, 150, 1) == UkeKbdFwProbe);
+    assert(UkeKbdRunningFirmwareAction(150, 151, 0) == UkeKbdFwProbe);
+    assert(UkeKbdFirmwareResult(1U, 0, 1, 1) == UkeKbdFwReset);
+    assert(UkeKbdFirmwareResult(2U, 0, 1, 1) == UkeKbdFwReset);
+    assert(UkeKbdFirmwareResult(3U, 0, 1, 1) == UkeKbdFwStopped);
+    assert(UkeKbdFirmwareResult(3U, 1, 0, 1) == UkeKbdFwRunning);
+    assert(UkeKbdFirmwareResult(1U, 0, 0, 1) == UkeKbdFwStopped);
+    assert(UkeKbdFirmwareResult(1U, 1, 0, 0) == UkeKbdFwStopped);
+    assert(UkeKbdFirmwareResult(1U, 0, 1, 0) == UkeKbdFwStopped);
+    assert(!UkeKbdBootTransferComplete(1U, 2U));
+    assert(UkeKbdBootTransferComplete(2U, 2U));
+    assert(!UkeKbdBootTransferComplete(512U, UKE_KBD_BOOT_DATA_I2C_LEN));
+    assert(UkeKbdBootTransferComplete(513U, UKE_KBD_BOOT_DATA_I2C_LEN));
+}
+
 static void TestIdleRecoveryGate(int *passCount, int *failCount)
 {
     int ok;
@@ -28,6 +48,29 @@ static void TestIdleRecoveryGate(int *passCount, int *failCount)
     assert(UkeKbdLiveHall(1U, 0U, &misses) && misses == 0U);
     assert(!UkeKbdLiveHall(2U, 1U, &misses));
 
+    /* No new frames across an hour of healthy idle must not launch MiAuth. */
+    for (i = 0U; i <= 3600U; ++i) {
+        uke_u64 origin = UkeKbdSilenceOrigin(1, 100ULL, 0ULL);
+        unsigned quiet = UkeKbdElapsedSeconds(origin, 100ULL + 10000000ULL * i);
+        assert(UkeKbdIdleRecoveryArmed(1, 1, 0, quiet, 0U) == UKE_KBD_IDLE_REC_NONE);
+    }
+    ok = UkeKbdSilenceOrigin(1, 100ULL, 0ULL) == 0ULL &&
+         UkeKbdSilenceOrigin(0, 100ULL, 0ULL) == 100ULL;
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+    /* Only post-wake silence counts. Any subsequent activity disarms that wake. */
+    ok = UkeKbdSilenceOrigin(1, 100ULL, 1000000100ULL) == 1000000100ULL &&
+         UkeKbdSilenceOrigin(1, 1000000100ULL, 1000000100ULL) == 0ULL &&
+         UkeKbdSilenceOrigin(1, 1000000200ULL, 1000000100ULL) == 0ULL &&
+         UkeKbdSilenceOrigin(0, 1000000200ULL, 1000000100ULL) == 1000000200ULL;
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+    /* No cached, detached, or unauthenticated A2 can finish a fresh exchange. */
+    ok = !UkeKbdFreshAuthStatus(10U, 10U, 0x27U) &&
+         !UkeKbdFreshAuthStatus(10U, 11U, 0x23U) &&
+         !UkeKbdFreshAuthStatus(10U, 11U, 0x26U) &&
+         UkeKbdFreshAuthStatus(10U, 11U, 0x27U) &&
+         UkeKbdFreshAuthStatus(0xFFFFFFFFU, 0U, 0x27U);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
     /* Idle keyboard on a live link must never arm recovery. */
     ok = (UkeKbdIdleRecoveryArmed(1, 1, 0, 0U, 0U) == UKE_KBD_IDLE_REC_NONE) &&
          (UkeKbdIdleRecoveryArmed(1, 1, 0, UKE_KBD_IDLE_LINK_SILENT_SECONDS - 1U, 0U) == UKE_KBD_IDLE_REC_NONE);
@@ -38,7 +81,7 @@ static void TestIdleRecoveryGate(int *passCount, int *failCount)
          (UkeKbdIdleRecoveryArmed(1, 1, 1, 0U, UKE_KBD_IDLE_AUTH_LOST_SECONDS) == UKE_KBD_IDLE_REC_ARM);
     if (ok) { (*passCount)++; } else { (*failCount)++; }
 
-    /* A silent link arms regardless of the Auth bit. */
+    /* Once wake or an incomplete handshake qualifies, silence arms even with a stale Auth bit. */
     ok = (UkeKbdIdleRecoveryArmed(1, 1, 0, UKE_KBD_IDLE_LINK_SILENT_SECONDS, 0U) == UKE_KBD_IDLE_REC_ARM) &&
          (UkeKbdIdleRecoveryArmed(1, 1, 1, UKE_KBD_IDLE_LINK_SILENT_SECONDS, 0U) == UKE_KBD_IDLE_REC_ARM);
     if (ok) { (*passCount)++; } else { (*failCount)++; }
@@ -121,10 +164,16 @@ static void TestIdleSettlePartialReplies(int *passCount, int *failCount)
     ok = (failures == 0) && (pending == 0);
     if (ok) { (*passCount)++; } else { (*failCount)++; }
 
-    /* A subsequent fresh status with Auth clear remains observable as a loss. */
-    ok = (UkeKbdStatusAfterAuth(0x23U) == 0x27U) &&
-         ((UkeKbdStatusAfterAuth(0x23U) & 0x04U) != 0U) &&
-         ((0x23U & 0x04U) == 0U);
+    /* Even a completed challenge cannot override a real, unauthenticated A2. */
+    ok = UkeKbdFreshAuthStatus(7U, 8U, 0x27U) &&
+         !UkeKbdFreshAuthStatus(8U, 9U, 0x23U) &&
+         !UkeKbdFreshAuthStatus(9U, 9U, 0x27U) &&
+         UkeKbdFreshAuthStatus(0xFFFFFFFFU, 0U, 0x27U);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    ok = UkeKbdAuthDue(0ULL, 1ULL) &&
+         !UkeKbdAuthDue(2ULL, 1ULL) && !UkeKbdAuthDue(1ULL, 150000000ULL) &&
+         UkeKbdAuthDue(1ULL, 150000001ULL);
     if (ok) { (*passCount)++; } else { (*failCount)++; }
 }
 
@@ -1185,6 +1234,7 @@ int main(void)
         int extFail = 0;
         TestNanosicAuditExtensions(&extPass, &extFail);
         TestHealthWatchdog(&extPass, &extFail);
+        TestFirmwareRestart();
         TestIdleRecoveryGate(&extPass, &extFail);
         TestIdleSettlePartialReplies(&extPass, &extFail);
         TestReauthRequestParse(&extPass, &extFail);
@@ -1192,11 +1242,11 @@ int main(void)
         TestSlateModeLogic(&extPass, &extFail);
         TestNativeBacklightProto(&extPass, &extFail);
         TestWinCtrlBacklightCombo(&extPass, &extFail);
-        if (extFail != 0 || extPass != 46) {
+        if (extFail != 0 || extPass != 50) {
             printf("UKE_KBD_HOST_TEST=FAIL (extPass=%d extFail=%d)\n", extPass, extFail);
             return 1;
         }
-        printf("UKE_KBD_HOST_TEST=PASS (%d assertions passed)\n", 36 + extPass);
+        printf("UKE_KBD_HOST_TEST=PASS (%d assertions passed)\n", 36 + 11 + extPass);
     }
     return 0;
 }

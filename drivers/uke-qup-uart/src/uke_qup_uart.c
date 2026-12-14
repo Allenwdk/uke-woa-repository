@@ -9,8 +9,7 @@
 #include <sercx.h>
 #pragma warning(pop)
 
-#include "uke_qup_uart_hw.h"
-#include "../../common/tier3_km/uke_km_arb_client.h"
+#include "uke_qup_uart_clock.h"
 
 /* {554B4502-5541-5254-0000-000000000002} */
 static const GUID GUID_UKE_ARB_CLIENT_UART = {
@@ -61,6 +60,7 @@ typedef struct _UKE_UART_DEV_CTX {
     uke_bool         HasHwCfg;
     uke_bool         HasWrapSpec;
     uke_bool         ClocksReady;
+    BOOLEAN          Gpll0Voted;
     NTSTATUS         ClockStatus;
     NTSTATUS         SymLinkStatus;
     BOOLEAN          HasDosSymLink;
@@ -86,6 +86,7 @@ typedef struct _UKE_UART_DEV_CTX {
     SERIAL_CHARS         SerialChars;
 
     BOOLEAN          InD0;
+    BOOLEAN          HasEnteredD0;
     EX_RUNDOWN_REF   IoRundown;
     BOOLEAN          FileOpen;
     BOOLEAN          TxActive;
@@ -135,6 +136,7 @@ EVT_WDF_DEVICE_D0_ENTRY UkeUartEvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT UkeUartEvtD0Exit;
 EVT_WDF_INTERRUPT_ISR UkeUartEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC UkeUartEvtInterruptDpc;
+EVT_WDF_INTERRUPT_ENABLE UkeUartEvtInterruptEnable;
 EVT_WDF_INTERRUPT_DISABLE UkeUartEvtInterruptDisable;
 EVT_WDF_DPC UkeUartEvtNotifyDpc;
 EVT_WDF_WORKITEM UkeUartEvtTelemetryWorkItem;
@@ -298,18 +300,58 @@ static __inline VOID UkePageSetBits32(_In_ PVOID PageVa, _In_ uke_u32 RegOffset,
     (void)READ_REGISTER_ULONG(reg);
 }
 
-static VOID UkeUartEnsureSourcePllVote(_In_ PUKE_UART_DEV_CTX Ctx, _In_ uke_u32 CfgRcgrVal)
+static VOID UkeUartPollWaitInactive(
+    _In_ PUKE_UART_DEV_CTX Ctx,
+    _In_ ULONG StatusMask,
+    _In_ ULONG MaxUs
+    )
 {
-    uke_u32 srcSel = (CfgRcgrVal >> 8) & 0x7U;
-
-    if (srcSel == 1U || srcSel == 6U) {
-        if (NT_SUCCESS(UkeArbClkVoteByGccOffset(&Ctx->Arb, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT, TRUE))) {
-            KeStallExecutionProcessor(50U);
+    ULONG waited = 0;
+    while (waited < MaxUs) {
+        if ((UkeRead32(Ctx, UKE_GENI_STATUS) & StatusMask) == 0U) {
+            break;
         }
+        KeStallExecutionProcessor(10U);
+        waited += 10U;
     }
 }
 
-static NTSTATUS UkeUartProgramRcgRate(_In_ PUKE_UART_DEV_CTX Ctx, _In_ const UKE_UART_CLOCK_PLAN *Plan)
+static VOID UkeUartStopCommand(
+    _In_ PUKE_UART_DEV_CTX Ctx,
+    _In_ uke_u32 CtrlOffset,
+    _In_ uke_u32 StatusActiveBit,
+    _In_ uke_u32 IrqClearOffset,
+    _In_ uke_u32 DoneMask
+    )
+{
+    if ((UkeRead32(Ctx, UKE_GENI_STATUS) & StatusActiveBit) == 0U) {
+        return;
+    }
+
+    UkeWrite32(Ctx, CtrlOffset, UKE_CMD_CTRL_CANCEL);
+    KeMemoryBarrier();
+    UkeUartPollWaitInactive(Ctx, StatusActiveBit, UKE_UART_CMD_POLL_US);
+
+    if ((UkeRead32(Ctx, UKE_GENI_STATUS) & StatusActiveBit) != 0U) {
+        UkeWrite32(Ctx, CtrlOffset, UKE_CMD_CTRL_ABORT);
+        KeMemoryBarrier();
+        UkeUartPollWaitInactive(Ctx, StatusActiveBit, UKE_UART_CMD_POLL_US);
+    }
+
+    UkeWrite32(Ctx, IrqClearOffset, DoneMask);
+}
+
+static VOID UkeUartStopCommands(_In_ PUKE_UART_DEV_CTX Ctx)
+{
+    UkeUartStopCommand(Ctx, UKE_GENI_S_CMD_CTRL, UKE_GENI_S_ACTIVE, UKE_GENI_S_IRQ_CLEAR, UKE_S_IRQ_CMD_CANCEL | UKE_S_IRQ_CMD_ABORT);
+    UkeUartStopCommand(Ctx, UKE_GENI_M_CMD_CTRL, UKE_GENI_M_ACTIVE, UKE_GENI_M_IRQ_CLEAR, UKE_M_IRQ_CMD_CANCEL | UKE_M_IRQ_CMD_ABORT);
+}
+
+static NTSTATUS UkeUartProgramRcgRate(
+    _In_ PUKE_UART_DEV_CTX Ctx,
+    _In_ const UKE_UART_CLOCK_PLAN *Plan,
+    _In_ BOOLEAN Reconfigure
+    )
 {
     uke_u32 rcgrOff;
     uke_u32 dfsCtrl;
@@ -319,8 +361,10 @@ static NTSTATUS UkeUartProgramRcgRate(_In_ PUKE_UART_DEV_CTX Ctx, _In_ const UKE
     uke_u32 curN;
     uke_u32 targetCfg;
     uke_u32 poll;
+    NTSTATUS status;
 
     if (!Ctx->HasHwCfg) {
+        if (Reconfigure) UkeUartStopCommands(Ctx);
         Ctx->ActiveDfsSlot = 0U;
         Ctx->ActiveCoreHz = Plan->RcgFreqHz;
         return STATUS_SUCCESS;
@@ -335,7 +379,10 @@ static NTSTATUS UkeUartProgramRcgRate(_In_ PUKE_UART_DEV_CTX Ctx, _In_ const UKE
     Ctx->LastDfsCtrl = dfsCtrl;
 
     if ((dfsCtrl & UKE_RCG2_DFS_EN) == 0U) {
-        UkeUartEnsureSourcePllVote(Ctx, Plan->CfgRcgr);
+        status = UkeUartVoteSource(&Ctx->Arb, Plan->CfgRcgr, &Ctx->Gpll0Voted);
+        if (!NT_SUCCESS(status)) return status;
+        /* Keep RX running until the new source is available. */
+        if (Reconfigure) UkeUartStopCommands(Ctx);
 
         curCfg = UkePageRead32(Ctx->GccRcgPageVa, rcgrOff + UKE_RCG2_CFG_OFFSET);
         curM = UkePageRead32(Ctx->GccRcgPageVa, rcgrOff + UKE_RCG2_M_OFFSET);
@@ -370,7 +417,8 @@ static NTSTATUS UkeUartProgramRcgRate(_In_ PUKE_UART_DEV_CTX Ctx, _In_ const UKE
 
         {
             uke_u32 measured = UkeUartEstimateFreqFromRcg(Ctx->LastCfgRcgr, Ctx->LastMReg, Ctx->LastNReg);
-            Ctx->ActiveCoreHz = (measured != 0U) ? measured : Plan->RcgFreqHz;
+            if (measured == 0U) return STATUS_DEVICE_HARDWARE_ERROR;
+            Ctx->ActiveCoreHz = measured;
         }
     } else {
         uke_u32 dfsCfg[UKE_RCG2_DFS_SLOTS];
@@ -385,21 +433,17 @@ static NTSTATUS UkeUartProgramRcgRate(_In_ PUKE_UART_DEV_CTX Ctx, _In_ const UKE
             dfsN[slot] = UkePageRead32(Ctx->GccRcgPageVa, rcgrOff + UKE_RCG2_PERF_DFS_N_BASE + (slot * 4U));
         }
 
-        if (UkeUartSelectDfsSlot(dfsCfg, dfsM, dfsN, Plan->BaudRate, &dfsSel)) {
-            Ctx->ActiveDfsSlot = dfsSel.Slot;
-            Ctx->LastCfgRcgr = dfsCfg[dfsSel.Slot];
-            Ctx->LastMReg = dfsM[dfsSel.Slot];
-            Ctx->LastNReg = dfsN[dfsSel.Slot];
-            Ctx->ActiveCoreHz = dfsSel.CoreHz;
-        } else {
-            Ctx->ActiveDfsSlot = 0U;
-            Ctx->LastCfgRcgr = dfsCfg[0];
-            Ctx->LastMReg = dfsM[0];
-            Ctx->LastNReg = dfsN[0];
-            Ctx->ActiveCoreHz = Plan->RcgFreqHz;
+        if (!UkeUartSelectDfsSlot(dfsCfg, dfsM, dfsN, Plan->BaudRate, &dfsSel)) {
+            return STATUS_NOT_SUPPORTED;
         }
-
-        UkeUartEnsureSourcePllVote(Ctx, Ctx->LastCfgRcgr);
+        status = UkeUartVoteSource(&Ctx->Arb, dfsCfg[dfsSel.Slot], &Ctx->Gpll0Voted);
+        if (!NT_SUCCESS(status)) return status;
+        if (Reconfigure) UkeUartStopCommands(Ctx);
+        Ctx->ActiveDfsSlot = dfsSel.Slot;
+        Ctx->LastCfgRcgr = dfsCfg[dfsSel.Slot];
+        Ctx->LastMReg = dfsM[dfsSel.Slot];
+        Ctx->LastNReg = dfsN[dfsSel.Slot];
+        Ctx->ActiveCoreHz = dfsSel.CoreHz;
     }
 
     return STATUS_SUCCESS;
@@ -494,7 +538,7 @@ static NTSTATUS UkeUartEnableClocksAndPins(_In_ PUKE_UART_DEV_CTX Ctx)
         return STATUS_IO_TIMEOUT;
     }
 
-    status = UkeUartProgramRcgRate(Ctx, &plan);
+    status = UkeUartProgramRcgRate(Ctx, &plan, FALSE);
     if (!NT_SUCCESS(status)) {
         Ctx->ClockStatus = status;
         return status;
@@ -556,47 +600,6 @@ static VOID UkeUartUpdateManualRfrLocked(_In_ PUKE_UART_DEV_CTX Ctx)
     if (Ctx->SeBase != NULL && Ctx->InD0 && Ctx->ClocksReady) {
         UkeWrite32(Ctx, UKE_UART_MANUAL_RFR, assertRts ? UKE_UART_RFR_ASSERT : UKE_UART_RFR_DEASSERT);
     }
-}
-
-static VOID UkeUartPollWaitInactive(
-    _In_ PUKE_UART_DEV_CTX Ctx,
-    _In_ ULONG StatusMask,
-    _In_ ULONG MaxUs
-    )
-{
-    ULONG waited = 0;
-    while (waited < MaxUs) {
-        if ((UkeRead32(Ctx, UKE_GENI_STATUS) & StatusMask) == 0U) {
-            break;
-        }
-        KeStallExecutionProcessor(10U);
-        waited += 10U;
-    }
-}
-
-static VOID UkeUartStopCommand(
-    _In_ PUKE_UART_DEV_CTX Ctx,
-    _In_ uke_u32 CtrlOffset,
-    _In_ uke_u32 StatusActiveBit,
-    _In_ uke_u32 IrqClearOffset,
-    _In_ uke_u32 DoneMask
-    )
-{
-    if ((UkeRead32(Ctx, UKE_GENI_STATUS) & StatusActiveBit) == 0U) {
-        return;
-    }
-
-    UkeWrite32(Ctx, CtrlOffset, UKE_CMD_CTRL_CANCEL);
-    KeMemoryBarrier();
-    UkeUartPollWaitInactive(Ctx, StatusActiveBit, UKE_UART_CMD_POLL_US);
-
-    if ((UkeRead32(Ctx, UKE_GENI_STATUS) & StatusActiveBit) != 0U) {
-        UkeWrite32(Ctx, CtrlOffset, UKE_CMD_CTRL_ABORT);
-        KeMemoryBarrier();
-        UkeUartPollWaitInactive(Ctx, StatusActiveBit, UKE_UART_CMD_POLL_US);
-    }
-
-    UkeWrite32(Ctx, IrqClearOffset, DoneMask);
 }
 
 static VOID UkeUartStartRxLocked(_In_ PUKE_UART_DEV_CTX Ctx)
@@ -690,21 +693,19 @@ static NTSTATUS UkeUartReconfigureLinePassive(
     }
 
     WdfInterruptAcquireLock(Ctx->Interrupt);
-    Ctx->LineCfg = *NewCfg;
     inD0 = (Ctx->SeBase != NULL && Ctx->InD0 && Ctx->ClocksReady) ? TRUE : FALSE;
+    if (!inD0) Ctx->LineCfg = *NewCfg;
     WdfInterruptReleaseLock(Ctx->Interrupt);
 
     if (inD0) {
-        UkeUartStopCommand(Ctx, UKE_GENI_S_CMD_CTRL, UKE_GENI_S_ACTIVE, UKE_GENI_S_IRQ_CLEAR, UKE_S_IRQ_CMD_CANCEL | UKE_S_IRQ_CMD_ABORT);
-        UkeUartStopCommand(Ctx, UKE_GENI_M_CMD_CTRL, UKE_GENI_M_ACTIVE, UKE_GENI_M_IRQ_CLEAR, UKE_M_IRQ_CMD_CANCEL | UKE_M_IRQ_CMD_ABORT);
-
-        status = UkeUartProgramRcgRate(Ctx, &plan);
+        status = UkeUartProgramRcgRate(Ctx, &plan, TRUE);
         if (!NT_SUCCESS(status)) {
             ExReleaseRundownProtection(&Ctx->IoRundown);
             return status;
         }
 
         WdfInterruptAcquireLock(Ctx->Interrupt);
+        Ctx->LineCfg = *NewCfg;
         if (Ctx->SeBase != NULL && Ctx->InD0 && Ctx->ClocksReady) {
             UkeUartApplyHardwareRegsLocked(Ctx);
             if (Ctx->FileOpen) {
@@ -831,6 +832,23 @@ static VOID UkeUartPollCtsLocked(_In_ PUKE_UART_DEV_CTX Ctx)
             Ctx->PendingWaitEvents |= SERIAL_EV_CTS;
         }
     }
+}
+
+/* KMDF has connected the interrupt and holds its lock. Keep the source
+ * masked during D0Entry, including when a port is open across S4. */
+NTSTATUS UkeUartEvtInterruptEnable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE AssociatedDevice)
+{
+    PUKE_UART_DEV_CTX ctx = UkeUartGetCtx(AssociatedDevice);
+    UNREFERENCED_PARAMETER(Interrupt);
+    NT_ASSERT(ctx->SeBase != NULL && ctx->ClocksReady);
+
+    ctx->InD0 = TRUE;
+    UkeUartApplyHardwareRegsLocked(ctx);
+    UkeUartEnableIrqsLocked(ctx);
+    if (ctx->FileOpen) {
+        UkeUartStartRxLocked(ctx);
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS UkeUartEvtInterruptDisable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE AssociatedDevice)
@@ -1186,8 +1204,7 @@ static VOID UkeUartInitAndQuiesceSe(_In_ PUKE_UART_DEV_CTX Ctx)
     UkeWrite32(Ctx, UKE_SE_DMA_RX_IRQ_EN_CLR, 0xFFFFFFFFU);
     KeMemoryBarrier();
 
-    UkeUartStopCommand(Ctx, UKE_GENI_S_CMD_CTRL, UKE_GENI_S_ACTIVE, UKE_GENI_S_IRQ_CLEAR, UKE_S_IRQ_CMD_CANCEL | UKE_S_IRQ_CMD_ABORT);
-    UkeUartStopCommand(Ctx, UKE_GENI_M_CMD_CTRL, UKE_GENI_M_ACTIVE, UKE_GENI_M_IRQ_CLEAR, UKE_M_IRQ_CMD_CANCEL | UKE_M_IRQ_CMD_ABORT);
+    UkeUartStopCommands(Ctx);
 
     if ((UkeRead32(Ctx, UKE_GENI_DMA_MODE_EN) & 1U) != 0U) {
         UkeUartResetDmaFsm(Ctx, UKE_SE_DMA_TX_FSM_RST, UKE_SE_DMA_TX_IRQ_STAT, UKE_SE_DMA_TX_IRQ_CLR);
@@ -1258,6 +1275,7 @@ NTSTATUS UkeUartEvtPrepareHardware(
         return status;
     }
 
+    ctx->HasEnteredD0 = FALSE;
     ctx->HasHwCfg = UkeUartLookupConfig((uke_u64)ctx->SePhysBase.QuadPart, &ctx->HwCfg);
     ctx->HasWrapSpec = UkeUartGetWrapClockSpec((uke_u64)ctx->SePhysBase.QuadPart, &ctx->WrapSpec);
     status = UkeUartEnableClocksAndPins(ctx);
@@ -1305,6 +1323,7 @@ NTSTATUS UkeUartEvtReleaseHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     ctx->InD0 = FALSE;
+    ctx->HasEnteredD0 = FALSE;
     if (ctx->SeBase != NULL && ctx->ClocksReady) {
         UkeUartDisableIrqsLocked(ctx);
     }
@@ -1327,32 +1346,32 @@ NTSTATUS UkeUartEvtReleaseHardware(
     }
 
     UkeUartUnmapAll(ctx);
-    UkeArbClientDisconnect(&ctx->Arb, TRUE);
-
-    return STATUS_SUCCESS;
+    ctx->Gpll0Voted = FALSE;
+    return UkeArbClientDisconnect(&ctx->Arb, TRUE);
 }
 
 NTSTATUS UkeUartEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_UART_DEV_CTX ctx = UkeUartGetCtx(Device);
+    NTSTATUS status;
 
     UNREFERENCED_PARAMETER(PreviousState);
 
-    if (ctx->SeBase == NULL || !ctx->ClocksReady) {
+    if (ctx->SeBase == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
 
-    UkeUartStopCommand(ctx, UKE_GENI_S_CMD_CTRL, UKE_GENI_S_ACTIVE, UKE_GENI_S_IRQ_CLEAR, UKE_S_IRQ_CMD_CANCEL | UKE_S_IRQ_CMD_ABORT);
-    UkeUartStopCommand(ctx, UKE_GENI_M_CMD_CTRL, UKE_GENI_M_ACTIVE, UKE_GENI_M_IRQ_CLEAR, UKE_M_IRQ_CMD_CANCEL | UKE_M_IRQ_CMD_ABORT);
-
-    WdfInterruptAcquireLock(ctx->Interrupt);
-    ctx->InD0 = TRUE;
-    UkeUartApplyHardwareRegsLocked(ctx);
-    UkeUartEnableIrqsLocked(ctx);
-    if (ctx->FileOpen) {
-        UkeUartStartRxLocked(ctx);
+    if (!ctx->ClocksReady || ctx->HasEnteredD0) {
+        status = UkeUartEnableClocksAndPins(ctx);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        UkeUartInitAndQuiesceSe(ctx);
     }
-    WdfInterruptReleaseLock(ctx->Interrupt);
+
+    UkeUartStopCommands(ctx);
+
+    ctx->HasEnteredD0 = TRUE;
     ExReInitializeRundownProtection(&ctx->IoRundown);
 
     if (ctx->TelemetryWorkItem != NULL) {
@@ -1366,6 +1385,7 @@ NTSTATUS UkeUartEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Tar
 {
     PUKE_UART_DEV_CTX ctx = UkeUartGetCtx(Device);
     BOOLEAN canStopHw = FALSE;
+    NTSTATUS status = STATUS_SUCCESS;
 
     UNREFERENCED_PARAMETER(TargetState);
 
@@ -1381,8 +1401,7 @@ NTSTATUS UkeUartEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Tar
     }
 
     if (canStopHw) {
-        UkeUartStopCommand(ctx, UKE_GENI_S_CMD_CTRL, UKE_GENI_S_ACTIVE, UKE_GENI_S_IRQ_CLEAR, UKE_S_IRQ_CMD_CANCEL | UKE_S_IRQ_CMD_ABORT);
-        UkeUartStopCommand(ctx, UKE_GENI_M_CMD_CTRL, UKE_GENI_M_ACTIVE, UKE_GENI_M_IRQ_CLEAR, UKE_M_IRQ_CMD_CANCEL | UKE_M_IRQ_CMD_ABORT);
+        UkeUartStopCommands(ctx);
         UkeUartDisableIrqsLocked(ctx);
     }
 
@@ -1394,7 +1413,17 @@ NTSTATUS UkeUartEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Tar
         WdfWorkItemFlush(ctx->TelemetryWorkItem);
     }
 
-    return STATUS_SUCCESS;
+    if (ctx->ClocksReady && ctx->HasHwCfg) {
+        status = UkeArbClkVoteByGccOffset(&ctx->Arb, ctx->HwCfg.WrapVoteRegOffset, ctx->HwCfg.WrapVoteMask, FALSE);
+        ctx->ClocksReady = FALSE;
+    }
+    if (ctx->Gpll0Voted) {
+        NTSTATUS vote = UkeArbClkVoteByGccOffset(&ctx->Arb, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT, FALSE);
+        if (NT_SUCCESS(vote)) ctx->Gpll0Voted = FALSE;
+        if (NT_SUCCESS(status)) status = vote;
+    }
+
+    return status;
 }
 
 NTSTATUS UkeUartEvtFileOpen(_In_ WDFDEVICE Device)
@@ -1458,8 +1487,7 @@ VOID UkeUartEvtFileClose(_In_ WDFDEVICE Device)
     WdfInterruptReleaseLock(ctx->Interrupt);
 
     if (inD0) {
-        UkeUartStopCommand(ctx, UKE_GENI_S_CMD_CTRL, UKE_GENI_S_ACTIVE, UKE_GENI_S_IRQ_CLEAR, UKE_S_IRQ_CMD_CANCEL | UKE_S_IRQ_CMD_ABORT);
-        UkeUartStopCommand(ctx, UKE_GENI_M_CMD_CTRL, UKE_GENI_M_ACTIVE, UKE_GENI_M_IRQ_CLEAR, UKE_M_IRQ_CMD_CANCEL | UKE_M_IRQ_CMD_ABORT);
+        UkeUartStopCommands(ctx);
     }
 
     if (ctx->TelemetryWorkItem != NULL) {
@@ -2213,6 +2241,7 @@ NTSTATUS UkeUartEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Devi
     UkeUartGetPioCtx(ctx->PioTransmit)->Dev = ctx;
 
     WDF_INTERRUPT_CONFIG_INIT(&irqCfg, UkeUartEvtInterruptIsr, UkeUartEvtInterruptDpc);
+    irqCfg.EvtInterruptEnable = UkeUartEvtInterruptEnable;
     irqCfg.EvtInterruptDisable = UkeUartEvtInterruptDisable;
     status = WdfInterruptCreate(device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
     if (!NT_SUCCESS(status)) {

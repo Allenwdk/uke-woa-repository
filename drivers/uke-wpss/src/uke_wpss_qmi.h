@@ -21,7 +21,6 @@ extern "C" {
  * Layer 1: GLINK SMEM Native Transport Constants (Spec 02 Sec 3)
  * ========================================================================= */
 
-#define UKE_GLINK_DESC_SIZE             32U         /* SMEM item 0x1DE */
 #define UKE_GLINK_TX_FIFO_DEFAULT_SIZE  16384U      /* SMEM item 0x1DF */
 #define UKE_GLINK_FIFO_FULL_RESERVE     16U
 #define UKE_GLINK_MAX_TX_CHUNK          0x2000U     /* 8 KiB max per CMD_TX_DATA */
@@ -170,6 +169,8 @@ extern "C" {
 #define UKE_QMI_ERR_FW_READY_TIMEOUT    16U
 #define UKE_QMI_ERR_HOOK_FAILED         17U
 #define UKE_QMI_ERR_COLD_CAL_TIMEOUT    18U
+#define UKE_QMI_ERR_CANCELLED           19U
+#define UKE_QMI_ERR_GLINK_PROTOCOL      20U
 
 /* =========================================================================
  * GLINK Data Structures
@@ -179,6 +180,7 @@ typedef struct _UKE_GLINK_LOCAL_INTENT {
     UINT32 Liid;        /* 1..10 */
     UINT32 Size;        /* 0x800, 0x2000, or 0x4400 */
     UINT32 PoolOffset;  /* byte offset inside UKE_GLINK_CTX.RxPool */
+    UINT32 Remaining;
     UINT32 ReceivedLen; /* accumulated multi-chunk reassembly length */
 } UKE_GLINK_LOCAL_INTENT;
 
@@ -196,6 +198,8 @@ typedef void (*UKE_GLINK_RX_CALLBACK_FN)(
 );
 
 typedef struct _UKE_GLINK_OPS {
+    UINT32 (*Cancelled)(void *UserCtx);
+    UINT32 PreparedDesc;
     void   (*DelayUs)(void *UserCtx, UINT32 Microseconds);
     UINT64 (*GetTimeUs)(void *UserCtx);
     void   (*IpccKick)(void *UserCtx, UINT16 ClientId, UINT16 SignalId);
@@ -423,6 +427,10 @@ typedef struct _UKE_QMI_CTX {
     UKE_QRTR_CTX        Qrtr;
     UINT32              TimeoutMs;
     UINT16              NextTxnId;
+    UINT32              RejectedEndpoints;
+    UINT32              LastRejectedNode;
+    UINT32              LastRejectedPort;
+    UINT32              LastRejectedDst;
     UINT16              PendingTxnId;
     UINT16              PendingMsgId;
     UINT16              RespReceived;

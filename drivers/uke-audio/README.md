@@ -7,7 +7,9 @@
 
 ## Verification
 
-Host tests pass (542 assertions); PnP status 0 (1.0.0.64); 4-speaker FS19xx playback (stock FSM_Volume=243), built-in WCD939x/TX_DEC5 microphone capture (+6 dB ADC3 / +18 dB TX_DEC5, exact 10 ms framing), and CoreAudio hardware volume/mute (hw=0x3) verified on device.
+The 1.0.0.68 host suite passed 556 assertions with the stock amplifier preset. Two consecutive Fast Startup cycles and one S4 cycle on Pad 7 each required one audio SMMU replay. Playback completed after each cycle with no submission failures.
+
+Earlier checks on 1.0.0.64 covered PnP status 0, 4-speaker FS19xx playback (stock FSM_Volume=243), built-in WCD939x/TX_DEC5 microphone capture (+6 dB ADC3 / +18 dB TX_DEC5, exact 10 ms framing), and CoreAudio hardware volume/mute (hw=0x3).
 
 ## Limits
 

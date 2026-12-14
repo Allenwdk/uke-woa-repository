@@ -10,8 +10,7 @@
 #pragma warning(pop)
 
 #include "uke_bt_proto.h"
-#include "uke_qup_uart_hw.h"
-#include "../../common/tier3_km/uke_km_arb_client.h"
+#include "uke_qup_uart_clock.h"
 
 /* {554B4502-4254-0000-0000-000000000004} */
 static const GUID GUID_UKE_ARB_CLIENT_BT = {
@@ -52,9 +51,11 @@ typedef struct _UKE_BT_CTX {
     WDFQUEUE          ReadDataQueue;
     WDFSPINLOCK       RxLock;
     WDFWAITLOCK       TxLock;
+    WDFWAITLOCK       RxDispatchLock;
     WDFWORKITEM       RxWorkItem;
     WDFWORKITEM       TxWorkItem;
     WDFWORKITEM       DiagWorkItem;
+    WDFWORKITEM       RadioInitWorkItem;
     WDFTIMER          RxWatchdog;
     WDFTIMER          DiagTimer;
     PEX_TIMER         HrRxTimer;
@@ -83,16 +84,34 @@ typedef struct _UKE_BT_CTX {
 
     volatile LONG     DeviceReady;
     volatile LONG     RadioReady;
+    volatile LONG     RadioInitCancel;
+    BOOLEAN           InterruptsEnabled;
+    BOOLEAN           SendPreShutdown;
+    WDFWAITLOCK       RadioInitCommitLock;
     volatile LONG     DiagDirty;
     volatile LONG     DiagPublishing;
 
-    /* MMIO windows */
+    /* MMIO windows & clocks */
     volatile ULONG   *SeBase;
     PVOID             GccWrapPage;
     PVOID             GccRcgPage;
     PVOID             GccHaltPage;
     BOOLEAN           GccHaltDistinct;
+    BOOLEAN           ClocksReady;
+    BOOLEAN           WrapClocksVoted;
+    BOOLEAN           Gpll0Voted;
+    ULONG             D0Entries;
+    ULONG             EntrySeIrqEn;
+    ULONG             EntryMPending;
+    ULONG             EntrySPending;
     UKE_ARB_CLIENT_SESSION Arb;
+
+    /* Resident firmware cache (preloaded in PrepareHardware / async worker, reused across S4) */
+    uke_bt_u8        *CachedFwBuf;
+    ULONG             CachedFwLen;
+    uke_bt_u8         CachedFwDlMode;
+    uke_bt_u8        *CachedNvmBuf;
+    ULONG             CachedNvmLen;
 
     UKE_UART_HW_CONFIG        HwCfg;
     UKE_UART_WRAP_CLOCK_SPEC  WrapSpec;
@@ -104,9 +123,17 @@ typedef struct _UKE_BT_CTX {
     /* H4 RX reassembler + synchronous init capture */
     UKE_BT_H4_PARSER  H4Parser;
     BOOLEAN           SyncWaitActive;
-    BOOLEAN           SyncGotEvt;
-    UCHAR             SyncEvtBuf[UKE_BT_MAX_HCI_PKT_LEN];
+    USHORT            SyncOpcode;
+    UCHAR             SyncEdlCommand;
+    UKE_BT_REPLY      SyncReply;
+    UCHAR             SyncEvtBuf[2U + MAXUCHAR];
     ULONG             SyncEvtLen;
+
+    /* Startup records belong to the current D0 entry. Runtime owner: TxLock. */
+    UKE_BT_STARTUP    Startup;
+    ULONG             PublishedRecords;
+    ULONG             InitAttempts;
+    ULONG             UnmatchedReplies;
 
     /* Telemetry */
     ULONG             InitStep;
@@ -143,6 +170,8 @@ typedef struct _UKE_BT_CTX {
     volatile LONG     RxIrqCount;
     volatile LONG     RxIsrEntries;
     volatile LONG     RxIsrFalseCount;
+    volatile LONG     RxUnexpectedMasks;
+    volatile LONG     RxMaskFailures;
     volatile LONG     RxWatchdogKicks;
     volatile LONG     RxFifoWrErrs;
     volatile LONG     RxSeqRecoveries;
@@ -173,7 +202,8 @@ static VOID UkeBtInitTelemetryPath(_In_opt_ PUNICODE_STRING RegistryPath)
     g_UkeBtSvcPath.MaximumLength = (USHORT)sizeof(g_UkeBtSvcPathBuf);
 }
 
-static VOID UkeBtWriteParamDword(_In_ PCWSTR ValueName, _In_ ULONG Value)
+static VOID UkeBtWriteParam(_In_ PCWSTR ValueName, _In_ ULONG Type,
+                            _In_reads_bytes_(Size) PVOID Data, _In_ ULONG Size)
 {
     OBJECT_ATTRIBUTES oaSvc;
     OBJECT_ATTRIBUTES oaParams;
@@ -196,10 +226,15 @@ static VOID UkeBtWriteParamDword(_In_ PCWSTR ValueName, _In_ ULONG Value)
     st = ZwCreateKey(&paramsKey, KEY_SET_VALUE, &oaParams, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
     if (NT_SUCCESS(st)) {
         RtlInitUnicodeString(&uValName, ValueName);
-        (void)ZwSetValueKey(paramsKey, &uValName, 0, REG_DWORD, &Value, (ULONG)sizeof(Value));
+        (void)ZwSetValueKey(paramsKey, &uValName, 0, Type, Data, Size);
         ZwClose(paramsKey);
     }
     ZwClose(svcKey);
+}
+
+static VOID UkeBtWriteParamDword(_In_ PCWSTR ValueName, _In_ ULONG Value)
+{
+    UkeBtWriteParam(ValueName, REG_DWORD, &Value, (ULONG)sizeof(Value));
 }
 
 static VOID UkeBtSleepMs(_In_ ULONG Millis)
@@ -210,6 +245,20 @@ static VOID UkeBtSleepMs(_In_ ULONG Millis)
     }
     d.QuadPart = -((LONGLONG)Millis * 10000LL);
     (void)KeDelayExecutionThread(KernelMode, FALSE, &d);
+}
+
+static BOOLEAN UkeBtSleepCancelableMs(_In_ PUKE_BT_CTX Ctx, _In_ ULONG Millis)
+{
+    ULONG remain = Millis;
+    while (remain > 0U) {
+        ULONG step = (remain > 10U) ? 10U : remain;
+        if (InterlockedCompareExchange(&Ctx->RadioInitCancel, 0, 0) != 0) {
+            return FALSE;
+        }
+        UkeBtSleepMs(step);
+        remain -= step;
+    }
+    return (InterlockedCompareExchange(&Ctx->RadioInitCancel, 0, 0) == 0) ? TRUE : FALSE;
 }
 
 static __inline ULONG UkeSeRead32(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 Offset)
@@ -244,7 +293,8 @@ static const UKE_BT_RX_IO g_UkeBtRxIo = {
 
 static BOOLEAN UkeBtReady(_In_ PUKE_BT_CTX Ctx)
 {
-    return Ctx->DeviceReady != 0 && Ctx->RadioReady != 0;
+    return InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) != 0 &&
+           InterlockedCompareExchange(&Ctx->RadioReady, 0, 0) != 0;
 }
 
 static __inline uke_u32 UkePageRd32(_In_ PVOID PageVa, _In_ uke_u32 Off)
@@ -364,13 +414,16 @@ static VOID UkeBtVotePowerRails(_In_ PUKE_BT_CTX Ctx)
     UkeBtSleepMs(10U);
 }
 
-static VOID UkeBtEnsureGpll0(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 CfgRcgr)
+static VOID UkeBtDisableClocks(_In_ PUKE_BT_CTX Ctx)
 {
-    uke_u32 srcSel = (CfgRcgr >> 8U) & 0x7U;
-    if (srcSel == 1U || srcSel == 6U) {
-        if (NT_SUCCESS(UkeArbClkVoteByGccOffset(&Ctx->Arb, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT, TRUE))) {
-            KeStallExecutionProcessor(50U);
-        }
+    Ctx->ClocksReady = FALSE;
+    if (Ctx->WrapClocksVoted &&
+        NT_SUCCESS(UkeArbClkVoteByGccOffset(&Ctx->Arb, Ctx->HwCfg.WrapVoteRegOffset, Ctx->HwCfg.WrapVoteMask, FALSE))) {
+        Ctx->WrapClocksVoted = FALSE;
+    }
+    if (Ctx->Gpll0Voted &&
+        NT_SUCCESS(UkeArbClkVoteByGccOffset(&Ctx->Arb, UKE_GCC_APCS_PLL_ENA_VOTE, UKE_GCC_GPLL0_VOTE_BIT, FALSE))) {
+        Ctx->Gpll0Voted = FALSE;
     }
 }
 
@@ -385,6 +438,7 @@ static NTSTATUS UkeBtSetUartBaud(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 BaudRate, _I
     uke_u32 coreHz = 0U;
     uke_u32 dfsSlot = 0U;
     uke_u32 poll;
+    NTSTATUS status;
 
     if (!UkeUartPlanBaudClock(BaudRate, &plan)) {
         return STATUS_INVALID_PARAMETER;
@@ -395,7 +449,8 @@ static NTSTATUS UkeBtSetUartBaud(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 BaudRate, _I
 
     if ((dfsCtrl & UKE_RCG2_DFS_EN) == 0U) {
         uke_u32 curCfg, targetCfg, cmdVal = 0U;
-        UkeBtEnsureGpll0(Ctx, plan.CfgRcgr);
+        status = UkeUartVoteSource(&Ctx->Arb, plan.CfgRcgr, &Ctx->Gpll0Voted);
+        if (!NT_SUCCESS(status)) return status;
         curCfg = UkePageRd32(Ctx->GccRcgPage, rcgrOff + UKE_RCG2_CFG_OFFSET);
         targetCfg = (curCfg & ~UKE_RCG2_CFG_UPDATE_MASK) |
                     (plan.CfgRcgr & (UKE_RCG2_CFG_UPDATE_MASK & ~UKE_RCG2_CFG_HW_CLK_CTRL)) |
@@ -412,12 +467,15 @@ static NTSTATUS UkeBtSetUartBaud(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 BaudRate, _I
             }
             KeStallExecutionProcessor(10U);
         }
+        if ((cmdVal & UKE_RCG2_CMD_UPDATE) != 0U) {
+            return STATUS_IO_TIMEOUT;
+        }
         coreHz = UkeUartEstimateFreqFromRcg(
             UkePageRd32(Ctx->GccRcgPage, rcgrOff + UKE_RCG2_CFG_OFFSET),
             UkePageRd32(Ctx->GccRcgPage, rcgrOff + UKE_RCG2_M_OFFSET),
             UkePageRd32(Ctx->GccRcgPage, rcgrOff + UKE_RCG2_N_OFFSET));
         if (coreHz == 0U) {
-            coreHz = plan.RcgFreqHz;
+            return STATUS_DEVICE_HARDWARE_ERROR;
         }
         (void)UkeUartComputeDivForSourceClock(coreHz, BaudRate, &serClkCfg);
     } else {
@@ -435,7 +493,8 @@ static NTSTATUS UkeBtSetUartBaud(_In_ PUKE_BT_CTX Ctx, _In_ uke_u32 BaudRate, _I
         dfsSlot = sel.Slot;
         coreHz = sel.CoreHz;
         serClkCfg = sel.SerClkCfg;
-        UkeBtEnsureGpll0(Ctx, cfg[dfsSlot]);
+        status = UkeUartVoteSource(&Ctx->Arb, cfg[dfsSlot], &Ctx->Gpll0Voted);
+        if (!NT_SUCCESS(status)) return status;
     }
 
     lineCfg.BaudRate       = BaudRate;
@@ -507,10 +566,7 @@ static uke_u32 UkeBtChooseBestOperBaud(_In_ PUKE_BT_CTX Ctx)
 static VOID UkeBtUartStopCmds(_In_ PUKE_BT_CTX Ctx)
 {
     ULONG i;
-    UkeSeWrite32(Ctx, UKE_GENI_M_IRQ_EN, 0U);
-    UkeSeWrite32(Ctx, UKE_GENI_S_IRQ_EN, 0U);
-    UkeSeWrite32(Ctx, UKE_SE_IRQ_EN, 0U);
-    UkeSeWrite32(Ctx, UKE_SE_GSI_EVENT_EN, 0U);
+    NT_ASSERT(Ctx->ClocksReady && Ctx->RxIrqLive == 0);
 
     if ((UkeSeRead32(Ctx, UKE_GENI_STATUS) & UKE_GENI_M_ACTIVE) != 0U) {
         UkeSeWrite32(Ctx, UKE_GENI_M_CMD_CTRL, UKE_CMD_CTRL_CANCEL);
@@ -542,17 +598,19 @@ static VOID UkeBtUartStopCmds(_In_ PUKE_BT_CTX Ctx)
     UkeSeWrite32(Ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
 }
 
-static NTSTATUS UkeBtUartInitHw(_In_ PUKE_BT_CTX Ctx)
+/* The QUP branch belongs to D0, not to an individual radio start attempt.
+ * The level interrupt must still be disconnected when its clock first runs. */
+static NTSTATUS UkeBtPrepareUartD0(_In_ PUKE_BT_CTX Ctx)
 {
     ULONG i;
-    BOOLEAN ready = FALSE;
     NTSTATUS st;
 
-    /* 1. Vote WRAP1 + SE2 GCC clocks via uke-soc-arb */
+    NT_ASSERT(!Ctx->ClocksReady);
     st = UkeArbClkVoteByGccOffset(&Ctx->Arb, Ctx->HwCfg.WrapVoteRegOffset, Ctx->HwCfg.WrapVoteMask, TRUE);
     if (!NT_SUCCESS(st)) {
         return st;
     }
+    Ctx->WrapClocksVoted = TRUE;
     for (i = 0U; i < 200U; ++i) {
         uke_u32 seCbcr   = UkePageRd32(Ctx->GccHaltPage, Ctx->HwCfg.SeBranchHaltOffset);
         uke_u32 coreCbcr = UkePageRd32(Ctx->GccWrapPage, Ctx->WrapSpec.CoreCbcrOffset);
@@ -564,22 +622,34 @@ static NTSTATUS UkeBtUartInitHw(_In_ PUKE_BT_CTX Ctx)
             UkeUartIsBranchClockReady(c2xCbcr, UKE_FALSE) &&
             UkeUartIsBranchClockReady(mahb, UKE_TRUE) &&
             UkeUartIsBranchClockReady(sahb, UKE_TRUE)) {
-            ready = TRUE;
-            break;
+            Ctx->EntrySeIrqEn = UkeSeRead32(Ctx, UKE_SE_IRQ_EN);
+            Ctx->EntryMPending = UkeSeRead32(Ctx, UKE_GENI_M_IRQ_STATUS) & UkeSeRead32(Ctx, UKE_GENI_M_IRQ_EN);
+            Ctx->EntrySPending = UkeSeRead32(Ctx, UKE_GENI_S_IRQ_STATUS) & UkeSeRead32(Ctx, UKE_GENI_S_IRQ_EN);
+            if (!UkeBtQuiesceUartIrqs(&g_UkeBtRxIo, Ctx)) {
+                return STATUS_DEVICE_HARDWARE_ERROR;
+            }
+            Ctx->ClocksReady = TRUE;
+            ++Ctx->D0Entries;
+            return STATUS_SUCCESS;
         }
         KeStallExecutionProcessor(50U);
     }
-    if (!ready) {
-        return STATUS_IO_TIMEOUT;
-    }
+    return STATUS_IO_TIMEOUT;
+}
 
-    /* 2. Configure TLMM GPIO 40..43 for QUP1 SE2 4-wire UART (CTS/RTS/TX/RX) per DTS qupv3_se10_* */
+static NTSTATUS UkeBtUartInitHw(_In_ PUKE_BT_CTX Ctx)
+{
+    NTSTATUS st;
+    NT_ASSERT(Ctx->ClocksReady);
+    UkeBtUartStopCmds(Ctx);
+
+    /* Configure TLMM GPIO 40..43 for QUP1 SE2 4-wire UART (CTS/RTS/TX/RX) per DTS qupv3_se10_* */
     UkeBtTlmmWritePin(40U, (0U << 6) | (1U << 2) | 0U, FALSE, 0U); /* CTS: func 1, bias-disable */
     UkeBtTlmmWritePin(41U, (0U << 6) | (1U << 2) | 1U, FALSE, 0U); /* RTS: func 1, pull-down */
     UkeBtTlmmWritePin(42U, (0U << 6) | (1U << 2) | 3U, FALSE, 0U); /* TX:  func 1, pull-up */
     UkeBtTlmmWritePin(43U, (0U << 6) | (1U << 2) | 0U, FALSE, 0U); /* RX:  func 1, bias-disable */
 
-    /* 3. Inspect GENI SE hardware & reset into FIFO UART mode */
+    /* Inspect GENI SE hardware & reset into FIFO UART mode */
     Ctx->HwRev = UkeSeRead32(Ctx, UKE_GENI_FW_REVISION_RO);
     Ctx->HwProto = (Ctx->HwRev >> 8U) & 0xFFU;
     UkeBtWriteParamDword(L"BtUartHwRev", Ctx->HwRev);
@@ -594,7 +664,6 @@ static NTSTATUS UkeBtUartInitHw(_In_ PUKE_BT_CTX Ctx)
         if (Ctx->RxFifoWords == 0U) Ctx->RxFifoWords = 16U;
     }
 
-    UkeBtUartStopCmds(Ctx);
     UkeSeWrite32(Ctx, UKE_GENI_FORCE_DEFAULT_REG, 1U);
     UkeBtWriteParamDword(L"BtIoMacroOrig", UkeSeRead32(Ctx, UKE_UART_IO_MACRO_CTRL));
     UkeSeWrite32(Ctx, UKE_GENI_CGC_CTRL, UKE_GENI_CGC_CTRL_DEFAULT);
@@ -644,7 +713,7 @@ static VOID UkeBtAbortTxCmd(_In_ PUKE_BT_CTX Ctx)
     UkeSeWrite32(Ctx, UKE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
 }
 
-static NTSTATUS UkeBtUartWriteSync(_In_ PUKE_BT_CTX Ctx, _In_reads_(Len) const uke_bt_u8 *Buf, _In_ ULONG Len)
+static NTSTATUS UkeBtUartWriteSync(_In_ PUKE_BT_CTX Ctx, _In_reads_(Len) const uke_bt_u8 *Buf, _In_ ULONG Len, _In_ BOOLEAN PowerDown)
 {
     ULONG sent = 0U;
     ULONGLONG deadline;
@@ -654,9 +723,17 @@ static NTSTATUS UkeBtUartWriteSync(_In_ PUKE_BT_CTX Ctx, _In_reads_(Len) const u
         return STATUS_INVALID_PARAMETER;
     }
 
+    if (!PowerDown && InterlockedCompareExchange(&Ctx->RadioInitCancel, 0, 0) != 0) {
+        return STATUS_CANCELLED;
+    }
+
     /* Wait for any prior TX command to finish; abort if wedged */
     deadline = KeQueryInterruptTime() + 2000000ULL; /* 200 ms */
     while ((UkeSeRead32(Ctx, UKE_GENI_STATUS) & UKE_GENI_M_ACTIVE) != 0U) {
+        if (!PowerDown && InterlockedCompareExchange(&Ctx->RadioInitCancel, 0, 0) != 0) {
+            UkeBtAbortTxCmd(Ctx);
+            return STATUS_CANCELLED;
+        }
         if (KeQueryInterruptTime() >= deadline) {
             UkeBtAbortTxCmd(Ctx);
             if ((UkeSeRead32(Ctx, UKE_GENI_STATUS) & UKE_GENI_M_ACTIVE) != 0U) {
@@ -680,6 +757,10 @@ static NTSTATUS UkeBtUartWriteSync(_In_ PUKE_BT_CTX Ctx, _In_reads_(Len) const u
     spins = 0U;
     while (sent < Len) {
         ULONG fifoWords = UkeSeRead32(Ctx, UKE_GENI_TX_FIFO_STATUS) & UKE_FIFO_WC_MASK;
+        if (!PowerDown && InterlockedCompareExchange(&Ctx->RadioInitCancel, 0, 0) != 0) {
+            UkeBtAbortTxCmd(Ctx);
+            return STATUS_CANCELLED;
+        }
         if (fifoWords < Ctx->TxFifoWords) {
             ULONG avail = Ctx->TxFifoWords - fifoWords;
             while (avail > 0U && sent < Len) {
@@ -706,6 +787,10 @@ static NTSTATUS UkeBtUartWriteSync(_In_ PUKE_BT_CTX Ctx, _In_reads_(Len) const u
 
     spins = 0U;
     while ((UkeSeRead32(Ctx, UKE_GENI_M_IRQ_STATUS) & UKE_M_IRQ_CMD_DONE) == 0U) {
+        if (!PowerDown && InterlockedCompareExchange(&Ctx->RadioInitCancel, 0, 0) != 0) {
+            UkeBtAbortTxCmd(Ctx);
+            return STATUS_CANCELLED;
+        }
         if ((UkeSeRead32(Ctx, UKE_GENI_STATUS) & UKE_GENI_M_ACTIVE) == 0U) {
             break;
         }
@@ -735,7 +820,7 @@ static NTSTATUS UkeBtSendIbsByteIgnoreCts(_In_ PUKE_BT_CTX Ctx, _In_ uke_bt_u8 B
     }
     origTxCfg = UkeSeRead32(Ctx, UKE_UART_TX_TRANS_CFG);
     UkeSeWrite32(Ctx, UKE_UART_TX_TRANS_CFG, origTxCfg | UKE_UART_TX_CTS_MASK);
-    st = UkeBtUartWriteSync(Ctx, &ByteVal, 1U);
+    st = UkeBtUartWriteSync(Ctx, &ByteVal, 1U, FALSE);
     UkeSeWrite32(Ctx, UKE_UART_TX_TRANS_CFG, origTxCfg);
     return st;
 }
@@ -814,21 +899,32 @@ static VOID UkeBtStageRx(_In_ PUKE_BT_CTX Ctx, ULONG Sources)
 static BOOLEAN UkeBtEvtRxIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageId)
 {
     PUKE_BT_CTX ctx = UkeBtGetCtx(WdfInterruptGetDevice(Interrupt));
-    ULONG source;
+    BOOLEAN receive = ctx->RxIrqLive != 0 && ctx->RxRecoveryPending == 0 && ctx->RxPollFallback == 0;
+    uke_bt_u32 source;
+    UKE_BT_IRQ_ACTION action;
     UNREFERENCED_PARAMETER(MessageId);
 
+    NT_ASSERT(ctx->ClocksReady);
     InterlockedIncrement(&ctx->RxIsrEntries);
-    if (ctx->RxIrqLive == 0 || ctx->RxRecoveryPending != 0 || ctx->RxPollFallback != 0) {
+    action = UkeBtUartClaimIrq(&g_UkeBtRxIo, ctx, receive, &source);
+    if (action == UkeBtIrqNotPending) {
         InterlockedIncrement(&ctx->RxIsrFalseCount);
         return FALSE;
     }
-    source = UkeSeRead32(ctx, UKE_GENI_S_IRQ_STATUS) & UkeSeRead32(ctx, UKE_GENI_S_IRQ_EN);
-    if ((source & UKE_BT_RX_IRQ_MASK) == 0U) {
-        InterlockedIncrement(&ctx->RxIsrFalseCount);
-        return FALSE;
+    if (action == UkeBtIrqReceive) {
+        InterlockedIncrement(&ctx->RxIrqCount);
+        UkeBtStageRx(ctx, source);
+    } else {
+        if (action == UkeBtIrqMaskFailed) {
+            InterlockedIncrement(&ctx->RxMaskFailures);
+        } else {
+            InterlockedIncrement(&ctx->RxUnexpectedMasks);
+        }
+        if (!receive) {
+            return TRUE;
+        }
+        InterlockedExchange(&ctx->RxIrqMasked, 1);
     }
-    InterlockedIncrement(&ctx->RxIrqCount);
-    UkeBtStageRx(ctx, source);
     if (ctx->RxIrqMasked != 0) {
         /* TX and watchdog continuations must leave the line masked until the DPC. */
         InterlockedExchange(&ctx->RxRearmAfterDpc, 1);
@@ -847,31 +943,57 @@ static VOID UkeBtEvtRxDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT Device)
     }
 }
 
-static NTSTATUS UkeBtEvtRxEnable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE Device)
+/* Called under the interrupt lock after staging. TX is polled and the DMA
+ * routes are unused. A parked sequencer stays isolated through recovery. */
+static VOID UkeBtRouteRxLocked(_In_ PUKE_BT_CTX Ctx)
 {
-    PUKE_BT_CTX ctx = UkeBtGetCtx(Device);
+    ULONG route = Ctx->RxPollFallback == 0 && Ctx->RxRecoveryPending == 0 ?
+                  UKE_SE_IRQ_EN_S_ONLY : 0U;
+    NT_ASSERT(Ctx->RxIrqLive != 0);
+    UkeSeWrite32(Ctx, UKE_SE_IRQ_EN, route);
+    (void)UkeSeRead32(Ctx, UKE_SE_IRQ_EN);
+}
+
+static BOOLEAN UkeBtArmRxSync(_In_ WDFINTERRUPT Interrupt, _In_ WDFCONTEXT Context)
+{
+    PUKE_BT_CTX ctx = (PUKE_BT_CTX)Context;
     UNREFERENCED_PARAMETER(Interrupt);
-    if (ctx->RadioReady != 0) {
+    if (ctx->DeviceReady != 0 && ctx->ClocksReady &&
+        InterlockedCompareExchange(&ctx->RadioInitCancel, 0, 0) == 0) {
         ULONG source = UkeSeRead32(ctx, UKE_GENI_S_IRQ_STATUS);
         InterlockedExchange(&ctx->RxIrqLive, 1);
         UkeBtStageRx(ctx, source);
-        /* TX is polled and the DMA routes are unused. */
-        UkeSeWrite32(ctx, UKE_SE_IRQ_EN, ctx->RxPollFallback == 0 ? UKE_SE_IRQ_EN_S_ONLY : 0U);
-        (void)UkeSeRead32(ctx, UKE_SE_IRQ_EN);
+        UkeBtRouteRxLocked(ctx);
+    }
+    return TRUE;
+}
+
+static NTSTATUS UkeBtEvtRxEnable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE Device)
+{
+    PUKE_BT_CTX ctx = UkeBtGetCtx(Device);
+    NT_ASSERT(ctx->ClocksReady);
+    if (ctx->RadioReady != 0) {
+        (void)UkeBtArmRxSync(Interrupt, ctx);
     }
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN UkeBtDisarmRxSync(_In_ WDFINTERRUPT Interrupt, _In_ WDFCONTEXT Context)
+{
+    PUKE_BT_CTX ctx = (PUKE_BT_CTX)Context;
+    UNREFERENCED_PARAMETER(Interrupt);
+    NT_ASSERT(ctx->ClocksReady);
+    InterlockedExchange(&ctx->RxIrqLive, 0);
+    if (!UkeBtQuiesceUartIrqs(&g_UkeBtRxIo, ctx)) {
+        InterlockedIncrement(&ctx->RxMaskFailures);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static NTSTATUS UkeBtEvtRxDisable(_In_ WDFINTERRUPT Interrupt, _In_ WDFDEVICE Device)
 {
-    PUKE_BT_CTX ctx = UkeBtGetCtx(Device);
-    UNREFERENCED_PARAMETER(Interrupt);
-    InterlockedExchange(&ctx->RxIrqLive, 0);
-    if (ctx->SeBase != NULL) {
-        UkeBtRxMaskIrq(&g_UkeBtRxIo, ctx);
-        UkeSeWrite32(ctx, UKE_SE_IRQ_EN, 0U);
-    }
-    return STATUS_SUCCESS;
+    return UkeBtDisarmRxSync(Interrupt, UkeBtGetCtx(Device)) ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
 }
 
 typedef struct _UKE_BT_RX_CONTINUATION {
@@ -924,12 +1046,15 @@ static BOOLEAN UkeBtContinueRx(_In_ WDFINTERRUPT Interrupt, _In_ WDFCONTEXT Cont
     if (ctx->RxRecoveryPending == 0 && UkeBtRxNeedsService(&snapshot, ctx->RxIrqMasked != 0, armIrq)) {
         UkeBtStageRx(ctx, snapshot.SIrqStatus);
     }
-    if (ctx->RxPollFallback == 0 && (snapshot.SeIrqEn & UKE_SE_IRQ_EN_S_ONLY) == 0U) {
+    if (ctx->RxPollFallback != 0 || ctx->RxRecoveryPending != 0) {
+        if (snapshot.SeIrqEn != 0U) {
+            UkeBtRouteRxLocked(ctx);
+        }
+    } else if (armIrq && snapshot.SeIrqEn != UKE_SE_IRQ_EN_S_ONLY) {
         ctx->LastRxSnapshot = snapshot;
         ctx->RxFaultRecorded = TRUE;
         continuation->DiagChanged = TRUE;
-        UkeSeWrite32(ctx, UKE_SE_IRQ_EN, UKE_SE_IRQ_EN_S_ONLY);
-        (void)UkeSeRead32(ctx, UKE_SE_IRQ_EN);
+        UkeBtRouteRxLocked(ctx);
     }
     if (ctx->RxRecoveryPending != 0 && ctx->RxPollFallback == 0) {
         if (!ctx->RxFaultRecorded ||
@@ -949,6 +1074,7 @@ static BOOLEAN UkeBtFinishRxRecovery(_In_ WDFINTERRUPT Interrupt, _In_ WDFCONTEX
     UNREFERENCED_PARAMETER(Interrupt);
     InterlockedExchange(&ctx->RxRecoveryPending, 0);
     UkeBtStageRx(ctx, UkeSeRead32(ctx, UKE_GENI_S_IRQ_STATUS));
+    UkeBtRouteRxLocked(ctx);
     return TRUE;
 }
 
@@ -980,12 +1106,23 @@ static void UkeBtOnH4Packet(void *Context, uke_bt_u8 PktType, const uke_bt_u8 *P
     }
 
     if (ctx->SyncWaitActive) {
-        if (PktType == UKE_BT_H4_EVT && !ctx->SyncGotEvt && PayloadLen <= sizeof(ctx->SyncEvtBuf)) {
-            RtlCopyMemory(ctx->SyncEvtBuf, Payload, PayloadLen);
-            ctx->SyncEvtLen = PayloadLen;
-            ctx->SyncGotEvt = TRUE;
+        if (PktType == UKE_BT_H4_EVT && ctx->SyncOpcode != 0U &&
+            ctx->SyncReply == UkeBtReplyPending) {
+            ctx->SyncReply = UkeBtMatchReply(ctx->SyncOpcode, ctx->SyncEdlCommand, Payload, PayloadLen);
+            if (ctx->SyncReply == UkeBtReplySuccess) {
+                /* H4 event length is one octet, plus the two header octets. */
+                NT_ASSERT(PayloadLen <= sizeof(ctx->SyncEvtBuf));
+                RtlCopyMemory(ctx->SyncEvtBuf, Payload, PayloadLen);
+                ctx->SyncEvtLen = PayloadLen;
+            } else if (ctx->SyncReply == UkeBtReplyPending) {
+                ++ctx->UnmatchedReplies;
+            }
         }
         return;
+    }
+
+    if (PktType == UKE_BT_H4_EVT) {
+        UkeBtRecordReply(&ctx->Startup, Payload, PayloadLen);
     }
 
     /* Enqueue ONLY here -- NEVER complete WDFREQUEST while TxLock is held! */
@@ -998,6 +1135,12 @@ static int UkeBtIrqRxPending(_In_ PUKE_BT_CTX Ctx)
 {
     return UkeBtRxWorkPending((ULONG)Ctx->RxRead, (ULONG)Ctx->RxWrite,
                               Ctx->RxIrqMasked != 0, Ctx->RxIrqLive != 0);
+}
+
+/* Synchronous startup exchanges consume RX before the radio is published. */
+static __inline int UkeBtRxAllowed(_In_ PUKE_BT_CTX Ctx)
+{
+    return Ctx->DeviceReady != 0 && (Ctx->RadioReady != 0 || Ctx->SyncWaitActive);
 }
 
 static VOID UkeBtRecoverRx(_In_ PUKE_BT_CTX Ctx)
@@ -1016,11 +1159,16 @@ static VOID UkeBtRecoverRx(_In_ PUKE_BT_CTX Ctx)
         /* RX data loss can hide a SLEEP_IND on a link that uses IBS. */
         Ctx->Ibs.HostTx = UkeBtIbsHostAsleep;
     }
-    if (UkeBtReady(Ctx) && UkeBtRxStartSequencer(&g_UkeBtRxIo, Ctx) && UkeBtReady(Ctx)) {
-        (void)WdfInterruptSynchronize(Ctx->RxInterrupt, UkeBtFinishRxRecovery, Ctx);
-        if (Ctx->RxRecoveryPending == 0) {
-            InterlockedIncrement(&Ctx->RxSeqRecoveries);
-        }
+    if (!UkeBtRxAllowed(Ctx) || !UkeBtRxStartSequencer(&g_UkeBtRxIo, Ctx)) {
+        return;
+    }
+    /* D0 exit can revoke RX while the sequencer waits for S_ACTIVE. */
+    if (!UkeBtRxAllowed(Ctx)) {
+        return;
+    }
+    (void)WdfInterruptSynchronize(Ctx->RxInterrupt, UkeBtFinishRxRecovery, Ctx);
+    if (Ctx->RxRecoveryPending == 0) {
+        InterlockedIncrement(&Ctx->RxSeqRecoveries);
     }
 }
 
@@ -1037,7 +1185,7 @@ static uke_bt_u32 UkeBtDrainIrqRxBatch(void *Context, int *Pending)
     UKE_BT_RX_CONTINUATION *continuation = (UKE_BT_RX_CONTINUATION *)Context;
     PUKE_BT_CTX ctx = continuation->Ctx;
     *Pending = 0;
-    if (!UkeBtReady(ctx) || ctx->RxIrqLive == 0) {
+    if (!UkeBtRxAllowed(ctx) || ctx->RxIrqLive == 0) {
         return 0U;
     }
 
@@ -1142,62 +1290,63 @@ static NTSTATUS UkeBtSendCmdWaitEvt(
     _In_ PUKE_BT_CTX Ctx,
     _In_reads_(CmdLen) const uke_bt_u8 *CmdWire,
     _In_ ULONG CmdLen,
-    _In_ ULONG TimeoutMs,
-    _Out_writes_bytes_to_opt_(OutEvtCap, *OutEvtLen) uke_bt_u8 *OutEvt,
-    _In_ ULONG OutEvtCap,
-    _Out_opt_ ULONG *OutEvtLen
+    _In_ ULONG TimeoutMs
 )
 {
     NTSTATUS st;
     ULONGLONG deadline;
+    ULONG spins = 0U;
+    USHORT opcode;
 
-    if (OutEvtLen != NULL) {
-        *OutEvtLen = 0U;
+    if (CmdLen < 4U || CmdWire[0] != UKE_BT_H4_CMD || CmdWire[3] + 4U != CmdLen) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    opcode = (USHORT)(CmdWire[1] | ((USHORT)CmdWire[2] << 8));
+    if (opcode == UKE_BT_OP_QCA_EDL && CmdLen < 5U) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (InterlockedCompareExchange(&Ctx->RadioInitCancel, 0, 0) != 0) {
+        return STATUS_CANCELLED;
     }
 
-    /* Drain any stray RX before sending */
+    /* The radio worker is the only RX consumer until RadioReady. Drain stale
+     * events with capture disarmed, but continue the Qualcomm IBS handshake. */
     Ctx->SyncWaitActive = TRUE;
-    Ctx->SyncGotEvt = FALSE;
+    Ctx->SyncOpcode = 0U;
+    Ctx->SyncReply = UkeBtReplyPending;
     Ctx->SyncEvtLen = 0U;
     (void)UkeBtUartDrainRx(Ctx);
-    Ctx->SyncGotEvt = FALSE;
-    Ctx->SyncEvtLen = 0U;
+    Ctx->SyncEdlCommand = (opcode == UKE_BT_OP_QCA_EDL) ? CmdWire[4] : 0U;
+    Ctx->SyncOpcode = opcode;
 
-    st = UkeBtUartWriteSync(Ctx, CmdWire, CmdLen);
-    if (!NT_SUCCESS(st)) {
-        Ctx->SyncWaitActive = FALSE;
-        return st;
-    }
-
+    st = UkeBtUartWriteSync(Ctx, CmdWire, CmdLen, FALSE);
     deadline = KeQueryInterruptTime() + ((ULONGLONG)TimeoutMs * 10000ULL);
-    {
-        ULONG spins = 0U;
-        while (!Ctx->SyncGotEvt) {
-            (void)UkeBtUartDrainRx(Ctx);
-            if (Ctx->SyncGotEvt) {
-                break;
-            }
-            if (KeQueryInterruptTime() >= deadline) {
-                Ctx->SyncWaitActive = FALSE;
-                return STATUS_IO_TIMEOUT;
-            }
-            if (spins < 200U || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-                KeStallExecutionProcessor(10U);
-                spins++;
-            } else {
-                UkeBtSleepMs(1U);
-            }
+    while (NT_SUCCESS(st)) {
+        if (InterlockedCompareExchange(&Ctx->RadioInitCancel, 0, 0) != 0) {
+            st = STATUS_CANCELLED;
+            break;
+        }
+        (void)UkeBtUartDrainRx(Ctx);
+        if (Ctx->SyncReply != UkeBtReplyPending) {
+            st = (Ctx->SyncReply == UkeBtReplySuccess) ? STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
+            break;
+        }
+        if (KeQueryInterruptTime() >= deadline) {
+            st = STATUS_IO_TIMEOUT;
+            break;
+        }
+        if (spins++ < 200U) {
+            KeStallExecutionProcessor(10U);
+        } else {
+            UkeBtSleepMs(1U);
         }
     }
-
-    if (OutEvt != NULL && OutEvtCap >= Ctx->SyncEvtLen) {
-        RtlCopyMemory(OutEvt, Ctx->SyncEvtBuf, Ctx->SyncEvtLen);
-    }
-    if (OutEvtLen != NULL) {
-        *OutEvtLen = Ctx->SyncEvtLen;
-    }
     Ctx->SyncWaitActive = FALSE;
-    return STATUS_SUCCESS;
+    if (!NT_SUCCESS(st) && st != STATUS_CANCELLED) {
+        UkeBtWriteParamDword(L"BtInitFailedOpcode", opcode);
+        UkeBtWriteParamDword(L"BtInitFailedEdlCommand", Ctx->SyncEdlCommand);
+    }
+    return st;
 }
 
 static NTSTATUS UkeBtLoadFile(_In_ PCWSTR Path, _Outptr_result_bytebuffer_(*OutLen) uke_bt_u8 **OutBuf, _Out_ ULONG *OutLen)
@@ -1246,6 +1395,58 @@ static NTSTATUS UkeBtLoadFile(_In_ PCWSTR Path, _Outptr_result_bytebuffer_(*OutL
     return STATUS_SUCCESS;
 }
 
+static VOID UkeBtFreeCachedFirmware(_In_ PUKE_BT_CTX Ctx)
+{
+    if (Ctx->CachedFwBuf != NULL) {
+        ExFreePoolWithTag(Ctx->CachedFwBuf, UKE_BT_POOL_TAG);
+        Ctx->CachedFwBuf = NULL;
+        Ctx->CachedFwLen = 0U;
+        Ctx->CachedFwDlMode = UKE_BT_DL_MODE_NONE;
+    }
+    if (Ctx->CachedNvmBuf != NULL) {
+        ExFreePoolWithTag(Ctx->CachedNvmBuf, UKE_BT_POOL_TAG);
+        Ctx->CachedNvmBuf = NULL;
+        Ctx->CachedNvmLen = 0U;
+    }
+}
+
+static NTSTATUS UkeBtEnsureFirmwareCached(_In_ PUKE_BT_CTX Ctx)
+{
+    NTSTATUS st;
+    if (Ctx->CachedFwBuf == NULL) {
+        uke_bt_u8 *fwBuf = NULL;
+        ULONG fwLen = 0U;
+        uke_bt_u8 isElf = 0U;
+        uke_bt_u8 dlMode = UKE_BT_DL_MODE_NONE;
+
+        st = UkeBtLoadFile(L"\\SystemRoot\\System32\\drivers\\msbtfw12.mbn", &fwBuf, &fwLen);
+        if (!NT_SUCCESS(st)) {
+            st = UkeBtLoadFile(L"\\SystemRoot\\System32\\drivers\\msbtfw12.tlv", &fwBuf, &fwLen);
+        }
+        if (!NT_SUCCESS(st) || fwBuf == NULL) {
+            return NT_SUCCESS(st) ? STATUS_UNSUCCESSFUL : st;
+        }
+        if (!UkeBtInspectRampatch(fwBuf, fwLen, &isElf, &dlMode)) {
+            ExFreePoolWithTag(fwBuf, UKE_BT_POOL_TAG);
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+        Ctx->CachedFwBuf = fwBuf;
+        Ctx->CachedFwLen = fwLen;
+        Ctx->CachedFwDlMode = dlMode;
+    }
+    if (Ctx->CachedNvmBuf == NULL) {
+        uke_bt_u8 *nvmBuf = NULL;
+        ULONG nvmLen = 0U;
+        st = UkeBtLoadFile(L"\\SystemRoot\\System32\\drivers\\msnv12.bin", &nvmBuf, &nvmLen);
+        if (!NT_SUCCESS(st) || nvmBuf == NULL) {
+            return NT_SUCCESS(st) ? STATUS_UNSUCCESSFUL : st;
+        }
+        Ctx->CachedNvmBuf = nvmBuf;
+        Ctx->CachedNvmLen = nvmLen;
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS UkeBtDownloadBlob(
     _In_ PUKE_BT_CTX Ctx,
     _In_reads_(BlobLen) const uke_bt_u8 *Blob,
@@ -1258,8 +1459,6 @@ static NTSTATUS UkeBtDownloadBlob(
     const uke_bt_u8 *p = Blob;
     ULONG chunks = 0U;
     uke_bt_u8 wire[260];
-    uke_bt_u8 evt[64];
-    ULONG evtLen = 0U;
 
     *OutChunks = 0U;
     while (remain > 0U) {
@@ -1269,27 +1468,16 @@ static NTSTATUS UkeBtDownloadBlob(
         BOOLEAN skipAck = (!isLast && (DlMode == UKE_BT_DL_MODE_SKIP_VSE_CC || DlMode == UKE_BT_DL_MODE_SKIP_VSE));
         NTSTATUS st;
 
+        if (InterlockedCompareExchange(&Ctx->RadioInitCancel, 0, 0) != 0) {
+            return STATUS_CANCELLED;
+        }
         if (wlen == 0U) {
             return STATUS_INVALID_PARAMETER;
         }
-        if (skipAck) {
-            st = UkeBtUartWriteSync(Ctx, wire, wlen);
-            if (!NT_SUCCESS(st)) {
-                return st;
-            }
-        } else {
-            st = UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 2000U, evt, sizeof(evt), &evtLen);
-            if (!NT_SUCCESS(st)) {
-                return st;
-            }
-            {
-                const uke_bt_u8 *ret = NULL;
-                uke_bt_u32 retLen = 0U;
-                if (!UkeBtParseCmdComplete(evt, evtLen, UKE_BT_OP_QCA_EDL, &ret, &retLen) ||
-                    retLen < 2U || ret[0] != 0x00U) {
-                    return STATUS_DEVICE_PROTOCOL_ERROR;
-                }
-            }
+        st = skipAck ? UkeBtUartWriteSync(Ctx, wire, wlen, FALSE) :
+                       UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 2000U);
+        if (!NT_SUCCESS(st)) {
+            return st;
         }
         p += seg;
         remain -= seg;
@@ -1302,20 +1490,18 @@ static NTSTATUS UkeBtDownloadBlob(
 static NTSTATUS UkeBtInitializeRadio(_In_ PUKE_BT_CTX Ctx)
 {
     uke_bt_u8 wire[32];
-    uke_bt_u8 evt[260];
-    ULONG evtLen = 0U;
     uke_bt_u32 wlen;
     UKE_BT_SOC_VER ver;
     uke_u32 operBaud;
     uke_bt_u8 qcaBaudCode = UKE_BT_QCA_BAUD_115200;
-    uke_bt_u8 *fwBuf = NULL;
-    ULONG fwLen = 0U;
-    uke_bt_u8 *nvmBuf = NULL;
-    ULONG nvmLen = 0U;
-    uke_bt_u8 isElf = 0U;
-    uke_bt_u8 dlMode = UKE_BT_DL_MODE_NONE;
+    uke_bt_u8 *nvmWorkBuf = NULL;
     NTSTATUS st;
 
+    if (InterlockedCompareExchange(&Ctx->RadioInitCancel, 0, 0) != 0) {
+        return STATUS_CANCELLED;
+    }
+
+    ++Ctx->InitAttempts;
     Ctx->Ibs.HostTx = UkeBtIbsHostAwake;
     Ctx->Ibs.PeerTxAwake = FALSE;
     Ctx->InitStep = 1U;
@@ -1341,10 +1527,14 @@ static NTSTATUS UkeBtInitializeRadio(_In_ PUKE_BT_CTX Ctx)
     UkeBtTlmmWritePin(UKE_BT_GPIO_SW_CTRL, 0U, FALSE, 0U);
     Ctx->SwCtrlBefore = UkeBtTlmmReadPinIn(UKE_BT_GPIO_SW_CTRL);
     UkeBtTlmmWritePin(UKE_BT_GPIO_BT_EN, (1U << 9), TRUE, 0U);
-    UkeBtSleepMs(50U);
+    if (!UkeBtSleepCancelableMs(Ctx, 50U)) {
+        return STATUS_CANCELLED;
+    }
     UkeBtWriteParamDword(L"BtSwCtrlLow", UkeBtTlmmReadPinIn(UKE_BT_GPIO_SW_CTRL));
     UkeBtTlmmWritePin(UKE_BT_GPIO_BT_EN, (1U << 9), TRUE, 1U);
-    UkeBtSleepMs(150U);
+    if (!UkeBtSleepCancelableMs(Ctx, 150U)) {
+        return STATUS_CANCELLED;
+    }
     Ctx->SwCtrlAfter = UkeBtTlmmReadPinIn(UKE_BT_GPIO_SW_CTRL);
     UkeBtWriteParamDword(L"BtGpio156CfgAfter", UkeBtTlmmReadPinReg(UKE_BT_GPIO_BT_EN, 0U));
     UkeBtWriteParamDword(L"BtGpio156IoAfter", UkeBtTlmmReadPinReg(UKE_BT_GPIO_BT_EN, 1U));
@@ -1356,6 +1546,15 @@ static NTSTATUS UkeBtInitializeRadio(_In_ PUKE_BT_CTX Ctx)
     Ctx->InitStep = 4U;
     UkeBtWriteParamDword(L"BtInitStep", Ctx->InitStep);
 
+    /* Clear any UART break/framing glitch from BT_EN power-cycling, then arm RX IRQ for Step 4+. */
+    UkeSeWrite32(Ctx, UKE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+    if ((UkeSeRead32(Ctx, UKE_GENI_STATUS) & UKE_GENI_S_ACTIVE) == 0U) {
+        (void)UkeBtRxStartSequencer(&g_UkeBtRxIo, Ctx);
+    }
+    if (Ctx->RxInterrupt != NULL) {
+        (void)WdfInterruptSynchronize(Ctx->RxInterrupt, UkeBtArmRxSync, Ctx);
+    }
+
     /* 4. Read WCN6750 SoC version via EDL_PATCH_VER_REQ (retry up to 3x) */
     UkeBtH4ParserInit(&Ctx->H4Parser);
     wlen = UkeBtBuildEdlVerReq(wire, sizeof(wire));
@@ -1363,11 +1562,13 @@ static NTSTATUS UkeBtInitializeRadio(_In_ PUKE_BT_CTX Ctx)
         ULONG attempt;
         st = STATUS_IO_TIMEOUT;
         for (attempt = 0U; attempt < 3U; ++attempt) {
-            st = UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U, evt, sizeof(evt), &evtLen);
-            if (NT_SUCCESS(st)) {
+            st = UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U);
+            if (st != STATUS_IO_TIMEOUT || attempt == 2U) {
                 break;
             }
-            UkeBtSleepMs(100U);
+            if (!UkeBtSleepCancelableMs(Ctx, 100U)) {
+                return STATUS_CANCELLED;
+            }
         }
     }
     if (!NT_SUCCESS(st)) {
@@ -1381,7 +1582,7 @@ static NTSTATUS UkeBtInitializeRadio(_In_ PUKE_BT_CTX Ctx)
         return st;
     }
     RtlZeroMemory(&ver, sizeof(ver));
-    if (!UkeBtParseSocVersionResp(evt, evtLen, &ver)) {
+    if (!UkeBtParseSocVersionResp(Ctx->SyncEvtBuf, Ctx->SyncEvtLen, &ver)) {
         Ctx->LastError = (ULONG)STATUS_DEVICE_PROTOCOL_ERROR;
         UkeBtWriteParamDword(L"BtLastError", Ctx->LastError);
         return STATUS_DEVICE_PROTOCOL_ERROR;
@@ -1408,7 +1609,7 @@ static NTSTATUS UkeBtInitializeRadio(_In_ PUKE_BT_CTX Ctx)
         UkeSeWrite32(Ctx, UKE_UART_MANUAL_RFR, UKE_UART_RFR_DEASSERT);
         UkeSeWrite32(Ctx, UKE_UART_TX_TRANS_CFG, UKE_UART_TX_CTS_MASK);
         wlen = UkeBtBuildSetBaudCmd(qcaBaudCode, wire, sizeof(wire));
-        st = UkeBtUartWriteSync(Ctx, wire, wlen);
+        st = UkeBtUartWriteSync(Ctx, wire, wlen, FALSE);
         if (!NT_SUCCESS(st)) {
             Ctx->LastError = (ULONG)st;
             UkeBtWriteParamDword(L"BtLastError", Ctx->LastError);
@@ -1430,7 +1631,7 @@ static NTSTATUS UkeBtInitializeRadio(_In_ PUKE_BT_CTX Ctx)
 
     /* 6. Send WCN6750 EDL_PATCH_CONFIG_CMD */
     wlen = UkeBtBuildPatchConfigCmd(wire, sizeof(wire));
-    st = UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1500U, evt, sizeof(evt), &evtLen);
+    st = UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1500U);
     if (!NT_SUCCESS(st)) {
         Ctx->LastError = (ULONG)st;
         UkeBtWriteParamDword(L"BtLastError", Ctx->LastError);
@@ -1439,53 +1640,46 @@ static NTSTATUS UkeBtInitializeRadio(_In_ PUKE_BT_CTX Ctx)
     Ctx->InitStep = 7U;
     UkeBtWriteParamDword(L"BtInitStep", Ctx->InitStep);
 
-    /* 7. Load & stream msbtfw12.mbn (fallback msbtfw12.tlv) */
-    st = UkeBtLoadFile(L"\\SystemRoot\\System32\\drivers\\msbtfw12.mbn", &fwBuf, &fwLen);
+    /* 7. Stream resident msbtfw12.mbn/tlv firmware (cached in non-paged pool across S4) */
+    st = UkeBtEnsureFirmwareCached(Ctx);
     if (!NT_SUCCESS(st)) {
-        st = UkeBtLoadFile(L"\\SystemRoot\\System32\\drivers\\msbtfw12.tlv", &fwBuf, &fwLen);
-    }
-    if (!NT_SUCCESS(st) || fwBuf == NULL) {
         Ctx->LastError = (ULONG)st;
         UkeBtWriteParamDword(L"BtLastError", Ctx->LastError);
         return st;
     }
-    if (!UkeBtInspectRampatch(fwBuf, fwLen, &isElf, &dlMode)) {
-        ExFreePoolWithTag(fwBuf, UKE_BT_POOL_TAG);
-        Ctx->LastError = (ULONG)STATUS_INVALID_IMAGE_FORMAT;
-        UkeBtWriteParamDword(L"BtLastError", Ctx->LastError);
-        return STATUS_INVALID_IMAGE_FORMAT;
-    }
-    st = UkeBtDownloadBlob(Ctx, fwBuf, fwLen, dlMode, &Ctx->FwChunks);
-    ExFreePoolWithTag(fwBuf, UKE_BT_POOL_TAG);
+    st = UkeBtDownloadBlob(Ctx, Ctx->CachedFwBuf, Ctx->CachedFwLen, Ctx->CachedFwDlMode, &Ctx->FwChunks);
     UkeBtWriteParamDword(L"BtFwChunks", Ctx->FwChunks);
     if (!NT_SUCCESS(st)) {
         Ctx->LastError = (ULONG)st;
         UkeBtWriteParamDword(L"BtLastError", Ctx->LastError);
         return st;
     }
-    UkeBtSleepMs(15U);
+    if (!UkeBtSleepCancelableMs(Ctx, 15U)) {
+        return STATUS_CANCELLED;
+    }
     Ctx->InitStep = 8U;
     UkeBtWriteParamDword(L"BtInitStep", Ctx->InitStep);
 
-    /* 8. Load, patch (baudrate + pure H4 no IBS/deep-sleep), & stream msnv12.bin */
-    st = UkeBtLoadFile(L"\\SystemRoot\\System32\\drivers\\msnv12.bin", &nvmBuf, &nvmLen);
-    if (!NT_SUCCESS(st) || nvmBuf == NULL) {
-        Ctx->LastError = (ULONG)st;
+    /* 8. Patch a temporary copy of resident msnv12.bin & stream to controller */
+    nvmWorkBuf = (uke_bt_u8 *)ExAllocatePool2(POOL_FLAG_NON_PAGED, Ctx->CachedNvmLen, UKE_BT_POOL_TAG);
+    if (nvmWorkBuf == NULL) {
+        Ctx->LastError = (ULONG)STATUS_INSUFFICIENT_RESOURCES;
         UkeBtWriteParamDword(L"BtLastError", Ctx->LastError);
-        return st;
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    RtlCopyMemory(nvmWorkBuf, Ctx->CachedNvmBuf, Ctx->CachedNvmLen);
     {
         uke_bt_u8 nvmBd[6] = { 0 };
         uke_bt_u32 patched = 0U;
-        if (!UkeBtPatchNvmBuffer(nvmBuf, nvmLen, qcaBaudCode, 1, nvmBd, &patched)) {
-            ExFreePoolWithTag(nvmBuf, UKE_BT_POOL_TAG);
+        if (!UkeBtPatchNvmBuffer(nvmWorkBuf, Ctx->CachedNvmLen, qcaBaudCode, 1, nvmBd, &patched)) {
+            ExFreePoolWithTag(nvmWorkBuf, UKE_BT_POOL_TAG);
             Ctx->LastError = (ULONG)STATUS_INVALID_IMAGE_FORMAT;
             UkeBtWriteParamDword(L"BtLastError", Ctx->LastError);
             return STATUS_INVALID_IMAGE_FORMAT;
         }
     }
-    st = UkeBtDownloadBlob(Ctx, nvmBuf, nvmLen, UKE_BT_DL_MODE_NONE, &Ctx->NvmChunks);
-    ExFreePoolWithTag(nvmBuf, UKE_BT_POOL_TAG);
+    st = UkeBtDownloadBlob(Ctx, nvmWorkBuf, Ctx->CachedNvmLen, UKE_BT_DL_MODE_NONE, &Ctx->NvmChunks);
+    ExFreePoolWithTag(nvmWorkBuf, UKE_BT_POOL_TAG);
     UkeBtWriteParamDword(L"BtNvmChunks", Ctx->NvmChunks);
     if (!NT_SUCCESS(st)) {
         Ctx->LastError = (ULONG)st;
@@ -1495,37 +1689,42 @@ static NTSTATUS UkeBtInitializeRadio(_In_ PUKE_BT_CTX Ctx)
     Ctx->InitStep = 9U;
     UkeBtWriteParamDword(L"BtInitStep", Ctx->InitStep);
 
-    /* 9. Disable SoC logging, run HCI_RESET, read build info, set locally-administered BD_ADDR */
+    /* 9. Commit a stable controller identity and verify the dual-mode radio
+     * before BthMini can issue its own Reset and capability discovery. */
     wlen = UkeBtBuildDisableLogCmd(wire, sizeof(wire));
-    (void)UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U, evt, sizeof(evt), &evtLen);
-
-    wlen = UkeBtBuildHciResetCmd(wire, sizeof(wire));
-    st = UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1500U, evt, sizeof(evt), &evtLen);
+    st = UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U);
     if (!NT_SUCCESS(st)) {
-        Ctx->LastError = (ULONG)st;
-        UkeBtWriteParamDword(L"BtLastError", Ctx->LastError);
+        return st;
+    }
+    wlen = UkeBtBuildHciResetCmd(wire, sizeof(wire));
+    st = UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1500U);
+    if (!NT_SUCCESS(st)) {
         return st;
     }
     {
-        const uke_bt_u8 *ret = NULL;
-        uke_bt_u32 retLen = 0U;
-        if (!UkeBtParseCmdComplete(evt, evtLen, UKE_BT_OP_HCI_RESET, &ret, &retLen) ||
-            retLen < 1U || ret[0] != 0x00U) {
-            Ctx->LastError = (ULONG)STATUS_DEVICE_PROTOCOL_ERROR;
-            UkeBtWriteParamDword(L"BtLastError", Ctx->LastError);
+        /* Preserve the existing HCI byte order and Windows pairing keys. */
+        static const uke_bt_u8 kBdAddr[6] = { 0x02U, 0x67U, 0x50U, 0x76U, 0x75U, 0x01U };
+        wlen = UkeBtBuildWriteBdAddrCmd(kBdAddr, wire, sizeof(wire));
+        st = UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        wlen = UkeBtBuildHciCmd(UKE_BT_OP_READ_BD_ADDR, NULL, 0U, wire, sizeof(wire));
+        st = UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U);
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        if (!UkeBtVerifyAddress(Ctx->SyncEvtBuf, Ctx->SyncEvtLen, kBdAddr)) {
             return STATUS_DEVICE_PROTOCOL_ERROR;
         }
     }
-
-    wlen = UkeBtBuildGetBuildInfoCmd(wire, sizeof(wire));
-    (void)UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U, evt, sizeof(evt), &evtLen);
-
-    {
-        /* Keep a stable locally-administered unicast BD_ADDR across boots so Windows
-         * BTHPORT pairing keys remain valid and the MSB stays unicast after byte swap. */
-        static const uke_bt_u8 kBdAddr[6] = { 0x02U, 0x67U, 0x50U, 0x76U, 0x75U, 0x01U };
-        wlen = UkeBtBuildWriteBdAddrCmd(kBdAddr, wire, sizeof(wire));
-        (void)UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U, evt, sizeof(evt), &evtLen);
+    wlen = UkeBtBuildHciCmd(UKE_BT_OP_READ_FEATURES, NULL, 0U, wire, sizeof(wire));
+    st = UkeBtSendCmdWaitEvt(Ctx, wire, wlen, 1000U);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+    if (!UkeBtHasLeController(Ctx->SyncEvtBuf, Ctx->SyncEvtLen)) {
+        return STATUS_DEVICE_PROTOCOL_ERROR;
     }
 
     Ctx->InitStep = 10U;
@@ -1554,9 +1753,13 @@ static NTSTATUS UkeBtGetIoctlBuffers(
         NTSTATUS st = WdfRequestRetrieveInputBuffer(Request, InLen, &buf, NULL);
         if (NT_SUCCESS(st) && buf != NULL) {
             *OutInBuf = buf;
-        } else if (irp->RequestorMode == KernelMode && irpSp->Parameters.DeviceIoControl.Type3InputBuffer != NULL) {
+        } else if (irp->RequestorMode == KernelMode &&
+                   irpSp->Parameters.DeviceIoControl.InputBufferLength >= InLen &&
+                   irpSp->Parameters.DeviceIoControl.Type3InputBuffer != NULL) {
             *OutInBuf = irpSp->Parameters.DeviceIoControl.Type3InputBuffer;
-        } else if (irp->RequestorMode == KernelMode && irp->AssociatedIrp.SystemBuffer != NULL) {
+        } else if (irp->RequestorMode == KernelMode &&
+                   irpSp->Parameters.DeviceIoControl.InputBufferLength >= InLen &&
+                   irp->AssociatedIrp.SystemBuffer != NULL) {
             *OutInBuf = irp->AssociatedIrp.SystemBuffer;
         } else {
             return STATUS_INVALID_PARAMETER;
@@ -1568,9 +1771,13 @@ static NTSTATUS UkeBtGetIoctlBuffers(
         NTSTATUS st = WdfRequestRetrieveOutputBuffer(Request, OutLen, &buf, NULL);
         if (NT_SUCCESS(st) && buf != NULL) {
             *OutOutBuf = buf;
-        } else if (irp->RequestorMode == KernelMode && irp->UserBuffer != NULL) {
+        } else if (irp->RequestorMode == KernelMode &&
+                   irpSp->Parameters.DeviceIoControl.OutputBufferLength >= OutLen &&
+                   irp->UserBuffer != NULL) {
             *OutOutBuf = irp->UserBuffer;
-        } else if (irp->RequestorMode == KernelMode && irp->AssociatedIrp.SystemBuffer != NULL) {
+        } else if (irp->RequestorMode == KernelMode &&
+                   irpSp->Parameters.DeviceIoControl.OutputBufferLength >= OutLen &&
+                   irp->AssociatedIrp.SystemBuffer != NULL) {
             *OutOutBuf = irp->AssociatedIrp.SystemBuffer;
         } else {
             return STATUS_INVALID_PARAMETER;
@@ -1592,7 +1799,8 @@ static VOID UkeBtEnqueueRxPacket(
 
     SIZE_T entryBytes = FIELD_OFFSET(UKE_BT_PKT_ENTRY, Payload) + (SIZE_T)PayloadLen;
 
-    if (Payload == NULL || PayloadLen == 0U) {
+    if ((PktType != UKE_BT_H4_EVT && PktType != UKE_BT_H4_ACL) ||
+        Payload == NULL || PayloadLen == 0U || PayloadLen > UKE_BT_MAX_HCI_PKT_LEN) {
         return;
     }
 
@@ -1630,6 +1838,9 @@ static VOID UkeBtDispatchPendingReadsForType(_In_ PUKE_BT_CTX Ctx, _In_ UCHAR Pk
     PLIST_ENTRY listHead = (PktType == UKE_BT_H4_EVT) ? &Ctx->EventList : &Ctx->AclList;
     volatile LONG *listCnt = (PktType == UKE_BT_H4_EVT) ? &Ctx->EventListCount : &Ctx->AclListCount;
 
+    /* Serialize read completions at PASSIVE_LEVEL to preserve strict HCI FIFO order
+     * across RxWorkItem and TxWorkItem without holding TxLock or RxLock. */
+    WdfWaitLockAcquire(Ctx->RxDispatchLock, NULL);
     for (;;) {
         WDFREQUEST req = NULL;
         PUKE_BT_PKT_ENTRY entry = NULL;
@@ -1653,7 +1864,7 @@ static VOID UkeBtDispatchPendingReadsForType(_In_ PUKE_BT_CTX Ctx, _In_ UCHAR Pk
             break;
         }
 
-        /* Complete with ZERO locks held to prevent BthPort re-entrant/PnP deadlock */
+        /* Complete with TxLock/RxLock released to prevent BthPort re-entrant deadlock */
         WDF_REQUEST_PARAMETERS_INIT(&params);
         WdfRequestGetParameters(req, &params);
         st = UkeBtGetIoctlBuffers(req, 0, params.Parameters.DeviceIoControl.OutputBufferLength, NULL, &outBuf);
@@ -1675,10 +1886,13 @@ static VOID UkeBtDispatchPendingReadsForType(_In_ PUKE_BT_CTX Ctx, _In_ UCHAR Pk
             } else {
                 st = STATUS_BUFFER_TOO_SMALL;
             }
+        } else if (NT_SUCCESS(st)) {
+            st = STATUS_INVALID_PARAMETER;
         }
         ExFreePoolWithTag(entry, UKE_BT_POOL_TAG);
         WdfRequestCompleteWithInformation(req, st, info);
     }
+    WdfWaitLockRelease(Ctx->RxDispatchLock);
 }
 
 static VOID UkeBtDispatchPendingReads(_In_ PUKE_BT_CTX Ctx)
@@ -1755,8 +1969,8 @@ static VOID UkeBtProcessWrite(_In_ PUKE_BT_CTX ctx, _In_ WDFREQUEST Request)
     hc = (PBTHX_HCI_READ_WRITE_CONTEXT)inBuf;
     if ((hc->Type != (UCHAR)HciPacketCommand && hc->Type != (UCHAR)HciPacketAclData) ||
         hc->DataLen == 0U ||
-        FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + hc->DataLen > InputBufferLength ||
-        hc->DataLen > UKE_BT_MAX_HCI_PKT_LEN) {
+        hc->DataLen > UKE_BT_MAX_HCI_PKT_LEN ||
+        FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + hc->DataLen > InputBufferLength) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
         return;
     }
@@ -1780,7 +1994,10 @@ static VOID UkeBtProcessWrite(_In_ PUKE_BT_CTX ctx, _In_ WDFREQUEST Request)
         }
         if (NT_SUCCESS(st)) {
             if (UkeBtReady(ctx) && ctx->RxRecoveryPending == 0) {
-                st = UkeBtUartWriteSync(ctx, wire, 1U + hc->DataLen);
+                st = UkeBtUartWriteSync(ctx, wire, 1U + hc->DataLen, FALSE);
+                if (NT_SUCCESS(st) && hc->Type == (UCHAR)HciPacketCommand) {
+                    UkeBtRecordCommand(&ctx->Startup, wire + 1U, hc->DataLen);
+                }
                 /* Drain a fast reply while the UART still has a single consumer. */
                 if (UkeBtReady(ctx)) {
                     (void)UkeBtUartDrainRx(ctx);
@@ -1955,8 +2172,14 @@ static VOID EvtFdoIoDeviceControl(
                 WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
                 return;
             }
+            BOOLEAN hasPending = FALSE;
             WdfSpinLockAcquire(ctx->RxLock);
             st = WdfRequestForwardToIoQueue(Request, targetQ);
+            if (NT_SUCCESS(st)) {
+                hasPending = (ptype == HciPacketEvent)
+                    ? !IsListEmpty(&ctx->EventList)
+                    : !IsListEmpty(&ctx->AclList);
+            }
             WdfSpinLockRelease(ctx->RxLock);
             if (!NT_SUCCESS(st)) {
                 ctx->LastIoctlCode = IoControlCode;
@@ -1964,7 +2187,9 @@ static VOID EvtFdoIoDeviceControl(
                 WdfRequestComplete(Request, st);
                 return;
             }
-            UkeBtDispatchPendingReadsForType(ctx, (UCHAR)ptype);
+            if (hasPending && UkeBtReady(ctx) && ctx->RxWorkItem != NULL) {
+                WdfWorkItemEnqueue(ctx->RxWorkItem);
+            }
         }
         return;
 
@@ -2181,8 +2406,11 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
     UKE_BT_IBS_STATE ibs;
     ULONG syncDrops;
     ULONG ibsIgnored;
+    UKE_BT_STARTUP startup;
+    BOOLEAN writeStartup;
 
-    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+    /* Until publication the init worker owns H4Parser and Ibs without TxLock. */
+    if (!UkeBtReady(ctx)) {
         return;
     }
     if (InterlockedCompareExchange(&ctx->DiagPublishing, 1, 0) != 0) {
@@ -2190,11 +2418,25 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
         return;
     }
     WdfWaitLockAcquire(ctx->TxLock, NULL);
+    writeStartup = ctx->PublishedRecords != ctx->Startup.Count + ctx->Startup.Responses;
+    if (writeStartup) {
+        startup = ctx->Startup;
+        ctx->PublishedRecords = startup.Count + startup.Responses;
+    }
     snapshot = ctx->LastRxSnapshot;
     ibs = ctx->Ibs;
     syncDrops = ctx->H4Parser.SyncDrops;
     ibsIgnored = ctx->H4Parser.IbsIgnored;
     WdfWaitLockRelease(ctx->TxLock);
+    if (writeStartup) {
+        UkeBtWriteParam(L"BtHciStartup", REG_BINARY, &startup, (ULONG)sizeof(startup));
+    }
+    UkeBtWriteParamDword(L"BtD0Entries", ctx->D0Entries);
+    UkeBtWriteParamDword(L"BtEntrySeIrqEn", ctx->EntrySeIrqEn);
+    UkeBtWriteParamDword(L"BtEntryMPending", ctx->EntryMPending);
+    UkeBtWriteParamDword(L"BtEntrySPending", ctx->EntrySPending);
+    UkeBtWriteParamDword(L"BtRxUnexpectedMasks", (ULONG)ctx->RxUnexpectedMasks);
+    UkeBtWriteParamDword(L"BtRxMaskFailures", (ULONG)ctx->RxMaskFailures);
     UkeBtWriteParamDword(L"BtRxInterruptMode", ctx->RxInterrupt != NULL ? 1U : 0U);
     UkeBtWriteParamDword(L"BtTxBytes", (ULONG)ctx->TxBytesTotal);
     UkeBtWriteParamDword(L"BtRxBytes", (ULONG)ctx->RxBytesTotal);
@@ -2319,21 +2561,37 @@ static NTSTATUS EvtDevicePrepareHardware(
         }
     }
 
-
+    /* Best-effort preload of firmware/NVM into non-paged memory during initial boot
+     * so subsequent S4 D3cold -> D0 resumes never require filesystem I/O. */
+    (void)UkeBtEnsureFirmwareCached(ctx);
 
     return STATUS_SUCCESS;
 }
 
 static uke_bt_s32 UkeBtTryRadioStart(void *Context)
 {
-    return (uke_bt_s32)UkeBtInitializeRadio((PUKE_BT_CTX)Context);
+    PUKE_BT_CTX ctx = (PUKE_BT_CTX)Context;
+    if (InterlockedCompareExchange(&ctx->RadioInitCancel, 0, 0) != 0) {
+        return (uke_bt_s32)STATUS_CANCELLED;
+    }
+    return (uke_bt_s32)UkeBtInitializeRadio(ctx);
+}
+
+static VOID UkeBtDisarmRx(_In_ PUKE_BT_CTX Ctx)
+{
+    if (Ctx->RxInterrupt != NULL && Ctx->InterruptsEnabled) {
+        (void)WdfInterruptSynchronize(Ctx->RxInterrupt, UkeBtDisarmRxSync, Ctx);
+    } else {
+        InterlockedExchange(&Ctx->RxIrqLive, 0);
+    }
 }
 
 static void UkeBtResetRadio(void *Context)
 {
     PUKE_BT_CTX ctx = (PUKE_BT_CTX)Context;
     InterlockedExchange(&ctx->RadioReady, 0);
-    if (ctx->SeBase != NULL) {
+    UkeBtDisarmRx(ctx);
+    if (ctx->SeBase != NULL && ctx->ClocksReady) {
         UkeBtUartStopCmds(ctx);
     }
     UkeBtTlmmWritePin(UKE_BT_GPIO_BT_EN, (1U << 9), TRUE, 0U);
@@ -2341,7 +2599,75 @@ static void UkeBtResetRadio(void *Context)
     ctx->Ibs.HostTx = UkeBtIbsHostAsleep;
     ctx->Ibs.PeerTxAwake = FALSE;
     ctx->SyncWaitActive = FALSE;
-    ctx->SyncGotEvt = FALSE;
+    ctx->SyncReply = UkeBtReplyPending;
+}
+
+static VOID UkeBtEnsureQueueAcceptingPaused(_In_opt_ WDFQUEUE Queue)
+{
+    WDF_IO_QUEUE_STATE state;
+
+    if (Queue == NULL) {
+        return;
+    }
+    state = WdfIoQueueGetState(Queue, NULL, NULL);
+    if ((state & WdfIoQueueAcceptRequests) == 0) {
+        WdfIoQueueStart(Queue);
+    }
+    WdfIoQueueStopSynchronously(Queue);
+}
+
+static VOID EvtRadioInitWorkItem(_In_ WDFWORKITEM WorkItem)
+{
+    PUKE_BT_CTX ctx = UkeBtGetCtx(WdfWorkItemGetParentObject(WorkItem));
+    NTSTATUS status;
+
+    status = (NTSTATUS)UkeBtStartRadio(ctx, UkeBtTryRadioStart, UkeBtResetRadio, STATUS_CANCELLED);
+
+    UkeBtWriteParamDword(L"BtInitAttempts", ctx->InitAttempts);
+    UkeBtWriteParamDword(L"BtUnmatchedReplies", ctx->UnmatchedReplies);
+
+    /* Commit or cancel the same D0 entry under one lock. D0Exit waits for
+     * any committed publication before it starts draining the HCI queues. */
+    WdfWaitLockAcquire(ctx->RadioInitCommitLock, NULL);
+    if (InterlockedCompareExchange(&ctx->RadioInitCancel, 0, 0) != 0) {
+        WdfWaitLockRelease(ctx->RadioInitCommitLock);
+        return;
+    }
+
+    if (NT_SUCCESS(status) && ctx->ChildPdo == NULL) {
+        status = UkeBtCreateBthMiniPdo(ctx);
+    }
+    if (!NT_SUCCESS(status)) {
+        ctx->LastError = (ULONG)status;
+        UkeBtWriteParamDword(L"BtLastError", ctx->LastError);
+        UkeBtResetRadio(ctx);
+        /* Keep MMIO valid until KMDF disconnects the interrupt on D0 exit. */
+        if (ctx->WriteQueue != NULL)     WdfIoQueuePurgeSynchronously(ctx->WriteQueue);
+        if (ctx->ReadEventQueue != NULL) WdfIoQueuePurgeSynchronously(ctx->ReadEventQueue);
+        if (ctx->ReadDataQueue != NULL)  WdfIoQueuePurgeSynchronously(ctx->ReadDataQueue);
+        WdfDeviceSetFailed(ctx->Device, WdfDeviceFailedAttemptRestart);
+        WdfWaitLockRelease(ctx->RadioInitCommitLock);
+        return;
+    }
+
+    InterlockedExchange(&ctx->RadioReady, 1);
+    if (ctx->RxInterrupt != NULL) {
+        (void)WdfInterruptSynchronize(ctx->RxInterrupt, UkeBtArmRxSync, ctx);
+    }
+    /* Start read queues before WriteQueue so responses to queued first-beat writes
+     * immediately find BthMini's pending READ_HCI requests ready to complete. */
+    if (ctx->ReadEventQueue != NULL) WdfIoQueueStart(ctx->ReadEventQueue);
+    if (ctx->ReadDataQueue != NULL)  WdfIoQueueStart(ctx->ReadDataQueue);
+    if (ctx->WriteQueue != NULL)     WdfIoQueueStart(ctx->WriteQueue);
+    if (ctx->RxInterrupt != NULL) {
+        WdfWorkItemEnqueue(ctx->RxWorkItem);
+        UkeBtArmRxWatchdog(ctx, UKE_BT_RX_WATCHDOG_MS);
+    }
+    if (!UkeBtRxUsesIrq(ctx->RxInterrupt != NULL) && UkeBtReady(ctx)) {
+        UkeBtStartFallbackTimer(ctx);
+    }
+    WdfWaitLockRelease(ctx->RadioInitCommitLock);
+    UkeBtMarkDiagDirty(ctx);
 }
 
 static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
@@ -2350,12 +2676,26 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     NTSTATUS status;
     UNREFERENCED_PARAMETER(PreviousState);
 
+    status = UkeBtPrepareUartD0(ctx);
+    if (!NT_SUCCESS(status)) {
+        UkeBtDisableClocks(ctx);
+        return status;
+    }
     if (ctx->HrRxTimer == NULL) {
         ctx->HrRxTimer = ExAllocateTimer(UkeBtHrRxTimerCb, ctx, EX_TIMER_HIGH_RESOLUTION);
         if (ctx->HrRxTimer == NULL) {
+            UkeBtDisableClocks(ctx);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
+    InterlockedExchange(&ctx->RadioInitCancel, 0);
+    ctx->SendPreShutdown = FALSE;
+    ctx->InitAttempts = 0U;
+    ctx->UnmatchedReplies = 0U;
+    RtlZeroMemory(&ctx->Startup, sizeof(ctx->Startup));
+    ctx->Startup.D0 = ctx->D0Entries;
+    ctx->PublishedRecords = MAXULONG;
+    InterlockedExchange(&ctx->RadioReady, 0);
     InterlockedExchange(&ctx->RxIrqLive, 0);
     InterlockedExchange(&ctx->RxWrite, 0);
     InterlockedExchange(&ctx->RxRead, 0);
@@ -2367,19 +2707,14 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     ctx->RxRecoveryRetryAt = 0;
     ctx->RxFaultRecorded = FALSE;
     RtlZeroMemory(&ctx->RxWatchdogState, sizeof(ctx->RxWatchdogState));
-    status = (NTSTATUS)UkeBtStartRadio(ctx, UkeBtTryRadioStart, UkeBtResetRadio);
-    if (NT_SUCCESS(status) && ctx->ChildPdo == NULL) {
-        status = UkeBtCreateBthMiniPdo(ctx);
-        if (!NT_SUCCESS(status)) {
-            UkeBtResetRadio(ctx);
-        }
-    }
-    if (!NT_SUCCESS(status)) {
-        ctx->LastError = (ULONG)status;
-        UkeBtWriteParamDword(L"BtLastError", ctx->LastError);
-        return status;
-    }
-    InterlockedExchange(&ctx->RadioReady, 1);
+    /* Ensure all HCI queues accept (but hold) requests before ChildPdo enters D0.
+     * BthMini issues READ_HCI/WRITE_HCI immediately after FDO D0Entry; keeping queues
+     * Accepting+Paused prevents STATUS_WDF_BUSY (BthMini 17) during async FW download. */
+    UkeBtEnsureQueueAcceptingPaused(ctx->WriteQueue);
+    UkeBtEnsureQueueAcceptingPaused(ctx->ReadEventQueue);
+    UkeBtEnsureQueueAcceptingPaused(ctx->ReadDataQueue);
+    /* Never block D0Entry with ZwCreateFile/ZwReadFile or multi-second UART radio init;
+     * EvtDeviceD0EntryPostInterruptsEnabled kicks EvtRadioInitWorkItem asynchronously. */
     return STATUS_SUCCESS;
 }
 
@@ -2389,17 +2724,11 @@ static NTSTATUS EvtDeviceD0EntryPostInterruptsEnabled(
     PUKE_BT_CTX ctx = UkeBtGetCtx(Device);
     UNREFERENCED_PARAMETER(PreviousState);
 
+    ctx->InterruptsEnabled = TRUE;
     InterlockedExchange(&ctx->DeviceReady, 1);
     UkeBtMarkDiagDirty(ctx);
-    if (ctx->WriteQueue != NULL)     WdfIoQueueStart(ctx->WriteQueue);
-    if (ctx->ReadEventQueue != NULL) WdfIoQueueStart(ctx->ReadEventQueue);
-    if (ctx->ReadDataQueue != NULL)  WdfIoQueueStart(ctx->ReadDataQueue);
-    if (ctx->RxInterrupt != NULL) {
-        WdfWorkItemEnqueue(ctx->RxWorkItem);
-        UkeBtArmRxWatchdog(ctx, UKE_BT_RX_WATCHDOG_MS);
-    }
-    if (!UkeBtRxUsesIrq(ctx->RxInterrupt != NULL) && UkeBtReady(ctx)) {
-        UkeBtStartFallbackTimer(ctx);
+    if (ctx->RadioInitWorkItem != NULL) {
+        WdfWorkItemEnqueue(ctx->RadioInitWorkItem);
     }
     return STATUS_SUCCESS;
 }
@@ -2420,19 +2749,29 @@ static NTSTATUS EvtDeviceD0ExitPreInterruptsDisabled(
     PUKE_BT_CTX ctx = UkeBtGetCtx(Device);
     UNREFERENCED_PARAMETER(TargetState);
 
+    WdfWaitLockAcquire(ctx->RadioInitCommitLock, NULL);
+    InterlockedExchange(&ctx->RadioInitCancel, 1);
+    ctx->SendPreShutdown = InterlockedExchange(&ctx->RadioReady, 0) != 0;
     WdfSpinLockAcquire(ctx->DiagLock);
     InterlockedExchange(&ctx->DeviceReady, 0);
     InterlockedExchange(&ctx->DiagDirty, 0);
     WdfSpinLockRelease(ctx->DiagLock);
+    WdfWaitLockRelease(ctx->RadioInitCommitLock);
+
+    /* No worker can re-arm after this flush. The host IRQ is still enabled,
+     * even though DeviceReady is already clear for the HCI entry points. */
+    WdfWorkItemFlush(ctx->RadioInitWorkItem);
     if (ctx->RxWatchdog != NULL) {
         WdfTimerStop(ctx->RxWatchdog, TRUE);
     }
     /* Every runtime interrupt synchronization runs inside this lock and checks DeviceReady. */
     WdfWaitLockAcquire(ctx->TxLock, NULL);
+    UkeBtDisarmRx(ctx);
+    ctx->InterruptsEnabled = FALSE;
     UkeBtDeleteFallbackTimer(ctx);
     WdfWaitLockRelease(ctx->TxLock);
     if (ctx->WriteQueue != NULL) {
-        WdfIoQueuePurgeSynchronously(ctx->WriteQueue);
+        WdfIoQueueStopAndPurgeSynchronously(ctx->WriteQueue);
     }
     return STATUS_SUCCESS;
 }
@@ -2442,7 +2781,11 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     PUKE_BT_CTX ctx = UkeBtGetCtx(Device);
     UNREFERENCED_PARAMETER(TargetState);
 
+    InterlockedExchange(&ctx->RadioInitCancel, 1);
     InterlockedExchange(&ctx->RadioReady, 0);
+    if (ctx->RadioInitWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->RadioInitWorkItem);
+    }
     if (ctx->RxInterrupt != NULL) {
         KeFlushQueuedDpcs();
     }
@@ -2458,20 +2801,21 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     if (ctx->DiagWorkItem != NULL) {
         WdfWorkItemFlush(ctx->DiagWorkItem);
     }
-    if (ctx->ReadEventQueue != NULL) WdfIoQueuePurgeSynchronously(ctx->ReadEventQueue);
-    if (ctx->ReadDataQueue != NULL)  WdfIoQueuePurgeSynchronously(ctx->ReadDataQueue);
+    if (ctx->ReadEventQueue != NULL) WdfIoQueueStopAndPurgeSynchronously(ctx->ReadEventQueue);
+    if (ctx->ReadDataQueue != NULL)  WdfIoQueueStopAndPurgeSynchronously(ctx->ReadDataQueue);
     UkeBtFreeQueuedPackets(ctx);
-    if (ctx->SeBase != NULL) {
+    if (ctx->SendPreShutdown) {
         /* Only send pre-shutdown if CTS is clear; never block D0Exit waiting on sleeping controller */
         if ((UkeSeRead32(ctx, UKE_GENI_IOS) & UKE_GENI_IOS_CTS_N) == 0U) {
             uke_bt_u8 wire[8];
             uke_bt_u32 wlen = UkeBtBuildPreShutdownCmd(wire, sizeof(wire));
-            (void)UkeBtUartWriteSync(ctx, wire, wlen);
+            (void)UkeBtUartWriteSync(ctx, wire, wlen, TRUE);
             UkeBtSleepMs(10U);
         }
     }
-    /* Power down BT_EN without dropping shared Wi-Fi rails. */
+    /* Power down BT_EN without dropping shared Wi-Fi rails, then withdraw GCC QUP clock vote. */
     UkeBtResetRadio(ctx);
+    UkeBtDisableClocks(ctx);
     return STATUS_SUCCESS;
 }
 
@@ -2480,8 +2824,14 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     PUKE_BT_CTX ctx = UkeBtGetCtx(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    WdfWaitLockAcquire(ctx->RadioInitCommitLock, NULL);
+    InterlockedExchange(&ctx->RadioInitCancel, 1);
     InterlockedExchange(&ctx->DeviceReady, 0);
     InterlockedExchange(&ctx->RadioReady, 0);
+    WdfWaitLockRelease(ctx->RadioInitCommitLock);
+    if (ctx->RadioInitWorkItem != NULL) {
+        WdfWorkItemFlush(ctx->RadioInitWorkItem);
+    }
     if (ctx->RxWatchdog != NULL) {
         WdfTimerStop(ctx->RxWatchdog, TRUE);
     }
@@ -2500,9 +2850,16 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     if (ctx->DiagWorkItem != NULL) {
         WdfWorkItemFlush(ctx->DiagWorkItem);
     }
+    if (ctx->WriteQueue != NULL)     WdfIoQueuePurgeSynchronously(ctx->WriteQueue);
+    if (ctx->ReadEventQueue != NULL) WdfIoQueuePurgeSynchronously(ctx->ReadEventQueue);
+    if (ctx->ReadDataQueue != NULL)  WdfIoQueuePurgeSynchronously(ctx->ReadDataQueue);
     UkeBtFreeQueuedPackets(ctx);
+    UkeBtDisableClocks(ctx);
+    UkeBtFreeCachedFirmware(ctx);
     UkeBtUnmapAll(ctx);
     UkeArbClientDisconnect(&ctx->Arb, TRUE);
+    ctx->WrapClocksVoted = FALSE;
+    ctx->Gpll0Voted = FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -2561,6 +2918,10 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     if (!NT_SUCCESS(st)) return st;
     st = WdfWaitLockCreate(&attrs, &ctx->TxLock);
     if (!NT_SUCCESS(st)) return st;
+    st = WdfWaitLockCreate(&attrs, &ctx->RadioInitCommitLock);
+    if (!NT_SUCCESS(st)) return st;
+    st = WdfWaitLockCreate(&attrs, &ctx->RxDispatchLock);
+    if (!NT_SUCCESS(st)) return st;
 
     /* Default parallel non-power-managed queue for BTHX control & READ_HCI */
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
@@ -2587,6 +2948,11 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     st = WdfIoQueueCreate(device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->ReadDataQueue);
     if (!NT_SUCCESS(st)) return st;
 
+    /* Hold HCI I/O in Accepting+Paused state until EvtRadioInitWorkItem brings up the radio. */
+    WdfIoQueueStop(ctx->WriteQueue, NULL, NULL);
+    WdfIoQueueStop(ctx->ReadEventQueue, NULL, NULL);
+    WdfIoQueueStop(ctx->ReadDataQueue, NULL, NULL);
+
     WDF_WORKITEM_CONFIG_INIT(&wiCfg, EvtRxWorkItem);
     wiCfg.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
@@ -2602,6 +2968,11 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     WDF_WORKITEM_CONFIG_INIT(&wiCfg, EvtDiagWorkItem);
     wiCfg.AutomaticSerialization = FALSE;
     st = WdfWorkItemCreate(&wiCfg, &attrs, &ctx->DiagWorkItem);
+    if (!NT_SUCCESS(st)) return st;
+
+    WDF_WORKITEM_CONFIG_INIT(&wiCfg, EvtRadioInitWorkItem);
+    wiCfg.AutomaticSerialization = FALSE;
+    st = WdfWorkItemCreate(&wiCfg, &attrs, &ctx->RadioInitWorkItem);
     if (!NT_SUCCESS(st)) return st;
 
     WDF_TIMER_CONFIG_INIT(&tCfg, EvtDiagTimer);
