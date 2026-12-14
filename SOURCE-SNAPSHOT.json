@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T17:25:46",
+  "generated_at": "2026-12-14T18:20:36",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 422,
@@ -532,7 +532,7 @@
     {
       "path": "drivers/uke-battery/uke_battery.inf",
       "size": 1354,
-      "sha256": "8412ee44284bb0ff1b89d61ca1a68a33c10ef031efde3d92b4880da0f12ef705"
+      "sha256": "e3f209796e4ef3647f5f2a24b5aa81aa0608a1383191e5b4559fc89844082461"
     },
     {
       "path": "drivers/uke-bt/README.md",
@@ -652,7 +652,7 @@
     {
       "path": "drivers/uke-camera/uke_camera.inf",
       "size": 3787,
-      "sha256": "b7d2d45083be3d43c9d263abe23076460568c5b8d057c30e43159fcd9c5dd8cb"
+      "sha256": "4a91c8a90579c541a6c618988c7b67c73ffbfb323d111208f563472538f033e4"
     },
     {
       "path": "drivers/uke-gpio/README.md",
@@ -1236,8 +1236,8 @@
     },
     {
       "path": "drivers/uke-pen/uke_pen.inf",
-      "size": 1855,
-      "sha256": "6d6afba9bbaeb8e420f09e5ede0b28a2217063fb32caa5bbb4c11159a3140253"
+      "size": 1853,
+      "sha256": "bd22a7eed6706441b3f38cc5501f5048ea8aef0767f6a0a5d958977c29464e5b"
     },
     {
       "path": "drivers/uke-pmic-rtc/README.md",
@@ -1271,8 +1271,8 @@
     },
     {
       "path": "drivers/uke-pmic-rtc/uke_pmic_rtc.inf",
-      "size": 1348,
-      "sha256": "76663f20148dff4d2be665cee9dab86116c00bc56887ccdceb4594d7eda4cdc8"
+      "size": 1346,
+      "sha256": "bf12c961c67a4ce054819b4a007399e98e00001102233eb9d2e80616d984a28c"
     },
     {
       "path": "drivers/uke-ppm-pep/Install-UkePpmPep.ps1",
@@ -1601,8 +1601,8 @@
     },
     {
       "path": "drivers/uke-spmi-buttons/uke_spmi_buttons.inf",
-      "size": 1671,
-      "sha256": "f98440fd8c5fbf071df0ae9283a259ca160bdcd51b7178764ec9d3d39e077522"
+      "size": 1669,
+      "sha256": "9348313b5af81f1f63cd6eb28c1f12d2342c188e18f9d0c1b2ba789da2378e57"
     },
     {
       "path": "drivers/uke-spmi/README.md",
@@ -1646,8 +1646,8 @@
     },
     {
       "path": "drivers/uke-spmi/uke_spmi.inf",
-      "size": 1449,
-      "sha256": "bdfe63b3bfec46cb3f896b5f113ce3327b9e708bd06306d193361539c3a17ced"
+      "size": 1447,
+      "sha256": "87f7805283e962fa0f1a171a7c05c9777220cefe389c35ebf738bd30359ce6c7"
     },
     {
       "path": "drivers/uke-touch-hid/README.md",
@@ -1722,7 +1722,7 @@
     {
       "path": "drivers/uke-tsens/uke_tsens.inf",
       "size": 1499,
-      "sha256": "7b9bb1447a2fe8dc26700307248c184247f2b012ede8ee62c8332b5487e7c0f1"
+      "sha256": "67870dbfe351c5b92931adb0ebd91d196374bfb7959479d7abbce4e2ff5e0c32"
     },
     {
       "path": "drivers/uke-ufs/README.md",
@@ -1772,7 +1772,7 @@
     {
       "path": "drivers/uke-ufs/uke_ufs.inf",
       "size": 2329,
-      "sha256": "d2137ab610e652727288d7b03384bb301276cccd93b44b69a361428ddb39dc0c"
+      "sha256": "a6cc903410442ae34f09c13a1aa62db358e9464ae3e26377277bf79ec66066bf"
     },
     {
       "path": "drivers/uke-usb-phy/README.md",
