@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""Build and offline-verify UKE Camera v2.0.0.1 (Pure Kernel AVStream Dual-Camera: Rear OV13B10 + Front OV08D10)."""
+"""Build and offline-verify UKE Camera (Pure Kernel AVStream Dual-Camera: Rear OV13B10 + Front OV08D10)."""
 from pathlib import Path
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -18,11 +19,18 @@ WDK_X64 = WDK_ROOT / "microsoft.windows.wdk.x64/c"
 if not WDK_ROOT.is_dir():
     raise SystemExit("UKE_WDK_ROOT must point to the extracted WDK toolchain root")
 VERSION = "10.0.26100.0"
+driver_ver = re.search(
+    r"(?im)^DriverVer[ \t]*=[ \t]*[^,\s]+,[ \t]*(\d+(?:\.\d+){3})[ \t]*$",
+    (ROOT / "uke_camera.inf").read_text(encoding="utf-8-sig"),
+)
+if not driver_ver:
+    raise SystemExit("Invalid DriverVer in uke_camera.inf")
+PKG_VERSION = driver_ver[1]
 
 OUT = ROOT / "out"
 OUT_X64 = OUT / "x64"
 OUT_ARM64 = OUT / "arm64"
-OUT_PKG = OUT / "pkg-2.0.0.4-unsigned"
+OUT_PKG = OUT / f"pkg-{PKG_VERSION}-unsigned"
 OUT_SYM = OUT / "symbols"
 for d in (OUT_X64, OUT_ARM64, OUT_PKG, OUT_SYM):
     d.mkdir(parents=True, exist_ok=True)
@@ -168,7 +176,7 @@ def main() -> None:
     assert pkg_cat.exists(), "Inf2Cat did not produce uke_camera.cat"
 
     manifest = {
-        "version": "2.0.0.4",
+        "version": PKG_VERSION,
         "status": "OFFLINE BUILT & VERIFIED (Stage 2 AVStream Dual-Camera: Rear OV13B10 + Front OV08D10)",
         "physical_verified": False,
         "x64_unit_test_passed": "UKE_CAMERA_HOST_TEST=PASS" in test_out,

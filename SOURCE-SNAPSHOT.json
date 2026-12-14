@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T18:20:36",
+  "generated_at": "2026-12-14T18:31:33",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 422,
@@ -586,8 +586,8 @@
     },
     {
       "path": "drivers/uke-camera/build.py",
-      "size": 7761,
-      "sha256": "7f2fbf5be0048f32e913e414bbfb478440eae9e6c4796c577fc1a8e184366269"
+      "size": 8042,
+      "sha256": "719bb4408a8922772c82860cc1fdf441a1924ae899f9a8866f2a4563a2b37607"
     },
     {
       "path": "drivers/uke-camera/src/UkeCameraMfProbe.c",
@@ -1016,8 +1016,8 @@
     },
     {
       "path": "drivers/uke-ir/build.py",
-      "size": 5242,
-      "sha256": "4246331f8536f9d5245aadfd004c5317dbfd2efb435dde72c8829b71b87755ff"
+      "size": 5517,
+      "sha256": "1181453ce8527ad0a1ef8a9fe7c284fb905b6e22c6a93456f8701e81dc42ba2d"
     },
     {
       "path": "drivers/uke-ir/src/uke_ir.c",
@@ -1146,8 +1146,8 @@
     },
     {
       "path": "drivers/uke-pen/build.py",
-      "size": 16438,
-      "sha256": "0c507c2cedff1028e33c1dc20154a4b3321a884bdf0522d22c9622c10a8272c2"
+      "size": 16736,
+      "sha256": "521aa01437b915c4692feae49dccb3d75d5344be14124f1d220899aa71b9e6fd"
     },
     {
       "path": "drivers/uke-pen/hidfix/uke_pen_hidfix.c",

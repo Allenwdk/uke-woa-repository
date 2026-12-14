@@ -20,8 +20,15 @@ WDK_X64 = WDK_ROOT / "microsoft.windows.wdk.x64/c"
 if not WDK_ROOT.is_dir():
     raise SystemExit("UKE_WDK_ROOT must point to the extracted WDK toolchain root")
 VERSION = "10.0.26100.0"
+driver_ver = re.search(
+    r"(?im)^DriverVer[ \t]*=[ \t]*[^,\s]+,[ \t]*(\d+(?:\.\d+){3})[ \t]*$",
+    (ROOT / "uke_pen.inf").read_text(encoding="utf-8-sig"),
+)
+if not driver_ver:
+    raise SystemExit("Invalid DriverVer in uke_pen.inf")
+PKG_VERSION = driver_ver[1]
 
-OUT = ROOT / "out" / "1.0.0.15"
+OUT = ROOT / "out" / PKG_VERSION
 OUT_X64 = OUT / "x64"
 OUT_ARM64 = OUT / "arm64"
 OUT_PKG = OUT / "pkg"
@@ -358,6 +365,7 @@ def main() -> None:
     machine_ok = "AA64" in headers
 
     manifest = {
+        "version": PKG_VERSION,
         "status": "OFFLINE BUILT & VERIFIED; PHYSICAL TEST DEFERRED",
         "physical_verified": False,
         "helpers": helpers,
