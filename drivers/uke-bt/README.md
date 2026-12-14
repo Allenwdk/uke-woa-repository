@@ -9,6 +9,13 @@
 
 Host tests pass; PnP status 0; a Bluetooth headset enumerated. Audio latency and input stability remain open.
 
+Version 1.0.0.28 matches startup replies to the command opcode. WCN6750
+patch transfers also check the EDL subcommand. An unrelated event or an
+accepted Command Status cannot finish a synchronous command. The worker
+verifies the address readback in HCI byte order and the LE controller bit
+before starting BthMini queues. The normal radio retry budget applies on
+failure. The Windows stack still owns host capability negotiation.
+
 Version 1.0.0.26 votes for the QUP branch and checks that the UART interrupt
 outputs are masked in D0Entry, before KMDF connects the level interrupt. A
 warm boot can otherwise strand the radio worker behind repeated deliveries
@@ -54,12 +61,21 @@ command completions. A normal restart restored BLE and the original pairing
 worked across S4. An awake mouse is needed to interpret `Unreachable` when
 the adapter still supports BLE.
 
-If BLE disappears again, capture the adapter capabilities and the
-`uke_bt\Parameters` counters before restarting. Compare the first boot
-sample with each D0 entry. To isolate controller initialization from host
-policy, instrument `UkeBtOnH4Packet` in `src/uke_bt.c` for command completion
-opcodes, status and the LE feature bit during BthMini startup. Keep device
-addresses and data payloads out of diagnostics.
+Compare adapter capabilities, HCI completions and a passive scan after
+each boot and S4. Run `.\tests\Get-UkeBtStartup.ps1` in Windows PowerShell
+for the current D0 summary. Use `-IncludeCommands` to see the sequence.
+An unset observation flag can also mean Windows never sent the command.
+Check the actual LE role and a live scan separately.
+
+The service Parameters key records the number of radio
+attempts and unrelated replies in `BtInitAttempts` and `BtUnmatchedReplies`.
+`BtHciStartup` captures up to 80 BthMini commands per D0. Its four little-endian
+DWORDs are the D0 number, command count, response count and LE flags.
+The flags record the controller bit (1), host enable request (2), successful
+host support write (4), enabled host bit on extended page 1 (8) and LE
+features read (16). Each following four-byte record contains the opcode
+(LE16), event code and status. A zero event means no reply has been
+observed yet. No device addresses, keys or packet bodies are recorded.
 
 ## Limits
 

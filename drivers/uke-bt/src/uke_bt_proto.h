@@ -141,6 +141,10 @@ int UkeBtIbsFinishWake(UKE_BT_IBS_STATE *State);
 #define UKE_BT_EVT_VENDOR           0xFFU
 
 #define UKE_BT_OP_HCI_RESET         0x0C03U
+#define UKE_BT_OP_READ_FEATURES     0x1003U
+#define UKE_BT_OP_READ_EXT_FEATURES 0x1004U
+#define UKE_BT_OP_WRITE_LE_HOST     0x0C6DU
+#define UKE_BT_OP_LE_READ_FEATURES  0x2003U
 #define UKE_BT_OP_READ_BD_ADDR      0x1009U
 #define UKE_BT_OP_QCA_EDL           0xFC00U
 #define UKE_BT_OP_QCA_PRE_SHUTDOWN  0xFC08U
@@ -151,7 +155,6 @@ int UkeBtIbsFinishWake(UKE_BT_IBS_STATE *State);
 /* QCA EDL sub-opcodes */
 #define UKE_BT_EDL_PATCH_VER_REQ    0x19U
 #define UKE_BT_EDL_PATCH_TLV_REQ    0x1EU
-#define UKE_BT_EDL_GET_BUILD_INFO   0x20U
 #define UKE_BT_EDL_PATCH_CONFIG     0x28U
 #define UKE_BT_EDL_MAX_SEG_SIZE     243U
 
@@ -236,9 +239,46 @@ uke_bt_u32 UkeBtBuildPatchConfigCmd(uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
 uke_bt_u32 UkeBtBuildTlvSegCmd(const uke_bt_u8 *Seg, uke_bt_u8 SegLen, uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
 uke_bt_u32 UkeBtBuildDisableLogCmd(uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
 uke_bt_u32 UkeBtBuildHciResetCmd(uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
-uke_bt_u32 UkeBtBuildGetBuildInfoCmd(uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
 uke_bt_u32 UkeBtBuildWriteBdAddrCmd(const uke_bt_u8 BdAddr[6], uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
 uke_bt_u32 UkeBtBuildPreShutdownCmd(uke_bt_u8 *OutWire, uke_bt_u32 OutCap);
+
+/* Startup uses synchronous commands only. A successful Command Status
+ * acknowledges acceptance, never completion. */
+typedef enum _UKE_BT_REPLY {
+    UkeBtReplyPending,
+    UkeBtReplySuccess,
+    UkeBtReplyRejected
+} UKE_BT_REPLY;
+
+UKE_BT_REPLY UkeBtMatchReply(uke_bt_u16 Opcode, uke_bt_u8 EdlCommand,
+                             const uke_bt_u8 *Event, uke_bt_u32 Length);
+int UkeBtHasLeController(const uke_bt_u8 *Event, uke_bt_u32 Length);
+int UkeBtVerifyAddress(const uke_bt_u8 *Event, uke_bt_u32 Length, const uke_bt_u8 Address[6]);
+
+/* D0 startup diagnostic. Never retain HCI data, addresses or link keys. */
+#define UKE_BT_STARTUP_COMMANDS 80U
+typedef struct _UKE_BT_COMMAND_RESULT {
+    uke_bt_u16 Opcode;
+    uke_bt_u8 Event;
+    uke_bt_u8 Status;
+} UKE_BT_COMMAND_RESULT;
+
+typedef struct _UKE_BT_STARTUP {
+    uke_bt_u32 D0;
+    uke_bt_u32 Count;
+    uke_bt_u32 Responses;
+    uke_bt_u32 LeFlags;
+    UKE_BT_COMMAND_RESULT Commands[UKE_BT_STARTUP_COMMANDS];
+} UKE_BT_STARTUP;
+
+#define UKE_BT_LE_CONTROLLER        0x01U
+#define UKE_BT_LE_HOST_REQUESTED    0x02U
+#define UKE_BT_LE_HOST_ACCEPTED     0x04U
+#define UKE_BT_LE_HOST_REPORTED     0x08U
+#define UKE_BT_LE_FEATURES_READ     0x10U
+
+void UkeBtRecordCommand(UKE_BT_STARTUP *Startup, const uke_bt_u8 *Cmd, uke_bt_u32 Len);
+void UkeBtRecordReply(UKE_BT_STARTUP *Startup, const uke_bt_u8 *Event, uke_bt_u32 Len);
 
 int UkeBtParseCmdComplete(
     const uke_bt_u8 *EvtPayload,

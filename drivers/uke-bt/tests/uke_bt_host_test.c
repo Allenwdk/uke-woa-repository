@@ -659,6 +659,115 @@ static int TestD0Recovery(void)
     return 12;
 }
 
+static int TestInitReplies(void)
+{
+    const uke_bt_u8 reset[] = {0x0E, 4, 1, 3, 0x0C, 0};
+    const uke_bt_u8 noStatus[] = {0x0E, 3, 1, 3, 0x0C};
+    const uke_bt_u8 sent[] = {0x0F, 4, 0, 1, 3, 0x0C};
+    const uke_bt_u8 denied[] = {0x0F, 4, 0x0C, 1, 3, 0x0C};
+    const uke_bt_u8 version[] = {0xFF, 14, 0, 2, 1, 2, 3, 4, 0, 0, 2, 1, 1, 0, 0, 0};
+    const uke_bt_u8 tlv[] = {0x0E, 5, 1, 0, 0xFC, 0, 0x1E};
+    const uke_bt_u8 failed[] = {0x0E, 5, 1, 0, 0xFC, 1, 0x1E};
+    const uke_bt_u8 bd[] = {0x0E, 10, 1, 9, 0x10, 0, 1, 2, 3, 4, 5, 6};
+    const uke_bt_u8 wrong[] = {6, 5, 4, 3, 2, 1};
+    uke_bt_u8 malformed[sizeof(version)];
+    uke_bt_u8 maxEvent[257] = {0x0E, 255, 1, 0x17, 0xFC, 0};
+    uke_bt_u32 n;
+    UKE_BT_SOC_VER ver;
+    int asserts = 0;
+
+    assert(UkeBtMatchReply(UKE_BT_OP_HCI_RESET, 0, sent, sizeof(sent)) == UkeBtReplyPending); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_HCI_RESET, 0, denied, sizeof(denied)) == UkeBtReplyRejected); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_READ_FEATURES, 0, denied, sizeof(denied)) == UkeBtReplyPending); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_HCI_RESET, 0, noStatus, sizeof(noStatus)) == UkeBtReplyRejected); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_HCI_RESET, 0, reset, sizeof(reset)) == UkeBtReplySuccess); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_QCA_EDL, 0x28, tlv, sizeof(tlv)) == UkeBtReplyPending); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_QCA_EDL, 0x1E, tlv, sizeof(tlv)) == UkeBtReplySuccess); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_QCA_EDL, 0x1E, failed, sizeof(failed)) == UkeBtReplyRejected); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_QCA_EDL, 0x19, version, sizeof(version)) == UkeBtReplySuccess); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_QCA_EDL, 0x28, version, sizeof(version)) == UkeBtReplyPending); asserts++;
+    assert(UkeBtMatchReply(UKE_BT_OP_QCA_DISABLE_LOG, 0, maxEvent, sizeof(maxEvent)) == UkeBtReplySuccess); asserts++;
+    assert(UkeBtParseCmdComplete(maxEvent, sizeof(maxEvent), UKE_BT_OP_QCA_DISABLE_LOG, NULL, &n) && n == 252U); asserts++;
+    assert(UkeBtVerifyAddress(bd, sizeof(bd), bd + 6) == 1); asserts++;
+    assert(UkeBtVerifyAddress(bd, sizeof(bd), wrong) == 0); asserts++;
+    assert(UkeBtVerifyAddress(bd, sizeof(bd) - 1U, bd + 6) == 0); asserts++;
+    memcpy(malformed, version, sizeof(version));
+    malformed[1] = 2U;
+    assert(UkeBtParseSocVersionResp(malformed, sizeof(malformed), &ver) == 0); asserts++;
+    memcpy(malformed, reset, sizeof(reset));
+    for (n = 0U; n <= 255U; ++n) {
+        malformed[1] = (uke_bt_u8)n;
+        assert(UkeBtParseCmdComplete(malformed, sizeof(reset), UKE_BT_OP_HCI_RESET, NULL, NULL) == (n == 4U)); asserts++;
+    }
+    for (n = 0U; n < sizeof(tlv); ++n) {
+        assert(UkeBtMatchReply(UKE_BT_OP_QCA_EDL, 0x1E, tlv, n) == UkeBtReplyPending); asserts++;
+    }
+    return asserts;
+}
+
+static int TestStartupDiagnostics(void)
+{
+    UKE_BT_STARTUP log = {0};
+    const uke_bt_u8 features[] = {3, 0x10, 0};
+    const uke_bt_u8 write[] = {0x6D, 0x0C, 2, 1, 0};
+    const uke_bt_u8 success[] = {0x0E, 4, 1, 0x6D, 0x0C, 0};
+    const uke_bt_u8 failure[] = {0x0F, 4, 0x0C, 1, 0x6D, 0x0C};
+    uke_bt_u8 mask[] = {0x0E, 12, 1, 3, 0x10, 0, 0, 0, 0, 0, 0x40, 0, 0, 0};
+    uke_bt_u32 i;
+    int asserts = 0;
+
+    UkeBtRecordCommand(&log, features, 2U);
+    UkeBtRecordCommand(&log, write, 3U);
+    assert(log.Count == 0U); asserts++;
+    UkeBtRecordCommand(&log, features, sizeof(features));
+    UkeBtRecordCommand(&log, write, sizeof(write));
+    UkeBtRecordCommand(&log, write, sizeof(write));
+    UkeBtRecordReply(&log, success, sizeof(success));
+    UkeBtRecordReply(&log, failure, sizeof(failure));
+    assert(log.Responses == 2U && log.Commands[0].Event == 0U); asserts++;
+    assert(log.Commands[1].Opcode == UKE_BT_OP_WRITE_LE_HOST && log.Commands[1].Event == 0x0EU); asserts++;
+    assert(log.Commands[2].Event == 0x0FU && log.Commands[2].Status == 0x0CU); asserts++;
+    assert(log.LeFlags == (UKE_BT_LE_HOST_REQUESTED | UKE_BT_LE_HOST_ACCEPTED)); asserts++;
+    assert(UkeBtHasLeController(mask, sizeof(mask) - 1U) == 0); asserts++;
+    assert(UkeBtHasLeController(mask, sizeof(mask)) == 1); asserts++;
+    UkeBtRecordReply(&log, mask, sizeof(mask));
+    assert(log.Responses == 3U && (log.LeFlags & UKE_BT_LE_CONTROLLER) != 0U); asserts++;
+    mask[10] = 0;
+    assert(UkeBtHasLeController(mask, sizeof(mask)) == 0); asserts++;
+    for (i = 0U; i <= UKE_BT_STARTUP_COMMANDS; ++i) {
+        UkeBtRecordCommand(&log, features, sizeof(features));
+        UkeBtRecordReply(&log, mask, sizeof(mask));
+    }
+    assert(log.Count == UKE_BT_STARTUP_COMMANDS && log.Responses == log.Count); asserts++;
+
+    /* Capability discovery in a fresh D0 must not inherit a prior attempt.
+     * Only a page-one reply carries the LE Host Supported flag. */
+    {
+        const uke_bt_u8 ext[] = {4, 0x10, 1, 1};
+        const uke_bt_u8 le[] = {3, 0x20, 0};
+        const uke_bt_u8 leReply[] = {0x0E, 12, 1, 3, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        uke_bt_u8 page[] = {0x0E, 14, 1, 4, 0x10, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0};
+        memset(&log, 0, sizeof(log));
+        UkeBtRecordCommand(&log, ext, sizeof(ext));
+        UkeBtRecordReply(&log, page, sizeof(page));
+        assert(log.LeFlags == 0U); asserts++;
+        page[6] = 1;
+        UkeBtRecordCommand(&log, ext, sizeof(ext));
+        UkeBtRecordReply(&log, page, sizeof(page));
+        assert(log.LeFlags == UKE_BT_LE_HOST_REPORTED); asserts++;
+        UkeBtRecordCommand(&log, le, sizeof(le));
+        UkeBtRecordReply(&log, success, sizeof(success));
+        UkeBtRecordReply(&log, leReply, sizeof(leReply) - 1U);
+        assert(log.Count == 3U && log.Responses == 2U && log.Commands[2].Event == 0U); asserts++;
+        UkeBtRecordReply(&log, leReply, sizeof(leReply));
+        assert(log.LeFlags == (UKE_BT_LE_HOST_REPORTED | UKE_BT_LE_FEATURES_READ)); asserts++;
+        UkeBtRecordCommand(&log, write, sizeof(write));
+        UkeBtRecordReply(&log, failure, sizeof(failure));
+        assert((log.LeFlags & UKE_BT_LE_HOST_ACCEPTED) == 0U && log.Commands[3].Status == 0x0CU); asserts++;
+    }
+    return asserts;
+}
+
 int main(void)
 {
     UKE_BT_H4_PARSER parser;
@@ -801,6 +910,8 @@ int main(void)
     asserts += TestIbsDirections();
     asserts += TestH4ResetFrame();
     asserts += TestD0Recovery();
+    asserts += TestInitReplies();
+    asserts += TestStartupDiagnostics();
     printf("UKE_BT_HOST_TEST=PASS (%d assertions passed)\n", asserts);
     return 0;
 }

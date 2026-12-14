@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-14T17:23:25",
+  "generated_at": "2026-12-14T17:25:46",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
-  "file_count": 421,
+  "file_count": 422,
   "files": [
     {
       "path": ".gitattributes",
@@ -536,8 +536,8 @@
     },
     {
       "path": "drivers/uke-bt/README.md",
-      "size": 3661,
-      "sha256": "f3961850542d4b523ec706b728c3b7ed7f336438e9f687980c866c01e197d226"
+      "size": 4666,
+      "sha256": "3ce9429f6fe9c4610706a5bc71411b0fcc96d2cbf34685873bb29226df64a1e2"
     },
     {
       "path": "drivers/uke-bt/build.py",
@@ -546,18 +546,23 @@
     },
     {
       "path": "drivers/uke-bt/src/uke_bt.c",
-      "size": 111504,
-      "sha256": "14523a451b5d40b7d1ea38e860d3f3bcafa70afc2ead3d94a1b57c3f9b493ce5"
+      "size": 113298,
+      "sha256": "f2a02079744a4773efebe842d1996442f5936954875bb2654c282db65b0a58f7"
     },
     {
       "path": "drivers/uke-bt/src/uke_bt_proto.c",
-      "size": 21508,
-      "sha256": "5db606d7c4bcc6f953af09e84ff71bceaec120c6d14eb4183b58b4e8daa94ce7"
+      "size": 25399,
+      "sha256": "18912b5917dab436a6bf219844984699ca1750ddb99c9d86b8c75e4e34d9f5e1"
     },
     {
       "path": "drivers/uke-bt/src/uke_bt_proto.h",
-      "size": 8673,
-      "sha256": "3ec77816b040ccd7fa06b449cc1e9f99f35076caf01b8028023c7a1ce953bfb1"
+      "size": 10109,
+      "sha256": "3b6eac1d4dc4a09d5f402326bbb27ef381a962c2b3e676cf193f6437b8b9977a"
+    },
+    {
+      "path": "drivers/uke-bt/tests/Get-UkeBtStartup.ps1",
+      "size": 2481,
+      "sha256": "8f53701e9526b382e3a7936a7640bd122c072f1c03ba1d0387b803afc412a8da"
     },
     {
       "path": "drivers/uke-bt/tests/Test-UkeBleMouse.ps1",
@@ -566,13 +571,13 @@
     },
     {
       "path": "drivers/uke-bt/tests/uke_bt_host_test.c",
-      "size": 33233,
-      "sha256": "47049a57161a6452acf155d66128c7bece43a61b0bf9494d50b2d8f9aa8fcc13"
+      "size": 39478,
+      "sha256": "cbe5c0325c626c900f793536999bfd209f94b8db892f4ae178c38aef53d95d87"
     },
     {
       "path": "drivers/uke-bt/uke_bt.inf",
       "size": 1274,
-      "sha256": "be1435d7168c241457d815a802eaf8d810e2efcd88f0a68ee362f1e5beb72670"
+      "sha256": "6209e93e189cf776fb4c822ff38b1f1bd4cc70608700dfeb78bda6a2ee7d8bf7"
     },
     {
       "path": "drivers/uke-camera/README.md",
