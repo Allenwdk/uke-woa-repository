@@ -107,6 +107,10 @@ typedef struct _UKE_AUDIO_HW_CTX {
     UINT16                  AmpChipIds[UKE_FS19XX_AMP_COUNT];
     UINT32                  AmpPllLockedMask;
     BOOLEAN                 AmpsPowered;
+    UINT32                  AmpStartedMask;
+    UINT32                  AmpLastReadyMask;
+    UINT32                  AmpLastStartStatus;
+    UINT32                  AmpRecoveryCount;
 
     /* AudioReach DMA buffers (physically contiguous <4GB) */
     UINT8                  *PlayDmaVa;
@@ -125,7 +129,8 @@ typedef struct _UKE_AUDIO_HW_CTX {
     BOOLEAN                 CapGraphOpen;
     BOOLEAN                 GraphCloseFailed;
     BOOLEAN                 MicCodecReady;
-    BOOLEAN                 HighResTimerActive;
+    BOOLEAN                 PlayReleaseFailed;
+    BOOLEAN                 CapReleaseFailed;
     UINT32                  NextGprToken;
     UINT32                  SwrTxHwVer;
     UINT32                  SwrTxLinkSts;
@@ -151,6 +156,8 @@ typedef struct _UKE_AUDIO_HW_CTX {
     /* Telemetry & diagnostic counters */
     UINT32                  HwInitStage;
     UINT32                  LastError;
+    UINT32                  ArbRetryCount;
+    UINT32                  ArbLastRetryStatus;
     UINT32                  LastArOpcode;
     UINT32                  LastArStatus;
     UINT32                  PlayBuffersSent;

@@ -442,12 +442,38 @@ def check_release_failsafe_semantics() -> None:
     if start.find("UkeWpssWifiIsShutdownInProgress") > start.find("IoCreateSystemThread"):
         raise RuntimeError("UkeWifiStartPollThread checks shutdown only after creating the thread")
 
+    ensure = extract_c_function(cx, r"static\s+NTSTATUS\s+UkeWifiEnsurePollThread\s*\(")
+    lock = "KeWaitForSingleObject(&DevCtx->PollLifecycleLock"
+    unlock = "KeReleaseMutex(&DevCtx->PollLifecycleLock"
+    if not (0 <= ensure.find(lock) < ensure.find("UkeWifiStartPollThread(") < ensure.find(unlock)):
+        raise RuntimeError("poll thread publication must be serialized with stop")
+    if not (0 <= start.find("IoCreateSystemThread(")
+            < start.find("DevCtx->PollHandle = threadHandle")
+            < start.find("InterlockedExchange(&DevCtx->PollStopCompleted, 0L)")):
+        raise RuntimeError("poll start must publish the kernel handle before reporting a live worker")
+    join = stop.find("ZwWaitForSingleObject(threadHandle")
+    close = stop.find("ZwClose(threadHandle)")
+    if not (0 <= stop.find(lock) < stop.find("DevCtx->PollHandle = NULL")
+            < stop.rfind(unlock, 0, join) < join < close
+            < stop.find(lock, close) < stop.find("InterlockedExchange(&DevCtx->PollStopCompleted, 1L)")
+            < stop.rfind(unlock)):
+        raise RuntimeError("poll stop must atomically claim the handle and join outside the mutex")
+    if not (0 <= join < stop.find("waitStatus != STATUS_SUCCESS") < stop.find(lock, join)
+            < stop.find("InterlockedExchange(&DevCtx->PollLeaked, 1L)")
+            < stop.find("DevCtx->PollHandle = threadHandle") < stop.find(unlock, join) < close):
+        raise RuntimeError("a failed poll join must restore the handle under the lifecycle mutex")
+
     boot = extract_c_function(cx, r"static\s+NTSTATUS\s+UkeWifiBootStack\s*\(")
+    if "return FALSE" in boot + ensure + start or "StackOpened" in boot:
+        raise RuntimeError("boot and poll errors must be propagated as failing NTSTATUS values")
+    if not (0 <= boot.find(lock) < boot.find("InterlockedExchange(&DevCtx->Removing, 0L)")
+            < boot.find(unlock) < boot.find("UkeWpssWifiBootStack(")):
+        raise RuntimeError("boot may clear Removing only under the poll lifecycle mutex")
     i_boot_call = boot.find("UkeWpssWifiBootStack")
     i_recheck = boot.find("UkeWpssWifiIsShutdownInProgress")
     i_opened = boot.find("UkeWifiIndicateRadioStatus", i_recheck) if i_recheck >= 0 else -1
     i_mac = boot.find("UkeWpssWifiGetPermanentMac")
-    i_poll = boot.find("UkeWifiStartPollThread")
+    i_poll = boot.find("UkeWifiEnsurePollThread")
     i_ready = boot.find("UkeWpssWifiPublishReady")
     if not (0 <= i_boot_call < i_recheck < i_mac < i_poll < i_ready < i_opened):
         raise RuntimeError("Wi-Fi boot must re-check shutdown, start polling, then publish Ready")

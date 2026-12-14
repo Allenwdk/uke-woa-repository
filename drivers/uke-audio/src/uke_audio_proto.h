@@ -24,6 +24,27 @@ typedef wchar_t UKE_AUDIO_WCHAR;
 extern "C" {
 #endif
 
+/* D0 received during a pending drain records intent, never permission
+ * to reuse the old graph. Only the owner of HwMutex completes a drain. */
+typedef enum _UKE_AUDIO_POWER_STATE {
+    UkeAudioActive = 0,
+    UkeAudioSuspended,
+    UkeAudioQuiescing,
+    UkeAudioResumePending,
+    UkeAudioFaulted
+} UKE_AUDIO_POWER_STATE;
+
+typedef enum _UKE_AUDIO_POWER_EVENT {
+    UkeAudioEnterD3,
+    UkeAudioEnterD0,
+    UkeAudioTargetLost,
+    UkeAudioDrained,
+    UkeAudioDrainFailed
+} UKE_AUDIO_POWER_EVENT;
+
+UKE_AUDIO_POWER_STATE UkeAudioNextPowerState(UKE_AUDIO_POWER_STATE State, UKE_AUDIO_POWER_EVENT Event);
+int UkeAudioCommandAllowed(UKE_AUDIO_POWER_STATE State, UINT32 Opcode);
+
 /* =========================================================================
  * FourSemi FS19xx Smart Speaker Amplifier (I2C9 0x0088C000, 0x34..0x37)
  * Reset GPIOs (active-low): TL=30, TR=149, BL=124, BR=123
@@ -535,6 +556,27 @@ typedef struct _UKE_AR_ANSWER {
     UINT32 DataBytes;
     UINT32 TimestampLow;
 } UKE_AR_ANSWER;
+
+/* Match command responses separately from asynchronous READ/WRITE completions.
+ * Callers still check DSP Status. A successful map requires a nonzero handle. */
+int UkeArReplyMatches(UINT32 opcode, const UKE_AR_ANSWER *answer);
+
+typedef enum _UKE_AUDIO_GRAPH_STAGE {
+    UkeGraphClosed,
+    UkeGraphDeviceOpen,
+    UkeGraphStreamOpen,
+    UkeGraphDeviceStarted,
+    UkeGraphStreamStarted
+} UKE_AUDIO_GRAPH_STAGE;
+
+typedef struct _UKE_AUDIO_GRAPH_CMD {
+    UINT32 Opcode;
+    UINT32 Subgraph;
+} UKE_AUDIO_GRAPH_CMD;
+
+#define UKE_AUDIO_GRAPH_STEPS 4U
+UINT32 UkeAudioGraphCleanupPlan(UKE_AUDIO_GRAPH_STAGE stage, UINT32 device, UINT32 stream,
+                                UKE_AUDIO_GRAPH_CMD plan[UKE_AUDIO_GRAPH_STEPS]);
 
 #define UKE_AUDIO_DMA_RING_CHUNKS 8U
 typedef struct _UKE_AUDIO_DMA_PENDING {

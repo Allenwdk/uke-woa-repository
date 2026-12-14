@@ -7,6 +7,14 @@
 
 ## Verification
 
+### Recovery after idle or S4
+
+Version 1.0.0.33 checks the Hall state, Pogo link and authentication again
+under the read lock before a deferred idle reset. A pulse starts the same
+bounded firmware upload as D0 recovery. A pending ROM retry retains its
+deadline. Input activation and authentication resume only after the
+application starts. Check the idle reset count and upload status together.
+
 ### S4 recovery on Pad 7
 
 Version 1.0.0.29 gates host activation on firmware startup. With 1.0.0.28,
@@ -33,9 +41,31 @@ a host simulation only. Neither wake required a hardware retry.
 
 v1.0.0.21: Host tests pass (49 assertions); PnP status 0; Pogo hot-plug, cold boot, typing, touchpad, one-shot clean-room 5-step Nanosic mutual authentication via `uke-qtee` (`AuthCompleted=1`, `LastAuthStep=5`, `WatchdogPowerCycleCount=0`, `WatchdogFullResetCount=0`, zero idle re-auths/restarts), Laptop/Slate posture sync via `ACPI\UKES0060` (`PNP0C60` -> `msgpiowin32`, `ConvertibleSlateMode` `1`/`0`), and native Windows 11 HID Keyboard Backlight (`0x0C/0x07`, Dynamic Lighting / `BacklightServer` slider + default `Win+Ctrl+Up/Down` with user-mode hotkey handoff via `\DosDevices\UkeKbd`) verified on device.
 
+Version 1.0.0.32 (OFFLINE) passed the host suite (82 reported checks, including the idle/DRIPS gate, the recovery-step truth table, the `0x24` REAUTH/INIT parse and the partial-reply settle table). The suite also exercises early Hall polls, one-second Slate retries and the three-second authentication gate.
+
+HISTORICAL. On a single user device the explicit `0x24` INIT request was observed at boot and re-authenticated, and after blocking standby the link recovered (`PogoRawStatus` 0x23 -> 0x27, `AuthSuccessCount` 1 -> 11, `ReactivateCount` 1 -> 7, `VhfReportCount` 0 -> 87); it has not been re-verified by the maintainer.
+
 ## Limits
 
 Requires the Nanosic MCU firmware from the user's own device (and `uke-qtee` + `devauth.mbn` for mutual authentication); firmware is not in this repository.
+
+The gated idle/DRIPS recovery is independent of the `UkeKbdHealthTick()` state machine (which disarms without recent VHF input) and never probes. It arms only when the pogo is still reported connected with host init done, and either the Auth bit in `PogoRawStatus` stays clear for 3 s or no frame and no interrupt arrives for 10 s. It re-authenticates first and escalates to a single bounded MCU reset-pin pulse after two consecutive failed attempts, with a 15 s minimum interval; the one-shot diag timer is re-armed from `UkeKbdScheduleDeadlines()` for the silence threshold, the Auth-bit debounce, an in-flight attempt and an outstanding probe reply, so a silent link is checked at least once a second. The reset pulse is only queued by the DISPATCH_LEVEL diag timer and is executed in the read work item at PASSIVE_LEVEL under the read lock, because it performs synchronous GPIO I/O, registry writes and `KeDelayExecutionThread()`. A partial authentication reply that refreshes link activity without completing step 3 preserves the in-flight attempt and the failure streak, so repeated partial replies still reach the two-failure reset. An idle keyboard is never probed or power-cycled. Explicit `0x24` REAUTH (`0x64`) / INIT (`0x01`) requests from the MCU always re-authenticate, even when the driver still believes it is authenticated.
+
+## Tablet posture
+
+When the uke-hall driver publishes an active GPIO 100 state in
+`Services\uke_hall\Parameters\Live\HallTabletMode`, uke-kbd requests Slate mode
+through the existing ACPI UKES0060 indicator and suppresses Pogo input. It
+releases any held inputs on entry. When the signal clears, the driver resumes
+input and uses its existing Pogo connection and keyboard Hall state to select
+the posture. GPIO 99 retains its existing lid behavior.
+
+The live key is volatile and independent of diagnostic logging. Value 2
+invalidates the sample on power exit. Four consecutive missing samples
+release suppression. Authentication loss uses three elapsed seconds of
+interrupt time, independent of the 250 ms posture polling interval. When
+a Slate operation fails, the worker waits a full second before retrying
+the same posture. The retry limit is 30 attempts.
 
 ## Build
 

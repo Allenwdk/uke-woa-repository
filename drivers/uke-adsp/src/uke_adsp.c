@@ -189,10 +189,12 @@ typedef struct _UKE_ADSP_CTX {
     UINT32           HandoverDone;
     UINT32           BootTimeMs;
     UINT32           AlreadyRunning;
+    UINT32           UserPdFatalSeen;
     UINT32           LastFlushedStage;
     UINT32           LastFlushedUpMask;
     UINT32           LastFlushedSvcCnt;
     UINT32           LastFlushedApm;
+    UINT32           LastFlushedUserPdFatal;
     char             CrashReason[96];
 } UKE_ADSP_CTX, *PUKE_ADSP_CTX;
 
@@ -417,6 +419,7 @@ static VOID UkeAdspFlushTelemetry(_In_ PUKE_ADSP_CTX Ctx)
     UkeAdspWriteRegDword(L"AdspHandoverDone", Ctx->HandoverDone);
     UkeAdspWriteRegDword(L"AdspBootTimeMs", Ctx->BootTimeMs);
     UkeAdspWriteRegDword(L"AdspAlreadyRunning", Ctx->AlreadyRunning);
+    UkeAdspWriteRegDword(L"AdspUserPdFatal", Ctx->UserPdFatalSeen);
     UkeAdspWriteRegDword(L"AdspGlinkVerAgreed", Ctx->Glink.VersionAgreed);
     UkeAdspWriteRegDword(L"AdspGlinkRxMsgs", Ctx->Glink.RxMsgs);
     UkeAdspWriteRegDword(L"AdspGlinkTxMsgs", Ctx->Glink.TxMsgs);
@@ -435,10 +438,11 @@ static VOID UkeAdspFlushTelemetry(_In_ PUKE_ADSP_CTX Ctx)
     if (Ctx->Glink.UnknownNames[0] != '\0') {
         UkeAdspWriteRegAnsi(L"AdspUnknownNames", Ctx->Glink.UnknownNames);
     }
-    Ctx->LastFlushedStage  = Ctx->Stage;
-    Ctx->LastFlushedUpMask = UkeAdspGlinkGetUpMask(&Ctx->Glink);
-    Ctx->LastFlushedSvcCnt = Ctx->Qrtr.RemoteSvcCount;
-    Ctx->LastFlushedApm    = Ctx->ApmSpfReady;
+    Ctx->LastFlushedStage       = Ctx->Stage;
+    Ctx->LastFlushedUpMask      = UkeAdspGlinkGetUpMask(&Ctx->Glink);
+    Ctx->LastFlushedSvcCnt      = Ctx->Qrtr.RemoteSvcCount;
+    Ctx->LastFlushedApm         = Ctx->ApmSpfReady;
+    Ctx->LastFlushedUserPdFatal = Ctx->UserPdFatalSeen;
 }
 
 /* Called under GlinkLock. The caller publishes registry telemetry after releasing it. */
@@ -446,14 +450,33 @@ static BOOLEAN UkeAdspLatchFatalLocked(_Inout_ PUKE_ADSP_CTX Ctx, _In_ UINT32 Sl
 {
     KIRQL irql;
     UINT32 i;
+    char reasonBuf[sizeof(Ctx->CrashReason)] = { 0 };
 
+    if (Ctx->Glink.Fatal != 0U || (SlaveVal & UKE_ADSP_SMP2P_BIT_FATAL) == 0U) {
+        return FALSE;
+    }
+    /*
+     * On SM7675 handover boots, the ADSP Sensor Hub user PD (qsh_process /
+     * sns_registry) can assert SMP2P FATAL (e.g. slaveVal=0x107) while the
+     * ADSP root kernel, AudioReach APM SPF, and PMIC GLINK remain alive
+     * (SMP2P READY still set). Preserve GLINK channels so Audio and Battery
+     * are not taken down by a Sensor user-PD fault.
+     */
+    (void)UkeAdspReadCrashReason(Ctx->SmemBase, UKE_ADSP_SMEM_SPAN, reasonBuf, sizeof(reasonBuf));
+    if (UkeAdspIsNonFatalUserPdCrash(SlaveVal, reasonBuf) != 0U) {
+        Ctx->SlaveKernelVal = SlaveVal;
+        Ctx->UserPdFatalSeen = 1U;
+        RtlCopyMemory(Ctx->CrashReason, reasonBuf, sizeof(Ctx->CrashReason));
+        return FALSE;
+    }
     if (UkeAdspGlinkObserveFatal(&Ctx->Glink, SlaveVal) == 0U) {
         return FALSE;
     }
     Ctx->SlaveKernelVal = SlaveVal;
     Ctx->LastError = 0x4001U;
-    (void)UkeAdspReadCrashReason(Ctx->SmemBase, UKE_ADSP_SMEM_SPAN, Ctx->CrashReason, sizeof(Ctx->CrashReason));
-    if (Ctx->CrashReason[0] == '\0') {
+    if (reasonBuf[0] != '\0') {
+        RtlCopyMemory(Ctx->CrashReason, reasonBuf, sizeof(Ctx->CrashReason));
+    } else {
         static const char reason[] = "ADSP signaled SMP2P FATAL without a crash reason";
         RtlCopyMemory(Ctx->CrashReason, reason, sizeof(reason));
     }
@@ -1261,7 +1284,10 @@ static VOID UkeAdspBootSequence(_In_ PUKE_ADSP_CTX Ctx)
             Ctx->HandoverDone = 1U;
             UkeAdspDropProxyRailsOnHandover(Ctx);
         }
-        if ((slaveVal & UKE_ADSP_SMP2P_BIT_FATAL) != 0U) {
+        /* A READY peer is classified by UkeAdspStartGlink under GlinkLock,
+         * just as on handover. A sensor-PD fault must not skip that start. */
+        if ((slaveVal & (UKE_ADSP_SMP2P_BIT_FATAL | UKE_ADSP_SMP2P_BIT_READY)) ==
+            UKE_ADSP_SMP2P_BIT_FATAL) {
             WdfWaitLockAcquire(Ctx->GlinkLock, NULL);
             (void)UkeAdspLatchFatalLocked(Ctx, slaveVal);
             WdfWaitLockRelease(Ctx->GlinkLock);
@@ -1332,6 +1358,22 @@ static NTSTATUS UkeAdspDisplayChanged(LPCGUID Guid, PVOID Value, ULONG Length, P
     return STATUS_SUCCESS;
 }
 
+/* 1 = enumerate, 2 = open, 3 = query interface, 4 = register.
+ * The OS can return success with an empty list or a missing callback.
+ * Preserve that status alongside the effective failure for diagnostics. */
+static NTSTATUS UkeAdspArbConnectDiag(_Inout_ PUKE_ARB_CLIENT_SESSION Session)
+{
+    ULONG step;
+    NTSTATUS raw;
+    NTSTATUS status = UkeArbClientConnectEx(Session, &GUID_UKE_ARB_CLIENT_ADSP, "uke-adsp", &step, &raw);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        UkeAdspWriteRegDword(L"AdspArbFailStep", step);
+        UkeAdspWriteRegDword(L"AdspArbStatus", (ULONG)raw);
+        UkeAdspWriteRegDword(L"AdspArbResult", (ULONG)status);
+    }
+    return status;
+}
+
 static KSTART_ROUTINE UkeAdspWorkerThread;
 static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
 {
@@ -1353,7 +1395,7 @@ static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
     ULONG lastPollMs = 0U;
 
     while (!ctx->Arb.Connected) {
-        NTSTATUS arbSt = UkeArbClientConnect(&ctx->Arb, &GUID_UKE_ARB_CLIENT_ADSP, "uke-adsp");
+        NTSTATUS arbSt = UkeAdspArbConnectDiag(&ctx->Arb);
         if (NT_SUCCESS(arbSt)) {
             break;
         }
@@ -1452,7 +1494,8 @@ static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
             if (ctx->Stage != ctx->LastFlushedStage ||
                 upMask != ctx->LastFlushedUpMask ||
                 ctx->Qrtr.RemoteSvcCount != ctx->LastFlushedSvcCnt ||
-                ctx->ApmSpfReady != ctx->LastFlushedApm) {
+                ctx->ApmSpfReady != ctx->LastFlushedApm ||
+                ctx->UserPdFatalSeen != ctx->LastFlushedUserPdFatal) {
                 UkeAdspFlushTelemetry(ctx);
             }
             if (moreRx) {

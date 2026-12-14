@@ -27,6 +27,20 @@ with a single 32-bit client ID argument. Callers must use the ID returned
 by attach on the same open and protection domain. A transport success
 with a nonzero DSP result does not transfer ownership.
 
+Version 1.0.0.25 keeps GLINK online when the remote kernel still signals
+READY and the crash string identifies the sensor user domain. A root
+failure, a missing READY bit or an unknown reason still stops the transport.
+The worker retains one kernel handle until D0 exit or device removal.
+
+## Telemetry
+
+The S4 integration (1.0.0.25) reports `AdspArbResult` for the effective connection
+result. An empty interface list or a missing registration callback can yield
+a successful OS status while the client receives `STATUS_DEVICE_NOT_READY`.
+Check the result together with the raw status and step.
+
+`AdspArbFailStep` / `AdspArbStatus` record which `uke-soc-arb` handshake step failed and its NTSTATUS, so a boot-time `STATUS_DEVICE_NOT_READY` is diagnosable without a debugger: `0` = connected, `1` = `IoGetDeviceInterfaces`, `2` = `IoGetDeviceObjectPointer`, `3` = `IRP_MN_QUERY_INTERFACE`, `4` = `RegisterClient`.
+
 ## Limits
 
 Requires the ADSP firmware image set from the user's own device; firmware is not in this repository.
