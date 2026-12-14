@@ -2724,7 +2724,8 @@ static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID
  * The ISR only publishes a terminal segment under the interrupt lock. No
  * request is completed under either lock. One rundown reference is held
  * from publication through SpbRequestComplete, including passive recovery. */
-static SPBREQUEST UkeSpiDetachLocked(PUKE_SPI_DEV_CTX Ctx)
+_Ret_notnull_
+static SPBREQUEST UkeSpiDetachLocked(_Inout_ PUKE_SPI_DEV_CTX Ctx)
 {
     SPBREQUEST request = Ctx->ActiveRequest;
     NT_ASSERT(request != NULL && !Ctx->IrqArmed);
@@ -2733,7 +2734,13 @@ static SPBREQUEST UkeSpiDetachLocked(PUKE_SPI_DEV_CTX Ctx)
     return request;
 }
 
-static VOID UkeSpiFinishDetached(PUKE_SPI_DEV_CTX Ctx, SPBREQUEST Request, NTSTATUS Status)
+/* Only a detached request transfers completion and rundown ownership to
+ * this caller. A stale callback or deferred completion passes NULL. */
+static VOID UkeSpiFinishDetached(
+    _Inout_ PUKE_SPI_DEV_CTX Ctx,
+    _In_opt_ SPBREQUEST Request,
+    _In_ NTSTATUS Status
+)
 {
     if (Request != NULL) {
         UkeSpiFinishRequest(Ctx, Request, Ctx->Sequence.NumSegments, Ctx->Segments, Status);
@@ -2833,7 +2840,12 @@ static NTSTATUS UkeSpiResolveDeadline(PUKE_SPI_DEV_CTX Ctx, BOOLEAN Final)
     return STATUS_IO_TIMEOUT;
 }
 
-static SPBREQUEST UkeSpiEndLocked(PUKE_SPI_DEV_CTX Ctx, NTSTATUS Status, BOOLEAN CancelCallback)
+_Ret_maybenull_
+static SPBREQUEST UkeSpiEndLocked(
+    _Inout_ PUKE_SPI_DEV_CTX Ctx,
+    _In_ NTSTATUS Status,
+    _In_ BOOLEAN CancelCallback
+)
 {
     NTSTATUS unmark;
 
@@ -2901,7 +2913,8 @@ static VOID UkeSpiArmLocked(PUKE_SPI_DEV_CTX Ctx, UKE_SPI_PHASE Phase, ULONGLONG
     WdfTimerStart(Ctx->WatchdogTimer, -(LONGLONG)(Ctx->Sequence.TimerDue - now));
 }
 
-static SPBREQUEST UkeSpiAdvanceLocked(PUKE_SPI_DEV_CTX Ctx, BOOLEAN DelayElapsed)
+_Ret_maybenull_
+static SPBREQUEST UkeSpiAdvanceLocked(_Inout_ PUKE_SPI_DEV_CTX Ctx, _In_ BOOLEAN DelayElapsed)
 {
     while (Ctx->Sequence.CurSegment < Ctx->Sequence.NumSegments) {
         const UKE_SPI_SEGMENT *seg = &Ctx->Segments[Ctx->Sequence.CurSegment];
@@ -2935,7 +2948,12 @@ static SPBREQUEST UkeSpiAdvanceLocked(PUKE_SPI_DEV_CTX Ctx, BOOLEAN DelayElapsed
 /* A stale DPC can only service a published completion for the current
  * segment. The watchdog takes the same lock and honors a latched result
  * even if the DPC has not run yet. */
-static SPBREQUEST UkeSpiServiceLocked(PUKE_SPI_DEV_CTX Ctx, UKE_SPI_COMPLETION_SOURCE Source, NTSTATUS *Status)
+_Ret_maybenull_
+static SPBREQUEST UkeSpiServiceLocked(
+    _Inout_ PUKE_SPI_DEV_CTX Ctx,
+    _In_ UKE_SPI_COMPLETION_SOURCE Source,
+    _Inout_ NTSTATUS *Status
+)
 {
     const UKE_SPI_SEGMENT *seg = &Ctx->Segments[Ctx->Sequence.CurSegment];
 

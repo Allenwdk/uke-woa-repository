@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T18:48:55",
+  "generated_at": "2026-12-14T18:52:18",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 422,
@@ -1401,8 +1401,8 @@
     },
     {
       "path": "drivers/uke-qup-spi/src/uke_qup_spi.c",
-      "size": 146281,
-      "sha256": "eeea862cbd7c9dd70cd858e4fb0f2d00c47e2078d938b0c5df5eef385af8c143"
+      "size": 146612,
+      "sha256": "1f0fcf2d9a9d7b4bfe1ec1c751ab5e0b98d903c7de81ec271cca548048465353"
     },
     {
       "path": "drivers/uke-qup-spi/src/uke_qup_spi_hw.c",
