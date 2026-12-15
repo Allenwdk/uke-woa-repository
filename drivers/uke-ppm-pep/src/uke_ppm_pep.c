@@ -734,10 +734,16 @@ static VOID UkePpmUnmapDomains(VOID)
     }
 }
 
+static BOOLEAN UkePpmValidDeviceId(_In_opt_ PCUNICODE_STRING Id)
+{
+    return Id != NULL && Id->Buffer != NULL && Id->Length >= sizeof(WCHAR) &&
+           Id->Length <= Id->MaximumLength && Id->Length % sizeof(WCHAR) == 0U;
+}
+
 static BOOLEAN UkePpmMatchDeviceId(_In_opt_ PCUNICODE_STRING DeviceId, _Out_ PULONG OutCpuIdx)
 {
     uke_u32 cpuIdx = UKE_U32_MAX;
-    if (DeviceId == NULL || DeviceId->Buffer == NULL || DeviceId->Length < sizeof(WCHAR)) {
+    if (!UkePpmValidDeviceId(DeviceId)) {
         *OutCpuIdx = MAXULONG;
         return FALSE;
     }
@@ -828,9 +834,9 @@ static VOID UkePpmApplyTargetIndex(
     }
 }
 
-static UKE_PPM_TRACKED_DEVICE *UkePpmDeviceFromId(PCUNICODE_STRING Id)
+static UKE_PPM_TRACKED_DEVICE *UkePpmDeviceFromId(_In_opt_ PCUNICODE_STRING Id)
 {
-    if (Id == NULL || Id->Buffer == NULL) {
+    if (!UkePpmValidDeviceId(Id)) {
         return NULL;
     }
 
@@ -1413,8 +1419,8 @@ static BOOLEAN UkePpmNotifyIdle(_In_opt_ PUKE_PPM_CPU Cpu, _In_ ULONG Notificati
 
     switch (Notification) {
     case PEP_NOTIFY_PPM_LPI_SUPPORTED:
-        /* Native LPI override requires the separate LPI descriptor callbacks.
-           Production firmware leaves _LPI absent and uses the PPM idle ABI. */
+        /* Preserve firmware _LPI. FxPPM selects the native idle path after
+         * successful ACPI initialization. Keep PEP WFI available as fallback. */
         ((PPEP_PPM_LPI_SUPPORTED)Data)->OverrideLpiStates = FALSE;
         return TRUE;
 

@@ -19,7 +19,11 @@ Binds to `ROOT\UKE_PPM_PEP` with `DriverUnload = NULL` (Windows does not provide
 
 ## Coordinated idle and SleepStudy
 
-Version 1.0.0.10 advertises interruptible WFI with loose dependencies for all eight CPUs. Any CPU can initiate coordinated state 0. The legacy platform interface uses CPU0 as initiator. An armed WFI can be woken by an interrupt and cannot guarantee a stable halt. The first CPU reporting a platform exit in IDLE_COMPLETE closes the shared residency interval, including when the hypervisor handled entry.
+Version 1.0.0.11 recognizes `\_SB.CPU<n>`, `\_SB.CLUS.CPU<n>`, `ACPI\ACPI0007\<n>` and Qualcomm ARMv8 processor instances. In each form, `<n>` is a single digit from 0 through 7. The `ACPI0010` container itself is never claimed as a CPU.
+
+Keep `EnableWfiIdle=1` for firmware stages 1–4. The PEP handles `PEP_NOTIFY_PPM_LPI_SUPPORTED` with `OverrideLpiStates=FALSE`. On ARM64 FxPPM 10.0.26100.9549, successful ACPI `_LPI` initialization selects native processor idle states and any accepted coordinated states. EPSS performance management, DPM and the PDC resiliency callback remain independent of that selection. Setting `EnableWfiIdle=0` also disables the PEP's SleepStudy subsystem provider.
+
+For the PEP fallback, `QUERY_PLATFORM_STATES` reports a single platform state and `QUERY_IDLE_STATES_V2` describes one interruptible WFI state per CPU. Both platform interfaces use loose dependencies for all eight CPUs. Any CPU can initiate coordinated state 0. The legacy platform interface uses CPU0 as initiator. An armed WFI can be woken by an interrupt and cannot guarantee a stable halt. The first CPU reporting a platform exit in IDLE_COMPLETE closes the shared residency interval, including when the hypervisor handled entry.
 
 SleepStudy reports the union of CPU registration and selected D3 veto intervals under `SM7675 / Platform WFI veto`. Each device has its own overlapping counter in 100 ns units. Monitor-only devices and unregistered devices do not veto. `DripsRequireD3Mask` defaults to zero. `RequireRtcD3=1` adds bit 2.
 
@@ -60,9 +64,9 @@ SM7675 原生 Windows PPM PEP（`PoFxRegisterPlugin`）驱动，直接基于三�
 | 阶段 | 路径 | 默认配置 |
 | --- | --- | --- |
 | 第 1 阶段 | PEP 提供 CPU WFI 与八核协调的平台状态 0。协调接口允许任一 CPU 发起，旧平台接口由 CPU0 发起。可用现有固件进行 Windows 验证。 | `EnableWfiIdle=1`，`RequireRtcD3=0` |
-| 第 2 阶段 | 常规固件使用 PEP PPM 空闲接口。`UKE_NATIVE_WFI_LPI` 可编译出各 CPU 的 FFH WFI，供单独验证 Windows ACPI 路径。RPMh 实验入口在 PASSIVE_LEVEL 编程 sleep 和 wake TCS。 | PEP 的 `EnableRpmhSleepSet=0`，仲裁器的 `EnableSleepSetVotes=0` |
+| 第 2 阶段 | PDC 空闲弹性通知在 PASSIVE_LEVEL 触发 RPMh sleep 和 wake TCS 编程。 | PEP 的 `EnableRpmhSleepSet=0`，仲裁器的 `EnableSleepSetVotes=0` |
 
-PEP 返回 `OverrideLpiStates=FALSE`。置位该字段需要另行实现 `LPI_PROCESSOR_STATES` 和 `LPI_COORDINATED_STATES` 描述符，常规固件保持 `_LPI` 关闭以使用已实现的 PPM 协议。
+UEFI 的 `UKE_LPI_STAGE` 为 1–4 时保留 `EnableWfiIdle=1` 和 `OverrideLpiStates=FALSE`。ARM64 FxPPM 10.0.26100.9549 成功初始化 ACPI `_LPI` 后优先使用原生空闲状态。PEP 的 WFI 路径保留作后备，相关计数器只统计该路径。关闭 `EnableWfiIdle` 还会禁用 PEP 的 SleepStudy 子系统统计。
 
 配置和诊断位于对应服务的 `Parameters`。低功耗快路径只更新内存计数，系统进入通知只记内存计数。恢复时由 CPU0 请求一次被动级快照，解除电池熄屏限制时也会发布快照。用 `PlatformStateResidencyUs`、`DripsEntryCount`、`DripsExitCount` 检查 PEP 协调状态活动。Windows 对 SW DRIPS、Directed DRIPS 和 HW DRIPS 的统计以 SleepStudy 为准。
 

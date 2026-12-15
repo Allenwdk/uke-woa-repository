@@ -15,7 +15,6 @@ typedef SIZE_T  uke_size;
 #define UKE_TRUE  TRUE
 #define UKE_FALSE FALSE
 #define UKE_U32_MAX ((uke_u32)0xFFFFFFFFU)
-#define UKE_SIZE_MAX ((uke_size)(~(uke_size)0U))
 #else
 #include <stdbool.h>
 #include <stddef.h>
@@ -29,7 +28,6 @@ typedef size_t   uke_size;
 #define UKE_TRUE  true
 #define UKE_FALSE false
 #define UKE_U32_MAX UINT32_MAX
-#define UKE_SIZE_MAX SIZE_MAX
 #endif
 
 #ifdef __cplusplus

@@ -42,46 +42,62 @@ static void TestCpuDomainMapping(void)
 
 static void TestDeviceIdParsing(void)
 {
+    static const char *const prefixes[] = {
+        "\\_SB.CPU",
+        "\\_SB.CLUS.CPU",
+        "ACPI\\ACPI0007\\",
+        "ACPI\\QUALCOMM_-_ARMV8_(64-BIT)_FAMILY_8_MODEL_D80_REVISION___1\\"
+    };
+    static const char *const badUids[] = { "", "8", "9", "01", "10", "-1", "A", "0X", "1\\2" };
+    static const char *const unrelated[] = {
+        "\\_SB.USB0", "\\_SB.CLUS", "\\_SB.CLUS0.CPU0", "\\_SB.OTHER.CPU0",
+        "ACPI\\ACPI0010\\0", "ACPI\\ACPI0007", "ACPI\\UKEU0001\\0",
+        "ACPI\\QUALCOMM_-_ARMV8_MODEL\\9", "ACPI\\QUALCOMM_-_ARMV8_MODEL0",
+        "ACPI\\QUALCOMM_-_ARMV8_\\0", "ACPI\\QUALCOMM_-_ARMV8_MODEL\\EXTRA\\1"
+    };
     uint16_t buf[128];
+    char s[128];
     size_t len;
     uint32_t cpu = UINT32_MAX;
-    uint32_t i;
 
-    for (i = 0U; i < 8U; ++i) {
-        char s[128];
-        snprintf(s, sizeof(s), "\\_SB.CPU%u", i);
-        len = ToUtf16(s, buf, 128U);
-        assert(UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu));
-        assert(cpu == i);
-
-        snprintf(s, sizeof(s), "ACPI\\QUALCOMM_-_ARMV8_(64-BIT)_FAMILY_8_MODEL_D80_REVISION___1\\%u", i);
-        len = ToUtf16(s, buf, 128U);
-        assert(UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu));
-        assert(cpu == i);
+    for (size_t form = 0U; form < sizeof(prefixes) / sizeof(prefixes[0]); ++form) {
+        for (uint32_t i = 0U; i < UKE_EPSS_CPU_COUNT; ++i) {
+            snprintf(s, sizeof(s), "%s%u", prefixes[form], i);
+            len = ToUtf16(s, buf, 128U);
+            buf[len] = 'X'; /* A counted UNICODE_STRING need not be terminated. */
+            assert(UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu) && cpu == i);
+            assert(!UkeEpssParseDeviceIdCpuIndex(buf, len + 1U, &cpu));
+            assert(cpu == UKE_U32_MAX);
+            buf[len] = 0U;
+            assert(UkeEpssParseDeviceIdCpuIndex(buf, len + 1U, &cpu) && cpu == i);
+        }
+        for (size_t j = 0U; j < sizeof(badUids) / sizeof(badUids[0]); ++j) {
+            snprintf(s, sizeof(s), "%s%s", prefixes[form], badUids[j]);
+            len = ToUtf16(s, buf, 128U);
+            assert(!UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu));
+            assert(cpu == UKE_U32_MAX);
+        }
+    }
+    for (size_t j = 0U; j < sizeof(unrelated) / sizeof(unrelated[0]); ++j) {
+        len = ToUtf16(unrelated[j], buf, 128U);
+        assert(!UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu));
     }
 
-    /* Case insensitivity + trailing NUL handling */
     len = ToUtf16("\\_sb.cpu7", buf, 128U);
     assert(UkeEpssParseDeviceIdCpuIndex(buf, len + 1U, &cpu) && cpu == 7U);
-
-    /* Negative cases */
-    len = ToUtf16("\\_SB.CPU8", buf, 128U);
+    len = ToUtf16("\\_Sb.Clus.cPu3", buf, 128U);
+    assert(UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu) && cpu == 3U);
+    len = ToUtf16("acpi\\acpi0007\\6", buf, 128U);
+    assert(UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu) && cpu == 6U);
+    buf[len - 1U] = 0xFF16U; /* Full-width digits are not ACPI UIDs. */
     assert(!UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu));
-
-    len = ToUtf16("\\_SB.CPU01", buf, 128U);
+    len = ToUtf16("acpi\\Qualcomm_-_ArmV8_Model\\0", buf, 128U);
+    assert(UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu) && cpu == 0U);
+    buf[len - 3U] = 0U;
     assert(!UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu));
-
-    len = ToUtf16("\\_SB.USB0", buf, 128U);
-    assert(!UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu));
-
-    len = ToUtf16("ACPI\\UKEU0001\\0", buf, 128U);
-    assert(!UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu));
-
-    len = ToUtf16("ACPI\\QUALCOMM_-_ARMV8_MODEL\\9", buf, 128U);
-    assert(!UkeEpssParseDeviceIdCpuIndex(buf, len, &cpu));
-
     assert(!UkeEpssParseDeviceIdCpuIndex(buf, 0U, &cpu));
     assert(!UkeEpssParseDeviceIdCpuIndex(NULL, 5U, &cpu));
+    assert(!UkeEpssParseDeviceIdCpuIndex(buf, len, NULL));
 }
 
 static void TestRawLutDecodingAndOrdering(void)
