@@ -1036,7 +1036,9 @@ static VOID UkeHallArmPoll(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN Initial)
         InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) != 0,
         (Ctx->DiagMask & UKE_HALL_DIAG_SKIP_TIMER) == 0U && Ctx->DebounceTimer != NULL,
         InterlockedCompareExchange(&Ctx->DisplayOff, 0, 0) != 0,
-        Ctx->DebounceFilter.HasCandidate != 0U);
+        Ctx->DebounceFilter.HasCandidate != 0U,
+        Ctx->InitialSampled && Ctx->LiveFailures == 0U &&
+        Ctx->CurrentState.LidValid && !Ctx->CurrentState.LidClosed);
 
     if (delay != 0U) {
         (void)WdfTimerStart(Ctx->DebounceTimer,
@@ -1069,7 +1071,14 @@ static NTSTATUS EvtHallDisplayState(_In_ LPCGUID Setting,
     PUKE_HALL_CTX ctx = (PUKE_HALL_CTX)Context;
     UNREFERENCED_PARAMETER(Setting);
     if (ctx != NULL && Value != NULL && Length == sizeof(ULONG)) {
-        InterlockedExchange(&ctx->DisplayOff, *(const ULONG*)Value == 0U);
+        ULONG state;
+        RtlCopyMemory(&state, Value, sizeof(state));
+        if (state > 2U) return STATUS_INVALID_PARAMETER;
+        if (InterlockedExchange(&ctx->DisplayOff, state == 0U) && state != 0U &&
+            ctx->DeviceReady && ctx->PollInitialized && ctx->SampleWorkItem != NULL &&
+            (ctx->DiagMask & UKE_HALL_DIAG_SKIP_TIMER) == 0U) {
+            WdfWorkItemEnqueue(ctx->SampleWorkItem);
+        }
     }
     return STATUS_SUCCESS;
 }

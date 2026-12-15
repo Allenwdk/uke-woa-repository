@@ -150,12 +150,16 @@ int UkeHallDebounceSample(
 );
 
 /* Delay after starting or sampling. Zero means the timer stays stopped. */
-static inline uke_u32 UkeHallPollDelay(int inD0, int timerEnabled, int displayOff, int lidDebouncing)
+static inline uke_u32 UkeHallPollDelay(int inD0, int timerEnabled, int displayOff, int lidDebouncing,
+                                        int stableOpen)
 {
     if (!inD0 || !timerEnabled) {
         return 0U;
     }
-    return displayOff && !lidDebouncing ? 500U : 100U;
+    if (!displayOff || lidDebouncing) return 100U;
+    /* GPIO99/100 IRQs belong to ADSP. Preserve open-lid wake latency
+     * when closed or uncertain, and keep sampling a stable open cover. */
+    return stableOpen ? 2000U : 500U;
 }
 
 static inline int UkeHallD0NeedsSample(int initialized, int timerEnabled, int initialSamplePending)

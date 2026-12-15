@@ -190,6 +190,13 @@ static void TestTelemetryCadence(void)
     unsigned writes = 0U;
     uint64_t call;
 
+    CHECK(UkeSensorTelemetryWait(0, 0U, 0U) == UINT32_MAX, "no periodic idle wake");
+    CHECK(UkeSensorTelemetrySignal(0, 0, 0), "first nonurgent update wakes publisher");
+    CHECK(!UkeSensorTelemetrySignal(1, 0, 0), "following samples coalesce");
+    CHECK(UkeSensorTelemetrySignal(1, 0, 1), "urgent update interrupts delay");
+    CHECK(!UkeSensorTelemetrySignal(1, 1, 1), "already urgent");
+    CHECK(UkeSensorTelemetryWait(1, 17U, 2000U) == 1983U, "wait only to next deadline");
+    CHECK(UkeSensorTelemetryWait(1, 2001U, 2000U) == 0U, "overdue");
     CHECK(UkeSensorTelemetryDue(&next, 0U, 0) && next == 2000U, "initial telemetry is due");
     for (call = 1U; call <= 2171U; ++call) {
         if (UkeSensorTelemetryDue(&next, call, 0)) {

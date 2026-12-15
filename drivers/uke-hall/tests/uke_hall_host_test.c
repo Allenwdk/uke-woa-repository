@@ -182,12 +182,16 @@ static void TestD0Polling(int *passCount, int *failCount)
     CHECK(UkeHallD0NeedsSample(1, 1, 0));  /* subsequent D0Entry queues a sample */
     CHECK(!UkeHallD0NeedsSample(1, 0, 0)); /* do not restart a disabled timer */
     CHECK(UkeHallD0NeedsSample(1, 0, 1));  /* preserve unreported initial sample */
-    CHECK(UkeHallPollDelay(1, 1, 0, 0) == 100U); /* initial D0 */
-    CHECK(UkeHallPollDelay(1, 1, 1, 0) == 500U); /* connected standby in D0 */
-    CHECK(UkeHallPollDelay(1, 1, 1, 1) == 100U); /* confirm lid change promptly */
-    CHECK(UkeHallPollDelay(0, 1, 1, 0) == 0U);   /* D0Exit */
-    CHECK(UkeHallPollDelay(1, 1, 1, 0) == 500U); /* resumed D0 */
-    CHECK(UkeHallPollDelay(1, 0, 0, 0) == 0U);   /* diagnostic timer disable */
+    CHECK(UkeHallPollDelay(1, 1, 1, 0, 1) == 2000U); /* off, stable open */
+    CHECK(UkeHallPollDelay(1, 1, 1, 1, 1) == 100U);  /* first close sample */
+    CHECK(UkeHallPollDelay(1, 1, 0, 0, 1) == 100U);  /* display resumed */
+    CHECK(UkeHallPollDelay(0, 1, 1, 0, 1) == 0U);    /* stopped with lid open */
+    CHECK(UkeHallPollDelay(1, 1, 0, 0, 0) == 100U); /* initial D0 */
+    CHECK(UkeHallPollDelay(1, 1, 1, 0, 0) == 500U); /* connected standby in D0 */
+    CHECK(UkeHallPollDelay(1, 1, 1, 1, 0) == 100U); /* confirm lid change promptly */
+    CHECK(UkeHallPollDelay(0, 1, 1, 0, 0) == 0U);   /* D0Exit */
+    CHECK(UkeHallPollDelay(1, 1, 1, 0, 0) == 500U); /* resumed D0 */
+    CHECK(UkeHallPollDelay(1, 0, 0, 0, 0) == 0U);   /* diagnostic timer disable */
 }
 
 int main(void)
