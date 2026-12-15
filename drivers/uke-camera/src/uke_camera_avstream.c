@@ -31,6 +31,7 @@
 #include "uke_camera_model.h"
 #include "uke_camera_hw.h"
 #include "uke_camera_isp.h"
+#include "../../common/tier3_km/uke_km_arb_client.h"
 
 #define UKE_CAM_POOL_TAG            'maCU'
 #define UKE_CAM_FRAME_DURATION_100N 333333LL /* 30.0 fps */
@@ -95,7 +96,9 @@ typedef struct _UKE_CAM_DEV_EXT {
     PVOID                CciBase;
     ULONG                CciLength;
     PVOID                CmdDbBase;
-    PVOID                RscBase;
+    UKE_ARB_CLIENT_SESSION Arb;
+    NTSTATUS             ArbStatus;
+    uke_u32              StopHwError;
     PVOID                GccCamPageBase;
     PVOID                CamCcBase;
     PVOID                TlmmBase;
@@ -440,7 +443,6 @@ static VOID UkeCamUnmapAllMmio(PUKE_CAM_DEV_EXT devExt)
     if (devExt->TlmmBase != NULL)            { MmUnmapIoSpace(devExt->TlmmBase,            UKE_CAM_TLMM_SIZE);            devExt->TlmmBase            = NULL; }
     if (devExt->CamCcBase != NULL)           { MmUnmapIoSpace(devExt->CamCcBase,           UKE_CAM_CAMCC_SIZE);           devExt->CamCcBase           = NULL; }
     if (devExt->GccCamPageBase != NULL)      { MmUnmapIoSpace(devExt->GccCamPageBase,      UKE_CAM_GCC_CAM_PAGE_SIZE);    devExt->GccCamPageBase      = NULL; }
-    if (devExt->RscBase != NULL)             { MmUnmapIoSpace(devExt->RscBase,             UKE_CAM_APPS_RSC_SIZE);        devExt->RscBase             = NULL; }
     if (devExt->CmdDbBase != NULL)           { MmUnmapIoSpace(devExt->CmdDbBase,           UKE_CAM_CMDDB_SIZE);           devExt->CmdDbBase           = NULL; }
     if (devExt->CciBase != NULL)             { MmUnmapIoSpace(devExt->CciBase,             devExt->CciLength);            devExt->CciBase             = NULL; devExt->CciLength = 0U; }
     devExt->RearReady  = FALSE;
@@ -489,6 +491,8 @@ static VOID UkeCamWriteDiag(PUKE_CAM_DEV_EXT devExt)
         struct { PCWSTR name; LONG val; } items[] = {
             { L"StartCalls",    devExt->DiagStartCalls },
             { L"StartOk",       devExt->DiagStartOk },
+            { L"ArbStatus",     (LONG)devExt->ArbStatus },
+            { L"StopHwError",   (LONG)devExt->StopHwError },
             { L"StartLastErr",  devExt->DiagStartLastErr },
             { L"StartLastStep", devExt->DiagStartLastStep },
             { L"DmaStatus",      devExt->DmaStatus },
@@ -818,6 +822,55 @@ static VOID UkeCamStreamWorker(PVOID StartContext)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+static const GUID UkeCameraArbGuid = {
+    0xa222b448U, 0x8793U, 0x43ecU, {0xafU, 0x38U, 0x2cU, 0x85U, 0x55U, 0xb6U, 0x26U, 0x49U}
+};
+
+static uke_u32 UkeCamRecordVote(_Inout_ PUKE_CAM_DEV_EXT dev, _In_ NTSTATUS status)
+{
+    if (status == STATUS_SUCCESS) return UKE_CAM_HW_OK;
+    dev->ArbStatus = status;
+    return UKE_CAM_HW_ERR_ARB_VOTE;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static uke_u32 UkeCamArbVrm(_Inout_ void *user, _In_ uke_u32 addr, _In_ uke_u32 mv,
+                            _In_ uke_u32 mode, _In_ uke_u32 enable)
+{
+    PUKE_CAM_DEV_EXT dev = (PUKE_CAM_DEV_EXT)user;
+    return UkeCamRecordVote(dev, UkeArbVoteVrmByAddr(&dev->Arb, addr, mv, 1U, (UINT8)mode, (UINT8)enable));
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static uke_u32 UkeCamArbArc(_Inout_ void *user, _In_ uke_u32 addr, _In_ uke_u32 hlvl)
+{
+    PUKE_CAM_DEV_EXT dev = (PUKE_CAM_DEV_EXT)user;
+    return UkeCamRecordVote(dev, UkeArbVoteArcHlvlByAddr(&dev->Arb, addr, hlvl));
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static uke_u32 UkeCamArbBcm(_Inout_ void *user, _In_ uke_u32 addr, _In_ uke_u32 voteY)
+{
+    PUKE_CAM_DEV_EXT dev = (PUKE_CAM_DEV_EXT)user;
+    return UkeCamRecordVote(dev, UkeArbVoteBcmByAddr(&dev->Arb, addr, 0U, voteY));
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static uke_u32 UkeCamArbQup(_Inout_ void *user, _In_ uke_u32 enable)
+{
+    PUKE_CAM_DEV_EXT dev = (PUKE_CAM_DEV_EXT)user;
+    return UkeCamRecordVote(dev, UkeArbClkVoteByGccOffset(&dev->Arb,
+        UKE_CAM_GCC_VOTE_PAGE_BASE + UKE_GCC_APCS_VOTE2_OFF, UKE_GCC_QUP1_SE0_VOTE_MASK, enable != 0U));
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID UkeCamReleaseVotes(_Inout_ PUKE_CAM_DEV_EXT dev)
+{
+    NTSTATUS status = UkeArbClientDisconnect(&dev->Arb, !dev->DmaQuarantined);
+    if (status != STATUS_SUCCESS) dev->ArbStatus = status;
+    dev->HwCtx.MmCxPinned = 0U;
+}
+
 /* The caller owns the device StreamLock. The worker never takes it. */
 static VOID UkeCamPinStopStream(PUKE_CAM_PIN_CTX pinCtx)
 {
@@ -834,7 +887,7 @@ static VOID UkeCamPinStopStream(PUKE_CAM_PIN_CTX pinCtx)
     }
 
     if (pinCtx->Streaming) {
-        (void)UkeCamHwStreamStop(&pinCtx->DevExt->HwCtx, &pinCtx->Session);
+        pinCtx->DevExt->StopHwError = UkeCamHwStreamStop(&pinCtx->DevExt->HwCtx, &pinCtx->Session);
         pinCtx->Streaming = FALSE;
     }
     if (pinCtx->Session.DmaUnquiesced) {
@@ -843,6 +896,11 @@ static VOID UkeCamPinStopStream(PUKE_CAM_PIN_CTX pinCtx)
     UkeCamPinFreeBuffers(pinCtx);
 
     if (pinCtx->DevExt->ActivePin == pinCtx) {
+        /* Only the owning pin retires the stream. A failed DMA stop keeps
+         * its interconnect and ARC votes until device teardown. */
+        if (!pinCtx->DevExt->DmaQuarantined) {
+            UkeCamReleaseVotes(pinCtx->DevExt);
+        }
         pinCtx->DevExt->ActivePin = NULL;
     }
     InterlockedIncrement(&pinCtx->DevExt->DiagStopCalls);
@@ -882,6 +940,16 @@ static NTSTATUS UkeCamPinStartStream(PUKE_CAM_PIN_CTX pinCtx)
     UkeIspStateInit(&pinCtx->IspState, pinCtx->IsFront ? 1U : 0U);
     UkeCamSyncControlsToIsp(pinCtx);
 
+    /* StreamLock protects ownership from the first vote through rollback.
+     * The arbiter alone serializes APPS RSC and the shared APCS vote register. */
+    status = UkeArbClientConnect(&devExt->Arb, &UkeCameraArbGuid, "uke-camera");
+    devExt->ArbStatus = status;
+    if (status != STATUS_SUCCESS) {
+        devExt->DiagStartLastErr = (LONG)status;
+        UkeCamPinStopStream(pinCtx);
+        return NT_SUCCESS(status) ? STATUS_DEVICE_NOT_READY : status;
+    }
+    devExt->ActivePin = pinCtx;
     hwErr = UkeCamHwStreamStartMode(
         &devExt->HwCtx,
         pinCtx->IsFront ? 1U : 0U,
@@ -919,7 +987,6 @@ static NTSTATUS UkeCamPinStartStream(PUKE_CAM_PIN_CTX pinCtx)
     pinCtx->DeliveredSeq   = 0ULL;
     pinCtx->ReadyNv12Idx   = 0U;
     pinCtx->StartTime100Ns = (LONGLONG)KeQueryInterruptTime();
-    devExt->ActivePin      = pinCtx;
 
     InterlockedExchange(&pinCtx->StopFlag, 0);
 
@@ -1872,7 +1939,6 @@ static NTSTATUS UkeCamDeviceStart(
     }
     devExt->CciLength           = (devExt->CciBase != NULL) ? cciLen : 0U;
     devExt->CmdDbBase           = UkeCamMapFixed(UKE_CAM_CMDDB_BASE,           UKE_CAM_CMDDB_SIZE);
-    devExt->RscBase             = UkeCamMapFixed(UKE_CAM_APPS_RSC_BASE,        UKE_CAM_APPS_RSC_SIZE);
     devExt->GccCamPageBase      = UkeCamMapFixed(UKE_CAM_GCC_CAM_PAGE_BASE,    UKE_CAM_GCC_CAM_PAGE_SIZE);
     devExt->CamCcBase           = UkeCamMapFixed(UKE_CAM_CAMCC_BASE,           UKE_CAM_CAMCC_SIZE);
     devExt->TlmmBase            = UkeCamMapFixed(UKE_CAM_TLMM_BASE,            UKE_CAM_TLMM_SIZE);
@@ -1899,6 +1965,10 @@ static NTSTATUS UkeCamDeviceStart(
     ops.UserCtx      = devExt;
     ops.OsMappedCapture = (devExt->DmaAdapter != NULL) ? 1U : 0U;
     ops.WriteGpio    = UkeCamGpioWrite;
+    ops.VoteVrm      = UkeCamArbVrm;
+    ops.VoteArc      = UkeCamArbArc;
+    ops.VoteBcm      = UkeCamArbBcm;
+    ops.VoteQup      = UkeCamArbQup;
     if (devExt->FrontSpb != NULL && devExt->SmmuBase == NULL) {
         ops.FrontWrite8 = UkeCamFrontSpbWrite;
         ops.FrontRead8 = UkeCamFrontSpbRead;
@@ -1906,8 +1976,6 @@ static NTSTATUS UkeCamDeviceStart(
 
     mmio.CmdDbBase           = (const volatile uke_u8 *)devExt->CmdDbBase;
     mmio.CmdDbSize           = (devExt->CmdDbBase != NULL)           ? UKE_CAM_CMDDB_SIZE            : 0U;
-    mmio.RscBase             = (volatile uke_u8 *)devExt->RscBase;
-    mmio.RscSize             = (devExt->RscBase != NULL)             ? UKE_CAM_APPS_RSC_SIZE         : 0U;
     mmio.GccCamPageBase      = (volatile uke_u8 *)devExt->GccCamPageBase;
     mmio.GccCamPageSize      = (devExt->GccCamPageBase != NULL)      ? UKE_CAM_GCC_CAM_PAGE_SIZE     : 0U;
     mmio.CamCcBase           = (volatile uke_u8 *)devExt->CamCcBase;
@@ -1940,7 +2008,7 @@ static NTSTATUS UkeCamDeviceStart(
     UkeCamHwInit(&devExt->HwCtx, &mmio, &ops);
 
     if (NT_SUCCESS(devExt->GpioStatus[0]) && devExt->CciBase != NULL &&
-        devExt->CmdDbBase != NULL && devExt->RscBase != NULL &&
+        devExt->CmdDbBase != NULL &&
         devExt->GccCamPageBase != NULL && devExt->CamCcBase != NULL && devExt->TlmmBase != NULL &&
         devExt->Csiphy1Base != NULL && devExt->IfeLite0Base != NULL) {
         if (UkeCamHwResolveCmdDb(&devExt->HwCtx) == UKE_CAM_HW_OK) {
@@ -1951,7 +2019,7 @@ static NTSTATUS UkeCamDeviceStart(
         ((ops.FrontWrite8 != NULL && ops.FrontRead8 != NULL) ||
          (devExt->Qup1Se0Base != NULL && devExt->GccQup1S0PageBase != NULL &&
           devExt->GccQup1WrapPageBase != NULL && devExt->GccVotePageBase != NULL)) &&
-        devExt->CmdDbBase != NULL && devExt->RscBase != NULL &&
+        devExt->CmdDbBase != NULL &&
         devExt->GccCamPageBase != NULL && devExt->CamCcBase != NULL && devExt->TlmmBase != NULL &&
         devExt->Csiphy4Base != NULL && devExt->IfeLite0Base != NULL) {
         devExt->FrontReady = UkeCamHwResolveFrontCmdDb(&devExt->HwCtx) == UKE_CAM_HW_OK;
@@ -1986,6 +2054,9 @@ static VOID UkeCamDeviceStop(PKSDEVICE Device, PIRP Irp)
                 ZwClose(devExt->Gpio[i]);
                 devExt->Gpio[i] = NULL;
             }
+        }
+        if (devExt->Arb.Connected) {
+            UkeCamReleaseVotes(devExt);
         }
         UkeCamUnmapAllMmio(devExt);
         UkeCamReleaseDma(devExt);
