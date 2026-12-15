@@ -80,6 +80,9 @@ typedef struct _UKE_AUDIO_HW_CTX {
     UINT32                  SmmuReplays;
     NTSTATUS                SmmuStatus;
     BOOLEAN                 SpeakerBusReady;
+    BOOLEAN                 I2c9ClockHeld;
+    BOOLEAN                 RestoreSpeakers;
+    BOOLEAN                 RestoreCodec;
     UINT32                  SmmuSmrIdx0;
     UINT32                  SmmuSmrIdx1;
     UINT32                  SmmuCbIdx;

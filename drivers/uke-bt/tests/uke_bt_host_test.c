@@ -768,6 +768,25 @@ static int TestStartupDiagnostics(void)
     return asserts;
 }
 
+#include "../../common/tier1_proto/uke_rail_group.h"
+
+typedef struct {
+    uke_u32 Fail;
+    uke_u32 Calls;
+    uke_u32 Live;
+} TEST_RAILS;
+
+static int32_t TestVote(void *context, uke_u32 index, uint32_t enable)
+{
+    TEST_RAILS *rails = (TEST_RAILS *)context;
+    uke_u32 bit = 1U << index;
+    ++rails->Calls;
+    if (rails->Fail == bit) { return 0x102; }
+    if (((rails->Live & bit) != 0U) == (enable != 0U)) { return -1; }
+    rails->Live ^= bit;
+    return 0;
+}
+
 int main(void)
 {
     UKE_BT_H4_PARSER parser;
@@ -777,6 +796,22 @@ int main(void)
     uke_bt_u8 code = 0xFFU;
     UKE_BT_SOC_VER ver;
     int asserts = 0;
+    {
+        const uke_u32 railCount = 5U, all = (1U << railCount) - 1U;
+        uke_u32 held = 0U;
+        TEST_RAILS rails = {1U << (railCount - 1U), 0U, 0U};
+        assert(UkeRailAcquire(&rails, TestVote, railCount, &held) == 0x102 && !held && !rails.Live); ++asserts;
+        rails.Fail = 0U;
+        assert(UkeRailAcquire(&rails, TestVote, railCount, &held) == 0 && held == all); ++asserts;
+        rails.Fail = 1U;
+        assert(UkeRailDrop(&rails, TestVote, railCount, &held, all) == 0x102 && held == 1U && rails.Live == 1U); ++asserts;
+        uke_u32 before = rails.Calls;
+        rails.Fail = 0U;
+        assert(UkeRailDrop(&rails, TestVote, railCount, &held, all) == 0 && !held && !rails.Live); ++asserts;
+        assert(UkeRailDrop(&rails, TestVote, railCount, &held, all) == 0 && rails.Calls == before + 1U); ++asserts;
+        assert(UkeRailAcquire(&rails, TestVote, railCount, &held) == 0 && held == all && rails.Live == all); ++asserts;
+    }
+
 
     /* 1. H4 reassembler: IBS skip, split Event + back-to-back ACL + garbage sync recovery */
     UkeBtH4ParserInit(&parser);

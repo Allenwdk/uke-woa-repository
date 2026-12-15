@@ -4,6 +4,7 @@
 #include <ntifs.h>
 #pragma warning(pop)
 
+#include "../../common/tier1_proto/uke_rail_group.h"
 #include "uke_audio_hw.h"
 #include "../../common/tier3_km/uke_km_trace.h"
 #include "../../common/tier3_km/uke_km_thread.h"
@@ -497,9 +498,10 @@ static NTSTATUS UkeAudioInitI2c9(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
         }
     }
     st = UkeArbClkVoteByGccOffset(&Ctx->Arb, cfg.VoteRegOffset, cfg.VoteMask, TRUE);
-    if (!NT_SUCCESS(st)) {
-        return st;
+    if (st != STATUS_SUCCESS) {
+        return st == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : st;
     }
+    Ctx->I2c9ClockHeld = TRUE;
     for (tries = 0U; tries < 200U; ++tries) {
         st = MapRead32(UKE_SM7675_GCC_BASE + cfg.HaltRegOffset, &cbcr);
         if (!NT_SUCCESS(st)) {
@@ -2563,28 +2565,44 @@ static void UkeAudioPowerDelayUs(void *Opaque, UINT32 Microseconds)
 }
 
 /* Vote WCD939x PMIC rails via uke-soc-arb.sys (bobb1 = 3.296V MICBIAS AUTO, ldob7 = 1.8V NPM) */
-static VOID UkeAudioVoteWcdRails(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
+_IRQL_requires_(PASSIVE_LEVEL)
+static int32_t UkeAudioRailVote(_Inout_ void *Context, uint32_t Index, uint32_t Enable)
 {
-    UINT32 railCount = 0U;
-    const UKE_AUDIO_WCD_RAIL *kWcdRails = UkeAudioGetWcdRails(&railCount);
-    UINT32 i;
-
-    if (Ctx->MicVrmVoteMask == 3U || !Ctx->Arb.Connected) {
-        return;
+    PUKE_AUDIO_HW_CTX ctx = (PUKE_AUDIO_HW_CTX)Context;
+    UINT32 count;
+    const UKE_AUDIO_WCD_RAIL *rail = &UkeAudioGetWcdRails(&count)[Index];
+    UKE_ARB_VRM_VOTE vote = {0};
+    vote.RailName = rail->Name;
+    if (Enable) {
+        vote.VoltageMv = rail->Mv;
+        vote.HasMode = (UINT8)rail->HasMode;
+        vote.Mode = (UINT8)rail->Mode;
+        vote.Enable = 1U;
     }
-    for (i = 0U; i < railCount; ++i) {
-        UKE_ARB_VRM_VOTE vote;
-        RtlZeroMemory(&vote, sizeof(vote));
-        vote.RailName  = kWcdRails[i].Name;
-        vote.VoltageMv = kWcdRails[i].Mv;
-        vote.HasMode   = (UINT8)(kWcdRails[i].HasMode ? 1U : 0U);
-        vote.Mode      = (UINT8)kWcdRails[i].Mode;
-        vote.Enable    = 1U;
-        if (NT_SUCCESS(UkeArbVoteVrm(&Ctx->Arb, &vote))) {
-            Ctx->MicVrmVoteMask |= kWcdRails[i].Bit;
+    return (int32_t)UkeArbVoteVrm(&ctx->Arb, &vote);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS UkeAudioReleaseVotes(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
+{
+    UINT32 count;
+    UKE_I2C_HW_CONFIG cfg;
+    NTSTATUS status;
+    (void)UkeAudioGetWcdRails(&count);
+    status = UkeRailDrop(Ctx, UkeAudioRailVote, count, &Ctx->MicVrmVoteMask, MAXULONG);
+    if (Ctx->I2c9ClockHeld) {
+        NTSTATUS clockStatus;
+        if (!UkeI2cLookupHardwareConfig(UKE_AUDIO_I2C9_PHYS, &cfg)) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        clockStatus = UkeArbClkVoteByGccOffset(&Ctx->Arb, cfg.VoteRegOffset, cfg.VoteMask, FALSE);
+        if (clockStatus == STATUS_SUCCESS) {
+            Ctx->I2c9ClockHeld = FALSE;
+        } else if (status == STATUS_SUCCESS) {
+            status = clockStatus;
         }
     }
-    UkeAudioSleepMs(10U);
+    return status;
 }
 
 static VOID UkeAudioInitMicCodec(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
@@ -2603,7 +2621,16 @@ static VOID UkeAudioInitMicCodec(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     }
 
     /* 0. Vote WCD939x PMIC rails (ldob7 1.8V + bobb1 3.296V) BEFORE releasing codec reset */
-    UkeAudioVoteWcdRails(Ctx);
+    if (Ctx->MicVrmVoteMask != 3U) {
+        UINT32 count;
+        (void)UkeAudioGetWcdRails(&count);
+        NTSTATUS status = UkeRailAcquire(Ctx, UkeAudioRailVote, count, &Ctx->MicVrmVoteMask);
+        if (status != STATUS_SUCCESS) {
+            Ctx->LastError = (UINT32)status;
+            return;
+        }
+        UkeAudioSleepMs(10U);
+    }
 
     /* 1. Map VA_MACRO (0x06D44000) + TX_MACRO (0x06AE0000) and enable FSGEN + VA SWR clock */
     if (Ctx->VaMacroBase == NULL) {
@@ -3021,6 +3048,9 @@ static NTSTATUS UkeAudioOpenCaptureGraph(_Inout_ PUKE_AUDIO_HW_CTX Ctx)
     }
 
     UkeAudioInitMicCodec(Ctx);
+    if (Ctx->MicVrmVoteMask != 3U) {
+        return STATUS_DEVICE_POWER_FAILURE;
+    }
     if (Ctx->MicBias1Order != 0U && !Ctx->MicBias1OrderApplied)
         return STATUS_DEVICE_NOT_READY;
 
@@ -3445,6 +3475,18 @@ static UKE_AUDIO_POWER_STATE UkeAudioQuiesceIfPending(_Inout_ PUKE_AUDIO_HW_CTX 
     UkeAudioClosePlaybackGraph(Ctx);
     UkeAudioCloseCaptureGraph(Ctx);
     UkeAudioCloseAdspTarget(Ctx);
+    /* Hold supplies if the DSP did not confirm graph teardown. */
+    if (!Ctx->GraphCloseFailed) {
+        NTSTATUS status;
+        if (Ctx->SpeakerBusReady) { Ctx->RestoreSpeakers = TRUE; }
+        if (Ctx->MicCodecReady) { Ctx->RestoreCodec = TRUE; }
+        status = UkeAudioReleaseVotes(Ctx);
+        if (status != STATUS_SUCCESS) {
+            Ctx->LastError = (UINT32)status;
+            UKE_TRACE_POWER(g_UkeAudioTrace, "AudioReleaseVotes", 4U, status);
+        }
+    }
+    Ctx->AmpFoundMask = 0U;
     /* Keep the original DMA allocations. Revalidate both SIDs and restore
      * clocks, pinmux and codec state before the first stream of this epoch. */
     Ctx->SmmuAudioOk = 0U;
@@ -3553,6 +3595,26 @@ static VOID UkeAudioWorkerThread(_In_ PVOID StartContext)
             playIdle = wasPlaying = FALSE;
             (void)KeWaitForSingleObject(&ctx->WorkerWakeEvent, Executive, KernelMode, FALSE, NULL);
             continue;
+        }
+        /* Restore only hardware initialized in the previous D0. Never issue
+         * transfers from the PortCls notification or reset a live graph. */
+        if (ctx->RestoreSpeakers && !ctx->PlayGraphOpen) {
+            NTSTATUS status = UkeAudioInitI2c9(ctx);
+            ctx->RestoreSpeakers = FALSE;
+            if (NT_SUCCESS(status)) {
+                ctx->SpeakerBusReady = TRUE;
+                status = Fs19xxProbeAll(ctx);
+            }
+            if (!NT_SUCCESS(status)) { ctx->LastError = (UINT32)status; }
+        }
+        if (ctx->RestoreCodec && !ctx->CapGraphOpen && UkeAudioReadPowerState(ctx) == UkeAudioActive) {
+            NTSTATUS status = UkeAudioEnsurePrmAndLpi(ctx, FALSE, TRUE);
+            ctx->RestoreCodec = FALSE;
+            if (NT_SUCCESS(status)) {
+                UkeAudioInitMicCodec(ctx);
+            } else {
+                ctx->LastError = (UINT32)status;
+            }
         }
         if ((wantPlay && !ctx->PlayGraphOpen && !ctx->PlayReleaseFailed && now >= playRetryAt) ||
             (wantCap && !ctx->CapGraphOpen && !ctx->CapReleaseFailed && now >= capRetryAt)) {

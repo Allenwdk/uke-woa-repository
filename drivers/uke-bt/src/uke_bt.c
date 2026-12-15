@@ -9,6 +9,7 @@
 #include <bthxddi.h>
 #pragma warning(pop)
 
+#include "../../common/tier1_proto/uke_rail_group.h"
 #include "uke_bt_proto.h"
 #include "uke_qup_uart_clock.h"
 
@@ -149,7 +150,7 @@ typedef struct _UKE_BT_CTX {
     ULONG             SocPatchVer;
     ULONG             FwChunks;
     ULONG             NvmChunks;
-    ULONG             VrmVoteMask;
+    uke_u32           VrmVoteMask;
     volatile LONG     TxBytesTotal;
     volatile LONG     RxBytesTotal;
     volatile LONG     CmdWriteCount;
@@ -376,42 +377,43 @@ static ULONG UkeBtTlmmReadPinIn(_In_ ULONG Pin)
     return UkeBtTlmmReadPinReg(Pin, 1U) & 1U;
 }
 
-static VOID UkeBtVotePowerRails(_In_ PUKE_BT_CTX Ctx)
+static const struct {
+    const char *Name;
+    UINT32 Mv;
+    UINT8 HasMode;
+    UINT8 Mode;
+} kBtRails[] = {
+    { "ldob7", 1800U, 1U, 7U },
+    { "smpb3",  984U, 0U, 0U },
+    { "smpb1", 1856U, 0U, 0U },
+    { "smpb2", 1256U, 1U, 7U },
+    { "smpe3", 2200U, 0U, 0U }
+};
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static int32_t UkeBtRailVote(_Inout_ void *Context, uint32_t Index, uint32_t Enable)
 {
-    static const struct {
-        const char *Name;
-        UINT32      Mv;
-        UINT8       HasMode;
-        UINT8       Mode;
-        ULONG       Bit;
-    } kRails[] = {
-        { "ldob7", 1800U, 1U, 7U, (1U << 0) },
-        { "smpb3",  984U, 0U, 0U, (1U << 1) },
-        { "smpb1", 1856U, 0U, 0U, (1U << 2) },
-        { "smpb2", 1256U, 1U, 7U, (1U << 3) },
-        { "smpe3", 2200U, 0U, 0U, (1U << 4) }
-    };
-    ULONG i;
-
-    Ctx->VrmVoteMask = 0U;
-    if (!Ctx->Arb.Connected) {
-        return;
+    PUKE_BT_CTX ctx = (PUKE_BT_CTX)Context;
+    UKE_ARB_VRM_VOTE vote = {0};
+    vote.RailName = kBtRails[Index].Name;
+    if (Enable) {
+        vote.VoltageMv = kBtRails[Index].Mv;
+        vote.HasMode = kBtRails[Index].HasMode;
+        vote.Mode = kBtRails[Index].Mode;
+        vote.Enable = 1U;
     }
+    return (int32_t)UkeArbVoteVrm(&ctx->Arb, &vote);
+}
 
-    for (i = 0U; i < ARRAYSIZE(kRails); ++i) {
-        UKE_ARB_VRM_VOTE vote;
-        RtlZeroMemory(&vote, sizeof(vote));
-        vote.RailName  = kRails[i].Name;
-        vote.VoltageMv = kRails[i].Mv;
-        vote.HasMode   = kRails[i].HasMode;
-        vote.Mode      = kRails[i].Mode;
-        vote.Enable    = 1U;
-        if (NT_SUCCESS(UkeArbVoteVrm(&Ctx->Arb, &vote))) {
-            Ctx->VrmVoteMask |= kRails[i].Bit;
-        }
-    }
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS UkeBtPowerRails(_Inout_ PUKE_BT_CTX Ctx, _In_ BOOLEAN Enable)
+{
+    NTSTATUS status = Enable ?
+        UkeRailAcquire(Ctx, UkeBtRailVote, ARRAYSIZE(kBtRails), &Ctx->VrmVoteMask) :
+        UkeRailDrop(Ctx, UkeBtRailVote, ARRAYSIZE(kBtRails), &Ctx->VrmVoteMask, MAXULONG);
     UkeBtWriteParamDword(L"BtVrmVoteMask", Ctx->VrmVoteMask);
-    UkeBtSleepMs(10U);
+    if (Enable && status == STATUS_SUCCESS) { UkeBtSleepMs(10U); }
+    return status == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : status;
 }
 
 static VOID UkeBtDisableClocks(_In_ PUKE_BT_CTX Ctx)
@@ -1508,7 +1510,10 @@ static NTSTATUS UkeBtInitializeRadio(_In_ PUKE_BT_CTX Ctx)
     UkeBtWriteParamDword(L"BtInitStep", Ctx->InitStep);
 
     /* 1. Vote WCN6750 BT VRM power rails */
-    UkeBtVotePowerRails(Ctx);
+    st = UkeBtPowerRails(Ctx, TRUE);
+    if (st != STATUS_SUCCESS) {
+        return st;
+    }
     Ctx->InitStep = 2U;
     UkeBtWriteParamDword(L"BtInitStep", Ctx->InitStep);
 
@@ -2631,6 +2636,7 @@ static VOID EvtRadioInitWorkItem(_In_ WDFWORKITEM WorkItem)
     WdfWaitLockAcquire(ctx->RadioInitCommitLock, NULL);
     if (InterlockedCompareExchange(&ctx->RadioInitCancel, 0, 0) != 0) {
         WdfWaitLockRelease(ctx->RadioInitCommitLock);
+        WdfDeviceResumeIdle(ctx->Device);
         return;
     }
 
@@ -2647,6 +2653,7 @@ static VOID EvtRadioInitWorkItem(_In_ WDFWORKITEM WorkItem)
         if (ctx->ReadDataQueue != NULL)  WdfIoQueuePurgeSynchronously(ctx->ReadDataQueue);
         WdfDeviceSetFailed(ctx->Device, WdfDeviceFailedAttemptRestart);
         WdfWaitLockRelease(ctx->RadioInitCommitLock);
+        WdfDeviceResumeIdle(ctx->Device);
         return;
     }
 
@@ -2668,6 +2675,7 @@ static VOID EvtRadioInitWorkItem(_In_ WDFWORKITEM WorkItem)
     }
     WdfWaitLockRelease(ctx->RadioInitCommitLock);
     UkeBtMarkDiagDirty(ctx);
+    WdfDeviceResumeIdle(ctx->Device);
 }
 
 static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
@@ -2724,12 +2732,12 @@ static NTSTATUS EvtDeviceD0EntryPostInterruptsEnabled(
     PUKE_BT_CTX ctx = UkeBtGetCtx(Device);
     UNREFERENCED_PARAMETER(PreviousState);
 
+    NTSTATUS status = WdfDeviceStopIdle(Device, FALSE);
+    if (!NT_SUCCESS(status)) { return status; }
     ctx->InterruptsEnabled = TRUE;
     InterlockedExchange(&ctx->DeviceReady, 1);
     UkeBtMarkDiagDirty(ctx);
-    if (ctx->RadioInitWorkItem != NULL) {
-        WdfWorkItemEnqueue(ctx->RadioInitWorkItem);
-    }
+    WdfWorkItemEnqueue(ctx->RadioInitWorkItem);
     return STATUS_SUCCESS;
 }
 
@@ -2813,10 +2821,10 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
             UkeBtSleepMs(10U);
         }
     }
-    /* Power down BT_EN without dropping shared Wi-Fi rails, then withdraw GCC QUP clock vote. */
+    /* Reset while UART is clocked. The arbiter retains shared WCN votes. */
     UkeBtResetRadio(ctx);
     UkeBtDisableClocks(ctx);
-    return STATUS_SUCCESS;
+    return UkeBtPowerRails(ctx, FALSE);
 }
 
 static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)
@@ -2858,6 +2866,7 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     UkeBtFreeCachedFirmware(ctx);
     UkeBtUnmapAll(ctx);
     UkeArbClientDisconnect(&ctx->Arb, TRUE);
+    ctx->VrmVoteMask = 0U;
     ctx->WrapClocksVoted = FALSE;
     ctx->Gpll0Voted = FALSE;
     return STATUS_SUCCESS;
@@ -2897,6 +2906,15 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     ctx = UkeBtGetCtx(device);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
+    /* The BthMini child in D0 holds the bus parent in D0. Never infer
+     * ACL/SCO/advertising inactivity from an empty UART or a quiet IRQ. */
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS idle;
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&idle, IdleCannotWakeFromS0);
+    idle.DxState = PowerDeviceD3;
+    idle.IdleTimeoutType = SystemManagedIdleTimeoutWithHint;
+    idle.IdleTimeout = 5000U;
+    st = WdfDeviceAssignS0IdleSettings(device, &idle);
+    if (!NT_SUCCESS(st)) { return st; }
     InitializeListHead(&ctx->EventList);
     InitializeListHead(&ctx->AclList);
 
