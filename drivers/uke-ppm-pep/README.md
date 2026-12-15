@@ -30,7 +30,7 @@ SleepStudy reports the union of CPU registration and selected D3 veto intervals 
 | 10–14 | Touch, keyboard, backlight, USB PHY, I2C0 |
 | 15–19 | I2C3, I2CA, SPI4, UART6, IR |
 
-The PDC idle resiliency callback serializes RPMh requests at PASSIVE_LEVEL. `EnableRpmhSleepSet` in the PEP and `EnableSleepSetVotes` in the arbiter must both be 1. Leave both disabled until firmware validates the sleep sequence. `SleepXoLevel`, `SleepCxLevel` and `SleepMxLevel` are arbiter CmdDb VLVL floors and default to zero. Check `ResiliencyEntries`, `ResiliencyExits`, `RpmhSleepSetArmCount`, and `RpmhSleepSetStatus` after exit.
+The PDC idle resiliency callback serializes RPMh requests at PASSIVE_LEVEL. `EnableRpmhSleepSet` in the PEP and `EnableSleepSetVotes` in the arbiter must both be 1. Leave both disabled until firmware validates the sleep sequence. `SleepXoLevel`, `SleepCxLevel` and `SleepMxLevel` are arbiter CmdDb VLVL floors and default to zero. Check `ResiliencyEntries`, `ResiliencyExits`, `RpmhSleepSetArmCount`, and `RpmhSleepSetStatus` after exit. The status preserves an arm error through a successful disarm. A failed disarm takes precedence.
 
 On the tablet, compare `PlatformTests`, `DripsEntryCount`, `DripsExitCount` and `PlatformStateResidencyUs` across a standby cycle, then check `powercfg /sleepstudy` for subsystem data and OS residency. The PEP counters describe coordinated WFI only. Hardware deep sleep still requires separate validation.
 

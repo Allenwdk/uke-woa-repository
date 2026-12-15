@@ -416,12 +416,24 @@ UKE_STATUS UkeArbRscProgramSleepSet(
             return UKE_STATUS_INVALID_PARAM;
         }
     }
-    /* Allocate idle slots inside each group before touching any payload. */
+    /* Inspect both groups in full, including spare firmware-owned slots.
+     * A second command for the same resource would race at the HW trigger. */
     for (uke_u32 group = 0U; group < 2U; ++group) {
         uke_u32 remaining = count;
-        for (uke_u32 id = group ? 5U : 0U; id < (group ? 7U : 3U) && remaining; ++id) {
+        for (uke_u32 id = group ? UKE_ARB_RSC_WAKE_TCS : UKE_ARB_RSC_SLEEP_TCS;
+             id < (group ? 7U : 3U); ++id) {
             uke_u32 base = TcsBase(id);
-            if (!TcsIsIdle(ops, base) || ops->Read32(ops->Ctx, base + UKE_ARB_RSC_TCS_CMD_EN) ||
+            uke_u32 mask = ops->Read32(ops->Ctx, base + UKE_ARB_RSC_TCS_CMD_EN);
+            if (mask >> width) return UKE_STATUS_BUSY;
+            for (uke_u32 j = 0U; (mask >> j) != 0U; ++j) {
+                if (mask & (1U << j)) {
+                    uke_u32 addr = ops->Read32(ops->Ctx, base + j * UKE_ARB_RSC_CMD_STRIDE + UKE_ARB_RSC_CMD_ADDR);
+                    for (uke_u32 i = 0U; i < count; ++i) {
+                        if (addr == sleep[i].Addr) return UKE_STATUS_BUSY;
+                    }
+                }
+            }
+            if (mask || !remaining || !TcsIsIdle(ops, base) ||
                 ops->Read32(ops->Ctx, base + UKE_ARB_RSC_TCS_WAIT)) {
                 continue;
             }

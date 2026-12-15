@@ -147,10 +147,12 @@ static UKE_STATUS ArbClearSleepSetLocked(PUKE_ARB_DEV_CTX Dev, const UKE_ARB_MMI
     if (Dev->SleepSet.SleepMask == 0U && Dev->SleepSet.WakeMask == 0U) {
         return UKE_STATUS_OK;
     }
+    /* Even a failed clear can retire a subset of commands. Only the
+     * per-slot ownership masks remain valid until cleanup succeeds. */
+    Dev->SleepSetVoteCount = 0U;
     st = UkeArbRscClearSleepSet(Ops, &Dev->SleepSet);
     if (st == UKE_STATUS_OK) {
         ++Dev->SleepSetClearCount;
-        Dev->SleepSetVoteCount = 0U;
     }
     return st;
 }
@@ -297,7 +299,12 @@ static UKE_STATUS ArbArmLocked(_Inout_ PUKE_ARB_DEV_CTX Dev)
 {
     UKE_ARB_SLEEP_VOTES votes;
     UKE_ARB_MMIO_OPS ops = ArbRscOps(Dev);
-    UKE_STATUS st = UkeArbBuildSleepVotes(&Dev->RpmhAgg, Dev->SleepLevels, &votes);
+    /* Retry any outstanding teardown before publishing a new epoch. */
+    UKE_STATUS st = ArbClearSleepSetLocked(Dev, &ops);
+    if (st != UKE_STATUS_OK) {
+        return st;
+    }
+    st = UkeArbBuildSleepVotes(&Dev->RpmhAgg, Dev->SleepLevels, &votes);
     if (st == UKE_STATUS_OK) {
         st = UkeArbRscProgramSleepSet(&ops, &Dev->SleepSet, votes.Sleep, votes.Wake, votes.Count);
         if (st == UKE_STATUS_OK) {

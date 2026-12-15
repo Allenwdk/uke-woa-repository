@@ -566,8 +566,8 @@ static VOID UkePpmFlushRuntimeTelemetry(VOID)
 }
 
 static WORKER_THREAD_ROUTINE UkePpmTelemetryWorkItemRoutine;
-/* PASSIVE_LEVEL only. The plugin and its work item have boot lifetime. */
-static NTSTATUS UkePpmSetRpmhSleepSet(BOOLEAN Arm)
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS UkePpmSetRpmhSleepSet(_In_ BOOLEAN Arm)
 {
     UNICODE_STRING interfaceGuidName;
     PWSTR paths = NULL;
@@ -906,7 +906,11 @@ static VOID UkePpmResiliencyChanged(_In_ ULONG Engaged)
         InterlockedIncrement(Engaged ? &g_UkePpm.ResiliencyEntries : &g_UkePpm.ResiliencyExits);
         if (g_UkePpm.EnableRpmhSleepSet == 1U) {
             NTSTATUS status = UkePpmSetRpmhSleepSet(Engaged != 0U);
-            InterlockedExchange(&g_UkePpm.RpmhStatus, status);
+            /* The exit snapshot must retain an arm error even when the
+             * corresponding idempotent disarm succeeded. */
+            if (Engaged || status != STATUS_SUCCESS) {
+                InterlockedExchange(&g_UkePpm.RpmhStatus, status);
+            }
             if (Engaged && status == STATUS_SUCCESS) {
                 InterlockedIncrement(&g_UkePpm.RpmhArmCount);
             }

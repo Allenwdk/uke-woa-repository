@@ -231,7 +231,25 @@ static void TestMultiSlot(void)
           set.Commands[2] == 1U && set.Commands[6] == 1U, "spread across free sleep and wake slots");
     CHECK(rsc.Regs[(UKE_ARB_RSC_TCS_BASE + 6U * UKE_ARB_RSC_TCS_STRIDE + UKE_ARB_RSC_CMD_DATA) / 4U]
           == 16U && !set.Commands[3] && !set.Commands[4], "second slot payload and AMC isolation");
+    const uke_u32 wake6 = UKE_ARB_RSC_TCS_BASE + 6U * UKE_ARB_RSC_TCS_STRIDE;
+    rsc.RejectedWrite = wake6 + UKE_ARB_RSC_TCS_CMD_EN;
+    CHECK(UkeArbRscClearSleepSet(&ops, &set) == UKE_STATUS_HW_FAULT &&
+          !set.SleepMask && set.WakeMask == 64U && set.Commands[6] == 1U,
+          "partial clear keeps only the outstanding wake slot");
+    CHECK(UkeArbRscProgramSleepSet(&ops, &set, cmds, cmds, 1U) == UKE_STATUS_BUSY,
+          "an incomplete teardown cannot become a new epoch");
+    rsc.RejectedWrite = 0U;
     CHECK(UkeArbRscClearSleepSet(&ops, &set) == UKE_STATUS_OK, "clear multiple slots");
+    rsc.Regs[(wake6 + UKE_ARB_RSC_TCS_CMD_EN) / 4U] = 2U;
+    rsc.Regs[(wake6 + UKE_ARB_RSC_CMD_ADDR + UKE_ARB_RSC_CMD_STRIDE) / 4U] = cmds[0].Addr;
+    CHECK(UkeArbRscProgramSleepSet(&ops, &set, cmds, cmds, 1U) == UKE_STATUS_BUSY &&
+          !set.SleepMask && !set.WakeMask, "foreign command conflicts even in a spare slot");
+    rsc.Regs[(wake6 + UKE_ARB_RSC_CMD_ADDR + UKE_ARB_RSC_CMD_STRIDE) / 4U] = 0x41000U;
+    CHECK(UkeArbRscProgramSleepSet(&ops, &set, cmds, cmds, 1U) == UKE_STATUS_OK &&
+          UkeArbRscClearSleepSet(&ops, &set) == UKE_STATUS_OK &&
+          rsc.Regs[(wake6 + UKE_ARB_RSC_TCS_CMD_EN) / 4U] == 2U,
+          "unrelated firmware votes survive an entire epoch");
+    rsc.Regs[(wake6 + UKE_ARB_RSC_TCS_CMD_EN) / 4U] = 0U;
     rsc.RejectedWrite = UKE_ARB_RSC_TCS_BASE + UKE_ARB_RSC_TCS_STRIDE + UKE_ARB_RSC_TCS_CMD_EN;
     CHECK(UkeArbRscProgramSleepSet(&ops, &set, cmds, cmds, 32U) == UKE_STATUS_HW_FAULT &&
           !set.SleepMask && !set.WakeMask, "rollback after last mask fails");
