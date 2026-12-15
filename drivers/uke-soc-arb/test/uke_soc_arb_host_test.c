@@ -173,11 +173,12 @@ static void TestSleepWakeProgramming(void)
     CHECK(UkeArbRscProgramSleepSet(&ops, &set, sleep, wake, 2U) == UKE_STATUS_NOT_SUPPORTED,
           "unrecognized RSC version rejected");
     rsc.Regs[UKE_ARB_RSC_DRV_ID / 4U] = 0x00030200U;
+    rsc.Regs[UKE_ARB_RSC_CONFIG / 4U] = (16U << 27) | (8U << 12);
     rsc.Regs[(sleepBase + UKE_ARB_RSC_TCS_STATUS) / 4U] = 1U;
     rsc.Regs[(wakeBase + UKE_ARB_RSC_TCS_STATUS) / 4U] = 1U;
     CHECK(UkeArbRscProgramSleepSet(&ops, &set, sleep, wake, 0U) == UKE_STATUS_INVALID_PARAM,
           "empty set rejected");
-    CHECK(UkeArbRscProgramSleepSet(&ops, &set, sleep, wake, 17U) == UKE_STATUS_INVALID_PARAM,
+    CHECK(UkeArbRscProgramSleepSet(&ops, &set, sleep, wake, 33U) == UKE_STATUS_INVALID_PARAM,
           "oversized set rejected");
     rsc.Regs[sleepEn / 4U] = 8U;
     CHECK(UkeArbRscProgramSleepSet(&ops, &set, sleep, wake, 2U) == UKE_STATUS_BUSY &&
@@ -186,7 +187,7 @@ static void TestSleepWakeProgramming(void)
     CHECK(UkeArbRscProgramSleepSet(&ops, &set, sleep, wake, 2U) == UKE_STATUS_OK, "sleep/wake committed");
     CHECK(rsc.EnableWrites == 2U && rsc.EnableTrace[0] == wakeEn && rsc.EnableTrace[1] == sleepEn,
           "wake published before sleep");
-    CHECK(set.SleepMask == 3U && set.WakeMask == 3U, "command mask covers both commands");
+    CHECK(set.Commands[0] == 3U && set.Commands[5] == 3U, "command mask covers both commands");
     CHECK(rsc.Regs[(sleepBase + UKE_ARB_RSC_CMD_MSGID) / 4U] == UKE_ARB_RSC_MSGID_WRITE &&
           rsc.Regs[(sleepBase + UKE_ARB_RSC_CMD_DATA + UKE_ARB_RSC_CMD_STRIDE) / 4U] == 2U &&
           rsc.Regs[(wakeBase + UKE_ARB_RSC_CMD_DATA + UKE_ARB_RSC_CMD_STRIDE) / 4U] == 4U,
@@ -210,24 +211,71 @@ static void TestSleepWakeProgramming(void)
           "payload readback failure never publishes a partial batch");
 }
 
-static void TestRetainedVotes(void)
+static void TestMultiSlot(void)
+{
+    static MOCK_MMIO rsc;
+    UKE_ARB_MMIO_OPS ops = { &rsc, MockRead, MockWrite, MockDelay, MockBar };
+    UKE_ARB_SLEEP_TCS set = {0};
+    UKE_RPMH_CMD cmds[32];
+    rsc.Regs[0] = 0x30200U;
+    rsc.Regs[UKE_ARB_RSC_CONFIG / 4U] = (16U << 27) | (8U << 12);
+    for (uke_u32 i = 0U; i < 32U; ++i) {
+        cmds[i].Addr = 0x31000U + i * 4U;
+        cmds[i].Data = i;
+    }
+    for (uke_u32 i = 1U; i < 7U; ++i) {
+        rsc.Regs[(UKE_ARB_RSC_TCS_BASE + i * UKE_ARB_RSC_TCS_STRIDE + UKE_ARB_RSC_TCS_STATUS) / 4U] = 1U;
+    }
+    CHECK(UkeArbRscProgramSleepSet(&ops, &set, cmds, cmds, 17U) == UKE_STATUS_OK &&
+          set.SleepMask == 6U && set.WakeMask == 96U && set.Commands[1] == 65535U &&
+          set.Commands[2] == 1U && set.Commands[6] == 1U, "spread across free sleep and wake slots");
+    CHECK(rsc.Regs[(UKE_ARB_RSC_TCS_BASE + 6U * UKE_ARB_RSC_TCS_STRIDE + UKE_ARB_RSC_CMD_DATA) / 4U]
+          == 16U && !set.Commands[3] && !set.Commands[4], "second slot payload and AMC isolation");
+    CHECK(UkeArbRscClearSleepSet(&ops, &set) == UKE_STATUS_OK, "clear multiple slots");
+    rsc.RejectedWrite = UKE_ARB_RSC_TCS_BASE + UKE_ARB_RSC_TCS_STRIDE + UKE_ARB_RSC_TCS_CMD_EN;
+    CHECK(UkeArbRscProgramSleepSet(&ops, &set, cmds, cmds, 32U) == UKE_STATUS_HW_FAULT &&
+          !set.SleepMask && !set.WakeMask, "rollback after last mask fails");
+    rsc.Regs[UKE_ARB_RSC_CONFIG / 4U] = (8U << 27) | (8U << 12);
+    CHECK(UkeArbRscProgramSleepSet(&ops, &set, cmds, cmds, 17U) == UKE_STATUS_NO_RESOURCES,
+          "respect smaller hardware width");
+}
+
+static void TestSleepVotes(void)
 {
     UKE_RPMH_AGG agg = {0};
-    UKE_RPMH_CMD cmds[UKE_RPMH_MAX_ARC_RAILS];
-    UKE_RPMH_ARC_STATE *xo = &agg.Arc[0];
-
-    CHECK(UkeArbBuildRetainedVotes(&agg, cmds) == 0U, "unconfirmed hardware votes omitted");
-    xo->Resolved = 1U;
-    xo->CmdDbAddr = 0x31000U;
-    xo->AuxLevelCount = 2U;
-    xo->AuxVlvlLut[1] = 0x80U;
-    CHECK(UkeArbBuildRetainedVotes(&agg, cmds) == 0U, "no vote merely from a binding");
-    xo->HwVlvl = 0x80U;
-    xo->HwHlvl = 1U;
-    CHECK(UkeArbBuildRetainedVotes(&agg, cmds) == 1U &&
-          cmds[0].Addr == 0x31000U && cmds[0].Data == 1U, "mirror confirmed XO active vote");
-    xo->HwHlvl = 2U;
-    CHECK(UkeArbBuildRetainedVotes(&agg, cmds) == 0U, "reject out-of-range hardware level");
+    UKE_ARB_SLEEP_VOTES votes;
+    uke_u32 levels[3] = {0U, 0x40U, 0x30U};
+    CHECK(UkeArbBuildSleepVotes(&agg, levels, &votes) == UKE_STATUS_NOT_READY, "empty snapshot");
+    for (uke_u32 i = 0; i < 7U; ++i) {
+        UKE_RPMH_ARC_STATE *arc = &agg.Arc[i];
+        arc->Resolved = 1U;
+        arc->CmdDbAddr = 0x31000U + i * 4U;
+        arc->AuxLevelCount = 3U;
+        arc->AuxVlvlLut[1] = 0x40U;
+        arc->AuxVlvlLut[2] = 0x100U;
+        CHECK(UkeArbBuildSleepVotes(&agg, levels, &votes) != UKE_STATUS_OK || votes.Count == i,
+              "binding alone adds no request");
+        arc->HwVlvl = 0x100U;
+        arc->HwHlvl = 2U;
+    }
+    agg.Bcm[1].Resolved = 1U;
+    agg.Bcm[1].CmdDbAddr = 0x32000U;
+    agg.Bcm[1].HwVoteX = 7U;
+    agg.Bcm[1].HwVoteY = 23U;
+    CHECK(UkeArbBuildSleepVotes(&agg, levels, &votes) == UKE_STATUS_OK && votes.Count == 8U, "active only");
+    for (uke_u32 i = 0; i < 7U; ++i) {
+        CHECK(votes.Sleep[i].Data == ((i == 1U || i == 2U) ? 1U : 0U) && votes.Wake[i].Data == 2U &&
+              votes.Wake[i].Addr == agg.Arc[i].CmdDbAddr, "sleep VLVL mapped and exact wake HLVL");
+    }
+    CHECK(votes.Sleep[7].Data == 0x40000000U && votes.Wake[7].Data == (0x60000000U | 7U << 14 | 23U),
+          "BCM zero bandwidth and exact active bandwidth");
+    levels[1] = 0x180U;
+    CHECK(UkeArbBuildSleepVotes(&agg, levels, &votes) == UKE_STATUS_OUT_OF_RANGE && !votes.Count,
+          "reject floor above active");
+    levels[1] = 0U;
+    agg.Arc[6].HwHlvl = 3U;
+    CHECK(UkeArbBuildSleepVotes(&agg, levels, &votes) == UKE_STATUS_NOT_READY && !votes.Count,
+          "reject invalid HLVL without publishing a partial snapshot");
 }
 
 typedef struct _MOCK_CLK_HW {
@@ -323,6 +371,11 @@ static void TestS4ColdResumeReplay(void)
     CHECK(UkeClkAggReplay(&clkAgg) == UKE_STATUS_OK, "clk replay OK");
     CHECK((clkHw.Regs[0] & 0x10U) == 0x10U, "clk replay restores UnionMask bit 4");
 
+    clkHw.Regs[0] |= 0x81U;
+    CHECK(UkeClkAggVote(&clkAgg, 0U, 0U, 1U, UKE_TRUE) == UKE_STATUS_OK &&
+          UkeClkAggUnregisterClient(&clkAgg, 0U) == UKE_STATUS_OK && clkHw.Regs[0] == 0x81U,
+          "preserve boot and unrelated firmware votes after replay");
+
     /* 2. RPMh aggregator replay after S4 cold boot. */
     memset(&rpmhHw, 0, sizeof(rpmhHw));
     CHECK(UkeRpmhInit(&rpmhAgg, &rpmhOps) == UKE_STATUS_OK, "rpmh init");
@@ -373,7 +426,8 @@ int main(void)
     TestCmdDbParsing();
     TestRscQmpTcsr();
     TestSleepWakeProgramming();
-    TestRetainedVotes();
+    TestSleepVotes();
+    TestMultiSlot();
     TestS4ColdResumeReplay();
     printf("UKE_SOC_ARB_HOST_TEST=%s (pass=%d fail=%d)\n",
            (g_fail == 0) ? "PASS" : "FAIL", g_pass, g_fail);

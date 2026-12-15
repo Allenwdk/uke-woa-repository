@@ -62,6 +62,8 @@ typedef struct _UKE_ARB_DEV_CTX {
     UKE_RPMH_AGG         RpmhAgg;
     UKE_ARB_SLEEP_TCS    SleepSet;
     ULONG                EnableSleepSetVotes;
+    uke_u32              SleepLevels[3];
+    BOOLEAN              SleepRequested;
     ULONG                SleepSetArmCount;
     ULONG                SleepSetClearCount;
     ULONG                SleepSetErrorCount;
@@ -288,6 +290,37 @@ static VOID ArbPublishSleepSet(PUKE_ARB_DEV_CTX Dev, NTSTATUS Status)
     WriteDiagDword(L"SleepSetStatus", (ULONG)Status);
 }
 
+/* The active path clears old commands before AMC, then rebuilds from
+ * confirmed hardware values after the aggregator has committed the batch. */
+_IRQL_requires_(PASSIVE_LEVEL)
+static UKE_STATUS ArbArmLocked(_Inout_ PUKE_ARB_DEV_CTX Dev)
+{
+    UKE_ARB_SLEEP_VOTES votes;
+    UKE_ARB_MMIO_OPS ops = ArbRscOps(Dev);
+    UKE_STATUS st = UkeArbBuildSleepVotes(&Dev->RpmhAgg, Dev->SleepLevels, &votes);
+    if (st == UKE_STATUS_OK) {
+        st = UkeArbRscProgramSleepSet(&ops, &Dev->SleepSet, votes.Sleep, votes.Wake, votes.Count);
+        if (st == UKE_STATUS_OK) {
+            ++Dev->SleepSetArmCount;
+            Dev->SleepSetVoteCount = votes.Count;
+        }
+    }
+    return st;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID ArbRefreshEpochLocked(_Inout_ PUKE_ARB_DEV_CTX Dev, _In_ UKE_STATUS Result)
+{
+    if (Dev->SleepRequested && !Dev->SleepSetVoteCount) {
+        UKE_STATUS st = Result == UKE_STATUS_OK ? ArbArmLocked(Dev) : Result;
+        if (st != UKE_STATUS_OK) {
+            ++Dev->SleepSetErrorCount;
+            Dev->SleepRequested = FALSE;
+        }
+        ArbPublishSleepSet(Dev, MapStatusToNt(st));
+    }
+}
+
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL ArbEvtSleepSetControl;
 static VOID ArbEvtSleepSetControl(
     WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength, size_t InputLength, ULONG IoControlCode)
@@ -321,21 +354,13 @@ static VOID ArbEvtSleepSetControl(
     } else if (dev->EnableSleepSetVotes != 1U) {
         st = UKE_STATUS_NOT_SUPPORTED;
     } else if (*arm == 0U) {
+        dev->SleepRequested = FALSE;
         st = ArbClearSleepSetLocked(dev, &ops);
     } else if (dev->SleepSetVoteCount != 0U) {
         st = UKE_STATUS_OK;
     } else {
-        UKE_RPMH_CMD votes[UKE_RPMH_MAX_ARC_RAILS];
-        ULONG count = UkeArbBuildRetainedVotes(&dev->RpmhAgg, votes);
-        if (count == 0U) {
-            st = UKE_STATUS_NOT_READY;
-        } else {
-            st = UkeArbRscProgramSleepSet(&ops, &dev->SleepSet, votes, votes, count);
-            if (st == UKE_STATUS_OK) {
-                ++dev->SleepSetArmCount;
-                dev->SleepSetVoteCount = count;
-            }
-        }
+        st = ArbArmLocked(dev);
+        dev->SleepRequested = st == UKE_STATUS_OK;
     }
     if (st != UKE_STATUS_OK) {
         ++dev->SleepSetErrorCount;
@@ -430,6 +455,7 @@ static NTSTATUS ArbIfUnregisterClient(
     /* Follow lock order: RSC(2) -> SMMU(3) -> CLK(4) */
     KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
     stRpmh = UkeRpmhUnregisterClient(&dev->RpmhAgg, cid);
+    ArbRefreshEpochLocked(dev, stRpmh);
     KeReleaseMutex(&dev->RscLock, FALSE);
 
     KeWaitForSingleObject(&dev->SmmuLock, Executive, KernelMode, FALSE, NULL);
@@ -484,6 +510,7 @@ static NTSTATUS ArbIfVoteVrm(
         Vote->Mode,
         Vote->Enable
     );
+    ArbRefreshEpochLocked(dev, st);
     KeReleaseMutex(&dev->RscLock, FALSE);
     ExReleaseRundownProtection(&dev->HwRundown);
     return MapStatusToNt(st);
@@ -513,6 +540,7 @@ static NTSTATUS ArbIfVoteArc(
 
     KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
     st = UkeRpmhVoteArc(&dev->RpmhAgg, (uke_u32)(Client - 1U), ArcName, MinVlvl);
+    ArbRefreshEpochLocked(dev, st);
     KeReleaseMutex(&dev->RscLock, FALSE);
     ExReleaseRundownProtection(&dev->HwRundown);
     return MapStatusToNt(st);
@@ -543,6 +571,7 @@ static NTSTATUS ArbIfVoteBcm(
 
     KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
     st = UkeRpmhVoteBcm(&dev->RpmhAgg, (uke_u32)(Client - 1U), BcmName, VoteX, VoteY);
+    ArbRefreshEpochLocked(dev, st);
     KeReleaseMutex(&dev->RscLock, FALSE);
     ExReleaseRundownProtection(&dev->HwRundown);
     return MapStatusToNt(st);
@@ -612,6 +641,7 @@ static NTSTATUS ArbIfVoteVrmByAddr(
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     st = UkeRpmhVoteVrm(&dev->RpmhAgg, (uke_u32)(Client - 1U), name, VoltageMv, HasMode, Mode, Enable);
+    ArbRefreshEpochLocked(dev, st);
     KeReleaseMutex(&dev->RscLock, FALSE);
     ExReleaseRundownProtection(&dev->HwRundown);
     return MapStatusToNt(st);
@@ -648,6 +678,7 @@ static NTSTATUS ArbIfVoteArcHlvlByAddr(
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     st = UkeRpmhVoteArcHlvl(&dev->RpmhAgg, (uke_u32)(Client - 1U), name, MinHlvl);
+    ArbRefreshEpochLocked(dev, st);
     KeReleaseMutex(&dev->RscLock, FALSE);
     ExReleaseRundownProtection(&dev->HwRundown);
     return MapStatusToNt(st);
@@ -685,6 +716,7 @@ static NTSTATUS ArbIfVoteBcmByAddr(
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     st = UkeRpmhVoteBcm(&dev->RpmhAgg, (uke_u32)(Client - 1U), name, VoteX, VoteY);
+    ArbRefreshEpochLocked(dev, st);
     KeReleaseMutex(&dev->RscLock, FALSE);
     ExReleaseRundownProtection(&dev->HwRundown);
     return MapStatusToNt(st);
@@ -1163,6 +1195,7 @@ static NTSTATUS ArbEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousS
      * The internal RPMh emit callback needs HwReady while restoring rails. */
     KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
     dev->SleepIoReady = FALSE;
+    dev->SleepRequested = FALSE;
     replay = dev->HasEnteredD0;
     if (!dev->HwReady) {
         status = STATUS_DEVICE_NOT_READY;
@@ -1208,6 +1241,7 @@ static NTSTATUS ArbEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetStat
 
     KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
     dev->SleepIoReady = FALSE;
+    dev->SleepRequested = FALSE;
     if (dev->SleepSet.SleepMask != 0U || dev->SleepSet.WakeMask != 0U) {
         UKE_ARB_MMIO_OPS ops = ArbRscOps(dev);
         st = ArbClearSleepSetLocked(dev, &ops);
@@ -1232,6 +1266,7 @@ static NTSTATUS EvtReleaseHardware(
     ExWaitForRundownProtectionRelease(&dev->HwRundown);
     KeWaitForSingleObject(&dev->RscLock, Executive, KernelMode, FALSE, NULL);
     dev->SleepIoReady = FALSE;
+    dev->SleepRequested = FALSE;
     if (dev->RscVa != NULL) {
         UKE_ARB_MMIO_OPS ops = ArbRscOps(dev);
         st = ArbClearSleepSetLocked(dev, &ops);
@@ -1354,6 +1389,17 @@ static NTSTATUS EvtDeviceAdd(
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_QUERY_VALUE,
                                                      WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         (void)WdfRegistryQueryULong(key, &enableSleepVotes, &dev->EnableSleepSetVotes);
+        UNICODE_STRING names[] = { RTL_CONSTANT_STRING(L"SleepXoLevel"),
+            RTL_CONSTANT_STRING(L"SleepCxLevel"), RTL_CONSTANT_STRING(L"SleepMxLevel") };
+        for (ULONG i = 0; i < ARRAYSIZE(names); ++i) {
+            ULONG level;
+            status = WdfRegistryQueryULong(key, &names[i], &level);
+            if (NT_SUCCESS(status)) {
+                dev->SleepLevels[i] = level;
+            } else if (status != STATUS_OBJECT_NAME_NOT_FOUND) {
+                dev->EnableSleepSetVotes = 0U;
+            }
+        }
         WdfRegistryClose(key);
     }
     return WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_UKE_SOC_ARB, NULL);

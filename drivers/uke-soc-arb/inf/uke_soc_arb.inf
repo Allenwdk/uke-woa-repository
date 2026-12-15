@@ -10,7 +10,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = uke_soc_arb.cat
-DriverVer   = 12/14/2026,1.0.0.9
+DriverVer   = 12/15/2026,1.0.0.10
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -55,6 +55,10 @@ AddReg         = UkeSocArb_Service_AddReg
 
 [UkeSocArb_Service_AddReg]
 HKR,Parameters,EnableSleepSetVotes,0x00010003,0
+; CmdDb VLVL. Zero withdraws the APSS vote during hardware sleep only.
+HKR,Parameters,SleepXoLevel,0x00010003,0
+HKR,Parameters,SleepCxLevel,0x00010003,0
+HKR,Parameters,SleepMxLevel,0x00010003,0
 
 [UkeSocArb_Inst.NT.Wdf]
 KmdfService = uke_soc_arb, UkeSocArb_WdfSect
