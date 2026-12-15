@@ -17,11 +17,17 @@
 #define UKE_PPM_POOL_TAG            'ppKU'
 #define UKE_PPM_REG_PATH_MAX_CHARS  220U
 
+/* GUID_PDC_IDLE_RESILIENCY_ENGAGED is absent from public 26100 headers.
+ * Verified against both ARM64 and x64 WDK 26100 PwrTest. */
+static const GUID UkePdcResiliency =
+    { 0x307bcc77, 0xe09b, 0x43ce, { 0x8d, 0x97, 0x46, 0x75, 0x6f, 0xfb, 0x04, 0xa7 } };
+
 typedef struct _UKE_PPM_DEVICE_EXT {
     PDEVICE_OBJECT Self;
     PDEVICE_OBJECT LowerDevice;
     PVOID DisplayRegistration;
     PVOID SourceRegistration;
+    PVOID ResiliencyRegistration;
 } UKE_PPM_DEVICE_EXT, *PUKE_PPM_DEVICE_EXT;
 
 typedef struct _UKE_PPM_DOMAIN {
@@ -71,18 +77,35 @@ typedef struct _UKE_PPM_CPU {
 typedef struct _UKE_PPM_TRACKED_DEVICE {
     PCWSTR AcpiPath;
     PCWSTR DeviceId;
+    PCWSTR PowerName;
     volatile LONG State;
     volatile LONG PowerState;
 } UKE_PPM_TRACKED_DEVICE;
 
-enum { UkePpmSpmi, UkePpmButtons, UkePpmRtc, UkePpmGpio, UkePpmArb };
+/* Stable registry bit positions. Subsystem zero is the union of vetoes. */
 static UKE_PPM_TRACKED_DEVICE g_TrackedDevices[] = {
-    { L"\\_SB.SPMI", L"ACPI\\UKEM0001", 0, 0 },
-    { NULL, L"UKE\\SPMI_BUTTONS", 0, 0 },
-    { NULL, L"UKE\\SPMI_RTC", 0, 0 },
-    { L"\\_SB.GIO0", L"ACPI\\UKEG0001", 0, 0 },
-    { NULL, L"ROOT\\UKE_SOC_ARB", 0, 0 }
+    { L"\\_SB.SPMI", L"ACPI\\UKEM0001", L"SpmiDState", 0, 0 },
+    { NULL, L"UKE\\SPMI_BUTTONS", L"ButtonsDState", 0, 0 },
+    { NULL, L"UKE\\SPMI_RTC", L"RtcDState", 0, 0 },
+    { L"\\_SB.GIO0", L"ACPI\\UKEG0001", L"GpioDState", 0, 0 },
+    { NULL, L"ROOT\\UKE_SOC_ARB", L"SocArbDState", 0, 0 },
+    { L"\\_SB.GPU0", L"ACPI\\QCOM0732", L"GpuDState", 0, 0 },
+    { NULL, L"ACPI\\QCOM0733", L"IrisDState", 0, 0 },
+    { NULL, L"ACPI\\UKEW6750", L"WpssDState", 0, 0 },
+    { NULL, L"ACPI\\UKEB0002", L"BtDState", 0, 0 },
+    { NULL, L"ACPI\\UKEA0001", L"AudioDState", 0, 0 },
+    { NULL, L"ACPI\\UKET0001", L"TouchDState", 0, 0 },
+    { NULL, L"ACPI\\UKEK0001", L"KbdDState", 0, 0 },
+    { NULL, L"ACPI\\UKEL0001", L"BacklightDState", 0, 0 },
+    { NULL, L"ACPI\\UKEU0001", L"UsbPhyDState", 0, 0 },
+    { NULL, L"ACPI\\UKEI0000", L"I2c0DState", 0, 0 },
+    { NULL, L"ACPI\\UKEI0003", L"I2c3DState", 0, 0 },
+    { NULL, L"ACPI\\UKEI000A", L"I2cADState", 0, 0 },
+    { NULL, L"ACPI\\UKES0004", L"Spi4DState", 0, 0 },
+    { NULL, L"ACPI\\UKEU0006", L"Uart6DState", 0, 0 },
+    { NULL, L"ACPI\\UKEI0001", L"IrDState", 0, 0 }
 };
+C_ASSERT(ARRAYSIZE(g_TrackedDevices) == UKE_PPM_DEVICE_COUNT);
 
 typedef struct _UKE_PPM_STATE {
     WCHAR                 ServicePathBuf[UKE_PPM_REG_PATH_MAX_CHARS + 1U];
@@ -102,12 +125,18 @@ typedef struct _UKE_PPM_STATE {
     volatile LONG         PlatformRejected;
     volatile LONG         PlatformPrepares;
     ULONG                 EnableWfiIdle;
-    ULONG                 RequireRtcD3;
+    ULONG                 RequireD3Mask;
+    volatile LONG         ActiveVetoMask;
+    KMUTEX                EpochLock;
+    BOOLEAN               Resiliency;
+    volatile LONG         ResiliencyEntries;
+    volatile LONG         ResiliencyExits;
+    volatile LONG         RpmhArmCount;
     ULONG                 EnableRpmhSleepSet;
     volatile LONG         CoordinatedIdle;
     volatile LONG64       PlatformStartTicks;
     KSPIN_LOCK            BlockingLock;
-    UKE_PPM_BLOCKING      Blocking;
+    UKE_PPM_BLOCKING      Blocking[1U + UKE_PPM_DEVICE_COUNT];
     volatile LONG         PlatformEntries;
     volatile LONG         PlatformExits;
     volatile LONG64       PlatformResidency100ns;
@@ -117,7 +146,6 @@ typedef struct _UKE_PPM_STATE {
     volatile LONG         SystemEntries;
     volatile LONG         SystemResumes;
     volatile LONG         RpmhStatus;
-    BOOLEAN               RpmhArmed;
     volatile LONG         TelemetryQueued;
     volatile LONG         BootTelemetryFlushed;
 
@@ -155,10 +183,7 @@ static UKE_PPM_STATE g_UkePpm;
 
 static ULONG UkePpmDeviceVetoes(VOID)
 {
-    return UkePpmDeviceVetoMask(
-        g_UkePpm.RequireRtcD3 != 0U,
-        (ULONG)InterlockedCompareExchange(&g_TrackedDevices[UkePpmRtc].State, 0, 0),
-        1U << UkePpmRtc);
+    return (ULONG)InterlockedCompareExchange(&g_UkePpm.ActiveVetoMask, 0L, 0L);
 }
 
 static VOID UkePpmBarrier(VOID)
@@ -426,16 +451,13 @@ static VOID UkePpmFlushRuntimeTelemetry(VOID)
         return;
     }
 
-    static const PCWSTR powerNames[] = {
-        L"SpmiDState", L"ButtonsDState", L"RtcDState", L"GpioDState", L"SocArbDState"
-    };
     UNICODE_STRING residencyName = RTL_CONSTANT_STRING(L"PlatformStateResidencyUs");
     ULONGLONG residencyUs =
         (ULONGLONG)InterlockedCompareExchange64(&g_UkePpm.PlatformResidency100ns, 0, 0) / 10U;
     ULONG trackedMask = 0U;
 
     for (d = 0; d < ARRAYSIZE(g_TrackedDevices); ++d) {
-        UkePpmWriteParamDword(paramsKey, powerNames[d], (ULONG)g_TrackedDevices[d].PowerState);
+        UkePpmWriteParamDword(paramsKey, g_TrackedDevices[d].PowerName, (ULONG)g_TrackedDevices[d].PowerState);
         if (g_TrackedDevices[d].State != UkePpmDeviceEmpty) {
             trackedMask |= 1U << d;
         }
@@ -455,6 +477,9 @@ static VOID UkePpmFlushRuntimeTelemetry(VOID)
     UkePpmWriteParamDword(paramsKey, L"CsExitCount", (ULONG)g_UkePpm.CsExits);
     UkePpmWriteParamDword(paramsKey, L"SystemEnterCount", (ULONG)g_UkePpm.SystemEntries);
     UkePpmWriteParamDword(paramsKey, L"SystemResumeCount", (ULONG)g_UkePpm.SystemResumes);
+    UkePpmWriteParamDword(paramsKey, L"ResiliencyEntries", (ULONG)g_UkePpm.ResiliencyEntries);
+    UkePpmWriteParamDword(paramsKey, L"ResiliencyExits", (ULONG)g_UkePpm.ResiliencyExits);
+    UkePpmWriteParamDword(paramsKey, L"RpmhSleepSetArmCount", (ULONG)g_UkePpm.RpmhArmCount);
     UkePpmWriteParamDword(paramsKey, L"RpmhSleepSetStatus", (ULONG)g_UkePpm.RpmhStatus);
 
     UkePpmWriteParamDword(paramsKey, L"PreparedCpuMask", (ULONG)g_UkePpm.PreparedCpuMask);
@@ -580,23 +605,13 @@ static NTSTATUS UkePpmSetRpmhSleepSet(BOOLEAN Arm)
 
 static VOID UkePpmTelemetryWorkItemRoutine(_In_ PVOID Context)
 {
-    LONG observed;
     UNREFERENCED_PARAMETER(Context);
-
+    /* A producer marks a running snapshot dirty instead of queuing the
+     * embedded work item again while the registry writes are in flight. */
     do {
-        observed = g_UkePpm.CsActive;
-        if (g_UkePpm.EnableRpmhSleepSet != 0U && (observed != 0) != g_UkePpm.RpmhArmed) {
-            NTSTATUS status = UkePpmSetRpmhSleepSet(observed != 0);
-            g_UkePpm.RpmhStatus = status;
-            if (NT_SUCCESS(status)) {
-                g_UkePpm.RpmhArmed = observed != 0;
-            }
-        }
+        InterlockedExchange(&g_UkePpm.TelemetryQueued, 1L);
         UkePpmFlushRuntimeTelemetry();
-        InterlockedExchange(&g_UkePpm.TelemetryQueued, 0L);
-        /* Reacquire if a system transition arrived while the work was in flight. */
-    } while (observed != g_UkePpm.CsActive &&
-             InterlockedCompareExchange(&g_UkePpm.TelemetryQueued, 1L, 0L) == 0L);
+    } while (InterlockedCompareExchange(&g_UkePpm.TelemetryQueued, 0L, 1L) != 1L);
 }
 
 static VOID UkePpmScheduleTelemetryFlush(VOID)
@@ -608,7 +623,7 @@ static VOID UkePpmScheduleTelemetryFlush(VOID)
         (void)KeInsertQueueDpc(&g_UkePpm.TelemetryDpc, NULL, NULL);
         return;
     }
-    if (InterlockedCompareExchange(&g_UkePpm.TelemetryQueued, 1L, 0L) == 0L) {
+    if (InterlockedExchange(&g_UkePpm.TelemetryQueued, 2L) == 0L) {
         ExQueueWorkItem(&g_UkePpm.TelemetryWorkItem, DelayedWorkQueue);
     }
 }
@@ -878,11 +893,48 @@ static VOID UkePpmSetBudgetFlag(LONG bit, BOOLEAN enabled)
     }
 }
 
+/* Power callbacks run at PASSIVE_LEVEL. Serialize IOCTLs here so a rapid
+ * exit cannot overtake an arm or be coalesced by the telemetry worker. */
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID UkePpmResiliencyChanged(_In_ ULONG Engaged)
+{
+    ULONG edge;
+    KeWaitForSingleObject(&g_UkePpm.EpochLock, Executive, KernelMode, FALSE, NULL);
+    edge = UkePpmEpochEdge(g_UkePpm.Resiliency, Engaged);
+    if (edge) {
+        g_UkePpm.Resiliency = Engaged != 0U;
+        InterlockedIncrement(Engaged ? &g_UkePpm.ResiliencyEntries : &g_UkePpm.ResiliencyExits);
+        if (g_UkePpm.EnableRpmhSleepSet == 1U) {
+            NTSTATUS status = UkePpmSetRpmhSleepSet(Engaged != 0U);
+            InterlockedExchange(&g_UkePpm.RpmhStatus, status);
+            if (Engaged && status == STATUS_SUCCESS) {
+                InterlockedIncrement(&g_UkePpm.RpmhArmCount);
+            }
+        }
+    }
+    KeReleaseMutex(&g_UkePpm.EpochLock, FALSE);
+    if (edge == 2U) {
+        UkePpmScheduleTelemetryFlush();
+    }
+}
+
 static POWER_SETTING_CALLBACK UkePpmSettingChanged;
 static NTSTATUS UkePpmSettingChanged(LPCGUID Setting, PVOID Value, ULONG Length, PVOID Context)
 {
     ULONG value;
     UNREFERENCED_PARAMETER(Context);
+    if (IsEqualGUID(Setting, &UkePdcResiliency)) {
+        value = 0U;
+        if (!Value || (Length != sizeof(BOOLEAN) && Length != sizeof(value))) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        RtlCopyMemory(&value, Value, Length);
+        if (value > 1U) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        UkePpmResiliencyChanged(value);
+        return STATUS_SUCCESS;
+    }
     if (Value == NULL || Length != sizeof(value)) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -899,6 +951,11 @@ static NTSTATUS UkePpmSettingChanged(LPCGUID Setting, PVOID Value, ULONG Length,
 
 static VOID UkePpmUnregisterSettings(PUKE_PPM_DEVICE_EXT ext)
 {
+    if (ext->ResiliencyRegistration != NULL) {
+        PoUnregisterPowerSettingCallback(ext->ResiliencyRegistration);
+        ext->ResiliencyRegistration = NULL;
+        UkePpmResiliencyChanged(0U);
+    }
     if (ext->DisplayRegistration != NULL) {
         PoUnregisterPowerSettingCallback(ext->DisplayRegistration);
         ext->DisplayRegistration = NULL;
@@ -925,7 +982,13 @@ static NTSTATUS UkePpmRegisterSettings(PUKE_PPM_DEVICE_EXT ext)
         status = PoRegisterPowerSettingCallback(ext->Self, &GUID_CONSOLE_DISPLAY_STATE,
             UkePpmSettingChanged, ext, &ext->DisplayRegistration);
     }
-    if (!NT_SUCCESS(status)) {
+    if (NT_SUCCESS(status)) {
+        NTSTATUS pdc = PoRegisterPowerSettingCallback(ext->Self, &UkePdcResiliency,
+            UkePpmSettingChanged, ext, &ext->ResiliencyRegistration);
+        if (!NT_SUCCESS(pdc)) {
+            InterlockedExchange(&g_UkePpm.RpmhStatus, pdc);
+        }
+    } else {
         UkePpmUnregisterSettings(ext);
     }
     return status;
@@ -971,8 +1034,12 @@ static ULONG UkePpmPlatformVeto(_In_ ULONG Platform)
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static VOID UkePpmUpdateBlockingLocked(_In_ BOOLEAN Reset)
 {
-    UkePpmUpdateBlocking(&g_UkePpm.Blocking, KeQueryInterruptTime(),
-        UkePpmPlatformVeto(UKE_PPM_PLATFORM_WFI), Reset);
+    ULONGLONG now = KeQueryInterruptTime();
+    ULONG mask = UkePpmDeviceVetoes();
+    UkePpmUpdateBlocking(&g_UkePpm.Blocking[0], now, UkePpmPlatformVeto(UKE_PPM_PLATFORM_WFI), Reset);
+    for (ULONG i = 0U; i < UKE_PPM_DEVICE_COUNT; ++i) {
+        UkePpmUpdateBlocking(&g_UkePpm.Blocking[i + 1U], now, mask & (1U << i), Reset);
+    }
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -999,7 +1066,13 @@ static VOID UkePpmSetDevicePower(_Inout_ UKE_PPM_TRACKED_DEVICE *Device,
     KIRQL irql;
     KeAcquireSpinLock(&g_UkePpm.BlockingLock, &irql);
     InterlockedExchange(&Device->PowerState, (LONG)Power);
+    ULONG bit = 1U << (ULONG)(Device - g_TrackedDevices);
     InterlockedExchange(&Device->State, state);
+    if (UkePpmDeviceVetoMask((g_UkePpm.RequireD3Mask & bit) != 0U, (ULONG)state, bit)) {
+        InterlockedOr(&g_UkePpm.ActiveVetoMask, (LONG)bit);
+    } else {
+        InterlockedAnd(&g_UkePpm.ActiveVetoMask, ~(LONG)bit);
+    }
     UkePpmUpdateBlockingLocked(FALSE);
     KeReleaseSpinLock(&g_UkePpm.BlockingLock, irql);
 }
@@ -1017,6 +1090,16 @@ static BOOLEAN UkePpmCopySocString(_Inout_ PUNICODE_STRING Destination, _In_z_ P
     return TRUE;
 }
 
+static ULONG UkePpmSubsystemIndex(_In_opt_ PVOID Handle)
+{
+    for (ULONG i = 0; i < ARRAYSIZE(g_UkePpm.Blocking); ++i) {
+        if (Handle == &g_UkePpm.Blocking[i]) {
+            return i;
+        }
+    }
+    return MAXULONG;
+}
+
 _IRQL_requires_max_(APC_LEVEL)
 static BOOLEAN UkePpmSocNotification(_In_ ULONG Notification, _Inout_ PVOID Data)
 {
@@ -1028,17 +1111,18 @@ static BOOLEAN UkePpmSocNotification(_In_ ULONG Notification, _Inout_ PVOID Data
     case PEP_DPM_QUERY_SOC_SUBSYSTEM_COUNT: {
         PPEP_QUERY_SOC_SUBSYSTEM_COUNT req = (PPEP_QUERY_SOC_SUBSYSTEM_COUNT)Data;
         req->Flags = 0U;
-        req->SubsystemCount = UkePpmSocSupported(req->PlatformIdleStateIndex, 0U) ? 1U : 0U;
+        req->SubsystemCount = UkePpmSocSupported(req->PlatformIdleStateIndex, 0U) ? ARRAYSIZE(g_UkePpm.Blocking) : 0U;
         return req->SubsystemCount != 0U;
     }
     case PEP_DPM_QUERY_SOC_SUBSYSTEM: {
         PPEP_QUERY_SOC_SUBSYSTEM req = (PPEP_QUERY_SOC_SUBSYSTEM)Data;
         if (!UkePpmSocSupported(req->PlatformIdleStateIndex, req->SubsystemIndex) ||
             !UkePpmCopySocString(&req->ParentName, L"SM7675") ||
-            !UkePpmCopySocString(&req->SubsystemName, L"Platform WFI veto")) {
+            !UkePpmCopySocString(&req->SubsystemName, req->SubsystemIndex == 0U ?
+                L"Platform WFI veto" : g_TrackedDevices[req->SubsystemIndex - 1U].DeviceId)) {
             return FALSE;
         }
-        req->SubsystemHandle = &g_UkePpm.Blocking;
+        req->SubsystemHandle = &g_UkePpm.Blocking[req->SubsystemIndex];
         req->MetadataCount = 1U;
         req->Flags = 0U;
         return TRUE;
@@ -1057,12 +1141,12 @@ static BOOLEAN UkePpmSocNotification(_In_ ULONG Notification, _Inout_ PVOID Data
     case PEP_DPM_QUERY_SOC_SUBSYSTEM_BLOCKING_TIME: {
         PPEP_QUERY_SOC_SUBSYSTEM_BLOCKING_TIME req = (PPEP_QUERY_SOC_SUBSYSTEM_BLOCKING_TIME)Data;
         ULONGLONG elapsed;
-        if (req->PlatformIdleStateIndex != UKE_PPM_PLATFORM_WFI ||
-            req->SubsystemHandle != &g_UkePpm.Blocking) {
+        ULONG index = UkePpmSubsystemIndex(req->SubsystemHandle);
+        if (!UkePpmSocSupported(req->PlatformIdleStateIndex, index)) {
             return FALSE;
         }
         KeAcquireSpinLock(&g_UkePpm.BlockingLock, &irql);
-        elapsed = UkePpmBlockingTime(&g_UkePpm.Blocking, KeQueryInterruptTime());
+        elapsed = UkePpmBlockingTime(&g_UkePpm.Blocking[index], KeQueryInterruptTime());
         KeReleaseSpinLock(&g_UkePpm.BlockingLock, irql);
         req->BlockingTime = elapsed;
         req->Flags = 0U;
@@ -1070,15 +1154,16 @@ static BOOLEAN UkePpmSocNotification(_In_ ULONG Notification, _Inout_ PVOID Data
     }
     case PEP_DPM_QUERY_SOC_SUBSYSTEM_METADATA: {
         PPEP_QUERY_SOC_SUBSYSTEM_METADATA req = (PPEP_QUERY_SOC_SUBSYSTEM_METADATA)Data;
-        if (req->PlatformIdleStateIndex != UKE_PPM_PLATFORM_WFI ||
-            req->SubsystemHandle != &g_UkePpm.Blocking ||
+        ULONG index = UkePpmSubsystemIndex(req->SubsystemHandle);
+        if (!UkePpmSocSupported(req->PlatformIdleStateIndex, index) ||
             req->MetadataCount != 1U || req->Metadata[0] == NULL) {
             return FALSE;
         }
         req->Flags = 0U;
         return UkePpmCopySocString(&req->Metadata[0]->Key, L"Tracked constraints") &&
-               UkePpmCopySocString(&req->Metadata[0]->Value, g_UkePpm.RequireRtcD3 ?
-                   L"CPU registration and RTC D3" : L"CPU registration");
+               UkePpmCopySocString(&req->Metadata[0]->Value, index == 0U ?
+                   L"CPU registration and D3 vetoes" :
+                   (g_UkePpm.RequireD3Mask & (1U << (index - 1U))) ? L"D3 required" : L"Monitor only");
     }
     default:
         return FALSE;
@@ -1222,7 +1307,7 @@ static BOOLEAN UkePepAcceptDeviceNotification(
         }
         for (ULONG i = 0; i < req->PlatformStateCount; ++i) {
             req->MinimumDStates[i] = (i == UKE_PPM_PLATFORM_WFI &&
-                dev == &g_TrackedDevices[UkePpmRtc] && g_UkePpm.RequireRtcD3 != 0U)
+                dev != NULL && (g_UkePpm.RequireD3Mask & (1U << (ULONG)(dev - g_TrackedDevices))) != 0U)
                 ? PowerDeviceD3 : PowerDeviceUnspecified;
         }
         return TRUE;
@@ -2009,11 +2094,13 @@ NTSTATUS DriverEntry(
     UkePpmSaveServicePath(RegistryPath);
 
     KeInitializeSpinLock(&g_UkePpm.BlockingLock);
-    UkePpmUpdateBlocking(&g_UkePpm.Blocking, KeQueryInterruptTime(), UKE_PPM_VETO_TOPOLOGY, TRUE);
+    KeInitializeMutex(&g_UkePpm.EpochLock, 0);
+    UkePpmUpdateBlocking(&g_UkePpm.Blocking[0], KeQueryInterruptTime(), UKE_PPM_VETO_TOPOLOGY, TRUE);
     KeInitializeDpc(&g_UkePpm.TelemetryDpc, UkePpmTelemetryDpc, NULL);
     ExInitializeWorkItem(&g_UkePpm.TelemetryWorkItem, UkePpmTelemetryWorkItemRoutine, NULL);
     g_UkePpm.EnableWfiIdle = UkePpmReadParamDword(L"EnableWfiIdle", 1U);
-    g_UkePpm.RequireRtcD3 = UkePpmReadParamDword(L"RequireRtcD3", 0U);
+    g_UkePpm.RequireD3Mask = UkePpmD3Policy(UkePpmReadParamDword(L"DripsRequireD3Mask", 0U),
+        UkePpmReadParamDword(L"RequireRtcD3", 0U) == 1U);
     g_UkePpm.EnableRpmhSleepSet = UkePpmReadParamDword(L"EnableRpmhSleepSet", 0U);
     g_UkePpm.ReadOnlyProbe = UkePpmReadParamDword(L"ReadOnlyProbe", 1U);
     g_UkePpm.BootStage = 1U;

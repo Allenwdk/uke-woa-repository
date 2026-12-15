@@ -19,9 +19,18 @@ Binds to `ROOT\UKE_PPM_PEP` with `DriverUnload = NULL` (Windows does not provide
 
 ## Coordinated idle and SleepStudy
 
-Version 1.0.0.9 advertises interruptible WFI with loose dependencies for all eight CPUs. Any CPU can initiate coordinated state 0. The legacy platform interface uses CPU0 as initiator. An armed WFI can be woken by an interrupt and cannot guarantee a stable halt. The first CPU reporting a platform exit in IDLE_COMPLETE closes the shared residency interval, including when the hypervisor handled entry.
+Version 1.0.0.10 advertises interruptible WFI with loose dependencies for all eight CPUs. Any CPU can initiate coordinated state 0. The legacy platform interface uses CPU0 as initiator. An armed WFI can be woken by an interrupt and cannot guarantee a stable halt. The first CPU reporting a platform exit in IDLE_COMPLETE closes the shared residency interval, including when the hypervisor handled entry.
 
-SleepStudy can query `SM7675` / `Platform WFI veto` for the time since the last accounting reset spent with incomplete CPU registration or an active RTC when `RequireRtcD3=1`. The counter measures the union of these constraints in 100 ns units. Zero is expected when all CPUs are registered and the RTC condition is disabled.
+SleepStudy reports the union of CPU registration and selected D3 veto intervals under `SM7675 / Platform WFI veto`. Each device has its own overlapping counter in 100 ns units. Monitor-only devices and unregistered devices do not veto. `DripsRequireD3Mask` defaults to zero. `RequireRtcD3=1` adds bit 2.
+
+| Bits | Devices in ascending order |
+| --- | --- |
+| 0–4 | SPMI, buttons, RTC, GPIO, SoC arbiter |
+| 5–9 | GPU, Iris, WPSS, Bluetooth, audio |
+| 10–14 | Touch, keyboard, backlight, USB PHY, I2C0 |
+| 15–19 | I2C3, I2CA, SPI4, UART6, IR |
+
+The PDC idle resiliency callback serializes RPMh requests at PASSIVE_LEVEL. `EnableRpmhSleepSet` in the PEP and `EnableSleepSetVotes` in the arbiter must both be 1. Leave both disabled until firmware validates the sleep sequence. `SleepXoLevel`, `SleepCxLevel` and `SleepMxLevel` are arbiter CmdDb VLVL floors and default to zero. Check `ResiliencyEntries`, `ResiliencyExits`, `RpmhSleepSetArmCount`, and `RpmhSleepSetStatus` after exit.
 
 On the tablet, compare `PlatformTests`, `DripsEntryCount`, `DripsExitCount` and `PlatformStateResidencyUs` across a standby cycle, then check `powercfg /sleepstudy` for subsystem data and OS residency. The PEP counters describe coordinated WFI only. Hardware deep sleep still requires separate validation.
 
@@ -65,4 +74,4 @@ PEP 返回 `OverrideLpiStates=FALSE`。置位该字段需要另行实现 `LPI_PR
 
 Pad 7 DTB 的 `0x40000003`、`0x40000004` 和簇状态 `0x41000044`、`0x41001344`、`0x4100B344` 均为 PSCI 扩展格式的 power-down。CPU 状态带 `local-timer-stop`。为这些状态接入 Windows HAL 恢复入口、GIC／定时器恢复和已验证的 PDC 唤醒链后，才可发布深态。当前 `PsciCpuIdleAvailable=0`。
 
-RPMh 初验仅将已通过 AMC 成功提交的 XO／CX／MX ARC 票镜像到两组 TCS。新的 AMC 事务会先撤销旧快照。默认保留 GCC `BootMask` 和客户端票的既有生命周期。
+RPMh 睡眠票按配置降低 ARC 和 BCM 请求，唤醒票恢复已提交的活动值。新的 AMC 事务会先撤销旧快照，成功后重新编程。保留 GCC `BootMask`。

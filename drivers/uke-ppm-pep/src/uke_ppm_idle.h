@@ -133,9 +133,23 @@ static inline void UkePpmUpdateBlocking(UKE_PPM_BLOCKING *account, uke_u64 now,
     account->Veto = veto;
 }
 
+#define UKE_PPM_DEVICE_COUNT 20U
+#define UKE_PPM_DEVICE_BITS ((1U << UKE_PPM_DEVICE_COUNT) - 1U)
+#define UKE_PPM_RTC_BIT (1U << 2)
+
+static inline uke_u32 UkePpmD3Policy(uke_u32 mask, uke_bool rtc)
+{
+    return (mask & UKE_PPM_DEVICE_BITS) | (rtc ? UKE_PPM_RTC_BIT : 0U);
+}
+
+static inline uke_u32 UkePpmEpochEdge(uke_bool armed, uke_u32 value)
+{
+    return value > 1U || value == armed ? 0U : (value ? 1U : 2U);
+}
+
 static inline uke_bool UkePpmSocSupported(uke_u32 platform, uke_u32 subsystem)
 {
-    return platform == UKE_PPM_PLATFORM_WFI && subsystem == 0U;
+    return platform == UKE_PPM_PLATFORM_WFI && subsystem <= UKE_PPM_DEVICE_COUNT;
 }
 
 static inline uke_u32 UkePpmCsEdge(uke_bool isS0, uke_bool wasActive, uke_bool entering)
