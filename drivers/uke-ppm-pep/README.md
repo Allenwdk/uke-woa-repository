@@ -17,6 +17,14 @@ v1.0.0.3: Pure WDM driver registering with `PoFxRegisterPlugin` (`StartType = 1`
 
 Binds to `ROOT\UKE_PPM_PEP` with `DriverUnload = NULL` (Windows does not provide `PoFxUnregisterPlugin` on a live kernel). Provides discrete/continuous CPPC-style frequency scaling without custom platform idle state (LPI) overrides.
 
+## Coordinated idle and SleepStudy
+
+Version 1.0.0.9 advertises interruptible WFI with loose dependencies for all eight CPUs. Any CPU can initiate coordinated state 0. The legacy platform interface uses CPU0 as initiator. An armed WFI can be woken by an interrupt and cannot guarantee a stable halt. The first CPU reporting a platform exit in IDLE_COMPLETE closes the shared residency interval, including when the hypervisor handled entry.
+
+SleepStudy can query `SM7675` / `Platform WFI veto` for the time since the last accounting reset spent with incomplete CPU registration or an active RTC when `RequireRtcD3=1`. The counter measures the union of these constraints in 100 ns units. Zero is expected when all CPUs are registered and the RTC condition is disabled.
+
+On the tablet, compare `PlatformTests`, `DripsEntryCount`, `DripsExitCount` and `PlatformStateResidencyUs` across a standby cycle, then check `powercfg /sleepstudy` for subsystem data and OS residency. The PEP counters describe coordinated WFI only. Hardware deep sleep still requires separate validation.
+
 ## Build
 
 Prerequisites: MSVC 14.51, WDK/SDK 10.0.26100, Python 3.11+.
@@ -42,7 +50,7 @@ SM7675 原生 Windows PPM PEP（`PoFxRegisterPlugin`）驱动，直接基于三�
 
 | 阶段 | 路径 | 默认配置 |
 | --- | --- | --- |
-| 第 1 阶段 | PEP 提供 CPU WFI 与八核协调的平台状态 0。CPU0 发起，CPU1–7 依赖 WFI。可用现有固件进行 Windows 验证。 | `EnableWfiIdle=1`，`RequireRtcD3=0` |
+| 第 1 阶段 | PEP 提供 CPU WFI 与八核协调的平台状态 0。协调接口允许任一 CPU 发起，旧平台接口由 CPU0 发起。可用现有固件进行 Windows 验证。 | `EnableWfiIdle=1`，`RequireRtcD3=0` |
 | 第 2 阶段 | 常规固件使用 PEP PPM 空闲接口。`UKE_NATIVE_WFI_LPI` 可编译出各 CPU 的 FFH WFI，供单独验证 Windows ACPI 路径。RPMh 实验入口在 PASSIVE_LEVEL 编程 sleep 和 wake TCS。 | PEP 的 `EnableRpmhSleepSet=0`，仲裁器的 `EnableSleepSetVotes=0` |
 
 PEP 返回 `OverrideLpiStates=FALSE`。置位该字段需要另行实现 `LPI_PROCESSOR_STATES` 和 `LPI_COORDINATED_STATES` 描述符，常规固件保持 `_LPI` 关闭以使用已实现的 PPM 协议。

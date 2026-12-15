@@ -62,6 +62,7 @@ typedef struct _UKE_PPM_CPU {
     ULONG                 CpuIndex;
     ULONG                 DomainId;
     POHANDLE              KernelHandle;
+    volatile LONG         WfiArmed;
     BOOLEAN               Prepared;
     BOOLEAN               Registered;
     BOOLEAN               Started;
@@ -103,6 +104,10 @@ typedef struct _UKE_PPM_STATE {
     ULONG                 EnableWfiIdle;
     ULONG                 RequireRtcD3;
     ULONG                 EnableRpmhSleepSet;
+    volatile LONG         CoordinatedIdle;
+    volatile LONG64       PlatformStartTicks;
+    KSPIN_LOCK            BlockingLock;
+    UKE_PPM_BLOCKING      Blocking;
     volatile LONG         PlatformEntries;
     volatile LONG         PlatformExits;
     volatile LONG64       PlatformResidency100ns;
@@ -954,6 +959,132 @@ static VOID UkePpmConstraintWork(PPEP_WORK work)
     }
 }
 
+static ULONG UkePpmPlatformVeto(_In_ ULONG Platform)
+{
+    return UkePpmWfiVeto(Platform,
+        (ULONG)InterlockedCompareExchange(&g_UkePpm.RegisteredCpuMask, 0, 0),
+        UkePpmDeviceVetoes());
+}
+
+/* Only DPM changes the veto inputs. Serialize each change with accounting
+ * and reset. The high-IRQL idle path reads the inputs without this lock. */
+_IRQL_requires_max_(DISPATCH_LEVEL)
+static VOID UkePpmUpdateBlockingLocked(_In_ BOOLEAN Reset)
+{
+    UkePpmUpdateBlocking(&g_UkePpm.Blocking, KeQueryInterruptTime(),
+        UkePpmPlatformVeto(UKE_PPM_PLATFORM_WFI), Reset);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID UkePpmSetRegistered(_In_ ULONG Index, _In_ BOOLEAN Registered)
+{
+    LONG bit = (LONG)(1U << Index);
+    KIRQL irql;
+    KeAcquireSpinLock(&g_UkePpm.BlockingLock, &irql);
+    if (Registered) {
+        InterlockedOr(&g_UkePpm.RegisteredCpuMask, bit);
+    } else {
+        InterlockedAnd(&g_UkePpm.RegisteredCpuMask, ~bit);
+    }
+    UkePpmUpdateBlockingLocked(FALSE);
+    KeReleaseSpinLock(&g_UkePpm.BlockingLock, irql);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID UkePpmSetDevicePower(_Inout_ UKE_PPM_TRACKED_DEVICE *Device,
+    _In_ DEVICE_POWER_STATE Power)
+{
+    LONG state = Power == PowerDeviceUnspecified ? UkePpmDeviceEmpty :
+                 Power == PowerDeviceD3 ? UkePpmDeviceIdle : UkePpmDeviceActive;
+    KIRQL irql;
+    KeAcquireSpinLock(&g_UkePpm.BlockingLock, &irql);
+    InterlockedExchange(&Device->PowerState, (LONG)Power);
+    InterlockedExchange(&Device->State, state);
+    UkePpmUpdateBlockingLocked(FALSE);
+    KeReleaseSpinLock(&g_UkePpm.BlockingLock, irql);
+}
+
+_IRQL_requires_max_(APC_LEVEL)
+static BOOLEAN UkePpmCopySocString(_Inout_ PUNICODE_STRING Destination, _In_z_ PCWSTR Source)
+{
+    UNICODE_STRING value;
+    RtlInitUnicodeString(&value, Source);
+    if (Destination->Buffer == NULL || Destination->MaximumLength < value.Length + sizeof(WCHAR)) {
+        return FALSE;
+    }
+    RtlCopyMemory(Destination->Buffer, value.Buffer, value.Length + sizeof(WCHAR));
+    Destination->Length = value.Length;
+    return TRUE;
+}
+
+_IRQL_requires_max_(APC_LEVEL)
+static BOOLEAN UkePpmSocNotification(_In_ ULONG Notification, _Inout_ PVOID Data)
+{
+    KIRQL irql;
+    if (!g_UkePpm.EnableWfiIdle) {
+        return FALSE;
+    }
+    switch (Notification) {
+    case PEP_DPM_QUERY_SOC_SUBSYSTEM_COUNT: {
+        PPEP_QUERY_SOC_SUBSYSTEM_COUNT req = (PPEP_QUERY_SOC_SUBSYSTEM_COUNT)Data;
+        req->Flags = 0U;
+        req->SubsystemCount = UkePpmSocSupported(req->PlatformIdleStateIndex, 0U) ? 1U : 0U;
+        return req->SubsystemCount != 0U;
+    }
+    case PEP_DPM_QUERY_SOC_SUBSYSTEM: {
+        PPEP_QUERY_SOC_SUBSYSTEM req = (PPEP_QUERY_SOC_SUBSYSTEM)Data;
+        if (!UkePpmSocSupported(req->PlatformIdleStateIndex, req->SubsystemIndex) ||
+            !UkePpmCopySocString(&req->ParentName, L"SM7675") ||
+            !UkePpmCopySocString(&req->SubsystemName, L"Platform WFI veto")) {
+            return FALSE;
+        }
+        req->SubsystemHandle = &g_UkePpm.Blocking;
+        req->MetadataCount = 1U;
+        req->Flags = 0U;
+        return TRUE;
+    }
+    case PEP_DPM_RESET_SOC_SUBSYSTEM_ACCOUNTING: {
+        PPEP_RESET_SOC_SUBSYSTEM_ACCOUNTING req = (PPEP_RESET_SOC_SUBSYSTEM_ACCOUNTING)Data;
+        if (req->PlatformIdleStateIndex != UKE_PPM_PLATFORM_WFI) {
+            return FALSE;
+        }
+        req->Flags = 0U;
+        KeAcquireSpinLock(&g_UkePpm.BlockingLock, &irql);
+        UkePpmUpdateBlockingLocked(TRUE);
+        KeReleaseSpinLock(&g_UkePpm.BlockingLock, irql);
+        return TRUE;
+    }
+    case PEP_DPM_QUERY_SOC_SUBSYSTEM_BLOCKING_TIME: {
+        PPEP_QUERY_SOC_SUBSYSTEM_BLOCKING_TIME req = (PPEP_QUERY_SOC_SUBSYSTEM_BLOCKING_TIME)Data;
+        ULONGLONG elapsed;
+        if (req->PlatformIdleStateIndex != UKE_PPM_PLATFORM_WFI ||
+            req->SubsystemHandle != &g_UkePpm.Blocking) {
+            return FALSE;
+        }
+        KeAcquireSpinLock(&g_UkePpm.BlockingLock, &irql);
+        elapsed = UkePpmBlockingTime(&g_UkePpm.Blocking, KeQueryInterruptTime());
+        KeReleaseSpinLock(&g_UkePpm.BlockingLock, irql);
+        req->BlockingTime = elapsed;
+        req->Flags = 0U;
+        return TRUE;
+    }
+    case PEP_DPM_QUERY_SOC_SUBSYSTEM_METADATA: {
+        PPEP_QUERY_SOC_SUBSYSTEM_METADATA req = (PPEP_QUERY_SOC_SUBSYSTEM_METADATA)Data;
+        if (req->PlatformIdleStateIndex != UKE_PPM_PLATFORM_WFI ||
+            req->SubsystemHandle != &g_UkePpm.Blocking ||
+            req->MetadataCount != 1U || req->Metadata[0] == NULL) {
+            return FALSE;
+        }
+        req->Flags = 0U;
+        return UkePpmCopySocString(&req->Metadata[0]->Key, L"Tracked constraints") &&
+               UkePpmCopySocString(&req->Metadata[0]->Value, g_UkePpm.RequireRtcD3 ?
+                   L"CPU registration and RTC D3" : L"CPU registration");
+    }
+    default:
+        return FALSE;
+    }
+}
+
 static PEPCALLBACKNOTIFYDPM UkePepAcceptDeviceNotification;
 static BOOLEAN UkePepAcceptDeviceNotification(
     _In_ ULONG Notification,
@@ -964,6 +1095,13 @@ static BOOLEAN UkePepAcceptDeviceNotification(
     }
 
     switch (Notification) {
+    case PEP_DPM_QUERY_SOC_SUBSYSTEM_COUNT:
+    case PEP_DPM_QUERY_SOC_SUBSYSTEM:
+    case PEP_DPM_RESET_SOC_SUBSYSTEM_ACCOUNTING:
+    case PEP_DPM_QUERY_SOC_SUBSYSTEM_BLOCKING_TIME:
+    case PEP_DPM_QUERY_SOC_SUBSYSTEM_METADATA:
+        return UkePpmSocNotification(Notification, Data);
+
     case PEP_DPM_PREPARE_DEVICE: {
         PPEP_PREPARE_DEVICE req = (PPEP_PREPARE_DEVICE)Data;
         ULONG cpuIdx = MAXULONG;
@@ -1005,10 +1143,9 @@ static BOOLEAN UkePepAcceptDeviceNotification(
             g_UkePpm.Cpus[cpuIdx].Registered = TRUE;
             req->DeviceHandle = (PEPHANDLE)&g_UkePpm.Cpus[cpuIdx];
             req->DeviceAccepted = PepDeviceAccepted;
-            InterlockedOr(&g_UkePpm.RegisteredCpuMask, (LONG)(1U << cpuIdx));
+            UkePpmSetRegistered(cpuIdx, TRUE);
         } else if (req->KernelHandle != NULL && (tracked = UkePpmDeviceFromId(req->DeviceId)) != NULL) {
-            InterlockedExchange(&tracked->PowerState, PowerDeviceD0);
-            InterlockedExchange(&tracked->State, UkePpmDeviceActive);
+            UkePpmSetDevicePower(tracked, PowerDeviceD0);
             req->DeviceHandle = (PEPHANDLE)tracked;
             req->DeviceAccepted = PepDeviceAccepted;
             UkePpmScheduleTelemetryFlush();
@@ -1028,15 +1165,14 @@ static BOOLEAN UkePepAcceptDeviceNotification(
             LONG mask = (LONG)~(1U << cpu->CpuIndex);
             InterlockedAnd(&g_UkePpm.StartedCpuMask, mask);
             InterlockedAnd(&g_UkePpm.ConstraintPending, mask);
-            InterlockedAnd(&g_UkePpm.RegisteredCpuMask, mask);
+            UkePpmSetRegistered(cpu->CpuIndex, FALSE);
             cpu->Registered = FALSE;
             cpu->Started = FALSE;
             InterlockedExchangePointer(&cpu->KernelHandle, NULL);
             return TRUE;
         }
         if (dev != NULL) {
-            InterlockedExchange(&dev->PowerState, PowerDeviceUnspecified);
-            InterlockedExchange(&dev->State, UkePpmDeviceEmpty);
+            UkePpmSetDevicePower(dev, PowerDeviceUnspecified);
             UkePpmScheduleTelemetryFlush();
             return TRUE;
         }
@@ -1069,9 +1205,7 @@ static BOOLEAN UkePepAcceptDeviceNotification(
             return FALSE;
         }
         if (dev != NULL && req->PowerState >= PowerDeviceD0 && req->PowerState <= PowerDeviceD3) {
-            InterlockedExchange(&dev->PowerState, (LONG)req->PowerState);
-            InterlockedExchange(&dev->State,
-                req->PowerState == PowerDeviceD3 ? UkePpmDeviceIdle : UkePpmDeviceActive);
+            UkePpmSetDevicePower(dev, req->PowerState);
         }
         req->Complete = TRUE;
         return TRUE;
@@ -1180,13 +1314,9 @@ static ULONGLONG UkePpmReadCntvct(VOID)
 #endif
 }
 
-static ULONGLONG UkePpmCntvctTo100ns(ULONGLONG Ticks)
-{
-    /* Qualcomm SM7675 arch timer runs at 19.2 MHz (192 ticks per 10 us = 100 x 100ns). */
-    return (Ticks * 100ULL) / 192ULL;
-}
-
-static BOOLEAN UkePpmNotifyIdle(PUKE_PPM_CPU Cpu, ULONG Notification, PVOID Data)
+_IRQL_requires_max_(HIGH_LEVEL)
+static BOOLEAN UkePpmNotifyIdle(_In_opt_ PUKE_PPM_CPU Cpu, _In_ ULONG Notification,
+    _Inout_opt_ PVOID Data)
 {
     if (Data == NULL) {
         return FALSE;
@@ -1249,7 +1379,7 @@ static BOOLEAN UkePpmNotifyIdle(PUKE_PPM_CPU Cpu, ULONG Notification, PVOID Data
         state->Interruptible = TRUE;
         state->CacheCoherent = TRUE;
         state->ThreadContextRetained = TRUE;
-        state->WakesSpuriously = TRUE;
+        state->WakesSpuriously = UKE_PPM_WFI_WAKES_SPURIOUSLY;
         state->Latency = 10U;
         state->BreakEvenDuration = 10U;
         return TRUE;
@@ -1281,10 +1411,11 @@ static BOOLEAN UkePpmNotifyIdle(PUKE_PPM_CPU Cpu, ULONG Notification, PVOID Data
                 }
                 dep->ExpectedState = UKE_PPM_WFI_STATE;
                 dep->AllowDeeperStates = FALSE;
-                dep->LooseDependency = FALSE;
+                dep->LooseDependency = UKE_PPM_WFI_LOOSE_DEPENDENCY;
             }
         }
         state->DependencyArrayUsed = used;
+        InterlockedExchange(&g_UkePpm.CoordinatedIdle, 0L);
         InterlockedIncrement(&g_UkePpm.PlatformQueries);
         return TRUE;
     }
@@ -1311,6 +1442,8 @@ static BOOLEAN UkePpmNotifyIdle(PUKE_PPM_CPU Cpu, ULONG Notification, PVOID Data
         req->States[0].BreakEvenDuration = 10U;
         req->States[0].DependencyCount = UKE_EPSS_CPU_COUNT;
         req->States[0].MaximumDependencySize = 1U;
+        /* Accepting QUERY_COORDINATED_STATES selects the V2 idle ABI. */
+        InterlockedExchange(&g_UkePpm.CoordinatedIdle, 1L);
         InterlockedIncrement(&g_UkePpm.PlatformQueries);
         return TRUE;
     }
@@ -1327,7 +1460,7 @@ static BOOLEAN UkePpmNotifyIdle(PUKE_PPM_CPU Cpu, ULONG Notification, PVOID Data
             return FALSE;
         }
         req->Options[0].ExpectedStateIndex = UKE_PPM_WFI_STATE;
-        req->Options[0].LooseDependency = FALSE;
+        req->Options[0].LooseDependency = UKE_PPM_WFI_LOOSE_DEPENDENCY;
         req->Options[0].InitiatingState = TRUE;
         req->Options[0].DependentState = TRUE;
         req->DependencySizeUsed = 1U;
@@ -1365,8 +1498,7 @@ static BOOLEAN UkePpmNotifyIdle(PUKE_PPM_CPU Cpu, ULONG Notification, PVOID Data
         if (!UkePpmValidIdle(req->ProcessorState, req->PlatformState)) {
             return FALSE;
         }
-        req->VetoReason = UkePpmWfiVeto(req->PlatformState, (ULONG)g_UkePpm.RegisteredCpuMask,
-                                       UkePpmDeviceVetoes());
+        req->VetoReason = UkePpmPlatformVeto(req->PlatformState);
         if (req->PlatformState == UKE_PPM_PLATFORM_WFI) {
             InterlockedIncrement(&g_UkePpm.PlatformTests);
             if (req->VetoReason != 0U) {
@@ -1376,55 +1508,93 @@ static BOOLEAN UkePpmNotifyIdle(PUKE_PPM_CPU Cpu, ULONG Notification, PVOID Data
         return TRUE;
     }
 
+    case PEP_NOTIFY_PPM_IS_PROCESSOR_HALTED:
+    case PEP_NOTIFY_PPM_INITIATE_WAKE: {
+        UKE_PPM_WAKE wake;
+        if (Cpu == NULL) {
+            return FALSE;
+        }
+        wake = UkePpmWfiWake(InterlockedCompareExchange(&Cpu->WfiArmed, 0, 0) != 0);
+        if (Notification == PEP_NOTIFY_PPM_IS_PROCESSOR_HALTED) {
+            ((PPEP_PPM_IS_PROCESSOR_HALTED)Data)->Halted = wake.Halted;
+        } else {
+            ((PPEP_PPM_INITIATE_WAKE)Data)->NeedInterruptForCompletion = wake.NeedInterruptForCompletion;
+        }
+        return TRUE;
+    }
+
     case PEP_NOTIFY_PPM_IDLE_PRE_EXECUTE:
     case PEP_NOTIFY_PPM_IDLE_EXECUTE: {
-        /* Both ABIs put the selected platform state in the same prefix. */
         PPEP_PPM_IDLE_EXECUTE req = (PPEP_PPM_IDLE_EXECUTE)Data;
         BOOLEAN prepare = Notification == PEP_NOTIFY_PPM_IDLE_PRE_EXECUTE;
-        BOOLEAN coordinated;
-        ULONG platform = req->PlatformState;
-        ULONGLONG start = 0U;
-        if (Cpu == NULL || !(prepare ? UkePpmValidPlatformNotification(req->ProcessorState, platform) :
-                                      UkePpmValidIdle(req->ProcessorState, platform))) {
+        ULONG count = 0U;
+        PULONG states = NULL;
+        uke_u32 platform;
+        if (InterlockedCompareExchange(&g_UkePpm.CoordinatedIdle, 0, 0)) {
+            PPEP_PPM_IDLE_EXECUTE_V2 v2 = (PPEP_PPM_IDLE_EXECUTE_V2)Data;
+            count = v2->CoordinatedStateCount;
+            if (count == 1U) {
+                states = v2->CoordinatedStates;
+            }
+        }
+        if (Cpu == NULL || !UkePpmResolvePlatform(req->PlatformState, count, states, &platform) ||
+            !(prepare ? UkePpmValidPlatformNotification(req->ProcessorState, platform) :
+                        UkePpmValidIdle(req->ProcessorState, platform))) {
             req->Status = STATUS_INVALID_PARAMETER;
             return TRUE;
         }
-        coordinated = UkePpmValidPlatformAttempt(Cpu->CpuIndex, platform);
-        if (coordinated &&
-            UkePpmWfiVeto(platform, (ULONG)g_UkePpm.RegisteredCpuMask,
-                          UkePpmDeviceVetoes()) != 0U) {
+        if (UkePpmValidPlatformAttempt(Cpu->CpuIndex, platform) && UkePpmPlatformVeto(platform)) {
             InterlockedIncrement(&g_UkePpm.PlatformRejected);
             req->Status = STATUS_DEVICE_BUSY;
             return TRUE;
         }
         req->Status = STATUS_SUCCESS;
+        if (UkePpmStartsResidency(prepare, req->ProcessorState, platform)) {
+            /* COMPLETE can arrive on a different CPU with loose dependencies. */
+            if (InterlockedCompareExchange64(&g_UkePpm.PlatformStartTicks,
+                    (LONG64)UkePpmReadCntvct(), 0) == 0) {
+                InterlockedIncrement(&g_UkePpm.PlatformEntries);
+            }
+        }
         if (prepare) {
-            if (coordinated) {
+            if (platform == UKE_PPM_PLATFORM_WFI) {
                 InterlockedIncrement(&g_UkePpm.PlatformPrepares);
             }
             return TRUE;
         }
-        if (coordinated) {
-            InterlockedIncrement(&g_UkePpm.PlatformEntries);
-            start = UkePpmReadCntvct();
-        }
-        /* Preserve the kernel's interrupt mask and leave all CPU context live.
-         * NEVER invoke KeQueryInterruptTimePrecise or DPC/work-item APIs at HIGH_LEVEL here. */
+        /* Preserve PoFx's interrupt mask. WFI is interruptible throughout. */
+        InterlockedExchange(&Cpu->WfiArmed, 1L);
         UkePpmBarrier();
         __wfi();
-        if (coordinated) {
-            ULONGLONG endTicks = UkePpmReadCntvct();
-            ULONGLONG elapsed = UkePpmCntvctTo100ns(UkePpmElapsed100ns(start, endTicks));
-            InterlockedAdd64(&g_UkePpm.PlatformResidency100ns, (LONG64)elapsed);
-            InterlockedIncrement(&g_UkePpm.PlatformExits);
-        }
+        InterlockedExchange(&Cpu->WfiArmed, 0L);
         return TRUE;
     }
 
     case PEP_NOTIFY_PPM_IDLE_COMPLETE: {
         PPEP_PPM_IDLE_COMPLETE req = (PPEP_PPM_IDLE_COMPLETE)Data;
-        /* Accounting finishes on return from WFI. COMPLETE has no output. */
-        return Cpu != NULL && UkePpmValidPlatformNotification(req->ProcessorState, req->PlatformState);
+        ULONG count = 0U;
+        PULONG states = NULL;
+        uke_u32 platform;
+        if (InterlockedCompareExchange(&g_UkePpm.CoordinatedIdle, 0, 0)) {
+            PPEP_PPM_IDLE_COMPLETE_V2 v2 = (PPEP_PPM_IDLE_COMPLETE_V2)Data;
+            count = v2->CoordinatedStateCount;
+            if (count == 1U) {
+                states = v2->CoordinatedStates;
+            }
+        }
+        if (Cpu == NULL || !UkePpmResolvePlatform(req->PlatformState, count, states, &platform) ||
+            !UkePpmValidPlatformNotification(req->ProcessorState, platform)) {
+            return FALSE;
+        }
+        if (platform == UKE_PPM_PLATFORM_WFI) {
+            LONG64 start = InterlockedExchange64(&g_UkePpm.PlatformStartTicks, 0);
+            if (start != 0) {
+                ULONGLONG elapsed = UkePpmResidency100ns((ULONGLONG)start, UkePpmReadCntvct());
+                InterlockedAdd64(&g_UkePpm.PlatformResidency100ns, (LONG64)elapsed);
+                InterlockedIncrement(&g_UkePpm.PlatformExits);
+            }
+        }
+        return TRUE;
     }
 
     default:
@@ -1838,6 +2008,8 @@ NTSTATUS DriverEntry(
     RtlZeroMemory(&g_UkePpm, sizeof(g_UkePpm));
     UkePpmSaveServicePath(RegistryPath);
 
+    KeInitializeSpinLock(&g_UkePpm.BlockingLock);
+    UkePpmUpdateBlocking(&g_UkePpm.Blocking, KeQueryInterruptTime(), UKE_PPM_VETO_TOPOLOGY, TRUE);
     KeInitializeDpc(&g_UkePpm.TelemetryDpc, UkePpmTelemetryDpc, NULL);
     ExInitializeWorkItem(&g_UkePpm.TelemetryWorkItem, UkePpmTelemetryWorkItemRoutine, NULL);
     g_UkePpm.EnableWfiIdle = UkePpmReadParamDword(L"EnableWfiIdle", 1U);

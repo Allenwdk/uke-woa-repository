@@ -264,9 +264,83 @@ static void TestIdleAndPlatform(void)
     assert(UkePpmCsEdge(true, false, false) == 0U);
 }
 
+static void TestWfiDependenciesAndWake(void)
+{
+    UKE_PPM_WAKE running = UkePpmWfiWake(false);
+    UKE_PPM_WAKE armed = UkePpmWfiWake(true);
+    assert(UKE_PPM_WFI_WAKES_SPURIOUSLY);
+    assert(UKE_PPM_WFI_LOOSE_DEPENDENCY);
+    assert(!UKE_PPM_WFI_WAKES_SPURIOUSLY || UKE_PPM_WFI_LOOSE_DEPENDENCY);
+    /* Arming WFI permits an IPI, but cannot certify an irrevocable halt. */
+    assert(!running.Halted && !running.NeedInterruptForCompletion);
+    assert(!armed.Halted && armed.NeedInterruptForCompletion);
+}
+
+static void TestCoordinatedResidency(void)
+{
+    const unsigned long wfi[] = { UKE_PPM_PLATFORM_WFI, UKE_PPM_PLATFORM_WFI };
+    const unsigned long unsupported[] = { 1U };
+    uint32_t selected;
+
+    /* Legacy, V2 CPU-only, array-only and redundant deepest-state forms. */
+    assert(UkePpmResolvePlatform(UKE_PPM_PLATFORM_WFI, 0U, NULL, &selected));
+    assert(UkePpmStartsResidency(false, UKE_PPM_WFI_STATE, selected));
+    assert(UkePpmResolvePlatform(UKE_PPM_NO_PLATFORM, 0U, wfi, &selected));
+    assert(selected == UKE_PPM_NO_PLATFORM);
+    assert(!UkePpmStartsResidency(false, UKE_PPM_WFI_STATE, selected));
+    assert(UkePpmResolvePlatform(UKE_PPM_NO_PLATFORM, 1U, wfi, &selected));
+    assert(selected == UKE_PPM_PLATFORM_WFI);
+    assert(!UkePpmStartsResidency(true, UKE_PPM_WFI_STATE, selected));
+    assert(UkePpmStartsResidency(false, UKE_PPM_WFI_STATE, selected));
+    assert(UkePpmStartsResidency(true, UKE_PPM_UNKNOWN_CPU_STATE, selected));
+    assert(!UkePpmStartsResidency(false, UKE_PPM_UNKNOWN_CPU_STATE, selected));
+    assert(UkePpmResolvePlatform(UKE_PPM_PLATFORM_WFI, 1U, wfi, &selected));
+    assert(UkePpmValidPlatformNotification(UKE_PPM_UNKNOWN_CPU_STATE, selected));
+    assert(UkePpmValidPlatformAttempt(7U, selected));
+    assert(!UkePpmValidPlatformAttempt(UKE_EPSS_CPU_COUNT, selected));
+    assert(!UkePpmResolvePlatform(1U, 1U, wfi, &selected));
+    assert(!UkePpmResolvePlatform(0U, 1U, NULL, &selected));
+    assert(!UkePpmResolvePlatform(0U, 1U, unsupported, &selected));
+    assert(!UkePpmResolvePlatform(0U, 2U, wfi, &selected));
+    assert(!UkePpmResolvePlatform(0U, UINT32_MAX, NULL, &selected));
+    assert(UkePpmResidency100ns(100U, 292U) == 100U);
+    assert(UkePpmResidency100ns(100U, 147U) == 24U);
+    assert(UkePpmResidency100ns(100U, 99U) == 0U);
+    assert(UkePpmResidency100ns(0U, 19200000ULL * 100000000000ULL) ==
+           10000000ULL * 100000000000ULL);
+}
+
+static void TestSocAccounting(void)
+{
+    UKE_PPM_BLOCKING account = { 0 };
+    assert(UkePpmSocSupported(UKE_PPM_PLATFORM_WFI, 0U));
+    assert(!UkePpmSocSupported(UKE_PPM_NO_PLATFORM, 0U));
+    assert(!UkePpmSocSupported(UKE_PPM_PLATFORM_WFI, 1U));
+    UkePpmUpdateBlocking(&account, 10U, 0U, true);
+    assert(UkePpmBlockingTime(&account, 20U) == 0U);
+    UkePpmUpdateBlocking(&account, 20U, UKE_PPM_VETO_TOPOLOGY, false);
+    assert(UkePpmBlockingTime(&account, 30U) == 10U);
+    assert(UkePpmBlockingTime(&account, 30U) == 10U);
+    /* Switching from both constraints to RTC alone must not charge twice. */
+    UkePpmUpdateBlocking(&account, 30U, UKE_PPM_VETO_DEVICE, false);
+    UkePpmUpdateBlocking(&account, 38U, UKE_PPM_VETO_DEVICE, false);
+    UkePpmUpdateBlocking(&account, 40U, 0U, false);
+    assert(UkePpmBlockingTime(&account, 50U) == 20U);
+    UkePpmUpdateBlocking(&account, 60U, UKE_PPM_VETO_DEVICE, false);
+    assert(UkePpmBlockingTime(&account, 70U) == 30U);
+    UkePpmUpdateBlocking(&account, 70U, UKE_PPM_VETO_DEVICE, true);
+    assert(UkePpmBlockingTime(&account, 70U) == 0U);
+    assert(UkePpmBlockingTime(&account, 75U) == 5U);
+    UkePpmUpdateBlocking(&account, 80U, 0U, true);
+    assert(UkePpmBlockingTime(&account, 100U) == 0U);
+}
+
 int main(void)
 {
     TestIdleAndPlatform();
+    TestWfiDependenciesAndWake();
+    TestCoordinatedResidency();
+    TestSocAccounting();
     TestCpuDomainMapping();
     TestDeviceIdParsing();
     TestRawLutDecodingAndOrdering();
