@@ -593,3 +593,11 @@ int UkeKbdFilterBacklightCombo(
     uke_u8 *kbdRep9,
     uke_u8 *outBlBtnMask
 );
+
+enum { UkeKbdPowerKeep, UkeKbdPowerSleep, UkeKbdPowerWake };
+
+static inline int UkeKbdPowerAction(int off, int initialized, int sleeping, int keyIrq)
+{
+    if (sleeping) { return !off || keyIrq ? UkeKbdPowerWake : UkeKbdPowerKeep; }
+    return off && initialized && !keyIrq ? UkeKbdPowerSleep : UkeKbdPowerKeep;
+}

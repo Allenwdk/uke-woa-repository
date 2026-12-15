@@ -411,3 +411,8 @@ int UkeTouchIsPenHandFrameTorn(
     const uke_u8 *frame5432,
     uke_u32 frameLen
 );
+
+static inline int UkeTouchCanScan(int inD0, int displayPaused, int stopping)
+{
+    return inD0 && !displayPaused && !stopping;
+}

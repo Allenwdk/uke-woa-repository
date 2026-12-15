@@ -9,7 +9,7 @@ Signature   = "$WINDOWS NT$"
 Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ProviderName%
-DriverVer   = 12/14/2026,1.0.0.24
+DriverVer   = 12/15/2026,1.0.0.25
 CatalogFile = uke_touch_hid.cat
 PnpLockdown = 1
 
@@ -41,6 +41,7 @@ uke_touch_hid.sys,,,0x00000100
 AddReg = UkeTouch_HW_AddReg
 
 [UkeTouch_HW_AddReg]
+HKR,"WDF","WdfDirectedPowerTransitionEnable",0x00010001,1
 HKR,,"LowerFilters",0x00010000,"vhf"
 HKR,,"PenEnable",0x00010001,1
 HKR,,"PenSwitchState",0x00010001,3

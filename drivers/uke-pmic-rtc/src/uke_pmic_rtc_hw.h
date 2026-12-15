@@ -87,3 +87,8 @@ int UkePmicRtcReadSeconds(
 );
 
 int UkePmicRtcIsEnabled(uke_u8 ctrlReg);
+
+static inline int UkeRtcAccessAllowed(int hasBus, int inD0)
+{
+    return hasBus && inD0;
+}

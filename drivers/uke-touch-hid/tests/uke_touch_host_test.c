@@ -146,6 +146,11 @@ static void TestPalmCancellationAndSlotBudget(void)
 
 int main(void)
 {
+    CHECK(!UkeTouchCanScan(0, 0, 0));
+    CHECK(!UkeTouchCanScan(1, 1, 0));
+    CHECK(!UkeTouchCanScan(1, 0, 1));
+    CHECK(UkeTouchCanScan(1, 0, 0));
+
     uke_u8 cmd[3] = {0};
     uke_u8 tx[16] = {0};
     uke_u8 rx[16] = {0};

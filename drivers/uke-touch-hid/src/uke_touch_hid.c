@@ -2379,7 +2379,7 @@ static VOID EvtPollTimer(_In_ WDFTIMER Timer)
         }
     }
 
-    if (!ctx->PollStopping && InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
+    if (UkeTouchCanScan(InterlockedCompareExchange(&ctx->DeviceReady, 0, 0), ctx->DisplayPaused, ctx->PollStopping)) {
         (void)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(nextMs));
     }
     WdfSpinLockRelease(ctx->PollLock);
@@ -2744,7 +2744,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         }
         WdfSpinLockRelease(ctx->PollLock);
     }
-    if (ctx->ProbeWorkItem != NULL) {
+    if (!ctx->DisplayPaused && ctx->ProbeWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->ProbeWorkItem);
     }
     UkeTouchRecordStep(UKE_TOUCH_STEP_D0_ENTRY_OK);
@@ -2763,7 +2763,13 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
     InterlockedExchange(&ctx->ScanReady, 0);
     ctx->FwScanning = FALSE;
+    /* No verified NT36532 deep-sleep opcode. Fence SPI and invalidate the
+     * applied mode. D0 probe reapplies the configured P81C/M80P selection. */
     UkeTouchEndPenTrial(ctx);
+    WdfSpinLockAcquire(ctx->PenLock);
+    ctx->PenModeApplied = FALSE;
+    ctx->PenModeAppliedState = 0U;
+    WdfSpinLockRelease(ctx->PenLock);
     UkeTouchReleaseActiveContacts(ctx);
     WdfWaitLockRelease(ctx->ReadLock);
     if (ctx->PollLock != NULL) {

@@ -192,6 +192,8 @@ typedef struct _UKE_KBD_CTX {
     volatile LONG64 LastProbeSentTick;     /* completed-write time of the outstanding probe */
     PVOID           DisplayStateRegistration;
     volatile LONG   DisplayOff;
+    volatile LONG   PanelSleeping;
+    volatile LONG   AwakeUntilDisplayChange;
     volatile LONG64 DisplayWakeTick;
     volatile LONG64 LastLinkActivityTick; /* 100 ns interrupt time of the newest frame or ISR */
     volatile LONG64 IdleAuthLostSince;    /* first missing Auth bit, in interrupt time */
@@ -2307,6 +2309,39 @@ static VOID UkeKbdRunPendingReactivation(_In_ PUKE_KBD_CTX Ctx)
     UkeKbdActivateKeyboardAndTouchpad(Ctx);
 }
 
+/* ReadLock serializes these transfers with activation, authentication and
+ * LED writes. Display callbacks and the passive ISR only request work. */
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS UkeKbdSetPanelSleep(_Inout_ PUKE_KBD_CTX Ctx, _In_ BOOLEAN Sleep)
+{
+    NTSTATUS status;
+    if (Sleep) {
+        UkeKbdReleaseLostInput(Ctx);
+        status = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x25U, 0U);
+        if (NT_SUCCESS(status)) {
+            status = UkeKbdWriteGpioOutPins(Ctx, 0x02U);
+        }
+        /* A timed-out write may have reached the target. Always restore
+         * both the pin and the host command on the next wake. */
+        InterlockedExchange(&Ctx->PanelSleeping, 1);
+    } else {
+        status = UkeKbdWriteGpioOutPins(Ctx, 0x03U);
+        if (NT_SUCCESS(status)) {
+            UkeKbdSleepMs(20U);
+            status = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x25U, 1U);
+        }
+        if (NT_SUCCESS(status)) {
+            UkeKbdSleepMs(30U);
+            InterlockedExchange(&Ctx->PanelSleeping, 0);
+            InterlockedExchange(&Ctx->IrqPending, 1);
+            InterlockedExchange64(&Ctx->LastLinkActivityTick, (LONG64)KeQueryInterruptTime());
+            if (Ctx->LedWorkItem) { WdfWorkItemEnqueue(Ctx->LedWorkItem); }
+        }
+    }
+    UkeKbdWriteParamDword(L"PanelPowerStatus", (ULONG)status);
+    return status;
+}
+
 static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfWorkItemGetParentObject(WorkItem));
@@ -2324,6 +2359,18 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         goto Done;
     }
 
+    if (!ctx->DeviceReady) { goto Unlock; }
+    if (ctx->PanelSleeping) {
+        int action = UkeKbdPowerAction(ctx->DisplayOff, ctx->HostInitDone, TRUE,
+            InterlockedCompareExchange(&ctx->IrqPending, 0, 0));
+        if (action != UkeKbdPowerWake) { goto Unlock; }
+        /* A reply to the sleep command can itself raise the interrupt. Drain
+         * the FIFO on wake and avoid a sleep / IRQ loop in this off epoch. */
+        InterlockedExchange(&ctx->AwakeUntilDisplayChange, ctx->DisplayOff);
+        if (!NT_SUCCESS(UkeKbdSetPanelSleep(ctx, FALSE))) {
+            goto Unlock;
+        }
+    }
     if (!UkeKbdEnsureFirmware(ctx)) {
         goto Unlock;
     }
@@ -2410,6 +2457,13 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
     }
 
 Unlock:
+    if (!requeue && ctx->DeviceReady && ctx->GpioOutTarget && ctx->SpbTarget &&
+        UkeKbdPowerAction(ctx->DisplayOff, ctx->HostInitDone, ctx->PanelSleeping,
+            ctx->IrqPending || ctx->AwakeUntilDisplayChange)
+            == UkeKbdPowerSleep) {
+        (void)UkeKbdSetPanelSleep(ctx, TRUE);
+        if (!ctx->DisplayOff || ctx->IrqPending) { requeue = TRUE; }
+    }
     if (ctx->ReadLock != NULL) {
         WdfWaitLockRelease(ctx->ReadLock);
     }
@@ -2546,7 +2600,7 @@ static VOID EvtLedWorkItem(_In_ WDFWORKITEM WorkItem)
     }
 
     if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 && ctx->SpbTarget != NULL &&
-        ctx->HostInitDone != 0) {
+        ctx->HostInitDone != 0 && !ctx->PanelSleeping) {
         capsOn = InterlockedExchange(&ctx->PendingLedState, -1L);
         if (capsOn >= 0L) {
             uke_u8 val = (capsOn != 0L) ? UKE_KBD_CAPS_LED_ON : UKE_KBD_CAPS_LED_OFF;
@@ -2953,7 +3007,7 @@ static VOID UkeKbdArmIrqGuard(_In_ PUKE_KBD_CTX Ctx, BOOLEAN Confirm, BOOLEAN Fa
     KIRQL irql;
 
     KeAcquireSpinLock(&Ctx->TimerLock, &irql);
-    if (Ctx->HrPollTimer != NULL && Ctx->DeviceReady != 0 && Ctx->TlmmPin116 != NULL) {
+    if (!Ctx->PanelSleeping && Ctx->HrPollTimer != NULL && Ctx->DeviceReady != 0 && Ctx->TlmmPin116 != NULL) {
         LONG generation = Ctx->IsrCount;
         BOOLEAN latched = (READ_REGISTER_ULONG(&Ctx->TlmmPin116[3U]) & 1U) != 0U;
         BOOLEAN high = (READ_REGISTER_ULONG(&Ctx->TlmmPin116[1U]) & 1U) != 0U;
@@ -2983,7 +3037,7 @@ static VOID UkeKbdHrPollTimerCb(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
     KIRQL irql;
 
     KeAcquireSpinLock(&ctx->TimerLock, &irql);
-    if (ctx->IrqGuardTicks != 0 && ctx->DeviceReady != 0 && ctx->PogoConnected != 0 &&
+    if (!ctx->PanelSleeping && ctx->IrqGuardTicks != 0 && ctx->DeviceReady != 0 && ctx->PogoConnected != 0 &&
         ctx->HostInitDone != 0 && ctx->TlmmPin116 != NULL) {
         int action = UkeKbdIrqGuardStep(
             &ctx->IrqGuardTicks, ctx->IrqGuardGeneration == ctx->IsrCount,
@@ -3230,7 +3284,7 @@ static VOID UkeKbdScheduleDeadlines(_In_ PUKE_KBD_CTX Ctx)
     LONG64 last;
 
     KeAcquireSpinLock(&Ctx->TimerLock, &irql);
-    if (Ctx->DeviceReady == 0 || Ctx->DiagTimer == NULL) {
+    if (Ctx->DeviceReady == 0 || Ctx->PanelSleeping || Ctx->DiagTimer == NULL) {
         KeReleaseSpinLock(&Ctx->TimerLock, irql);
         return;
     }
@@ -3314,7 +3368,7 @@ static VOID EvtDiagTimer(_In_ WDFTIMER Timer)
 
     KeAcquireSpinLock(&ctx->TimerLock, &irql);
     ctx->DiagDue = 0;
-    if (ctx->DeviceReady == 0) {
+    if (ctx->DeviceReady == 0 || ctx->PanelSleeping) {
         KeReleaseSpinLock(&ctx->TimerLock, irql);
         return;
     }
@@ -3568,7 +3622,12 @@ static NTSTATUS UkeKbdDisplayChanged(_In_ LPCGUID Setting, _In_reads_bytes_(Leng
         return STATUS_INVALID_PARAMETER;
     }
     RtlCopyMemory(&state, Value, sizeof(state));
+    if (state > 2U) { return STATUS_INVALID_PARAMETER; }
     wasOff = InterlockedExchange(&ctx->DisplayOff, state == 0U);
+    if (wasOff != (state == 0U)) {
+        InterlockedExchange(&ctx->AwakeUntilDisplayChange, 0);
+        if (ctx->DeviceReady && ctx->ReadWorkItem) { WdfWorkItemEnqueue(ctx->ReadWorkItem); }
+    }
     if (state == 0U) {
         InterlockedExchange64(&ctx->DisplayWakeTick, 0);
     } else if (wasOff && ctx->DeviceReady && ctx->HostInitDone &&
@@ -3835,6 +3894,8 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     if (!UkeKbdWaitForWorkItems(ctx)) {
         return STATUS_IO_TIMEOUT;
     }
+    InterlockedExchange(&ctx->PanelSleeping, 0);
+    InterlockedExchange(&ctx->AwakeUntilDisplayChange, 0);
     ctx->FwPhase = UkeKbdFwProbe;
     ctx->FwAttempts = 0U;
     ctx->LastFwRetryTick = 0ULL;
@@ -3931,7 +3992,7 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
         return STATUS_SUCCESS;
     }
     UkeKbdReleaseLostInput(ctx);
-    if (ctx->SpbTarget != NULL && InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) != 0) {
+    if (!ctx->PanelSleeping && ctx->SpbTarget != NULL && InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) != 0) {
         /* Set keyboard power low (0x25 = 0x00) cleanly before driving sleep_pin = 0. */
         (void)UkeKbdSendHostCmd1(ctx, 0x31U, 0x38U, 0x25U, 0x00U);
     }

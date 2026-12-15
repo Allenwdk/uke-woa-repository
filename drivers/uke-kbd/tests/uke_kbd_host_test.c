@@ -1084,6 +1084,13 @@ static void TestWinCtrlBacklightCombo(int *passCount, int *failCount)
 
 int main(void)
 {
+    assert(UkeKbdPowerAction(1, 1, 0, 0) == UkeKbdPowerSleep);
+    assert(UkeKbdPowerAction(1, 0, 0, 0) == UkeKbdPowerKeep);
+    assert(UkeKbdPowerAction(1, 1, 0, 1) == UkeKbdPowerKeep);
+    assert(UkeKbdPowerAction(1, 1, 1, 0) == UkeKbdPowerKeep);
+    assert(UkeKbdPowerAction(1, 1, 1, 1) == UkeKbdPowerWake);
+    assert(UkeKbdPowerAction(0, 1, 1, 0) == UkeKbdPowerWake);
+
     UKE_KBD_PARSED_REPORT rep;
     uke_u8 pkt[68];
     uke_u8 feat[UKE_KBD_TP_FEATURE_LEN];
@@ -1246,7 +1253,7 @@ int main(void)
             printf("UKE_KBD_HOST_TEST=FAIL (extPass=%d extFail=%d)\n", extPass, extFail);
             return 1;
         }
-        printf("UKE_KBD_HOST_TEST=PASS (%d assertions passed)\n", 36 + 11 + extPass);
+        printf("UKE_KBD_HOST_TEST=PASS (%d assertions passed)\n", 36 + 11 + 6 + extPass);
     }
     return 0;
 }

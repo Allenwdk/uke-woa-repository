@@ -64,6 +64,7 @@ typedef struct _UKE_USB_PHY_CTX {
     PCALLBACK_OBJECT   PmicNotification;
     PVOID              PmicNotificationRegistration;
     BOOLEAN            DisplayOff;
+    BOOLEAN            TypecSampleValid;
     PVOID              UsbHostNotifyHandle;
     volatile LONG      DeviceReady;
     volatile LONG      PendingPnpReapply;
@@ -1185,6 +1186,7 @@ static BOOLEAN UkeUsbSyncTypecOrientationLocked(_Inout_ PUKE_USB_PHY_CTX Ctx)
     ULONG i;
     NTSTATUS st;
 
+    Ctx->TypecSampleValid = FALSE;
     if (!Ctx->TypecSpmi.Connected) {
         st = UkeSpmiClientConnect(&Ctx->TypecSpmi, 200U);
         if (!NT_SUCCESS(st)) {
@@ -1199,6 +1201,7 @@ static BOOLEAN UkeUsbSyncTypecOrientationLocked(_Inout_ PUKE_USB_PHY_CTX Ctx)
     }
 
     Ctx->TypecLastMiscSts = miscSts;
+    Ctx->TypecSampleValid = TRUE;
     if ((miscSts & UKE_USB_SCPQ_TYPEC_CC_ATTACHED_BIT) == 0U) {
         return FALSE;
     }
@@ -1570,7 +1573,12 @@ static VOID UkeUsbGuardTimerCb(_In_ WDFTIMER Timer)
 static VOID UkeUsbArmTypecPoll(PUKE_USB_PHY_CTX Ctx)
 {
     ULONG delay = Ctx->DisplayOff ? UKE_USB_TYPEC_DISPLAY_OFF_MS : UKE_USB_TYPEC_POLL_MS;
-    (void)WdfTimerStart(Ctx->TypecTimer, WDF_REL_TIMEOUT_IN_MS(delay));
+    if (UkeUsbTypecNeedsPoll(Ctx->DisplayOff, Ctx->TypecSampleValid, Ctx->TypecLastMiscSts)) {
+        (void)WdfTimerStart(Ctx->TypecTimer, WDF_REL_TIMEOUT_IN_MS(delay));
+    } else {
+        /* The UCSI connector notification and display-on both queue a fresh sample. */
+        (void)WdfTimerStop(Ctx->TypecTimer, FALSE);
+    }
 }
 
 static NTSTATUS UkeUsbDisplayChanged(LPCGUID Guid, PVOID Value, ULONG Length, PVOID Context)
@@ -1874,6 +1882,7 @@ static NTSTATUS UkeUsbEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     }
     WdfWaitLockAcquire(ctx->IoLock, NULL);
     ctx->WcdPageValid = FALSE;
+    ctx->TypecSampleValid = FALSE;
     InterlockedExchange(&ctx->DeviceReady, 1);
     WdfWaitLockRelease(ctx->IoLock);
     if (ctx->BringupWorkItem != NULL && PreviousState != WdfPowerDeviceD3Final) {

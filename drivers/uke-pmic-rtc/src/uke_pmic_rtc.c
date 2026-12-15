@@ -16,6 +16,7 @@ typedef struct _UKE_RTC_CTX {
     WDFWAITLOCK            DataLock;
     UKE_SPMI_BUS_INTERFACE SpmiIf;
     BOOLEAN                HasSpmiIf;
+    BOOLEAN                InD0;
 
     ULONG                  DiagStep;
     UKE_PMIC_RTC_STATUS    Status;
@@ -233,6 +234,11 @@ static VOID UkeRtcEvtIoDeviceControl(
     UNREFERENCED_PARAMETER(InputBufferLength);
     UNREFERENCED_PARAMETER(OutputBufferLength);
 
+    /* The power-managed queue drains before D0Exit. */
+    if (!UkeRtcAccessAllowed(ctx->HasSpmiIf, ctx->InD0)) {
+        WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+        return;
+    }
     if (IoControlCode == IOCTL_UKE_RTC_GET_STATUS) {
         UKE_PMIC_RTC_STATUS *outStatus = NULL;
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(UKE_PMIC_RTC_STATUS), (PVOID *)&outStatus, NULL);
@@ -333,6 +339,25 @@ static NTSTATUS UkeRtcEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     return STATUS_SUCCESS;
 }
 
+static EVT_WDF_DEVICE_D0_ENTRY UkeRtcEvtD0Entry;
+static NTSTATUS UkeRtcEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Previous)
+{
+    PUKE_RTC_CTX ctx = UkeRtcGetCtx(Device);
+    UNREFERENCED_PARAMETER(Previous);
+    if (!ctx->HasSpmiIf) { return STATUS_DEVICE_NOT_READY; }
+    ctx->InD0 = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static EVT_WDF_DEVICE_D0_EXIT UkeRtcEvtD0Exit;
+static NTSTATUS UkeRtcEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
+{
+    UNREFERENCED_PARAMETER(Target);
+    /* Only the SPMI consumer idles. Never modify the ticking RTC or alarm. */
+    UkeRtcGetCtx(Device)->InD0 = FALSE;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS UkeRtcEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
 {
     WDF_PNPPOWER_EVENT_CALLBACKS pnpCfg;
@@ -346,6 +371,8 @@ static NTSTATUS UkeRtcEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     UNREFERENCED_PARAMETER(Driver);
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCfg);
+    pnpCfg.EvtDeviceD0Entry = UkeRtcEvtD0Entry;
+    pnpCfg.EvtDeviceD0Exit = UkeRtcEvtD0Exit;
     pnpCfg.EvtDevicePrepareHardware = UkeRtcEvtPrepareHardware;
     pnpCfg.EvtDeviceReleaseHardware = UkeRtcEvtReleaseHardware;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCfg);
@@ -368,7 +395,15 @@ static NTSTATUS UkeRtcEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
         return status;
     }
 
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS idle;
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&idle, IdleCannotWakeFromS0);
+    idle.DxState = PowerDeviceD3;
+    idle.IdleTimeout = 5000U;
+    idle.IdleTimeoutType = SystemManagedIdleTimeoutWithHint;
+    status = WdfDeviceAssignS0IdleSettings(device, &idle);
+    if (!NT_SUCCESS(status)) { return status; }
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchSequential);
+    qCfg.PowerManaged = WdfTrue;
     qCfg.EvtIoDeviceControl = UkeRtcEvtIoDeviceControl;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ExecutionLevel = WdfExecutionLevelPassive;

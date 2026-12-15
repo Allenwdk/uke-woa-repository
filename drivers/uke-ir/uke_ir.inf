@@ -11,7 +11,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = uke_ir.cat
-DriverVer   = 12/14/2026,1.0.0.7
+DriverVer   = 12/15/2026,1.0.0.8
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -35,6 +35,13 @@ CopyFiles = UkeIr_CopyFiles
 
 [UkeIr_CopyFiles]
 uke_ir.sys
+
+[UkeIr_Inst.NT.HW]
+AddReg = DirectedPower
+
+[DirectedPower]
+HKR,"WDF","WdfDirectedPowerTransitionEnable",0x00010001,1
+HKR,"WDF","WdfDirectedPowerTransitionChildrenOptional",0x00010001,1
 
 [UkeIr_Inst.NT.Services]
 AddService = uke_ir, 0x00000002, UkeIr_Service_Inst

@@ -51,6 +51,10 @@ static int MockRtcReadFn(void *rawCtx, uke_u8 regOff, uke_u8 *outBuf, uke_u32 le
 
 int main(void)
 {
+    CHECK(!UkeRtcAccessAllowed(0, 1), "no bus");
+    CHECK(!UkeRtcAccessAllowed(1, 0), "D3 rejects bus access");
+    CHECK(UkeRtcAccessAllowed(1, 1), "D0 accepts reads");
+
     MOCK_RTC_STATE st;
     uke_u32 secs = 0U;
     int retried = 0;
