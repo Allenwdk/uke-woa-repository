@@ -1332,8 +1332,11 @@ static BOOLEAN UkePepAcceptDeviceNotification(
         if (req->MinimumFStates == NULL && req->PlatformStateCount != 0U) {
             return FALSE;
         }
+        /* F0 (0) means no deeper component F-state is required for the platform state.
+         * Returning PEP_UNSPECIFIED_MINIMUM_STATE (MAXULONG) causes PoFx to mark every
+         * component of every accepted device as an unsatisfiable DRIPS blocker. */
         for (ULONG i = 0; i < req->PlatformStateCount; ++i) {
-            req->MinimumFStates[i] = PEP_UNSPECIFIED_MINIMUM_STATE;
+            req->MinimumFStates[i] = 0U;
         }
         return TRUE;
     }
