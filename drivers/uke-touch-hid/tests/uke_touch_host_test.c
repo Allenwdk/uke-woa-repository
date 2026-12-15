@@ -150,6 +150,14 @@ int main(void)
     CHECK(!UkeTouchCanScan(1, 1, 0));
     CHECK(!UkeTouchCanScan(1, 0, 1));
     CHECK(UkeTouchCanScan(1, 0, 0));
+    CHECK(!UkeTouchShouldReprobeOnSilence(0, 10U, 10U, 0U, 3U));
+    CHECK(!UkeTouchShouldReprobeOnSilence(1, 9U, 10U, 0U, 3U));
+    CHECK(!UkeTouchShouldReprobeOnSilence(1, 10U, 10U, 3U, 3U));
+    CHECK(UkeTouchShouldReprobeOnSilence(1, 10U, 10U, 0U, 3U));
+    CHECK(UkeTouchIsRetryableProbeFailure(0xC000009CU));
+    CHECK(UkeTouchIsRetryableProbeFailure(0xC00000B5U));
+    CHECK(!UkeTouchIsRetryableProbeFailure(0xC0000120U));
+    CHECK(!UkeTouchIsRetryableProbeFailure(0xC0000034U));
 
     uke_u8 cmd[3] = {0};
     uke_u8 tx[16] = {0};

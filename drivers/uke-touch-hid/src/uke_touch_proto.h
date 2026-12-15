@@ -416,3 +416,26 @@ static inline int UkeTouchCanScan(int inD0, int displayPaused, int stopping)
 {
     return inD0 && !displayPaused && !stopping;
 }
+
+static inline int UkeTouchShouldReprobeOnSilence(
+    int canScan,
+    uke_u32 silentTicks,
+    uke_u32 thresholdTicks,
+    uke_u32 retriesUsed,
+    uke_u32 maxRetries
+)
+{
+    return canScan && thresholdTicks > 0U &&
+           silentTicks >= thresholdTicks &&
+           retriesUsed < maxRetries;
+}
+
+static inline int UkeTouchIsRetryableProbeFailure(uke_u32 ntStatus)
+{
+    return ntStatus == 0xC00000B5U || /* STATUS_IO_TIMEOUT */
+           ntStatus == 0xC00000A3U || /* STATUS_DEVICE_NOT_READY */
+           ntStatus == 0xC0000185U || /* STATUS_IO_DEVICE_ERROR */
+           ntStatus == 0xC000009EU || /* STATUS_DEVICE_POWER_FAILURE */
+           ntStatus == 0xC000009CU || /* STATUS_DEVICE_DATA_ERROR */
+           ntStatus == 0xC000003EU;   /* STATUS_DATA_ERROR */
+}
