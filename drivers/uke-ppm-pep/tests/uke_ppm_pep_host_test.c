@@ -367,9 +367,60 @@ static void TestSocAccounting(void)
     assert(UkePpmBlockingTime(&account, 100U) == 0U);
 }
 
+static void TestPsciIdleHelpers(void)
+{
+    assert(UkePpmValidIdleEx(UKE_PPM_WFI_STATE, 1U, UKE_PPM_NO_PLATFORM));
+    assert(!UkePpmValidIdleEx(UKE_PPM_PSCI_PC_STATE, 1U, UKE_PPM_NO_PLATFORM));
+    assert(UkePpmValidIdleEx(UKE_PPM_PSCI_PC_STATE, 2U, UKE_PPM_NO_PLATFORM));
+    assert(UkePpmValidIdleEx(UKE_PPM_PSCI_PC_STATE, 2U, UKE_PPM_PLATFORM_WFI));
+    assert(!UkePpmValidIdleEx(2U, 2U, UKE_PPM_NO_PLATFORM));
+    assert(!UkePpmValidIdleEx(0U, 0U, UKE_PPM_NO_PLATFORM));
+    assert(UkePpmValidPlatformNotificationEx(UKE_PPM_UNKNOWN_CPU_STATE, 2U, UKE_PPM_PLATFORM_WFI));
+    assert(UkePpmStartsResidencyEx(false, UKE_PPM_PSCI_PC_STATE, 2U, UKE_PPM_PLATFORM_WFI));
+    assert(!UkePpmStartsResidencyEx(false, UKE_PPM_PSCI_PC_STATE, 1U, UKE_PPM_PLATFORM_WFI));
+    assert(UkePpmPsciHaltFlags(0x40000003U) == UKE_PPM_HALT_FLAG_POWERDOWN);
+    assert(UkePpmPsciHaltFlags(0x00000002U) == UKE_PPM_HALT_FLAG_RETENTION);
+    assert(UkePpmShouldRestoreTimer(1U, 0U));
+    assert(UkePpmShouldRestoreTimer(5U, 0U));
+    assert(!UkePpmShouldRestoreTimer(1U, 1U));
+    assert(!UkePpmShouldRestoreTimer(0U, 0U));
+
+    /* Full SM7675 CPU + cluster coordinated idle state resolution */
+    {
+        unsigned long nested[3] = { UKE_PPM_PLATFORM_WFI, UKE_PPM_PLATFORM_L3_OFF, UKE_PPM_PLATFORM_LLCC_OFF };
+        uke_u32 sel = 0U;
+        assert(UkePpmResolvePlatformEx(UKE_PPM_NO_PLATFORM, 3U, nested, 4U, &sel));
+        assert(sel == UKE_PPM_PLATFORM_LLCC_OFF);
+        assert(!UkePpmResolvePlatformEx(UKE_PPM_NO_PLATFORM, 3U, nested, 2U, &sel));
+        assert(UkePpmSelectPsciStateId(UKE_PPM_WFI_STATE, UKE_PPM_PLATFORM_WFI, 0U) == 0U);
+        assert(UkePpmSelectPsciStateId(UKE_PPM_PSCI_PC_STATE, UKE_PPM_PLATFORM_WFI, 0U) == UKE_PPM_PSCI_STATE_PC);
+        assert(UkePpmSelectPsciStateId(UKE_PPM_PSCI_RAIL_PC_STATE, UKE_PPM_PLATFORM_WFI, 0U) == UKE_PPM_PSCI_STATE_RAIL_PC);
+        assert(UkePpmSelectPsciStateId(UKE_PPM_PSCI_RAIL_PC_STATE, UKE_PPM_PLATFORM_L3_OFF, 0U) == UKE_PPM_PSCI_STATE_L3_OFF);
+        assert(UkePpmSelectPsciStateId(UKE_PPM_PSCI_RAIL_PC_STATE, UKE_PPM_PLATFORM_CX_RET, 0U) == UKE_PPM_PSCI_STATE_CX_RET);
+        assert(UkePpmSelectPsciStateId(UKE_PPM_PSCI_RAIL_PC_STATE, UKE_PPM_PLATFORM_LLCC_OFF, 0U) == UKE_PPM_PSCI_STATE_LLCC_OFF);
+        assert(UkePpmSocSupportedEx(UKE_PPM_PLATFORM_LLCC_OFF, 4U, UKE_PPM_DEVICE_COUNT));
+        assert(!UkePpmSocSupportedEx(UKE_PPM_PLATFORM_LLCC_OFF, 2U, 0U));
+    }
+
+    /* Post-boot auto-arm delay clamping */
+    assert(UkePpmClampAutoArmDelayMs(0U) == 0U);
+    assert(UkePpmClampAutoArmDelayMs(50U) == 1000U);
+    assert(UkePpmClampAutoArmDelayMs(15000U) == 15000U);
+    assert(UkePpmClampAutoArmDelayMs(999999U) == 120000U);
+
+    /* Live runtime PSCI gate & clamping */
+    assert(UkePpmEffectivePsciStateId(7U, UKE_PPM_PSCI_PC_STATE, UKE_PPM_NO_PLATFORM, 0U, 2U, 3U, 0U) == 0U);
+    assert(UkePpmEffectivePsciStateId(7U, UKE_PPM_PSCI_PC_STATE, UKE_PPM_NO_PLATFORM, 0x7FU, 2U, 3U, 0U) == 0U);
+    assert(UkePpmEffectivePsciStateId(7U, UKE_PPM_PSCI_RAIL_PC_STATE, UKE_PPM_NO_PLATFORM, 0x80U, 1U, 0U, 0U) == UKE_PPM_PSCI_STATE_PC);
+    assert(UkePpmEffectivePsciStateId(7U, UKE_PPM_PSCI_RAIL_PC_STATE, UKE_PPM_PLATFORM_LLCC_OFF, 0x80U, 2U, 1U, 0U) == UKE_PPM_PSCI_STATE_RAIL_PC);
+    assert(UkePpmEffectivePsciStateId(7U, UKE_PPM_PSCI_RAIL_PC_STATE, UKE_PPM_PLATFORM_L3_OFF, 0x80U, 2U, 1U, 0U) == UKE_PPM_PSCI_STATE_L3_OFF);
+    assert(UkePpmEffectivePsciStateId(7U, UKE_PPM_PSCI_RAIL_PC_STATE, UKE_PPM_PLATFORM_LLCC_OFF, 0xFFU, 2U, 3U, 0U) == UKE_PPM_PSCI_STATE_LLCC_OFF);
+}
+
 int main(void)
 {
     TestIdleAndPlatform();
+    TestPsciIdleHelpers();
     TestWfiDependenciesAndWake();
     TestCoordinatedResidency();
     TestSocAccounting();
