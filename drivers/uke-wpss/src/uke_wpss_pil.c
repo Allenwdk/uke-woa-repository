@@ -158,19 +158,18 @@ static UINT32 UkePilFail(UKE_PIL_CTX *ctx, UINT32 step, UINT32 err)
     return err;
 }
 
-static int UkePilNameEq16(const char a[16], const char *b)
+/* Match only names terminated inside the 16-byte SMP2P field. */
+static int UkePilNameEq16(const char field[16], const char *expected)
 {
-    UINT32 i;
-    for (i = 0U; i < 16U; ++i) {
-        char cb = (b[i] != '\0') ? b[i] : '\0';
-        if (a[i] != cb) {
+    for (UINT32 i = 0U; i < 16U; ++i) {
+        if (field[i] != expected[i]) {
             return 0;
         }
-        if (cb == '\0') {
+        if (field[i] == '\0') {
             return 1;
         }
     }
-    return (b[16] == '\0') ? 1 : 0;
+    return 0;
 }
 
 static void UkePilWriteSmp2pName16(volatile UINT8 *smemBase, UINT32 offset, const char *name)
@@ -199,7 +198,6 @@ static void UkePilReadSmp2pName16(const volatile UINT8 *smemBase, UINT32 offset,
         outName[(i * 4U) + 2U] = (char)((w >> 16U) & 0xFFU);
         outName[(i * 4U) + 3U] = (char)((w >> 24U) & 0xFFU);
     }
-    outName[15] = '\0';
 }
 
 void UkePilCtxInit(
@@ -1489,6 +1487,44 @@ static UINT32 UkePilStartImage(
     return UKE_PIL_OK;
 }
 
+/* Called under the device wait lock, outside the PAS gate. Separate the
+ * firmware signal from successful release so a retry can finish a partial
+ * withdrawal without replaying the boot sequence. */
+static UINT32 UkePilDeliverHandover(UKE_PIL_CTX *ctx)
+{
+    ctx->Diag.HandoverReceived = 1U;
+    if (ctx->Ops.OnHandover != 0) {
+        ctx->Diag.HandoverCallbackRan = 1U;
+        if (ctx->Ops.OnHandover(ctx->Ops.UserCtx) != 0U) {
+            return UkePilFail(ctx, 25U, UKE_PIL_ERR_HANDOVER);
+        }
+    }
+    ctx->HandoverDelivered = 1U;
+    ctx->Diag.LastError = UKE_PIL_OK;
+    return UKE_PIL_OK;
+}
+
+UINT32 UkePilPollHandover(UKE_PIL_CTX *ctx)
+{
+    UKE_SMP2P_IN_STATE state;
+    UINT32 err;
+    if (!ctx || !ctx->FirmwareRunning || !ctx->Diag.ReadyReceived) {
+        return UKE_PIL_ERR_INVALID_PARAM;
+    }
+    if (ctx->HandoverDelivered) {
+        return UKE_PIL_OK;
+    }
+    err = UkeSmp2pPollInbound(ctx, &state);
+    if (err != UKE_PIL_OK) {
+        return err;
+    }
+    if (!state.SlaveKernelFound || state.Fatal || state.StopAck || state.ShutdownAck ||
+        (!state.Handover && !ctx->Diag.HandoverReceived)) {
+        return UKE_PIL_OK;
+    }
+    return UkePilDeliverHandover(ctx);
+}
+
 UINT32 UkePilBoot(UKE_PIL_CTX *ctx, const UINT8 *mdtData, UINT32 mdtSize)
 {
     UINT32 err;
@@ -1565,13 +1601,8 @@ UINT32 UkePilBoot(UKE_PIL_CTX *ctx, const UINT8 *mdtData, UINT32 mdtSize)
             (glinkDesc != 0U && UkePilReadU32(ctx->SmemBase, glinkDesc + UKE_GLINK_TX_TAIL) != 0U)) {
             ctx->Diag.RestartWaitPolls++;
         } else {
-            if (inSt.Handover != 0U && ctx->HandoverDelivered == 0U) {
-                ctx->HandoverDelivered     = 1U;
+            if (inSt.Handover != 0U) {
                 ctx->Diag.HandoverReceived = 1U;
-                if (ctx->Ops.OnHandover != 0) {
-                    ctx->Ops.OnHandover(ctx->Ops.UserCtx);
-                    ctx->Diag.HandoverCallbackRan = 1U;
-                }
             }
 
             if (inSt.Ready != 0U && ctx->Diag.ReadyReceived == 0U) {
@@ -1580,7 +1611,7 @@ UINT32 UkePilBoot(UKE_PIL_CTX *ctx, const UINT8 *mdtData, UINT32 mdtSize)
             }
 
             if (ctx->Diag.ReadyReceived != 0U && ctx->Diag.HandoverReceived != 0U) {
-                break;
+                return UkePilDeliverHandover(ctx);
             }
         }
 
@@ -1639,9 +1670,8 @@ static int UkeSmp2pInStateVisible(const UKE_SMP2P_IN_STATE *State)
  *    yields UKE_PIL_ERR_STOP_TIMEOUT.
  *
  * Any failure here means the firmware/GLINK path is unresponsive or not
- * trustworthy; the caller must NOT issue PAS_SHUTDOWN (an SMC into a dead
- * subsystem can block the calling thread inside EL3 indefinitely) and must
- * power the WPSS off through the QMP/VRM path instead.
+ * trustworthy. Do not issue PAS_SHUTDOWN or release runtime supplies and
+ * mappings until a cooperative stop can be confirmed.
  */
 UINT32 UkePilStop(UKE_PIL_CTX *ctx)
 {

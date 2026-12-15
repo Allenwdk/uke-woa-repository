@@ -124,6 +124,7 @@ extern "C" {
 #define UKE_PIL_ERR_STOP_TIMEOUT        22U
 #define UKE_PIL_ERR_STOP_ACK_STALE      23U /* stop-ack was already 1 before the request; no 0->1 edge */
 #define UKE_PIL_ERR_PAS_GATE           26U
+#define UKE_PIL_ERR_HANDOVER           27U
 #define UKE_PIL_PAS_WAIT_MS            2000U
 #define UKE_PIL_ERR_CANCELLED           25U
 #define UKE_PIL_ERR_STOP_ACK_UNKNOWN    24U /* inbound 0x269 not visible before the request; pre-state unknown */
@@ -208,7 +209,7 @@ typedef struct _UKE_PIL_OPS {
     UINT32 (*ReadSegment)(void *UserCtx, UINT32 SegIndex, UINT8 *DstBuf, UINT32 ExpectedBytes);
 
     /* Optional callbacks during boot wait */
-    void   (*OnHandover)(void *UserCtx);          /* drop proxy votes cx/mx/xo */
+    UINT32 (*OnHandover)(void *UserCtx);          /* 0 after all proxies are released */
     UINT32 (*Cancelled)(void *UserCtx);
     UINT32 (*CheckWdogFired)(void *UserCtx);      /* returns non-zero if GSI 0xE8 fired */
 
@@ -395,6 +396,9 @@ UINT32 UkePilBoot(
     UINT32 mdtSize
 );
 
+/* Check for HANDOVER delayed beyond the READY grace interval. */
+UINT32 UkePilPollHandover(UKE_PIL_CTX *ctx);
+
 /*
  * Graceful WPSS PIL Shutdown sequence (Spec 01 Sec 4.4 Clean Shutdown):
  *   sample inbound stop-ack -> assert SMP2P stop bit 0 -> require a visible
@@ -404,8 +408,8 @@ UINT32 UkePilBoot(
  * UkePilStop() and UkePilPasShutdown() expose the two phases separately so
  * the KMDF caller can release its device lock around the PAS_SHUTDOWN SMC.
  * UkePilPasShutdown() refuses to run unless a validated rising-edge stop-ack
- * was received: an unresponsive WPSS must be powered off via QMP/VRM instead,
- * never left in a blocking EL3 SMC.
+ * was received. Keep the running firmware's supplies and mappings until
+ * PAS confirms stop.
  *
  * Visibility rules (a pre-state of 0 is only assumed when it was OBSERVED):
  *  - the inbound 0x269 item must be present (magic/version/slave-kernel entry)
