@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-17T03:10:31",
+  "generated_at": "2026-12-17T05:59:28",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 426,
@@ -1051,8 +1051,8 @@
     },
     {
       "path": "drivers/uke-kbd/README.md",
-      "size": 6300,
-      "sha256": "1873be3b8ba67223f56f1a03a77feccf7c91e9b2a6a58acd61918f5c8192b321"
+      "size": 8357,
+      "sha256": "07e9ac3b8e06cebb24686c840d2559c4884f1be53f7f497f4eacd029477daae2"
     },
     {
       "path": "drivers/uke-kbd/build.py",
@@ -1061,28 +1061,28 @@
     },
     {
       "path": "drivers/uke-kbd/src/uke_kbd.c",
-      "size": 176313,
-      "sha256": "128ea387f8c7ac3893e4cf56d728db77b4574c5b39c63703a9ad359be838848e"
+      "size": 185404,
+      "sha256": "1cf16c880a57272a081b4a7b1d08d99a87d915fa6c962af85a5c15d8bbe23396"
     },
     {
       "path": "drivers/uke-kbd/src/uke_kbd_proto.c",
-      "size": 46572,
-      "sha256": "99dba17922950f1620c6a73888bfff2de16bfb73f307fdd04f533d9061145872"
+      "size": 47899,
+      "sha256": "1bae96b72d48f0de3a7809e735c50bdf965273ff13d191cc11014793da37a338"
     },
     {
       "path": "drivers/uke-kbd/src/uke_kbd_proto.h",
-      "size": 21061,
-      "sha256": "d5686ea6306b6af70756569cebb8c616d56b995e3ab01c2b60a3fb0641fdef07"
+      "size": 23045,
+      "sha256": "bc532994365266c6bd59cf216f8ba88449128fc46687b05d90d784b927e38da6"
     },
     {
       "path": "drivers/uke-kbd/tests/uke_kbd_host_test.c",
-      "size": 61814,
-      "sha256": "27c1c67847382272cecb59916afe53be532e50560428ac9094452023c633bdf8"
+      "size": 69110,
+      "sha256": "332c37c311399eb2b5f83b14b3f8e4c38ac4a47f2c97dba9623e98079afb1a49"
     },
     {
       "path": "drivers/uke-kbd/uke_kbd.inf",
       "size": 2039,
-      "sha256": "49a3491e2f6a4ccf68c503af463f5bf025372795d9eb5c29e95151acbbfdadba"
+      "sha256": "51a4dcf5b488885735176c6ef520153d4e22ea9d0ed5d3e2f7eeb30b5f95ff2e"
     },
     {
       "path": "drivers/uke-pen/Install-UkePenPro.ps1",
@@ -1575,6 +1575,46 @@
       "sha256": "6c16e5fafc23dc8d07d337c4dda0d3c5f36e48ed0a45b31782947a0ea7dfa0ef"
     },
     {
+      "path": "drivers/uke-spmi-buttons/README.md",
+      "size": 720,
+      "sha256": "51fe39e95f304ce23462cc634d023ad745f74517c4ef99885a34cf6cf71b88ab"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/build.py",
+      "size": 11879,
+      "sha256": "7494c605a30e77b9da923e34701b3c3d7d5c9d19b9fd0da1e789d42735155a9b"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/src/uke_spmi_buttons.c",
+      "size": 34315,
+      "sha256": "93656a81f66b77fbd91a96ba47ddb329f1382098de56749adb62beb5ef24906e"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/src/uke_spmi_buttons_irq.h",
+      "size": 1313,
+      "sha256": "c1f3dc40a2a6c112e37690eb81699e3b143e06745088ba27b7ef152d75e8d065"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/src/uke_spmi_hw.c",
+      "size": 17206,
+      "sha256": "a13ac085ee4fdafb74e82fbf5384c1440fad21ec502a29d29b0ddf53756bfe42"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/src/uke_spmi_hw.h",
+      "size": 8718,
+      "sha256": "46812e1669fd8a478f951152e0a2bd280e9187d11447aed04956e4f305b1d37a"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/tests/uke_spmi_buttons_host_test.c",
+      "size": 26533,
+      "sha256": "57bf0b9f25fbe5668a7c8894bd2f3003abbd7b7ad4beb308e138d4b28aef647a"
+    },
+    {
+      "path": "drivers/uke-spmi-buttons/uke_spmi_buttons.inf",
+      "size": 1669,
+      "sha256": "9348313b5af81f1f63cd6eb28c1f12d2342c188e18f9d0c1b2ba789da2378e57"
+    },
+    {
       "path": "drivers/uke-spmi/README.md",
       "size": 733,
       "sha256": "5b2542f2393bb1166879e37e64c188bbc5fcb029397ca64c0d95f489a2d11f17"
@@ -1618,46 +1658,6 @@
       "path": "drivers/uke-spmi/uke_spmi.inf",
       "size": 1447,
       "sha256": "87f7805283e962fa0f1a171a7c05c9777220cefe389c35ebf738bd30359ce6c7"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/README.md",
-      "size": 720,
-      "sha256": "51fe39e95f304ce23462cc634d023ad745f74517c4ef99885a34cf6cf71b88ab"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/build.py",
-      "size": 11879,
-      "sha256": "7494c605a30e77b9da923e34701b3c3d7d5c9d19b9fd0da1e789d42735155a9b"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/src/uke_spmi_buttons.c",
-      "size": 34315,
-      "sha256": "93656a81f66b77fbd91a96ba47ddb329f1382098de56749adb62beb5ef24906e"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/src/uke_spmi_buttons_irq.h",
-      "size": 1313,
-      "sha256": "c1f3dc40a2a6c112e37690eb81699e3b143e06745088ba27b7ef152d75e8d065"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/src/uke_spmi_hw.c",
-      "size": 17206,
-      "sha256": "a13ac085ee4fdafb74e82fbf5384c1440fad21ec502a29d29b0ddf53756bfe42"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/src/uke_spmi_hw.h",
-      "size": 8718,
-      "sha256": "46812e1669fd8a478f951152e0a2bd280e9187d11447aed04956e4f305b1d37a"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/tests/uke_spmi_buttons_host_test.c",
-      "size": 26533,
-      "sha256": "57bf0b9f25fbe5668a7c8894bd2f3003abbd7b7ad4beb308e138d4b28aef647a"
-    },
-    {
-      "path": "drivers/uke-spmi-buttons/uke_spmi_buttons.inf",
-      "size": 1669,
-      "sha256": "9348313b5af81f1f63cd6eb28c1f12d2342c188e18f9d0c1b2ba789da2378e57"
     },
     {
       "path": "drivers/uke-touch-hid/README.md",

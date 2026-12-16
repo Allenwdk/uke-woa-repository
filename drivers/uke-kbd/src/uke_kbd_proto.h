@@ -61,6 +61,9 @@ typedef uint64_t uke_u64;
 #define UKE_KBD_CAPS_LED_ON         0xFDU
 #define UKE_KBD_CAPS_LED_OFF        0xFCU
 
+#define UKE_KBD_OUTPUT_UNAPPLIED    0xFFU
+#define UKE_KBD_SLEEP_UNKNOWN       0xFFU
+
 #define UKE_KBD_I2C_FRAME_HDR_LEN   3U
 #define UKE_KBD_I2C_CMD_WRITE_LEN   67U
 
@@ -388,6 +391,21 @@ typedef struct _UKE_KBD_VENDOR_INFO {
     uke_u16 TpVersion;
     uke_u8  HasLedAck;
     uke_u8  LedAckVal;
+    uke_u8  HasSleepStatus;
+    uke_u8  AccessoryAsleep;
+    uke_u8  SleepReports;
+    uke_u8  WakeReports;
+    uke_u8  HasBacklightLevel;
+    uke_u8  ReportedBacklight;
+    uke_u8  HasPowerAck;
+    uke_u8  PowerAckVal;
+    uke_u8  HasTouchpadAck;
+    uke_u8  TouchpadAckVal;
+    uke_u8  HasCmdResult;
+    uke_u8  CmdResultOp;
+    uke_u8  CmdResultStatus;    /* 0xFF for an opcode-only echo */
+    uke_u8  HasBacklightResult;
+    uke_u8  BacklightResult;
     uke_u8  HasAuthRequest;
     uke_u8  HasReauthRequest;   /* 0x38 0x80 0x24 explicit MCU MiAuth re-request */
     uke_u8  ReauthRequestVal;   /* 0x64 = REAUTH, 0x01 = INIT */
@@ -397,6 +415,16 @@ typedef struct _UKE_KBD_VENDOR_INFO {
     UKE_KBD_AUTH_START_RSP AuthStartRsp;
     UKE_KBD_AUTH_STEP3_RSP AuthStep3Rsp;
 } UKE_KBD_VENDOR_INFO;
+
+static inline int UkeKbdHasKnownVendor(const UKE_KBD_VENDOR_INFO *info)
+{
+    return info->HasPogoStatus || info->HasLedAck || info->HasHallStatus ||
+           info->HasFwVersion || info->HasKbdVersion || info->HasAuthRequest ||
+           info->HasReauthRequest || info->HasStep5Reply || info->HasVendorHeartbeat ||
+           info->AuthStartRsp.Valid || info->AuthStep3Rsp.Valid || info->HasSleepStatus ||
+           info->HasBacklightLevel || info->HasPowerAck || info->HasTouchpadAck ||
+           info->HasCmdResult || info->HasBacklightResult;
+}
 
 int UkeKbdValidateFrameHeader(const uke_u8 *rawBuf, uke_u32 rawLen);
 int UkeKbdIsBootloaderFrame(const uke_u8 *rawBuf, uke_u32 rawLen);
@@ -607,6 +635,30 @@ enum { UkeKbdPowerKeep, UkeKbdPowerSleep, UkeKbdPowerWake };
 static inline int UkeKbdTimersAllowed(int deviceReady, int displayOff, int panelSleeping)
 {
     return deviceReady && !displayOff && !panelSleeping;
+}
+
+static inline int UkeKbdShouldWriteOutput(uke_u8 desired, uke_u8 applied)
+{
+    return applied == UKE_KBD_OUTPUT_UNAPPLIED || desired != applied;
+}
+
+/* Activation and authentication already restore outputs. An initial awake
+ * notification is a baseline, not evidence that the accessory slept. */
+static inline int UkeKbdHandleAccessorySleep(uke_u8 asleep, uke_u8 *reportedSleep)
+{
+    uke_u8 previous = *reportedSleep;
+    *reportedSleep = asleep ? 1U : 0U;
+    return !asleep && previous == 1U;
+}
+
+/* Multiple vendor packets can share a frame. If it ends awake, any
+ * preceding sleep in the same frame establishes a real wake edge. */
+static inline int UkeKbdHandleSleepReports(const UKE_KBD_VENDOR_INFO *info, uke_u8 *reportedSleep)
+{
+    if (info->SleepReports != 0U) {
+        *reportedSleep = 1U;
+    }
+    return UkeKbdHandleAccessorySleep(info->AccessoryAsleep, reportedSleep);
 }
 
 static inline int UkeKbdPowerAction(int off, int initialized, int sleeping, int keyIrq)

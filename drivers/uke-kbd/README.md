@@ -7,6 +7,39 @@
 
 ## Verification
 
+### Keyboard backlight and accessory sleep
+
+Version 1.0.0.40 leaves backlight auto-dim to WN8012, as HyperOS does.
+The previous 12-second `0x25 = 1` keepalive woke the controller and
+restarted its idle timer. The driver now sends that command only during
+activation or on wake from panel sleep. Panel sleep and D0 exit still
+use `0x25 = 0`. Display-off and panel sleep stop all driver timers.
+The direct PDC interrupt (GSIV `0x116`) can still wake the controller.
+
+One worker routine synchronizes the touchpad (`0x21`), Caps LED (`0x2E`)
+and backlight (`0x23`). It caches successful writes and retries failed
+transfers up to three times at 250 ms intervals. Activation, successful
+MiAuth, panel wake and a reported sleep-to-wake transition restore the
+outputs. Hall and display changes resync them according to input state.
+
+After activation and MiAuth, set a nonzero brightness and leave the Pad 7
+untouched for 30 seconds with the screen on. Expect native dimming after
+roughly 15–20 seconds. Check the service Parameters key before and after
+idle, then verify typing, touchpad input and Caps Lock after wake.
+
+- `BacklightWriteCount` counts I²C write attempts and should stay steady
+  during idle. `BacklightHostWriteCount` counts Windows requests. Repeating
+  the applied level should increase `BacklightSkipCount` without an I²C write.
+- `BacklightLevel` is the requested brightness. `ReportedBacklight` tracks
+  direct `0x23` reports. A firmware dim leaves the requested level intact.
+- `AccessorySleepCount` and `AccessoryWakeCount` count all `0x28` reports.
+  There should be no periodic wakes. `LastPowerAck` tracks direct `0x25` replies.
+- Valid `38 80 F0` command replies (including `31 38 80 F0 02 25 00 22`)
+  and `38 80 21` touchpad enable replies are known vendor frames and leave
+  `NoHidFrameCount` unchanged. `LastBacklightResult` records the status for
+  opcode `0x23`. An opcode-only echo has status `0xFF` because the following
+  byte is the checksum.
+
 ### Recovery after idle or S4
 
 Version 1.0.0.34 keeps a quiet, authenticated Pogo keyboard idle. Previously
@@ -71,7 +104,8 @@ The idle recovery path runs independently of the held-input watchdog.
 With host activation complete and Pogo connected, a missing Auth bit for
 three seconds, a silent display wake for ten seconds or a stalled handshake
 can arm recovery. Explicit MCU `0x24` REAUTH and INIT requests also queue
-authentication. A `0x28` keepalive on an authenticated link does nothing.
+authentication. A `0x28` report describes accessory sleep and never requests
+authentication. Initial and repeated awake reports leave the outputs alone.
 
 The timer allows at least 15 seconds between attempts. A partial response
 preserves the count of failed attempts until authentication succeeds.

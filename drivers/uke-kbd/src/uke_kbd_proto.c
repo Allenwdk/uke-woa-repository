@@ -117,11 +117,13 @@ static void UkeKbdParseVendorSubPacket(
     const uke_u8 *p;
     uke_u32 i;
 
-    if (ioVendorInfo == 0 || sub == 0 || subLen < 9U) {
+    if (ioVendorInfo == 0 || sub == 0 || subLen < 7U) {
         return;
     }
 
-    p = sub + 2U; /* Nanosic_i2c_specified_packets_detect receives sub + 2 */
+    /* sub[0..1] are the packet type and route. The opcode is sub[4],
+     * followed by the payload length at sub[5] and data at sub[6]. */
+    p = sub + 2U;
     if (p[0] == 0x18U && p[1] == 0x80U && p[2] == 0x01U && subLen >= 11U) {
         ioVendorInfo->HasFwVersion = 1U;
         ioVendorInfo->FwVersionHdr =
@@ -141,15 +143,40 @@ static void UkeKbdParseVendorSubPacket(
         ioVendorInfo->PogoOk = ((val >> 1U) & 0x01U) ? 1U : 0U;
         ioVendorInfo->ScreenActive = ((val >> 4U) & 0x01U) ? 1U : 0U;
         ioVendorInfo->Power = ((val & 0x60U) != 0U) ? 1U : 0U;
-    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == 0xA4U) {
+    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == 0xA4U && subLen >= 9U) {
         ioVendorInfo->HasHallStatus = 1U;
         ioVendorInfo->HallNear = (sub[8] != 0U) ? 1U : 0U;
+    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == 0x21U && sub[5] == 1U) {
+        ioVendorInfo->HasTouchpadAck = 1U;
+        ioVendorInfo->TouchpadAckVal = sub[6];
     } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == UKE_KBD_CAPS_LED_CMD && subLen >= 7U) {
         ioVendorInfo->HasLedAck = 1U;
         ioVendorInfo->LedAckVal = sub[6];
-    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == 0x28U) {
-        /* Unsolicited keyboard keepalive / status pulse (only triggers auth if unauthenticated) */
-        ioVendorInfo->HasAuthRequest = 1U;
+    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == 0x28U && sub[5] == 1U) {
+        ioVendorInfo->HasSleepStatus = 1U;
+        ioVendorInfo->AccessoryAsleep = (sub[6] == 0U) ? 1U : 0U;
+        if (ioVendorInfo->AccessoryAsleep) {
+            ++ioVendorInfo->SleepReports;
+        } else {
+            ++ioVendorInfo->WakeReports;
+        }
+    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == 0x23U &&
+               sub[5] == 1U && sub[6] <= UKE_KBD_BL_MAX_LEVEL) {
+        ioVendorInfo->HasBacklightLevel = 1U;
+        ioVendorInfo->ReportedBacklight = sub[6];
+    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == 0x25U && sub[5] == 1U) {
+        ioVendorInfo->HasPowerAck = 1U;
+        ioVendorInfo->PowerAckVal = sub[6];
+    } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == 0xF0U &&
+               sub[5] >= 1U && sub[5] <= subLen - 6U) {
+        /* An echo alone carries no result. Never read its checksum as status. */
+        ioVendorInfo->HasCmdResult = 1U;
+        ioVendorInfo->CmdResultOp = sub[6];
+        ioVendorInfo->CmdResultStatus = sub[5] >= 2U ? sub[7] : 0xFFU;
+        if (sub[6] == 0x23U) {
+            ioVendorInfo->HasBacklightResult = 1U;
+            ioVendorInfo->BacklightResult = ioVendorInfo->CmdResultStatus;
+        }
     } else if (p[0] == 0x38U && p[1] == 0x80U && p[2] == 0x24U && subLen >= 7U &&
                sub[5] == 1U && (sub[6] == 0x64U || sub[6] == 0x01U)) {
         /* Explicit MCU MiAuth re-request: 0x64 = REAUTH, 0x01 = INIT (always re-authenticate). */
@@ -455,7 +482,7 @@ int UkeKbdParseI2cFrameNext(
             *ioOffset = rawLen;
             return 0;
         }
-        UkeKbdParseVendorSubPacket(sub, subLen, ioVendorInfo);
+        UkeKbdParseVendorSubPacket(sub, wireLen, ioVendorInfo);
         *ioOffset += wireLen;
     }
 
