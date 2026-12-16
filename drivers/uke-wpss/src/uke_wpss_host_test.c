@@ -7198,6 +7198,16 @@ int main(void)
               "data work gets prompt follow-up");
         CHECK(UkeWpssPollDelay(&empty, 0, 0, 0, 0, 0) == 0U, "healthy disconnected parks");
         CHECK(UkeWpssPollDelay(&empty, 0, 0, 0, 0, 1) == 100000U, "disconnected error retries");
+        empty = 24U;
+        CHECK(UkeWpssPollDelayEx(&empty, 1, 0, 0, 0, 0, 1) == UKE_WPSS_POLL_DISPLAY_OFF,
+              "display-off connected idle backs off to coalescable 2 s poll");
+        CHECK(UkeWpssPollDelayEx(&empty, 1, 0, 1, 0, 0, 1) == UKE_WPSS_POLL_ACTIVE && empty == 0U,
+              "display-off activity restores fast poll");
+        empty = 24U;
+        CHECK(UkeWpssPollDelayEx(&empty, 1, 1, 0, 0, 0, 1) == UKE_WPSS_POLL_IMMEDIATE && empty == 0U,
+              "display-off data work stays immediate");
+        CHECK(UkeWpssPollDelayEx(&empty, 0, 0, 0, 0, 0, 1) == 0U,
+              "display-off disconnected still parks");
     }
 
     free(smem);

@@ -212,6 +212,12 @@ typedef struct _UKE_WIFI_DEV_CTX {
     NTSTATUS            HibernateStatus;
     KEVENT              CmdIdleEvent;    /* signaled when the command work item is not running */
 
+    /* Modern Standby display-state tracking & symmetric D0 power reference */
+    PVOID               DisplayStateReg;
+    volatile LONG       DisplayOff;
+    WDFWAITLOCK         PowerRefLock;
+    BOOLEAN             PowerRefHeld;
+
     /* Radio / Port / STA connection state */
     ULONG               Generation; /* protected by CmdListLock */
     ULONG               QueueDepth;
@@ -1338,6 +1344,7 @@ static VOID UkeWifiPollThreadMain(_In_ PVOID StartContext)
     LONG generation;
     PVOID waitObjs[3];
     PEX_TIMER activeTimer;
+    PEX_TIMER sleepTimer;
 
     NT_ASSERT(startCtx != NULL);
     devCtx = startCtx->DevCtx;
@@ -1345,6 +1352,7 @@ static VOID UkeWifiPollThreadMain(_In_ PVOID StartContext)
     ExFreePoolWithTag(startCtx, UKE_WIFI_POOL_TAG);
 
     activeTimer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
+    sleepTimer = ExAllocateTimer(NULL, NULL, EX_TIMER_NO_WAKE);
     waitObjs[0] = &devCtx->PollStopEvent;
     waitObjs[1] = &devCtx->PollWakeEvent;
     waitObjs[2] = activeTimer;
@@ -1421,14 +1429,28 @@ static VOID UkeWifiPollThreadMain(_In_ PVOID StartContext)
             }
         }
 
-        unsigned int delay = UkeWpssPollDelay(&empty, isConnected, work != 0U, activity != 0,
-                                               txOutstanding || controlBusy || csaPending || retry, retry);
+        BOOLEAN displayOff = InterlockedCompareExchange(&devCtx->DisplayOff, 0L, 0L) != 0L;
+        unsigned int delay = UkeWpssPollDelayEx(&empty, isConnected, work != 0U, activity != 0,
+                                                txOutstanding || controlBusy || csaPending || retry,
+                                                retry, displayOff ? 1 : 0);
         LARGE_INTEGER timeout;
         timeout.QuadPart = -(LONGLONG)delay;
         ULONG waitCount = 2U;
         PLARGE_INTEGER waitTimeout = delay != 0U ? &timeout : NULL;
+        PEX_TIMER armedTimer = NULL;
         if (delay != 0U && delay <= UKE_WPSS_POLL_ACTIVE && activeTimer != NULL) {
             (VOID)ExSetTimer(activeTimer, timeout.QuadPart, 0LL, NULL);
+            waitObjs[2] = activeTimer;
+            armedTimer = activeTimer;
+            waitCount = 3U;
+            waitTimeout = NULL;
+        } else if (delay == UKE_WPSS_POLL_DISPLAY_OFF && sleepTimer != NULL) {
+            EXT_SET_PARAMETERS setParams;
+            ExInitializeSetTimerParameters(&setParams);
+            setParams.NoWakeTolerance = 10000000LL; /* 1 s DRIPS coalescing tolerance */
+            (VOID)ExSetTimer(sleepTimer, timeout.QuadPart, 0LL, &setParams);
+            waitObjs[2] = sleepTimer;
+            armedTimer = sleepTimer;
             waitCount = 3U;
             waitTimeout = NULL;
         }
@@ -1443,8 +1465,8 @@ static VOID UkeWifiPollThreadMain(_In_ PVOID StartContext)
             waitTimeout,
             NULL
         );
-        if (waitCount == 3U) {
-            (VOID)ExCancelTimer(activeTimer, NULL);
+        if (armedTimer != NULL) {
+            (VOID)ExCancelTimer(armedTimer, NULL);
         }
         if (waitStatus == STATUS_WAIT_0) {
             /* Stop event. STATUS_TIMEOUT (0x102) is positive/success-severity
@@ -1456,6 +1478,9 @@ static VOID UkeWifiPollThreadMain(_In_ PVOID StartContext)
 
     if (activeTimer != NULL) {
         (VOID)ExDeleteTimer(activeTimer, TRUE, TRUE, NULL);
+    }
+    if (sleepTimer != NULL) {
+        (VOID)ExDeleteTimer(sleepTimer, TRUE, TRUE, NULL);
     }
     UkeWpssPollDereference(devCtx->Device);
 }
@@ -4764,6 +4789,72 @@ static VOID UkeWifiDrainPendingCmds(_In_ PUKE_WIFI_DEV_CTX DevCtx, BOOLEAN KeepT
     }
 }
 
+static const GUID kUkeWifiConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u, {0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u}
+};
+
+static VOID UkeWifiUpdatePowerRef(_In_ PUKE_WIFI_DEV_CTX Ctx, _In_ BOOLEAN WantHold)
+{
+    if (Ctx == NULL || Ctx->PowerRefLock == NULL) {
+        return;
+    }
+    WdfWaitLockAcquire(Ctx->PowerRefLock, NULL);
+    if (WantHold && !Ctx->PowerRefHeld) {
+        NTSTATUS st = WdfDeviceStopIdle(Ctx->Device, FALSE);
+        if (NT_SUCCESS(st)) {
+            Ctx->PowerRefHeld = TRUE;
+        }
+    } else if (!WantHold && Ctx->PowerRefHeld) {
+        Ctx->PowerRefHeld = FALSE;
+        WdfDeviceResumeIdle(Ctx->Device);
+    }
+    WdfWaitLockRelease(Ctx->PowerRefLock);
+}
+
+static NTSTATUS UkeWifiDisplayChanged(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+)
+{
+    PUKE_WIFI_DEV_CTX ctx = (PUKE_WIFI_DEV_CTX)Context;
+    LONG off;
+
+    UNREFERENCED_PARAMETER(SettingGuid);
+    if (ctx == NULL || Value == NULL || ValueLength < sizeof(ULONG)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    off = (*(const ULONG *)Value == 0U) ? 1L : 0L;
+    InterlockedExchange(&ctx->DisplayOff, off);
+    if (InterlockedCompareExchange(&ctx->Releasing, 0L, 0L) == 0L) {
+        UkeWifiUpdatePowerRef(ctx, off == 0L);
+    }
+    if (off == 0L) {
+        KeSetEvent(&ctx->PollWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID UkeWifiUnregisterDisplayState(_In_ PUKE_WIFI_DEV_CTX Ctx)
+{
+    PVOID reg = NULL;
+
+    if (Ctx == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    if (Ctx->PowerRefLock != NULL) {
+        WdfWaitLockAcquire(Ctx->PowerRefLock, NULL);
+        reg = Ctx->DisplayStateReg;
+        Ctx->DisplayStateReg = NULL;
+        WdfWaitLockRelease(Ctx->PowerRefLock);
+    }
+    if (reg != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(reg);
+    }
+    UkeWifiUpdatePowerRef(Ctx, FALSE);
+}
+
 static VOID NTAPI UkeWifiEvtDevCtxCleanup(_In_ WDFOBJECT DeviceObject)
 {
     PUKE_WIFI_DEV_CTX devCtx = UkeWifiGetDevCtx((WDFDEVICE)DeviceObject);
@@ -4773,6 +4864,7 @@ static VOID NTAPI UkeWifiEvtDevCtxCleanup(_In_ WDFOBJECT DeviceObject)
         return;
     }
 
+    UkeWifiUnregisterDisplayState(devCtx);
     UkeWpssWifiRegisterCallbacks(devCtx->Device, NULL, NULL, NULL, NULL);
     UkeWpssWifiRegisterLinkLostCallback(devCtx->Device, NULL);
     stopStatus = UkeWifiStopPollThread(devCtx);
@@ -4885,6 +4977,13 @@ extern "C" NTSTATUS UkeWifiOnDeviceCreated(_In_ WDFDEVICE Device)
         return status;
     }
 
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = Device;
+    status = WdfWaitLockCreate(&attrs, &devCtx->PowerRefLock);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     WIFI_DEVICE_CONFIG_INIT(
         &wifiCfg,
         WDI_VERSION_LATEST,
@@ -4937,6 +5036,19 @@ extern "C" NTSTATUS UkeWifiOnPrepareHardware(_In_ WDFDEVICE Device)
         InterlockedExchange(&devCtx->TaskAbortRequested, 0L);
         InterlockedExchange(&devCtx->Releasing, 0L);
         InterlockedExchange(&devCtx->ReleaseFailed, 0L);
+    }
+    if (devCtx != NULL && devCtx->DisplayStateReg == NULL) {
+        NTSTATUS regSt = PoRegisterPowerSettingCallback(
+            WdfDeviceWdmGetDeviceObject(Device),
+            &kUkeWifiConsoleDisplayState,
+            UkeWifiDisplayChanged,
+            devCtx,
+            &devCtx->DisplayStateReg
+        );
+        if (!NT_SUCCESS(regSt)) {
+            InterlockedExchange(&devCtx->DisplayOff, 0L);
+            UkeWifiUpdatePowerRef(devCtx, TRUE);
+        }
     }
     return UkeWifiRegisterCapabilities(Device);
 }
@@ -5012,7 +5124,8 @@ extern "C" NTSTATUS UkeWifiOnSelfManagedIoSuspend(_In_ WDFDEVICE Device)
     POWER_ACTION action = WdfDeviceGetSystemPowerAction(Device);
     UkeWifiDrainPendingCmds(ctx, TRUE);
     NTSTATUS status = STATUS_SUCCESS;
-    if (action == PowerActionHibernate && !ctx->Releasing && !ctx->D0Suspended) {
+    if ((action == PowerActionHibernate || action == PowerActionNone) &&
+        !ctx->Releasing && !ctx->D0Suspended) {
         status = UkeWifiPrepareHibernate(ctx);
     }
     UkeWpssRecord(Device, UkeLogHibernate, (ULONG)action, (ULONG)status);
@@ -5125,6 +5238,7 @@ extern "C" NTSTATUS UkeWifiOnReleaseHardware(_In_ WDFDEVICE Device)
     /* From this point the device is leaving service: no new boot may start,
      * and an in-flight F2B IOCTL must not clear the quiesce gate below. */
     InterlockedExchange(&devCtx->Releasing, 1L);
+    UkeWifiUnregisterDisplayState(devCtx);
 
     /*
      * 1. Quiesce the WDI command work item FIRST, bounded (10 s). The old

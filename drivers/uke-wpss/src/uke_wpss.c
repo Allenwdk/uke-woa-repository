@@ -5122,6 +5122,21 @@ static NTSTATUS UkeWpssEvtDeviceAdd(
         return status;
     }
 
+    /* Enable Modern Standby S0Idle D3 (PoFx-managed). A symmetric display-on
+     * power reference keeps WPSS in D0 while the screen is on; releasing it on
+     * display-off allows Disconnected Standby to power-gate QCA6750 to D3. */
+    {
+        WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS idle;
+        WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&idle, IdleCannotWakeFromS0);
+        idle.DxState = PowerDeviceD3;
+        idle.IdleTimeoutType = SystemManagedIdleTimeoutWithHint;
+        idle.IdleTimeout = 5000U;
+        status = WdfDeviceAssignS0IdleSettings(device, &idle);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
     /* Passive-level sequential IOCTL queue (METHOD_BUFFERED) for Gate F1/F2/F3 diagnostics */
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchSequential);
     queueCfg.EvtIoDeviceControl = UkeWpssEvtIoDeviceControl;
