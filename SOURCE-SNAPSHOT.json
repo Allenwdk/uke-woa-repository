@@ -991,8 +991,8 @@
     },
     {
       "path": "drivers/uke-hall/src/uke_hall.c",
-      "size": 54275,
-      "sha256": "4fdfe5a17b52a113cb265d373f365e9843d6e63a535782f79d9be865aed2d1d7"
+      "size": 60626,
+      "sha256": "8644c8ab17158f91cb473a5f2882fee935ca3afccad91bc47bbd7ddac3f7b727"
     },
     {
       "path": "drivers/uke-hall/src/uke_hall_proto.c",
@@ -1001,18 +1001,18 @@
     },
     {
       "path": "drivers/uke-hall/src/uke_hall_proto.h",
-      "size": 4774,
-      "sha256": "27b34cff282e5b79806831217e314658575bffcd57f0498f44086390e2c11deb"
+      "size": 5304,
+      "sha256": "5ac668b227fdb1153226eb3d6fcde34488256c8b4875d8cdfe16005e72088c67"
     },
     {
       "path": "drivers/uke-hall/tests/uke_hall_host_test.c",
-      "size": 10677,
-      "sha256": "6fec01371407e5ac0042fb52d6b51c9d16b44d4be4512e8408b8b23fe8216c8e"
+      "size": 13532,
+      "sha256": "9a4b7f9d3f4fc7c3e8a1bb30b370e4de325b27602f3c23280b1f13151ddcd184"
     },
     {
       "path": "drivers/uke-hall/uke_hall.inf",
       "size": 1282,
-      "sha256": "cfee8fc325321a3ff63014a23a306e9c7730e3a7e5b4f570587fd0e19589c158"
+      "sha256": "1090b474dba46ec12b969dad94a48138e56bc1731749deeacced53de8c11a4ec"
     },
     {
       "path": "drivers/uke-ir/README.md",

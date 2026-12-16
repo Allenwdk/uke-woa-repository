@@ -182,16 +182,73 @@ static void TestD0Polling(int *passCount, int *failCount)
     CHECK(UkeHallD0NeedsSample(1, 1, 0));  /* subsequent D0Entry queues a sample */
     CHECK(!UkeHallD0NeedsSample(1, 0, 0)); /* do not restart a disabled timer */
     CHECK(UkeHallD0NeedsSample(1, 0, 1));  /* preserve unreported initial sample */
-    CHECK(UkeHallPollDelay(1, 1, 1, 0, 1) == 2000U); /* off, stable open */
-    CHECK(UkeHallPollDelay(1, 1, 1, 1, 1) == 100U);  /* first close sample */
-    CHECK(UkeHallPollDelay(1, 1, 0, 0, 1) == 100U);  /* display resumed */
-    CHECK(UkeHallPollDelay(0, 1, 1, 0, 1) == 0U);    /* stopped with lid open */
-    CHECK(UkeHallPollDelay(1, 1, 0, 0, 0) == 100U); /* initial D0 */
-    CHECK(UkeHallPollDelay(1, 1, 1, 0, 0) == 500U); /* connected standby in D0 */
-    CHECK(UkeHallPollDelay(1, 1, 1, 1, 0) == 100U); /* confirm lid change promptly */
-    CHECK(UkeHallPollDelay(0, 1, 1, 0, 0) == 0U);   /* D0Exit */
-    CHECK(UkeHallPollDelay(1, 1, 1, 0, 0) == 500U); /* resumed D0 */
-    CHECK(UkeHallPollDelay(1, 0, 0, 0, 0) == 0U);   /* diagnostic timer disable */
+
+    /* Firmware without a wake interrupt retains the original cadence. */
+    CHECK(UkeHallPollDelay(1, 1, 1, 0, 1, 0) == 2000U); /* off, stable open */
+    CHECK(UkeHallPollDelay(1, 1, 1, 1, 1, 0) == 100U);  /* first close sample */
+    CHECK(UkeHallPollDelay(1, 1, 0, 0, 1, 0) == 100U);  /* display resumed */
+    CHECK(UkeHallPollDelay(0, 1, 1, 0, 1, 0) == 0U);    /* stopped with lid open */
+    CHECK(UkeHallPollDelay(1, 1, 0, 0, 0, 0) == 100U);  /* initial D0 */
+    CHECK(UkeHallPollDelay(1, 1, 1, 0, 0, 0) == 500U);  /* off, stable closed */
+    CHECK(UkeHallPollDelay(1, 1, 1, 1, 0, 0) == 100U);  /* confirm lid change promptly */
+    CHECK(UkeHallPollDelay(0, 1, 1, 0, 0, 0) == 0U);    /* D0Exit */
+    CHECK(UkeHallPollDelay(1, 1, 1, 0, 0, 0) == 500U);  /* resumed D0 */
+    CHECK(UkeHallPollDelay(1, 0, 0, 0, 0, 0) == 0U);    /* diagnostic timer disable */
+}
+
+static void TestWakePolling(int *passCount, int *failCount)
+{
+    int stableInitialized;
+    const int hasWakeIrq = 1;
+
+    CHECK(UkeHallPollDelay(1, 1, 1, 0, 1, 1) == 0U);   /* stable open */
+    CHECK(UkeHallPollDelay(1, 1, 1, 0, 0, 1) == 0U);   /* stable closed */
+    CHECK(UkeHallPollDelay(1, 1, 1, 1, 1, 1) == 100U); /* closing */
+    CHECK(UkeHallPollDelay(1, 1, 1, 1, 0, 1) == 100U); /* opening */
+    CHECK(UkeHallPollDelay(1, 1, 0, 0, 1, 1) == 100U); /* display on */
+    CHECK(UkeHallPollDelay(1, 1, 0, 1, 0, 1) == 100U);
+    CHECK(UkeHallPollDelay(0, 1, 1, 1, 0, 1) == 0U);   /* D0Exit during debounce */
+    CHECK(UkeHallPollDelay(1, 0, 1, 1, 1, 1) == 0U);   /* timer disabled */
+
+    /* A missing or failed sample disqualifies both the old lid state and IRQ-only idle. */
+    stableInitialized = UkeHallHasValidLidSample(0, 0U, 1);
+    CHECK(!stableInitialized);
+    CHECK(UkeHallPollDelay(1, 1, 1, 0, 0, hasWakeIrq && stableInitialized) == 500U);
+    CHECK(!UkeHallHasValidLidSample(1, 0U, 0));
+    stableInitialized = UkeHallHasValidLidSample(1, 1U, 1);
+    CHECK(!stableInitialized);
+    CHECK(UkeHallPollDelay(1, 1, 1, 0, stableInitialized, hasWakeIrq && stableInitialized) == 500U);
+    stableInitialized = UkeHallHasValidLidSample(1, 0U, 1);
+    CHECK(stableInitialized);
+    CHECK(UkeHallPollDelay(1, 1, 1, 0, stableInitialized, hasWakeIrq && stableInitialized) == 0U);
+}
+
+static void TestInlineDebounce(int *passCount, int *failCount)
+{
+    UKE_HALL_DEBOUNCE db = {0};
+
+    CHECK(!UkeHallShouldConfirmInline(0, 0, 0));
+    CHECK(!UkeHallShouldConfirmInline(0, 0, 1));
+    CHECK(!UkeHallShouldConfirmInline(1, 0, 0));
+    CHECK(UkeHallShouldConfirmInline(1, 0, 1));
+    CHECK(!UkeHallShouldConfirmInline(0, 1, 0));
+    CHECK(UkeHallShouldConfirmInline(0, 1, 1));
+    CHECK(!UkeHallShouldConfirmInline(1, 1, 0));
+    CHECK(UkeHallShouldConfirmInline(1, 1, 1));
+
+    CHECK(UkeHallClampInlineDebounceMs(0U) == 1U);
+    CHECK(UkeHallClampInlineDebounceMs(1U) == 1U);
+    CHECK(UkeHallClampInlineDebounceMs(UKE_HALL_DEFAULT_DEBOUNCE_MS) == 15U);
+    CHECK(UkeHallClampInlineDebounceMs(50U) == 50U);
+    CHECK(UkeHallClampInlineDebounceMs(51U) == 50U);
+    CHECK(UkeHallClampInlineDebounceMs(UINT32_MAX) == 50U);
+
+    /* A single rising edge on GPIO 99 must suffice to confirm lid-open. */
+    CHECK(!UkeHallDebounceSample(&db, 0x02U, 0x03U, UKE_HALL_STABLE_SAMPLES));
+    CHECK(UkeHallShouldConfirmInline(1, 1, db.HasCandidate));
+    CHECK(UkeHallDebounceSample(&db, 0x02U, 0x03U, UKE_HALL_STABLE_SAMPLES));
+    CHECK(!UkeHallShouldConfirmInline(1, 1, db.HasCandidate));
+    CHECK(UkeHallPollDelay(1, 1, 1, db.HasCandidate, 1, 1) == 0U);
 }
 
 int main(void)
@@ -203,8 +260,9 @@ int main(void)
     TestPolarityAndCombinations(&passCount, &failCount);
     TestTransitionsSleepAndReports(&passCount, &failCount);
     TestNativeLidAndDebounce(&passCount, &failCount);
-
     TestD0Polling(&passCount, &failCount);
+    TestWakePolling(&passCount, &failCount);
+    TestInlineDebounce(&passCount, &failCount);
 
     if (failCount != 0) {
         printf("UKE_HALL_HOST_TEST=FAIL (pass=%d fail=%d)\n", passCount, failCount);

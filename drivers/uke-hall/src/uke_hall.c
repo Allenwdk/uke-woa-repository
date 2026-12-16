@@ -73,7 +73,7 @@ typedef struct _UKE_HALL_CTX {
     WDFTIMER        DebounceTimer;
     PVOID           DisplayStateRegistration;
     volatile LONG   DisplayOff;
-    BOOLEAN         PollInitialized;
+    volatile LONG   PollInitialized;
     WDFWORKITEM     SampleWorkItem;
     VHFHANDLE       VhfHandle;
     BOOLEAN         VhfStarted;
@@ -85,8 +85,11 @@ typedef struct _UKE_HALL_CTX {
     LARGE_INTEGER   GpioIoConnId[UKE_HALL_MAX_GPIO_IO];
     WDFIOTARGET     GpioIoTarget[UKE_HALL_MAX_GPIO_IO];
 
-    ULONG           GpioIntCount;
+    ULONG           GpioIntCount; /* Successfully created interrupts for this resource assignment. */
     WDFINTERRUPT    Interrupts[UKE_HALL_MAX_GPIO_INT];
+    BOOLEAN         WakeIrqConnected;
+    BOOLEAN         WakeIrqHint;
+    volatile LONG   WakeIrqPending;
 
     ULONG           DebounceMs;
     ULONG           DiagMask;
@@ -131,6 +134,9 @@ typedef struct _UKE_HALL_CTX {
 } UKE_HALL_CTX, *PUKE_HALL_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_HALL_CTX, UkeHallGetCtx);
+
+static EVT_WDF_INTERRUPT_ISR EvtHallInterruptIsr;
+static EVT_WDF_INTERRUPT_DPC EvtHallInterruptDpc;
 
 static WCHAR g_UkeHallSvcPathBuf[UKE_HALL_REG_MAX_CHARS + 1U];
 static UNICODE_STRING g_UkeHallSvcPath = { 0, 0, NULL };
@@ -814,8 +820,8 @@ static VOID UkeHallFlushTelemetrySnap(_In_ const UKE_HALL_TELEM_SNAP *Snap)
  * previous boot's persisted sample. Serialized by SampleInFlight or StopPoll. */
 static VOID UkeHallPublishLive(_In_ PUKE_HALL_CTX Ctx, _In_ ULONG Mode)
 {
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"Live");
-    UNICODE_STRING value = RTL_CONSTANT_STRING(L"HallTabletMode");
+    UNICODE_STRING name;
+    UNICODE_STRING value;
     HANDLE parent, live;
     OBJECT_ATTRIBUTES oa;
     NTSTATUS status;
@@ -824,10 +830,12 @@ static VOID UkeHallPublishLive(_In_ PUKE_HALL_CTX Ctx, _In_ ULONG Mode)
         !NT_SUCCESS(UkeHallOpenParametersKey(KEY_CREATE_SUB_KEY, &parent))) {
         return;
     }
+    RtlInitUnicodeString(&name, L"Live");
     InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, parent, NULL);
     status = ZwCreateKey(&live, KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, NULL);
     ZwClose(parent);
     if (NT_SUCCESS(status)) {
+        RtlInitUnicodeString(&value, L"HallTabletMode");
         status = ZwSetValueKey(live, &value, 0, REG_DWORD, &Mode, sizeof(Mode));
         if (NT_SUCCESS(status)) {
             Ctx->LivePublished = Mode + 1U;
@@ -836,7 +844,10 @@ static VOID UkeHallPublishLive(_In_ PUKE_HALL_CTX Ctx, _In_ ULONG Mode)
     }
 }
 
-static VOID UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
+/* SampleInFlight serializes readers of the GPIO targets. Only hold StateLock
+ * while committing the sample and capturing the debounce decision so display
+ * notifications need not wait for GPIO, VHF, or registry I/O. */
+static BOOLEAN UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
 {
     UKE_HALL_STATE nextState;
     UKE_HALL_STATE prevState;
@@ -849,6 +860,7 @@ static VOID UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
     BOOLEAN isInitial = FALSE;
     BOOLEAN doFlush = FALSE;
     BOOLEAN deliverLidEvent = FALSE;
+    BOOLEAN hasCandidate;
     ULONG lidEventMask = 0U;
     int changed = 0;
     int lidChanged = 0;
@@ -856,16 +868,18 @@ static VOID UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
 
     RtlZeroMemory(&telem, sizeof(telem));
 
-    if (Ctx->StateLock != NULL) {
-        WdfWaitLockAcquire(Ctx->StateLock, NULL);
-    }
-
     irqSnap = (ULONG)InterlockedCompareExchange(&Ctx->IrqCount, 0, 0);
     capsSnap = (ULONG)InterlockedCompareExchange(&Ctx->SysBtnCapsCount, 0, 0);
     compSnap = (ULONG)InterlockedCompareExchange(&Ctx->SysBtnEventCompCount, 0, 0);
     status = UkeHallSampleHardware(Ctx, &nextState);
+
+    WdfWaitLockAcquire(Ctx->StateLock, NULL);
     if (!NT_SUCCESS(status)) {
         isInitial = !Ctx->InitialSampled;
+        if (Ctx->LiveFailures < 4U) Ctx->LiveFailures++;
+        hasCandidate = Ctx->DebounceFilter.HasCandidate != 0U;
+        WdfWaitLockRelease(Ctx->StateLock);
+
         if ((Ctx->DiagMask & UKE_HALL_DIAG_SKIP_TELEM) == 0U) {
             telem.IsInitial = isInitial;
             telem.ReadStatus = status;
@@ -889,15 +903,11 @@ static VOID UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
             telem.TableExitCount = Ctx->TableExitCount;
             doFlush = TRUE;
         }
-        if (Ctx->StateLock != NULL) {
-            WdfWaitLockRelease(Ctx->StateLock);
-        }
-        if (Ctx->LiveFailures < 4U) Ctx->LiveFailures++;
         if (Ctx->LiveFailures >= 4U) UkeHallPublishLive(Ctx, 2U);
         if (doFlush) {
             UkeHallFlushTelemetrySnap(&telem);
         }
-        return;
+        return hasCandidate;
     }
 
     prevState = Ctx->CurrentState;
@@ -921,6 +931,9 @@ static VOID UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
         Ctx->CurrentState = nextState;
     }
 
+    Ctx->LiveFailures = 0U;
+    hasCandidate = Ctx->DebounceFilter.HasCandidate != 0U;
+    WdfWaitLockRelease(Ctx->StateLock);
     UkeHallUpdateSnapshot(Ctx);
 
     if ((changed || ForceEmit) &&
@@ -995,11 +1008,6 @@ static VOID UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
         doFlush = TRUE;
     }
 
-    if (Ctx->StateLock != NULL) {
-        WdfWaitLockRelease(Ctx->StateLock);
-    }
-
-    Ctx->LiveFailures = 0U;
     UkeHallPublishLive(Ctx, Ctx->CurrentState.TableValid ? (ULONG)Ctx->CurrentState.TabletMode : 2U);
 
     /* Complete pending IOCTL_GET_SYS_BUTTON_EVENT IRPs outside StateLock. */
@@ -1028,39 +1036,51 @@ static VOID UkeHallProcessSample(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN ForceEmit)
             UkeHallRecordStepEx(0x29U, telem.ReportCount);
         }
     }
+    return hasCandidate;
 }
 
-static VOID UkeHallArmPoll(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN Initial)
+/* StateLock serializes timer changes with sample commits and D0 teardown. */
+static VOID UkeHallArmPollLocked(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN Initial)
 {
+    int stableInitialized = UkeHallHasValidLidSample(Ctx->InitialSampled, Ctx->LiveFailures,
+                                                    Ctx->CurrentState.LidValid);
     ULONG delay = UkeHallPollDelay(
         InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) != 0,
         (Ctx->DiagMask & UKE_HALL_DIAG_SKIP_TIMER) == 0U && Ctx->DebounceTimer != NULL,
         InterlockedCompareExchange(&Ctx->DisplayOff, 0, 0) != 0,
         Ctx->DebounceFilter.HasCandidate != 0U,
-        Ctx->InitialSampled && Ctx->LiveFailures == 0U &&
-        Ctx->CurrentState.LidValid && !Ctx->CurrentState.LidClosed);
+        stableInitialized && !Ctx->CurrentState.LidClosed,
+        stableInitialized && Ctx->WakeIrqConnected);
 
     if (delay != 0U) {
         (void)WdfTimerStart(Ctx->DebounceTimer,
                            WDF_REL_TIMEOUT_IN_MS(Initial ? UKE_HALL_INIT_DELAY_MS : delay));
+    } else if (Ctx->DebounceTimer != NULL) {
+        /* An IRQ or display-off notification can precede an armed poll. */
+        (void)WdfTimerStop(Ctx->DebounceTimer, FALSE);
     }
+}
+
+static VOID UkeHallArmPoll(_In_ PUKE_HALL_CTX Ctx, _In_ BOOLEAN Initial)
+{
+    WdfWaitLockAcquire(Ctx->StateLock, NULL);
+    UkeHallArmPollLocked(Ctx, Initial);
+    WdfWaitLockRelease(Ctx->StateLock);
 }
 
 static VOID UkeHallStopPoll(_In_ PUKE_HALL_CTX Ctx)
 {
     InterlockedExchange(&Ctx->DeviceReady, 0);
+    WdfWaitLockAcquire(Ctx->StateLock, NULL);
     if (Ctx->DebounceTimer != NULL) {
         (void)WdfTimerStop(Ctx->DebounceTimer, TRUE);
     }
+    WdfWaitLockRelease(Ctx->StateLock);
     if (Ctx->SampleWorkItem != NULL) {
         WdfWorkItemFlush(Ctx->SampleWorkItem);
     }
     UkeHallPublishLive(Ctx, 2U);
     Ctx->LivePublished = 0U;
-    /* A running worker may have read DeviceReady just before it was cleared. */
-    if (Ctx->DebounceTimer != NULL) {
-        (void)WdfTimerStop(Ctx->DebounceTimer, TRUE);
-    }
 }
 
 static NTSTATUS EvtHallDisplayState(_In_ LPCGUID Setting,
@@ -1072,21 +1092,62 @@ static NTSTATUS EvtHallDisplayState(_In_ LPCGUID Setting,
     UNREFERENCED_PARAMETER(Setting);
     if (ctx != NULL && Value != NULL && Length == sizeof(ULONG)) {
         ULONG state;
+        LONG displayOff;
         RtlCopyMemory(&state, Value, sizeof(state));
         if (state > 2U) return STATUS_INVALID_PARAMETER;
-        if (InterlockedExchange(&ctx->DisplayOff, state == 0U) && state != 0U &&
-            ctx->DeviceReady && ctx->PollInitialized && ctx->SampleWorkItem != NULL &&
+        displayOff = (state == 0U);
+        WdfWaitLockAcquire(ctx->StateLock, NULL);
+        if (InterlockedExchange(&ctx->DisplayOff, displayOff) != displayOff &&
+            InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
+            InterlockedCompareExchange(&ctx->PollInitialized, 0, 0) != 0 &&
             (ctx->DiagMask & UKE_HALL_DIAG_SKIP_TIMER) == 0U) {
-            WdfWorkItemEnqueue(ctx->SampleWorkItem);
+            if (!displayOff) {
+                WdfWorkItemEnqueue(ctx->SampleWorkItem);
+            } else if (ctx->WakeIrqConnected) {
+                UkeHallArmPollLocked(ctx, FALSE);
+            }
         }
+        WdfWaitLockRelease(ctx->StateLock);
     }
     return STATUS_SUCCESS;
+}
+
+static BOOLEAN EvtHallInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageId)
+{
+    PUKE_HALL_CTX ctx = UkeHallGetCtx(WdfInterruptGetDevice(Interrupt));
+    ULONG i;
+    UNREFERENCED_PARAMETER(MessageId);
+
+    /* The exclusive PDC edge is acknowledged by the interrupt controller. */
+    InterlockedIncrement(&ctx->IrqCount);
+    for (i = 0U; i < ctx->GpioIntCount; ++i) {
+        if (ctx->Interrupts[i] == Interrupt) {
+            InterlockedIncrement(&ctx->SlotIrqCount[i]);
+            break;
+        }
+    }
+    (void)WdfInterruptQueueDpcForIsr(Interrupt);
+    return TRUE;
+}
+
+static VOID EvtHallInterruptDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
+{
+    PUKE_HALL_CTX ctx = UkeHallGetCtx(WdfInterruptGetDevice(Interrupt));
+    UNREFERENCED_PARAMETER(AssociatedObject);
+
+    InterlockedExchange(&ctx->WakeIrqPending, 1);
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 && ctx->SampleWorkItem != NULL) {
+        WdfWorkItemEnqueue(ctx->SampleWorkItem);
+    }
 }
 
 static VOID EvtSampleWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_HALL_CTX ctx = UkeHallGetCtx(WdfWorkItemGetParentObject(WorkItem));
     BOOLEAN forceEmit;
+    BOOLEAN wakeTriggered;
+    BOOLEAN hasCandidate;
+    ULONG retries;
 
     if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
         return;
@@ -1095,15 +1156,38 @@ static VOID EvtSampleWorkItem(_In_ WDFWORKITEM WorkItem)
         return;
     }
 
+    wakeTriggered = InterlockedExchange(&ctx->WakeIrqPending, 0) != 0;
     forceEmit = (InterlockedExchange(&ctx->InitialForceEmitPending, 0) != 0) ? TRUE : FALSE;
     if (forceEmit) {
         UkeHallRecordStepEx(UKE_HALL_STEP_WORK_ENTER, 1U);
     }
-    UkeHallProcessSample(ctx, forceEmit);
+    hasCandidate = UkeHallProcessSample(ctx, forceEmit);
 
+    /* DRIPS can defer the non-wake timer indefinitely. Confirm a candidate
+     * in this PASSIVE_LEVEL worker without holding StateLock across sleep. */
+    for (retries = 0U; retries < UKE_HALL_INLINE_CONFIRM_MAX_RETRIES; ++retries) {
+        LARGE_INTEGER interval;
+        if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0 ||
+            !UkeHallShouldConfirmInline(wakeTriggered,
+                                        InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) != 0,
+                                        hasCandidate)) {
+            break;
+        }
+        interval.QuadPart = WDF_REL_TIMEOUT_IN_MS(UkeHallClampInlineDebounceMs(ctx->DebounceMs));
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+            break;
+        }
+        hasCandidate = UkeHallProcessSample(ctx, FALSE);
+    }
+
+    /* A concurrent callback may have returned while SampleInFlight was set.
+     * Release ownership before checking for an edge that still needs a sample. */
     InterlockedExchange(&ctx->SampleInFlight, 0);
-
-    /* Re-arm one-shot polling timer cleanly after sample completion so ticks never pile up. */
+    if (InterlockedCompareExchange(&ctx->WakeIrqPending, 0, 0) != 0 &&
+        InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
+        WdfWorkItemEnqueue(ctx->SampleWorkItem);
+    }
     UkeHallArmPoll(ctx, FALSE);
 }
 
@@ -1200,6 +1284,15 @@ static VOID EvtVhfNoOpSuccess(
     (void)VhfAsyncOperationComplete(VhfOperationHandle, STATUS_SUCCESS);
 }
 
+static VOID UkeHallPublishResources(_In_ PUKE_HALL_CTX Ctx)
+{
+    UkeHallUpdateSnapshot(Ctx);
+    UkeHallWriteParamDword(L"HallGpioIoCount", Ctx->GpioIoCount);
+    UkeHallWriteParamDword(L"HallGpioIntCount", Ctx->GpioIntCount);
+    UkeHallWriteParamDword(L"HallWakeIrqConnected", Ctx->WakeIrqConnected);
+    UkeHallWriteParamDword(L"HallWakeIrqHint", Ctx->WakeIrqHint);
+}
+
 static NTSTATUS EvtDevicePrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
@@ -1213,12 +1306,14 @@ static NTSTATUS EvtDevicePrepareHardware(
 
     UkeHallRecordStep(UKE_HALL_STEP_PREPARE_HW);
     UkeHallLoadConfig(ctx);
-    UNREFERENCED_PARAMETER(ResourcesRaw);
-    ctx->GpioIoCount = 0U;
-    ctx->GpioIntCount = 0U;
+    NT_ASSERT(ctx->GpioIntCount == 0U && ctx->GpioIoCount == 0U);
 
     for (i = 0U; i < count; ++i) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (desc == NULL) {
+            UkeHallRecordFailure(UKE_HALL_STEP_PREPARE_HW, STATUS_DEVICE_CONFIGURATION_ERROR);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
         if (desc->Type == CmResourceTypeConnection &&
             desc->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_GPIO &&
             desc->u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_GPIO_IO &&
@@ -1226,19 +1321,40 @@ static NTSTATUS EvtDevicePrepareHardware(
             ctx->GpioIoConnId[ctx->GpioIoCount].LowPart = desc->u.Connection.IdLowPart;
             ctx->GpioIoConnId[ctx->GpioIoCount].HighPart = desc->u.Connection.IdHighPart;
             ctx->GpioIoCount++;
-        } else if (desc->Type == CmResourceTypeInterrupt &&
-                   ctx->GpioIntCount < UKE_HALL_MAX_GPIO_INT) {
-            /*
-             * On SM7675 (uke), GPIO 99/100 interrupts are routed to ADSP (smp2p mi_hall_lid /
-             * mi_hall_table). Do not call WdfInterruptCreate here so uke_gpio never reprograms
-             * TLMM INTR_CFG/INTR_TARGET away from ADSP; poll GpioIo {99, 100} cleanly instead.
-             */
+        } else if (desc->Type == CmResourceTypeInterrupt) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR rawDesc = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
+            WDF_INTERRUPT_CONFIG irqCfg;
+
+            /* HAL0 exposes GPIO 99 via a dedicated PDC/GIC SPI (GSIV 0x5F).
+             * GpioIo remains read-only. Older firmware omits the SPI. */
+            if (rawDesc == NULL || rawDesc->Type != CmResourceTypeInterrupt ||
+                ctx->GpioIntCount >= UKE_HALL_MAX_GPIO_INT ||
+                (rawDesc->Flags & (CM_RESOURCE_INTERRUPT_LATCHED | CM_RESOURCE_INTERRUPT_MESSAGE)) !=
+                    CM_RESOURCE_INTERRUPT_LATCHED ||
+                (rawDesc->ShareDisposition != CmResourceShareDeviceExclusive &&
+                 rawDesc->ShareDisposition != CmResourceShareDriverExclusive)) {
+                UkeHallRecordFailure(UKE_HALL_STEP_PREPARE_HW, STATUS_DEVICE_CONFIGURATION_ERROR);
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+
+            /* The hall device stays in D0 during S0 idle. Use its active
+             * DIRQL interrupt and defer all GPIO I/O to the sample worker. */
+            WDF_INTERRUPT_CONFIG_INIT(&irqCfg, EvtHallInterruptIsr, EvtHallInterruptDpc);
+            irqCfg.InterruptRaw = rawDesc;
+            irqCfg.InterruptTranslated = desc;
+            status = WdfInterruptCreate(Device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES,
+                                        &ctx->Interrupts[ctx->GpioIntCount]);
+            if (!NT_SUCCESS(status)) {
+                UkeHallRecordFailure(UKE_HALL_STEP_PREPARE_HW, status);
+                return status;
+            }
             ctx->GpioIntCount++;
+            ctx->WakeIrqConnected = TRUE;
+            if ((rawDesc->Flags & CM_RESOURCE_INTERRUPT_WAKE_HINT) != 0U) {
+                ctx->WakeIrqHint = TRUE;
+            }
         }
     }
-
-    UkeHallWriteParamDword(L"HallGpioIoCount", ctx->GpioIoCount);
-    UkeHallWriteParamDword(L"HallGpioIntCount", ctx->GpioIntCount);
 
     if (ctx->GpioIoCount == 0U) {
         UkeHallRecordFailure(UKE_HALL_STEP_PREPARE_HW, STATUS_DEVICE_CONFIGURATION_ERROR);
@@ -1285,7 +1401,7 @@ static NTSTATUS EvtDevicePrepareHardware(
         UkeHallWriteParamDword(L"HallDisplayRegStatus", (ULONG)regStatus);
     }
 
-    UkeHallUpdateSnapshot(ctx);
+    UkeHallPublishResources(ctx);
     UkeHallRecordStep(UKE_HALL_STEP_PREPARE_HW_OK);
     return STATUS_SUCCESS;
 }
@@ -1304,7 +1420,22 @@ static NTSTATUS EvtDeviceReleaseHardware(
     }
     InterlockedExchange(&ctx->DisplayOff, 0);
     UkeHallStopPoll(ctx);
+    InterlockedExchange(&ctx->WakeIrqPending, 0);
     UkeHallCloseTargets(ctx);
+
+    /* KMDF deletes PrepareHardware interrupts after ReleaseHardware returns.
+     * Drop the handles so a rebalance uses only the newly assigned resources. */
+    RtlZeroMemory(ctx->Interrupts, sizeof(ctx->Interrupts));
+    ctx->GpioIntCount = 0U;
+    ctx->WakeIrqConnected = FALSE;
+    ctx->WakeIrqHint = FALSE;
+    ctx->GpioIoCount = 0U;
+    ctx->InitialSampled = FALSE;
+    ctx->InitialRaw = 0U;
+    ctx->LiveFailures = 0U;
+    RtlZeroMemory(&ctx->CurrentState, sizeof(ctx->CurrentState));
+    RtlZeroMemory(&ctx->DebounceFilter, sizeof(ctx->DebounceFilter));
+    UkeHallPublishResources(ctx);
     return STATUS_SUCCESS;
 }
 
@@ -1341,8 +1472,9 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     /* SelfManagedIoInit owns the first start. On later D0 entries, sample
      * immediately to observe a lid transition that happened while stopped. */
     if (ctx->SampleWorkItem != NULL &&
-        UkeHallD0NeedsSample(ctx->PollInitialized, (ctx->DiagMask & UKE_HALL_DIAG_SKIP_TIMER) == 0U,
-                           InterlockedCompareExchange(&ctx->InitialForceEmitPending, 0, 0) != 0)) {
+        UkeHallD0NeedsSample(InterlockedCompareExchange(&ctx->PollInitialized, 0, 0) != 0,
+                            (ctx->DiagMask & UKE_HALL_DIAG_SKIP_TIMER) == 0U,
+                            InterlockedCompareExchange(&ctx->InitialForceEmitPending, 0, 0) != 0)) {
         WdfWorkItemEnqueue(ctx->SampleWorkItem);
     }
     UkeHallRecordStep(UKE_HALL_STEP_D0_ENTRY_OK);
@@ -1355,6 +1487,7 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     UNREFERENCED_PARAMETER(TargetState);
 
     UkeHallStopPoll(ctx);
+    InterlockedExchange(&ctx->WakeIrqPending, 0);
     RtlZeroMemory(&ctx->DebounceFilter, sizeof(ctx->DebounceFilter));
     return STATUS_SUCCESS;
 }
@@ -1366,7 +1499,7 @@ static NTSTATUS EvtDeviceSelfManagedIoInit(_In_ WDFDEVICE Device)
     UkeHallWriteParamDword(L"FailStep", 0);
     UkeHallWriteParamDword(L"LastError", 0);
     UkeHallRecordStep(UKE_HALL_STEP_SELF_MANAGED_OK);
-    ctx->PollInitialized = TRUE;
+    InterlockedExchange(&ctx->PollInitialized, 1);
 
     /*
      * Defer first GPIO {99, 100} sample via one-shot timer (200 ms) so PnP start and
