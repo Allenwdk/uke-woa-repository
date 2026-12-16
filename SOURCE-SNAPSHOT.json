@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-16T03:51:29",
+  "generated_at": "2026-12-16T12:31:18",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 426,
@@ -506,38 +506,38 @@
     },
     {
       "path": "drivers/uke-battery/src/uke_batt_glink.c",
-      "size": 32983,
-      "sha256": "a612e2cb0d12c274a02c901e756b8c00b15e83a605265583441204533858b60f"
+      "size": 33552,
+      "sha256": "4f0fccaafbe5063168a24a7dcd99e5a3adfcf3d4c5206aeab945537f39f1d873"
     },
     {
       "path": "drivers/uke-battery/src/uke_batt_glink.h",
-      "size": 19624,
-      "sha256": "775283055dc376bac8c12007971afef58e5ca0571aca7e456202e572d6262c67"
+      "size": 20085,
+      "sha256": "23b40c7007693f0aa72c4e19115871446d76e97fb91cca92d1e5b90304fd975d"
     },
     {
       "path": "drivers/uke-battery/src/uke_battery.c",
-      "size": 115580,
-      "sha256": "20eeb4d9b6200f73bf4ae93648e90fb7547150311bbe25bfcd8929d5bfa6d42e"
+      "size": 118209,
+      "sha256": "71202b3e82387ada98027cd4fed099ff6b8db2af41ff9d5fa6a4e6b9b70180c3"
     },
     {
       "path": "drivers/uke-battery/src/uke_battery_hw.c",
-      "size": 19368,
-      "sha256": "daaffe8786529841a226f7432768e9d97041381bf12288f560f7bf3bde581a80"
+      "size": 20308,
+      "sha256": "24725c497a4fa0519ab37043318c9701023df747d8af6ffaf4a50ed8d2f29934"
     },
     {
       "path": "drivers/uke-battery/src/uke_battery_hw.h",
-      "size": 8052,
-      "sha256": "68f543be5fb8264515c1a50d73d5b7e765044b5c086b8e5d16c34a0f35ecc53d"
+      "size": 8364,
+      "sha256": "b9a329254fc238c3ba31753e76053c770974b4029e20c251973933e68c66ee52"
     },
     {
       "path": "drivers/uke-battery/tests/uke_battery_host_test.c",
-      "size": 50975,
-      "sha256": "afca7f711f606d308950096eb66bdd1a314edca6b616fffd76dfbcf56e256756"
+      "size": 59172,
+      "sha256": "073c953f6298c10da06d0cd581f1dae1244e8a94b6782eaae6d1c40e9564b152"
     },
     {
       "path": "drivers/uke-battery/uke_battery.inf",
       "size": 1354,
-      "sha256": "e3f209796e4ef3647f5f2a24b5aa81aa0608a1383191e5b4559fc89844082461"
+      "sha256": "c6da0c81318950dcd2238f1eb66c14bff0642403d0e59961a7acc92bdba3cac3"
     },
     {
       "path": "drivers/uke-bt/README.md",
