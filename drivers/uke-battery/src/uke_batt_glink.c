@@ -56,6 +56,23 @@ uke_u32 UkePmicRxConsumesSlot(UKE_PMIC_RX_ROUTE route)
     return route == UKE_PMIC_RX_UNRELATED;
 }
 
+uke_u32 UkePmicFgKickIntervalMs(uke_u32 displayOff, uke_u32 socPct)
+{
+    return displayOff == 0U || socPct <= UKE_PMIC_FG_KICK_LOW_SOC_PCT
+        ? UKE_PMIC_FG_KICK_ACTIVE_MS : UKE_PMIC_FG_KICK_IDLE_MS;
+}
+
+int UkePmicShouldKickFgMonitor(
+    uke_u32 usbOnline, uke_u32 usbValid, uke_u64 nowMs, uke_u64 lastKickMs,
+    uke_u32 displayOff, uke_u32 socPct)
+{
+    if (usbValid != 0U && usbOnline != 0U) {
+        return 0;
+    }
+    return lastKickMs == 0ULL || nowMs < lastKickMs ||
+        nowMs - lastKickMs >= (uke_u64)UkePmicFgKickIntervalMs(displayOff, socPct);
+}
+
 void UkePmicDelayNextProbe(UKE_PMIC_PROBE_BACKOFF *backoff, uke_u64 nowMs)
 {
     if (backoff->DelayMs == 0U) {

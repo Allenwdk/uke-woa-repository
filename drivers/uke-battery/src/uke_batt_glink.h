@@ -137,6 +137,7 @@ extern "C" {
 #define UKE_PMIC_XM_PROP_SHUTDOWN_DELAY     0x6EU   /* OEM ADSP shutdown-delay state */
 #define UKE_PMIC_XM_PROP_THERMAL_REMOVE     0x70U
 #define UKE_PMIC_XM_PROP_BATT_TEMP          0x73U   /* 0.1 C */
+#define UKE_PMIC_XM_PROP_FB_BLANK           0x74U   /* 0 = screen ON (unblank), 1 = screen OFF (blank) */
 #define UKE_PMIC_XM_PROP_FG1_FASTCHARGE     0xBBU   /* FFC high-voltage fast-charge active */
 #define UKE_PMIC_XM_PROP_FG1_RSOC           0xC2U   /* raw fuel-gauge RSOC (0.01%) */
 
@@ -212,6 +213,15 @@ extern "C" {
 #define UKE_PMIC_CAPACITY_GRACE_ROUNDS 3U
 #define UKE_PMIC_CAPACITY_GRACE_MS     15000U
 #define UKE_SOC_AGE_UNKNOWN            0xFFFFFFFFU
+
+#define UKE_PMIC_FG_KICK_ACTIVE_MS     10000U
+#define UKE_PMIC_FG_KICK_IDLE_MS       30000U
+#define UKE_PMIC_FG_KICK_LOW_SOC_PCT   10U
+
+uke_u32 UkePmicFgKickIntervalMs(uke_u32 displayOff, uke_u32 socPct);
+int UkePmicShouldKickFgMonitor(
+    uke_u32 usbOnline, uke_u32 usbValid, uke_u64 nowMs, uke_u64 lastKickMs,
+    uke_u32 displayOff, uke_u32 socPct);
 
 typedef struct _UKE_PMIC_PROBE_BACKOFF {
     uke_u64 ProbeAfterMs;

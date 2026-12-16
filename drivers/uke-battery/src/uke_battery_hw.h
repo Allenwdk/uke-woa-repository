@@ -74,6 +74,8 @@ typedef int64_t  uke_i64;
 #define UKE_BATT_CRITICAL                   0x00000008U
 
 #define UKE_BATT_POLL_INTERVAL_MS           3000U
+#define UKE_BATT_DISPLAY_OFF_POLL_MS        60000U
+#define UKE_BATT_POLL_TOLERABLE_DELAY_MS    1000U
 #define UKE_BATT_NOTIFY_MIN_MS              500U
 
 #define UKE_BATTERY_DIAG_VERSION            1U
@@ -175,6 +177,9 @@ int UkeBclDecodeIbatMa(
 uke_u32 UkeBattEstimateOcvMv(uke_u32 vbatMv, uke_i32 ibatMa);
 uke_u32 UkeBattOcvToSocPercent(uke_u32 ocvMv);
 uke_u32 UkeBattCapacityMwh(uke_u32 fullMwh, uke_u32 socCentiPct);
+uke_u32 UkeBattReportingGranularityMwh(uke_u32 fullMwh);
+uke_u32 UkeBattSelectPollIntervalMs(uke_u32 displayOff, uke_u32 socPct);
+uke_u32 UkeBattSelectPublishedCapacity(int hasValidSource, uke_u32 capacityMwh);
 uke_u32 UkeBattNextPollDelayMs(uke_u64 ageMs, int coreRefreshPending);
 uke_u32 UkeBattEstimateRuntimeSeconds(
     uke_u32 capacityMwh, uke_u32 powerState, uke_i32 rateMw, uke_i32 atRateMw, uke_i32 gaugeSeconds);

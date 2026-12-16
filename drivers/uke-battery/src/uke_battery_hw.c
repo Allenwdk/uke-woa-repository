@@ -139,6 +139,27 @@ uke_u32 UkeBattCapacityMwh(uke_u32 fullMwh, uke_u32 socCentiPct)
     return (uke_u32)((((uke_u64)fullMwh * clampedSoc) + 9999ULL) / 10000ULL);
 }
 
+uke_u32 UkeBattReportingGranularityMwh(uke_u32 fullMwh)
+{
+    /* CapacityMwh tracks whole-percent UI SOC steps; report the true 1% LSB
+     * granularity so Windows Modern Standby battery budgets do not mistake a
+     * single 1% boundary crossing right after sleep entry for a huge drain. */
+    return fullMwh >= 100U ? (fullMwh + 99U) / 100U : 1U;
+}
+
+uke_u32 UkeBattSelectPollIntervalMs(uke_u32 displayOff, uke_u32 socPct)
+{
+    return (displayOff != 0U && socPct > 5U) ? UKE_BATT_DISPLAY_OFF_POLL_MS : UKE_BATT_POLL_INTERVAL_MS;
+}
+
+uke_u32 UkeBattSelectPublishedCapacity(int hasValidSource, uke_u32 capacityMwh)
+{
+    /* Never expire a valid cached capacity to BATTERY_UNKNOWN_CAPACITY based on
+     * wall-clock elapsed time alone: during Modern Standby DRIPS Windows
+     * legitimately suppresses non-wake timers for minutes or hours. */
+    return (hasValidSource != 0 && capacityMwh != 0xFFFFFFFFU) ? capacityMwh : 0xFFFFFFFFU;
+}
+
 uke_u32 UkeBattNextPollDelayMs(uke_u64 ageMs, int coreRefreshPending)
 {
     uke_u32 intervalMs = coreRefreshPending ? UKE_BATT_NOTIFY_MIN_MS : UKE_BATT_POLL_INTERVAL_MS;

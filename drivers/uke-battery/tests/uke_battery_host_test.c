@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,10 +9,8 @@
 #include "uke_battery_hw.h"
 #include "uke_batt_glink.h"
 
-static int g_AssertCount = 0;
-
 #define CHECK(cond, msg) do { \
-    g_AssertCount++; \
+    ++(*assertCount); \
     if (!(cond)) { \
         fprintf(stderr, "FAIL (%d): %s\n", __LINE__, (msg)); \
         exit(1); \
@@ -26,7 +25,112 @@ static void PutWire32(uke_u8 *p, uke_u32 value)
     }
 }
 
-static void TestCapacityFreshness(void)
+static void TestFgKickPolicy(int *assertCount)
+{
+    const struct {
+        uke_u32 DisplayOff;
+        uke_u32 SocPct;
+        uke_u32 IntervalMs;
+    } cases[] = {
+        { 0U, 11U, 10000U }, { 0U, 10U, 10000U }, { 0U, 9U, 10000U },
+        { 1U, 11U, 30000U }, { 1U, 10U, 10000U }, { 1U, 9U, 10000U }
+    };
+    const uke_u64 last = 0xFFFFFF00ULL; /* The next deadline crosses the 32-bit boundary. */
+    unsigned i;
+
+    for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        uke_u32 off = cases[i].DisplayOff;
+        uke_u32 soc = cases[i].SocPct;
+        uke_u64 due = last + cases[i].IntervalMs;
+
+        CHECK(UkePmicFgKickIntervalMs(off, soc) == cases[i].IntervalMs, "display and SOC select the FG interval");
+        CHECK(UkePmicShouldKickFgMonitor(0U, 1U, due - 1ULL, last, off, soc) == 0, "wait until the FG deadline");
+        CHECK(UkePmicShouldKickFgMonitor(0U, 1U, due, last, off, soc) == 1, "kick exactly at the FG deadline");
+        CHECK(UkePmicShouldKickFgMonitor(0U, 1U, due + 1ULL, last, off, soc) == 1, "kick after the FG deadline");
+    }
+    CHECK(UkePmicShouldKickFgMonitor(1U, 1U, 100ULL, 0ULL, 0U, 50U) == 0, "USB online suppresses the first kick");
+    CHECK(UkePmicShouldKickFgMonitor(1U, 1U, 60000ULL, 1ULL, 1U, 5U) == 0, "USB online suppresses overdue kicks");
+    CHECK(UkePmicShouldKickFgMonitor(0U, 1U, 100ULL, 0ULL, 1U, 50U) == 1, "kick immediately on unplug");
+    CHECK(UkePmicShouldKickFgMonitor(1U, 0U, 100ULL, 0ULL, 0U, 50U) == 1, "ignore an invalid USB online value");
+    CHECK(UkePmicShouldKickFgMonitor(1U, 0U, 9999ULL, 1ULL, 0U, 50U) == 0, "unknown USB still respects the interval");
+    CHECK(UkePmicShouldKickFgMonitor(0U, 0U, 30001ULL, 1ULL, 1U, 50U) == 1, "unknown USB allows a due kick");
+    CHECK(UkePmicShouldKickFgMonitor(0U, 1U, last, last, 0U, 0U) == 0, "identical timestamps cannot repeat a kick");
+    CHECK(UkePmicShouldKickFgMonitor(0U, 1U, last + 0x100000000ULL, last, 1U, 50U) == 1,
+          "elapsed time retains all 64 bits");
+    CHECK(UkePmicShouldKickFgMonitor(0U, 1U, 1ULL, UINT64_MAX, 1U, 50U) == 1, "recover after clock wrap");
+    CHECK(UkePmicShouldKickFgMonitor(1U, 1U, 1ULL, UINT64_MAX, 1U, 50U) == 0, "USB online also overrides clock wrap");
+}
+
+static void TestFgMonitorWire(int *assertCount)
+{
+    uke_u8 req[UKE_PMIC_REQ_BYTES];
+    uke_u8 expected[24] = { 0 };
+    uke_u8 rsp[24] = { 0 };
+    uke_u32 blank;
+    uke_i32 temp = 0;
+
+    /* Requests include battery_id at byte 12. Full replies put the property there instead. */
+    PutWire32(expected, 32778U);
+    PutWire32(expected + 4U, 1U);
+    PutWire32(expected + 8U, 0x51U);
+    PutWire32(expected + 16U, 0x74U);
+    memcpy(rsp, expected, 12U);
+    PutWire32(rsp + 12U, 0x74U);
+    for (blank = 0U; blank <= 1U; ++blank) {
+        PutWire32(expected + 20U, blank);
+        memset(req, 0xFF, sizeof(req));
+        CHECK(UkePmicBuildSetPropReq(UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK, blank, req) == 24U &&
+              memcmp(req, expected, sizeof(expected)) == 0, "XM_SET FB_BLANK encodes the exact display state");
+        PutWire32(rsp + 16U, blank);
+        CHECK(UkePmicRouteRx(rsp, sizeof(rsp), UKE_PMIC_GLINK_OWNER_BATTMGR,
+                             UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK) == UKE_PMIC_RX_REPLY,
+              "route FB_BLANK acknowledgement");
+        CHECK(UkePmicParseSetRsp(rsp, sizeof(rsp), UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK) == 1,
+              "accept FB_BLANK acknowledgement");
+    }
+    PutWire32(rsp + 20U, 1U);
+    CHECK(UkePmicParseSetRsp(rsp, sizeof(rsp), UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK) == 0,
+          "reject a failed FB_BLANK write");
+    PutWire32(rsp + 20U, 0U);
+    PutWire32(rsp + 12U, 0x73U);
+    CHECK(UkePmicParseSetRsp(rsp, sizeof(rsp), UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK) == 0,
+          "reject an acknowledgement for a different XM property");
+    PutWire32(rsp + 12U, 0U);
+    CHECK(UkePmicRouteRx(rsp, 16U, UKE_PMIC_GLINK_OWNER_BATTMGR,
+                         UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK) == UKE_PMIC_RX_REPLY &&
+          UkePmicParseSetRsp(rsp, 16U, UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK) == 1,
+          "accept short XM_SET acknowledgement with only a return code");
+
+    PutWire32(expected + 8U, 0x50U);
+    PutWire32(expected + 16U, 0x73U);
+    PutWire32(expected + 20U, 0U);
+    memset(req, 0xFF, sizeof(req));
+    CHECK(UkePmicBuildGetPropReq(UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP, req) == 24U &&
+          memcmp(req, expected, sizeof(expected)) == 0, "XM_GET BATT_TEMP encodes a zero value");
+    PutWire32(rsp + 8U, 0x50U);
+    PutWire32(rsp + 12U, 0x73U);
+    PutWire32(rsp + 16U, 327U);
+    CHECK(UkePmicRouteRx(rsp, sizeof(rsp), UKE_PMIC_GLINK_OWNER_BATTMGR,
+                         UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP) == UKE_PMIC_RX_REPLY,
+          "route XM BATT_TEMP reply");
+    CHECK(UkePmicParsePropRsp(rsp, sizeof(rsp), UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP, &temp) == 1 &&
+          temp == 327, "XM BATT_TEMP returns raw tenths of a degree");
+    PutWire32(rsp + 16U, (uke_u32)-35);
+    CHECK(UkePmicParsePropRsp(rsp, sizeof(rsp), UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP, &temp) == 1 &&
+          temp == -35, "XM BATT_TEMP preserves signed tenths of a degree");
+    CHECK(UkePmicParsePropRsp(rsp, 16U, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP, &temp) == 0,
+          "reject a truncated temperature reply");
+    PutWire32(rsp + 20U, 1U);
+    CHECK(UkePmicParsePropRsp(rsp, sizeof(rsp), UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP, &temp) == 0,
+          "reject a failed temperature read");
+    PutWire32(rsp + 20U, 0U);
+    PutWire32(rsp + 12U, 0x74U);
+    CHECK(UkePmicRouteRx(rsp, sizeof(rsp), UKE_PMIC_GLINK_OWNER_BATTMGR,
+                         UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP) == UKE_PMIC_RX_UNRELATED,
+          "a different XM property cannot satisfy the temperature request");
+}
+
+static void TestCapacityFreshness(int *assertCount)
 {
     UKE_PMIC_SOC_CACHE cache = { 0 };
     UKE_PMIC_BATT_DATA sample = { 0 };
@@ -88,7 +192,7 @@ static void TestCapacityFreshness(void)
           sample.SocPercent == 0U, "accept the inclusive lower capacity bound");
 }
 
-static void TestTimedFallbackAndGlinkGeneration(void)
+static void TestTimedFallbackAndGlinkGeneration(int *assertCount)
 {
     const uke_u64 irregularMs[] = { 2000U, 13000U, 1000U, 15000U };
     UKE_BATT_FILTER_STATE filter = { 0 }, rapid = { 0 };
@@ -148,7 +252,7 @@ static void TestTimedFallbackAndGlinkGeneration(void)
           "reopened gauge can publish a fresh continuous SOC");
 }
 
-static void TestWarmBclAfterGlinkStall(void)
+static void TestWarmBclAfterGlinkStall(int *assertCount)
 {
     UKE_PMIC_SOC_CACHE cache = { 0 };
     UKE_PMIC_BATT_DATA sample = { 0 };
@@ -223,7 +327,7 @@ static void TestWarmBclAfterGlinkStall(void)
           "repeated fatal status probes stay bounded");
 }
 
-static void TestSharedChannelDispatch(void)
+static void TestSharedChannelDispatch(int *assertCount)
 {
     uke_u8 pan[32] = { 0 }, ucsi[16] = { 0 }, notify[16] = { 0 }, control[16] = { 0 };
     uke_u8 stale[24] = { 0 }, capacity[24] = { 0 };
@@ -291,7 +395,7 @@ static void TestSharedChannelDispatch(void)
           "same property with wrong type cannot be mistaken for the awaited reply");
 }
 
-static void TestCapacityTagAndNotify(void)
+static void TestCapacityTagAndNotify(int *assertCount)
 {
     uke_u32 full = UkeBattLearnedCapacityMwh(0U, 8635U);
     uke_u32 design = UkeBattLearnedCapacityMwh(0U, 8850U);
@@ -339,7 +443,7 @@ static void TestCapacityTagAndNotify(void)
           "capacity recovery independently notifies the class");
 }
 
-static void TestOneShotPollDelay(void)
+static void TestOneShotPollDelay(int *assertCount)
 {
     CHECK(UkeBattNextPollDelayMs(0U, 0) == 3000U, "idle core polling uses a 3 second interval");
     CHECK(UkeBattNextPollDelayMs(1200U, 0) == 1800U, "idle timer subtracts time spent in the core round");
@@ -351,7 +455,7 @@ static void TestOneShotPollDelay(void)
     CHECK(UkeBattNextPollDelayMs(12000U, 0) == 1U, "long work round schedules the next sample immediately");
 }
 
-int main(void)
+static void TestBatteryAndPmic(int *assertCount)
 {
     uke_u8 raw2[2] = { 0, 0 };
     uke_u32 mv = 0;
@@ -800,14 +904,47 @@ int main(void)
         ucsiMsg[12] = 0x02U; ucsiMsg[15] = 0x80U;
         CHECK(UkePmicIsUcsiNotify(ucsiMsg, 24U, &cci) == 1 && cci == 0x80000002U, "UCSI notify parsed");
     }
+}
 
-    TestCapacityFreshness();
-    TestTimedFallbackAndGlinkGeneration();
-    TestWarmBclAfterGlinkStall();
-    TestSharedChannelDispatch();
-    TestCapacityTagAndNotify();
-    TestOneShotPollDelay();
+static void TestModernStandbyDripsPolicy(int *assertCount)
+{
+    /* Valid cached capacities must never expire to BATTERY_UNKNOWN_CAPACITY
+     * (0xFFFFFFFF -> 12930028% in SleepStudy) across Modern Standby DRIPS. */
+    CHECK(UkeBattSelectPublishedCapacity(1, 13619U) == 13619U, "valid cached capacity stays published");
+    CHECK(UkeBattSelectPublishedCapacity(1, 0U) == 0U, "valid zero capacity stays zero");
+    CHECK(UkeBattSelectPublishedCapacity(0, 13619U) == 0xFFFFFFFFU, "cold start without source reports unknown");
+    CHECK(UkeBattSelectPublishedCapacity(1, 0xFFFFFFFFU) == 0xFFFFFFFFU, "explicit unknown stays unknown");
 
-    printf("UKE_BATTERY_HOST_TEST=PASS (%d assertions passed)\n", g_AssertCount);
+    /* Display-off polling stays coalesced at 60 s above 5% regardless of GLINK
+     * hiccups, and switches back to 3 s when screen is on or battery is critical. */
+    CHECK(UkeBattSelectPollIntervalMs(0U, 50U) == UKE_BATT_POLL_INTERVAL_MS, "display on uses 3 s poll");
+    CHECK(UkeBattSelectPollIntervalMs(0U, 5U) == UKE_BATT_POLL_INTERVAL_MS, "display on critical uses 3 s poll");
+    CHECK(UkeBattSelectPollIntervalMs(1U, 50U) == UKE_BATT_DISPLAY_OFF_POLL_MS, "display off uses 60 s DRIPS poll");
+    CHECK(UkeBattSelectPollIntervalMs(1U, 6U) == UKE_BATT_DISPLAY_OFF_POLL_MS, "display off at 6% stays at 60 s");
+    CHECK(UkeBattSelectPollIntervalMs(1U, 5U) == UKE_BATT_POLL_INTERVAL_MS, "display off critical <=5% uses 3 s poll");
+    CHECK(UkeBattSelectPollIntervalMs(1U, 0U) == UKE_BATT_POLL_INTERVAL_MS, "display off at 0% uses 3 s poll");
+
+    /* Reporting granularity matches actual 1% mWh step. */
+    CHECK(UkeBattReportingGranularityMwh(33217U) == 333U, "33217 mWh reports 333 mWh (1%) granularity");
+    CHECK(UkeBattReportingGranularityMwh(33500U) == 335U, "33500 mWh reports exact 335 mWh granularity");
+    CHECK(UkeBattReportingGranularityMwh(0U) == 1U, "zero full capacity clamps granularity to 1 mWh");
+}
+
+int main(void)
+{
+    int assertCount = 0;
+
+    TestBatteryAndPmic(&assertCount);
+    TestCapacityFreshness(&assertCount);
+    TestTimedFallbackAndGlinkGeneration(&assertCount);
+    TestWarmBclAfterGlinkStall(&assertCount);
+    TestSharedChannelDispatch(&assertCount);
+    TestCapacityTagAndNotify(&assertCount);
+    TestOneShotPollDelay(&assertCount);
+    TestFgKickPolicy(&assertCount);
+    TestFgMonitorWire(&assertCount);
+    TestModernStandbyDripsPolicy(&assertCount);
+
+    printf("UKE_BATTERY_HOST_TEST=PASS (%d assertions passed)\n", assertCount);
     return 0;
 }
