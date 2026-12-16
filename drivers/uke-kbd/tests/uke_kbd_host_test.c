@@ -4,6 +4,98 @@
 #include <string.h>
 #include "uke_kbd_proto.h"
 
+static void TestDisplayPower(void)
+{
+    static const struct {
+        int off, initialized, sleeping;
+        int withoutIrq, withIrq;
+    } actions[] = {
+        { 0, 0, 0, UkeKbdPowerKeep,  UkeKbdPowerKeep },
+        { 0, 0, 1, UkeKbdPowerWake,  UkeKbdPowerWake },
+        { 0, 1, 0, UkeKbdPowerKeep,  UkeKbdPowerKeep },
+        { 0, 1, 1, UkeKbdPowerWake,  UkeKbdPowerWake },
+        { 1, 0, 0, UkeKbdPowerKeep,  UkeKbdPowerKeep },
+        { 1, 0, 1, UkeKbdPowerKeep,  UkeKbdPowerWake },
+        { 1, 1, 0, UkeKbdPowerSleep, UkeKbdPowerKeep },
+        { 1, 1, 1, UkeKbdPowerKeep,  UkeKbdPowerWake }
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+        int off = actions[i].off;
+        int sleeping = actions[i].sleeping;
+        int initialized = actions[i].initialized;
+        assert(UkeKbdPowerAction(off, initialized, sleeping, 0) == actions[i].withoutIrq);
+        assert(UkeKbdPowerAction(off, initialized, sleeping, 1) == actions[i].withIrq);
+        assert(!UkeKbdTimersAllowed(0, off, sleeping));
+        assert(UkeKbdTimersAllowed(1, off, sleeping) == (off == 0 && sleeping == 0));
+    }
+    assert(UkeKbdTimersAllowed(-1, 0, 0));
+    assert(!UkeKbdTimersAllowed(1, 2, 0));
+    assert(!UkeKbdTimersAllowed(1, 0, -1));
+
+    /* Stop immediately, before the passive worker finishes sending 0x25=0. */
+    assert(!UkeKbdTimersAllowed(1, 1, 0));
+    assert(UkeKbdPowerAction(1, 1, 0, 0) == UkeKbdPowerSleep);
+    assert(!UkeKbdTimersAllowed(1, 1, 1));
+
+    /* A key, sleep ACK or vendor IRQ wakes the panel. AwakeUntilDisplayChange
+     * prevents another sleep command after the worker consumes IrqPending. */
+    assert(UkeKbdPowerAction(1, 1, 1, 1) == UkeKbdPowerWake);
+    assert(UkeKbdPowerAction(1, 1, 0, 1) == UkeKbdPowerKeep);
+    assert(!UkeKbdTimersAllowed(1, 1, 0));
+    assert(UkeKbdTimersAllowed(1, 0, 0));
+
+    /* On the next off/on cycle without an IRQ, wait for the panel to wake. */
+    assert(UkeKbdPowerAction(1, 1, 0, 0) == UkeKbdPowerSleep);
+    assert(UkeKbdPowerAction(1, 1, 1, 0) == UkeKbdPowerKeep);
+    assert(UkeKbdPowerAction(0, 1, 1, 0) == UkeKbdPowerWake);
+    assert(!UkeKbdTimersAllowed(1, 0, 1));
+    assert(UkeKbdTimersAllowed(1, 0, 0));
+}
+
+static void TestWakeIrq(void)
+{
+    uke_u32 ticks;
+    uke_u32 i;
+    int stuckLow;
+
+    /* The PDC ISR claims every edge, so a shared, level or MSI resource is unsafe. */
+    assert(UkeKbdIrqResourceValid(1, 1, 0, 1));
+    assert(!UkeKbdIrqResourceValid(1, 0, 0, 1));
+    assert(!UkeKbdIrqResourceValid(1, 1, 1, 1));
+    assert(!UkeKbdIrqResourceValid(1, 1, 0, 0));
+    assert(UkeKbdIrqResourceValid(0, 1, 0, 1));
+    assert(UkeKbdIrqResourceValid(0, 0, 0, 0));
+
+    /* No TLMM latch on the PDC path. A failed read or persistent low IO
+     * level still warrants a bounded retry while the screen is on. */
+    assert(!UkeKbdIrqCheckNeeded(1, 0, 1, 0));
+    assert(UkeKbdIrqCheckNeeded(1, 0, 1, 1));
+    stuckLow = UkeKbdIrqCheckNeeded(1, 0, 0, 0);
+    assert(stuckLow);
+    ticks = UKE_KBD_IRQ_CONFIRM_TICKS;
+    for (i = 1U; i < UKE_KBD_IRQ_CONFIRM_TICKS; ++i) {
+        assert(UkeKbdIrqGuardStep(&ticks, 1, stuckLow) == UKE_KBD_IRQ_GUARD_AGAIN);
+        assert(ticks == UKE_KBD_IRQ_CONFIRM_TICKS - i);
+    }
+    assert(UkeKbdIrqGuardStep(&ticks, 1, stuckLow) == UKE_KBD_IRQ_GUARD_READ);
+    assert(ticks == 0U);
+
+    /* A late callback after display-off, a new ISR or a recovered line stops polling. */
+    assert(UkeKbdIrqGuardStep(&ticks, 1, stuckLow) == UKE_KBD_IRQ_GUARD_STOP);
+    ticks = UKE_KBD_IRQ_FALLBACK_TICKS;
+    assert(UkeKbdIrqGuardStep(&ticks, 0, stuckLow) == UKE_KBD_IRQ_GUARD_STOP);
+    assert(ticks == 0U);
+    ticks = UKE_KBD_IRQ_CONFIRM_TICKS;
+    assert(UkeKbdIrqGuardStep(&ticks, 1, 0) == UKE_KBD_IRQ_GUARD_STOP);
+    assert(ticks == 0U);
+
+    /* A legacy GpioInt latch can independently require a read on a high line. */
+    assert(UkeKbdIrqCheckNeeded(1, 1, 1, 0));
+    assert(!UkeKbdIrqCheckNeeded(0, 1, 0, 1));
+}
+
 static void TestFirmwareRestart(void)
 {
     assert(UkeKbdRunningFirmwareAction(0, 100, 0) == UkeKbdFwRunning);
@@ -1084,18 +1176,13 @@ static void TestWinCtrlBacklightCombo(int *passCount, int *failCount)
 
 int main(void)
 {
-    assert(UkeKbdPowerAction(1, 1, 0, 0) == UkeKbdPowerSleep);
-    assert(UkeKbdPowerAction(1, 0, 0, 0) == UkeKbdPowerKeep);
-    assert(UkeKbdPowerAction(1, 1, 0, 1) == UkeKbdPowerKeep);
-    assert(UkeKbdPowerAction(1, 1, 1, 0) == UkeKbdPowerKeep);
-    assert(UkeKbdPowerAction(1, 1, 1, 1) == UkeKbdPowerWake);
-    assert(UkeKbdPowerAction(0, 1, 1, 0) == UkeKbdPowerWake);
-
     UKE_KBD_PARSED_REPORT rep;
     uke_u8 pkt[68];
     uke_u8 feat[UKE_KBD_TP_FEATURE_LEN];
     uke_u32 featLen = 0U;
 
+    TestDisplayPower();
+    TestWakeIrq();
     assert(sizeof(g_UkeKbdHidDescriptor) == UKE_KBD_HID_DESC_LEN);
     assert(g_UkeKbdHidDescriptor[0] == 0x05U && g_UkeKbdHidDescriptor[UKE_KBD_HID_DESC_LEN - 1U] == 0xC0U);
 
@@ -1253,7 +1340,7 @@ int main(void)
             printf("UKE_KBD_HOST_TEST=FAIL (extPass=%d extFail=%d)\n", extPass, extFail);
             return 1;
         }
-        printf("UKE_KBD_HOST_TEST=PASS (%d assertions passed)\n", 36 + 11 + 6 + extPass);
+        printf("UKE_KBD_HOST_TEST=PASS (power, IRQ, protocol and %d extended checks)\n", extPass);
     }
     return 0;
 }

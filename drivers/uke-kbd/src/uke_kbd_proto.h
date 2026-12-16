@@ -67,6 +67,13 @@ typedef uint64_t uke_u64;
 #define UKE_KBD_IRQ_CONFIRM_TICKS   8U
 #define UKE_KBD_IRQ_FALLBACK_TICKS  4U
 
+/* Only the direct ISR assumes an exclusive, edge-triggered line. GpioInt
+ * resources retain their passive GPIO controller delivery semantics. */
+static inline int UkeKbdIrqResourceValid(int directPdc, int edgeTriggered, int message, int exclusive)
+{
+    return !directPdc || (edgeTriggered && !message && exclusive);
+}
+
 static inline int UkeKbdIrqCheckNeeded(int attached, int latched, int lineHigh, int readFailed)
 {
     return attached && (latched || !lineHigh || readFailed);
@@ -595,6 +602,12 @@ int UkeKbdFilterBacklightCombo(
 );
 
 enum { UkeKbdPowerKeep, UkeKbdPowerSleep, UkeKbdPowerWake };
+
+/* A wake IRQ can leave Nanosic awake for the rest of a display-off interval. */
+static inline int UkeKbdTimersAllowed(int deviceReady, int displayOff, int panelSleeping)
+{
+    return deviceReady && !displayOff && !panelSleeping;
+}
 
 static inline int UkeKbdPowerAction(int off, int initialized, int sleeping, int keyIrq)
 {
