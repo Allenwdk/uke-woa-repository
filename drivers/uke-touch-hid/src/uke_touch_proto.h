@@ -419,12 +419,19 @@ static inline int UkeTouchCanScan(int inD0, int displayPaused, int stopping)
 
 static inline int UkeTouchShouldReprobeOnSilence(
     int canScan,
+    int scanReady,
+    int postProbeFrameSeen,
     uke_u32 silentTicks,
     uke_u32 thresholdTicks,
     uke_u32 retriesUsed,
     uke_u32 maxRetries
 )
 {
+    if (scanReady && postProbeFrameSeen) {
+        /* Once a post-probe THP frame has been received, IRQ silence is
+         * normal NT36532 Doze mode rather than a post-wake SRAM reset. */
+        return 0;
+    }
     return canScan && thresholdTicks > 0U &&
            silentTicks >= thresholdTicks &&
            retriesUsed < maxRetries;

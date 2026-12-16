@@ -150,10 +150,16 @@ int main(void)
     CHECK(!UkeTouchCanScan(1, 1, 0));
     CHECK(!UkeTouchCanScan(1, 0, 1));
     CHECK(UkeTouchCanScan(1, 0, 0));
-    CHECK(!UkeTouchShouldReprobeOnSilence(0, 10U, 10U, 0U, 3U));
-    CHECK(!UkeTouchShouldReprobeOnSilence(1, 9U, 10U, 0U, 3U));
-    CHECK(!UkeTouchShouldReprobeOnSilence(1, 10U, 10U, 3U, 3U));
-    CHECK(UkeTouchShouldReprobeOnSilence(1, 10U, 10U, 0U, 3U));
+    CHECK(!UkeTouchShouldReprobeOnSilence(0, 0, 0, 10U, 10U, 0U, 3U));
+    CHECK(!UkeTouchShouldReprobeOnSilence(1, 0, 0, 5U, 6U, 0U, 3U));
+    CHECK(UkeTouchShouldReprobeOnSilence(1, 0, 0, 6U, 6U, 0U, 3U));
+    CHECK(!UkeTouchShouldReprobeOnSilence(1, 0, 0, 6U, 6U, 3U, 3U));
+    CHECK(!UkeTouchShouldReprobeOnSilence(1, 1, 0, 9U, 10U, 0U, 3U));
+    CHECK(UkeTouchShouldReprobeOnSilence(1, 1, 0, 10U, 10U, 0U, 3U));
+    CHECK(!UkeTouchShouldReprobeOnSilence(1, 1, 0, 10U, 10U, 3U, 3U));
+    /* Normal NT36532 Doze silence after first valid frame must NEVER reprobe. */
+    CHECK(!UkeTouchShouldReprobeOnSilence(1, 1, 1, 10U, 10U, 0U, 3U));
+    CHECK(!UkeTouchShouldReprobeOnSilence(1, 1, 1, 1000U, 10U, 0U, 3U));
     CHECK(UkeTouchIsRetryableProbeFailure(0xC000009CU));
     CHECK(UkeTouchIsRetryableProbeFailure(0xC00000B5U));
     CHECK(!UkeTouchIsRetryableProbeFailure(0xC0000120U));
