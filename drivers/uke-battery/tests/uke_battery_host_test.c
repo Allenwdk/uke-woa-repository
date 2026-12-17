@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,10 +9,8 @@
 #include "uke_battery_hw.h"
 #include "uke_batt_glink.h"
 
-static int g_AssertCount = 0;
-
 #define CHECK(cond, msg) do { \
-    g_AssertCount++; \
+    ++(*assertCount); \
     if (!(cond)) { \
         fprintf(stderr, "FAIL (%d): %s\n", __LINE__, (msg)); \
         exit(1); \
@@ -26,7 +25,112 @@ static void PutWire32(uke_u8 *p, uke_u32 value)
     }
 }
 
-static void TestCapacityFreshness(void)
+static void TestFgKickPolicy(int *assertCount)
+{
+    const struct {
+        uke_u32 DisplayOff;
+        uke_u32 SocPct;
+        uke_u32 IntervalMs;
+    } cases[] = {
+        { 0U, 11U, 10000U }, { 0U, 10U, 10000U }, { 0U, 9U, 10000U },
+        { 1U, 11U, 30000U }, { 1U, 10U, 10000U }, { 1U, 9U, 10000U }
+    };
+    const uke_u64 last = 0xFFFFFF00ULL; /* The next deadline crosses the 32-bit boundary. */
+    unsigned i;
+
+    for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        uke_u32 off = cases[i].DisplayOff;
+        uke_u32 soc = cases[i].SocPct;
+        uke_u64 due = last + cases[i].IntervalMs;
+
+        CHECK(UkePmicFgKickIntervalMs(off, soc) == cases[i].IntervalMs, "display and SOC select the FG interval");
+        CHECK(UkePmicShouldKickFgMonitor(0U, 1U, due - 1ULL, last, off, soc) == 0, "wait until the FG deadline");
+        CHECK(UkePmicShouldKickFgMonitor(0U, 1U, due, last, off, soc) == 1, "kick exactly at the FG deadline");
+        CHECK(UkePmicShouldKickFgMonitor(0U, 1U, due + 1ULL, last, off, soc) == 1, "kick after the FG deadline");
+    }
+    CHECK(UkePmicShouldKickFgMonitor(1U, 1U, 100ULL, 0ULL, 0U, 50U) == 0, "USB online suppresses the first kick");
+    CHECK(UkePmicShouldKickFgMonitor(1U, 1U, 60000ULL, 1ULL, 1U, 5U) == 0, "USB online suppresses overdue kicks");
+    CHECK(UkePmicShouldKickFgMonitor(0U, 1U, 100ULL, 0ULL, 1U, 50U) == 1, "kick immediately on unplug");
+    CHECK(UkePmicShouldKickFgMonitor(1U, 0U, 100ULL, 0ULL, 0U, 50U) == 1, "ignore an invalid USB online value");
+    CHECK(UkePmicShouldKickFgMonitor(1U, 0U, 9999ULL, 1ULL, 0U, 50U) == 0, "unknown USB still respects the interval");
+    CHECK(UkePmicShouldKickFgMonitor(0U, 0U, 30001ULL, 1ULL, 1U, 50U) == 1, "unknown USB allows a due kick");
+    CHECK(UkePmicShouldKickFgMonitor(0U, 1U, last, last, 0U, 0U) == 0, "identical timestamps cannot repeat a kick");
+    CHECK(UkePmicShouldKickFgMonitor(0U, 1U, last + 0x100000000ULL, last, 1U, 50U) == 1,
+          "elapsed time retains all 64 bits");
+    CHECK(UkePmicShouldKickFgMonitor(0U, 1U, 1ULL, UINT64_MAX, 1U, 50U) == 1, "recover after clock wrap");
+    CHECK(UkePmicShouldKickFgMonitor(1U, 1U, 1ULL, UINT64_MAX, 1U, 50U) == 0, "USB online also overrides clock wrap");
+}
+
+static void TestFgMonitorWire(int *assertCount)
+{
+    uke_u8 req[UKE_PMIC_REQ_BYTES];
+    uke_u8 expected[24] = { 0 };
+    uke_u8 rsp[24] = { 0 };
+    uke_u32 blank;
+    uke_i32 temp = 0;
+
+    /* Requests include battery_id at byte 12. Full replies put the property there instead. */
+    PutWire32(expected, 32778U);
+    PutWire32(expected + 4U, 1U);
+    PutWire32(expected + 8U, 0x51U);
+    PutWire32(expected + 16U, 0x74U);
+    memcpy(rsp, expected, 12U);
+    PutWire32(rsp + 12U, 0x74U);
+    for (blank = 0U; blank <= 1U; ++blank) {
+        PutWire32(expected + 20U, blank);
+        memset(req, 0xFF, sizeof(req));
+        CHECK(UkePmicBuildSetPropReq(UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK, blank, req) == 24U &&
+              memcmp(req, expected, sizeof(expected)) == 0, "XM_SET FB_BLANK encodes the exact display state");
+        PutWire32(rsp + 16U, blank);
+        CHECK(UkePmicRouteRx(rsp, sizeof(rsp), UKE_PMIC_GLINK_OWNER_BATTMGR,
+                             UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK) == UKE_PMIC_RX_REPLY,
+              "route FB_BLANK acknowledgement");
+        CHECK(UkePmicParseSetRsp(rsp, sizeof(rsp), UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK) == 1,
+              "accept FB_BLANK acknowledgement");
+    }
+    PutWire32(rsp + 20U, 1U);
+    CHECK(UkePmicParseSetRsp(rsp, sizeof(rsp), UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK) == 0,
+          "reject a failed FB_BLANK write");
+    PutWire32(rsp + 20U, 0U);
+    PutWire32(rsp + 12U, 0x73U);
+    CHECK(UkePmicParseSetRsp(rsp, sizeof(rsp), UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK) == 0,
+          "reject an acknowledgement for a different XM property");
+    PutWire32(rsp + 12U, 0U);
+    CHECK(UkePmicRouteRx(rsp, 16U, UKE_PMIC_GLINK_OWNER_BATTMGR,
+                         UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK) == UKE_PMIC_RX_REPLY &&
+          UkePmicParseSetRsp(rsp, 16U, UKE_PMIC_OP_XM_SET, UKE_PMIC_XM_PROP_FB_BLANK) == 1,
+          "accept short XM_SET acknowledgement with only a return code");
+
+    PutWire32(expected + 8U, 0x50U);
+    PutWire32(expected + 16U, 0x73U);
+    PutWire32(expected + 20U, 0U);
+    memset(req, 0xFF, sizeof(req));
+    CHECK(UkePmicBuildGetPropReq(UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP, req) == 24U &&
+          memcmp(req, expected, sizeof(expected)) == 0, "XM_GET BATT_TEMP encodes a zero value");
+    PutWire32(rsp + 8U, 0x50U);
+    PutWire32(rsp + 12U, 0x73U);
+    PutWire32(rsp + 16U, 327U);
+    CHECK(UkePmicRouteRx(rsp, sizeof(rsp), UKE_PMIC_GLINK_OWNER_BATTMGR,
+                         UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP) == UKE_PMIC_RX_REPLY,
+          "route XM BATT_TEMP reply");
+    CHECK(UkePmicParsePropRsp(rsp, sizeof(rsp), UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP, &temp) == 1 &&
+          temp == 327, "XM BATT_TEMP returns raw tenths of a degree");
+    PutWire32(rsp + 16U, (uke_u32)-35);
+    CHECK(UkePmicParsePropRsp(rsp, sizeof(rsp), UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP, &temp) == 1 &&
+          temp == -35, "XM BATT_TEMP preserves signed tenths of a degree");
+    CHECK(UkePmicParsePropRsp(rsp, 16U, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP, &temp) == 0,
+          "reject a truncated temperature reply");
+    PutWire32(rsp + 20U, 1U);
+    CHECK(UkePmicParsePropRsp(rsp, sizeof(rsp), UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP, &temp) == 0,
+          "reject a failed temperature read");
+    PutWire32(rsp + 20U, 0U);
+    PutWire32(rsp + 12U, 0x74U);
+    CHECK(UkePmicRouteRx(rsp, sizeof(rsp), UKE_PMIC_GLINK_OWNER_BATTMGR,
+                         UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_BATT_TEMP) == UKE_PMIC_RX_UNRELATED,
+          "a different XM property cannot satisfy the temperature request");
+}
+
+static void TestCapacityFreshness(int *assertCount)
 {
     UKE_PMIC_SOC_CACHE cache = { 0 };
     UKE_PMIC_BATT_DATA sample = { 0 };
@@ -88,7 +192,7 @@ static void TestCapacityFreshness(void)
           sample.SocPercent == 0U, "accept the inclusive lower capacity bound");
 }
 
-static void TestTimedFallbackAndGlinkGeneration(void)
+static void TestTimedFallbackAndGlinkGeneration(int *assertCount)
 {
     const uke_u64 irregularMs[] = { 2000U, 13000U, 1000U, 15000U };
     UKE_BATT_FILTER_STATE filter = { 0 }, rapid = { 0 };
@@ -148,7 +252,7 @@ static void TestTimedFallbackAndGlinkGeneration(void)
           "reopened gauge can publish a fresh continuous SOC");
 }
 
-static void TestWarmBclAfterGlinkStall(void)
+static void TestWarmBclAfterGlinkStall(int *assertCount)
 {
     UKE_PMIC_SOC_CACHE cache = { 0 };
     UKE_PMIC_BATT_DATA sample = { 0 };
@@ -223,7 +327,7 @@ static void TestWarmBclAfterGlinkStall(void)
           "repeated fatal status probes stay bounded");
 }
 
-static void TestSharedChannelDispatch(void)
+static void TestSharedChannelDispatch(int *assertCount)
 {
     uke_u8 pan[32] = { 0 }, ucsi[16] = { 0 }, notify[16] = { 0 }, control[16] = { 0 };
     uke_u8 stale[24] = { 0 }, capacity[24] = { 0 };
@@ -291,7 +395,122 @@ static void TestSharedChannelDispatch(void)
           "same property with wrong type cannot be mistaken for the awaited reply");
 }
 
-static void TestCapacityTagAndNotify(void)
+static void TestCoreSocDecimal(int *assertCount)
+{
+    UKE_PMIC_SOC_CACHE cache = { 0 };
+    UKE_PMIC_BATT_DATA sample = { 0 };
+
+    UkePmicAdvanceGlinkGen(&cache);
+    UkePmicApplyPropValue(&sample, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_SOC_DECIMAL, 59);
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_RECEIVED, 3900, 100U, 110U) == UKE_SOC_GLINK_FRESH &&
+          sample.SocCentiPct == 3900U && sample.SocDecimal == 59U &&
+          (sample.ValidMask & UKE_PMIC_VALID_SOC_DECIMAL) != 0U, "fresh raw SOC and decimal remain distinct");
+    CHECK((sample.ValidMask & ~UKE_PMIC_CORE_MASK) == 0U, "next core merge clears the old decimal validity");
+
+    memset(&sample, 0, sizeof(sample));
+    UkePmicApplyPropValue(&sample, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_SOC_DECIMAL, 53);
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_TIMEOUT, 0, 0U, 3100U) == UKE_SOC_GLINK_CACHED &&
+          sample.SocPercent == 39U && sample.SocDecimal == 53U &&
+          (sample.ValidMask & UKE_PMIC_VALID_SOC_DECIMAL) != 0U, "cached integer accepts this round's decimal");
+
+    memset(&sample, 0, sizeof(sample));
+    CHECK(UkePmicResolveCapacity(&cache, &sample, UKE_PMIC_CAP_MISSING, 0, 0U, 6100U) == UKE_SOC_GLINK_CACHED &&
+          (sample.ValidMask & UKE_PMIC_VALID_SOC_DECIMAL) == 0U, "cached integer never restores a missing decimal");
+    UkePmicApplyPropValue(&sample, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_SOC_DECIMAL, -1);
+    UkePmicApplyPropValue(&sample, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_SOC_DECIMAL, 100);
+    CHECK((sample.ValidMask & UKE_PMIC_VALID_SOC_DECIMAL) == 0U, "reject invalid wire decimals");
+    UkePmicApplyPropValue(&sample, UKE_PMIC_OP_XM_GET, UKE_PMIC_XM_PROP_SOC_DECIMAL, 0);
+    CHECK((sample.ValidMask & UKE_PMIC_VALID_SOC_DECIMAL) != 0U && sample.SocDecimal == 0U,
+          "a valid zero decimal is distinct from a failed read");
+}
+
+static void TestFineCapacityMwh(int *assertCount)
+{
+    static const uke_u32 fullValues[] = {
+        100U, 101U, 1000U, 9999U, 10000U, 10001U, 33217U, 50000U, UINT32_MAX
+    };
+    size_t i;
+
+    for (i = 0U; i < sizeof(fullValues) / sizeof(fullValues[0]); ++i) {
+        uke_u32 full = fullValues[i];
+        uke_u32 previous = 0U;
+        uke_u32 centiPct;
+
+        for (centiPct = 0U; centiPct <= 10000U; ++centiPct) {
+            uke_u32 pct = centiPct / 100U;
+            uke_u32 cap = UkeBattCapacityMwh(full, centiPct);
+            CHECK(cap <= full, "remaining capacity never exceeds full");
+            CHECK((uke_u64)cap * 100U / full == pct, "Windows truncates to the OEM whole percent");
+            CHECK(cap >= previous, "capacity is monotone across every hundredth and whole-percent boundary");
+            if (centiPct % 100U == 0U) {
+                CHECK(cap == ((uke_u64)full * pct + 99U) / 100U, "exact percentages keep the legacy ceiling");
+            }
+            if (full >= 10000U) {
+                CHECK(cap == ((uke_u64)full * centiPct + 9999U) / 10000U, "each representable step retains fine SOC");
+            }
+            previous = cap;
+        }
+    }
+    CHECK(UkeBattCapacityMwh(1000U, 3999U) == 399U, "39.99% cannot round into 40% on a small pack");
+    CHECK(UkeBattCapacityMwh(33217U, 3999U) == 13284U, "39.99% keeps the Pad 7 ceiling");
+    CHECK(UkeBattCapacityMwh(0U, 3999U) == 0U && UkeBattCapacityMwh(99U, 3999U) == 40U,
+          "packs too small to represent every percent retain the mWh ceiling");
+    CHECK(UkeBattCapacityMwh(33217U, UINT32_MAX) == 33217U, "over-range SOC saturates at full");
+}
+
+static void TestFineSoc(int *assertCount)
+{
+    const uke_u32 discharge = UKE_BATT_DISCHARGING;
+    const uke_u32 charge = UKE_BATT_POWER_ON_LINE | UKE_BATT_CHARGING;
+    uke_u32 fine;
+
+    fine = UkeBattComposeFineSocCentiPct(39U, 1, 59U, 0, 3900U, discharge);
+    CHECK(fine == 3959U && UkeBattCapacityMwh(33217U, fine) == 13151U, "first Pad 7 sample ignores old history");
+    fine = UkeBattComposeFineSocCentiPct(39U, 1, 53U, 1, fine, discharge);
+    CHECK(fine == 3953U && UkeBattCapacityMwh(33217U, fine) == 13131U, "12 s of discharge with unchanged UI percent");
+    CHECK(UkeBattComposeFineSocCentiPct(39U, 1, 59U, 1, fine, charge) == 3959U, "charging advances the decimal");
+    CHECK(UkeBattComposeFineSocCentiPct(0U, 1, 99U, 1, 101U, discharge) == 0U, "zero suppresses all decimals");
+    CHECK(UkeBattComposeFineSocCentiPct(100U, 1, 99U, 1, 9999U, charge) == 10000U, "full suppresses all decimals");
+    CHECK(UkeBattComposeFineSocCentiPct(UINT32_MAX, 0, 0U, 0, 0U, charge) == 10000U, "over-range SOC saturates");
+    CHECK(UkeBattComposeFineSocCentiPct(39U, 0, 98U, 1, 3998U, charge) == 3900U, "ignore missing decimal before guards");
+    CHECK(UkeBattComposeFineSocCentiPct(39U, 1, 100U, 1, 4002U, discharge) == 3900U, "reject decimal 100 before guards");
+    CHECK(UkeBattComposeFineSocCentiPct(39U, 1, UINT32_MAX, 0, 0U, charge) == 3900U, "reject negative wire decimal");
+
+    fine = UkeBattComposeFineSocCentiPct(40U, 1, 99U, 1, 4002U, discharge);
+    CHECK(fine == 4002U, "discharge decimal wrapped early");
+    CHECK(UkeBattComposeFineSocCentiPct(39U, 1, 98U, 1, fine, discharge) == 3998U, "integer catches up on discharge");
+    fine = UkeBattComposeFineSocCentiPct(39U, 1, 2U, 1, 4002U, discharge);
+    CHECK(fine == 3999U, "discharge integer dropped early");
+    CHECK(UkeBattComposeFineSocCentiPct(39U, 1, 98U, 1, fine, discharge) == 3998U, "decimal catches up on discharge");
+    fine = UkeBattComposeFineSocCentiPct(39U, 1, 0U, 1, 3998U, charge);
+    CHECK(fine == 3998U, "charge decimal wrapped early");
+    CHECK(UkeBattComposeFineSocCentiPct(40U, 1, 1U, 1, fine, charge) == 4001U, "integer catches up on charge");
+    fine = UkeBattComposeFineSocCentiPct(40U, 1, 98U, 1, 3998U, charge);
+    CHECK(fine == 4000U, "charge integer rose early");
+    CHECK(UkeBattComposeFineSocCentiPct(40U, 1, 1U, 1, fine, charge) == 4001U, "decimal catches up on charge");
+
+    CHECK(UkeBattComposeFineSocCentiPct(40U, 1, 27U, 1, 4002U, discharge) == 4027U &&
+          UkeBattComposeFineSocCentiPct(40U, 1, 28U, 1, 4002U, discharge) == 4002U, "discharge holds only above +25");
+    CHECK(UkeBattComposeFineSocCentiPct(39U, 1, 73U, 1, 3998U, charge) == 3973U &&
+          UkeBattComposeFineSocCentiPct(39U, 1, 72U, 1, 3998U, charge) == 3998U, "charge holds only below -25");
+    CHECK(UkeBattComposeFineSocCentiPct(39U, 1, 25U, 1, 4025U, discharge) == 3999U &&
+          UkeBattComposeFineSocCentiPct(39U, 1, 26U, 1, 4025U, discharge) == 3926U &&
+          UkeBattComposeFineSocCentiPct(39U, 1, 25U, 1, 4026U, discharge) == 3925U, "both decimals must be at most 25");
+    CHECK(UkeBattComposeFineSocCentiPct(40U, 1, 75U, 1, 3975U, charge) == 4000U &&
+          UkeBattComposeFineSocCentiPct(40U, 1, 74U, 1, 3975U, charge) == 4074U &&
+          UkeBattComposeFineSocCentiPct(40U, 1, 75U, 1, 3974U, charge) == 4075U, "both decimals must be at least 75");
+    CHECK(UkeBattComposeFineSocCentiPct(99U, 1, 1U, 1, 10000U, discharge) == 9901U &&
+          UkeBattComposeFineSocCentiPct(1U, 1, 98U, 1, 0U, charge) == 198U, "endpoints cannot seed a tear");
+    CHECK(UkeBattComposeFineSocCentiPct(38U, 1, 2U, 1, 4002U, discharge) == 3802U &&
+          UkeBattComposeFineSocCentiPct(41U, 1, 98U, 1, 3998U, charge) == 4198U, "accept multi-percent changes");
+    CHECK(UkeBattComposeFineSocCentiPct(40U, 1, 99U, 1, 4002U, UKE_BATT_POWER_ON_LINE) == 4099U,
+          "idle power state has no directional guard");
+    CHECK(UkeBattComposeFineSocCentiPct(39U, 1, 0U, 1, 3998U, charge | discharge) == 3998U &&
+          UkeBattComposeFineSocCentiPct(40U, 1, 99U, 1, 4002U, charge | discharge) == 4099U,
+          "charging takes precedence if both flags are set");
+}
+
+static void TestCapacityTagAndNotify(int *assertCount)
 {
     uke_u32 full = UkeBattLearnedCapacityMwh(0U, 8635U);
     uke_u32 design = UkeBattLearnedCapacityMwh(0U, 8850U);
@@ -323,6 +542,14 @@ static void TestCapacityTagAndNotify(void)
 
     CHECK(!UkeBattShouldNotify(tag, power, remaining, tag, power, remaining, 1, 0, power, 0U, remaining + 1U),
           "unchanged sample within subscribed bounds does not notify");
+    CHECK(!UkeBattShouldNotify(tag, power, remaining - 4U, tag, power, remaining, 1, 0,
+                               power, remaining - 5U, remaining + 5U), "fine change inside the window stays quiet");
+    CHECK(!UkeBattShouldNotify(tag, power, remaining + 4U, tag, power, remaining, 0, 0,
+                               power, remaining, remaining), "fine change without a subscription stays quiet");
+    CHECK(UkeBattShouldNotify(tag, power, remaining - 4U, tag, power, remaining, 1, 0,
+                              power, remaining - 4U, full), "fine change reaching the low bound notifies");
+    CHECK(UkeBattShouldNotify(tag, power, remaining + 4U, tag, power, remaining, 1, 0,
+                              power, 0U, remaining + 4U), "fine change reaching the high bound notifies");
     pending = UkeBattStatusOutsideLimits(power, remaining, power, 0U, remaining);
     CHECK(pending, "new subscription whose capacity is already at its upper bound queues notification");
     CHECK(UkeBattShouldNotify(tag, power, remaining, tag, power, remaining, 1, pending, power, 0U, remaining),
@@ -339,7 +566,7 @@ static void TestCapacityTagAndNotify(void)
           "capacity recovery independently notifies the class");
 }
 
-static void TestOneShotPollDelay(void)
+static void TestOneShotPollDelay(int *assertCount)
 {
     CHECK(UkeBattNextPollDelayMs(0U, 0) == 3000U, "idle core polling uses a 3 second interval");
     CHECK(UkeBattNextPollDelayMs(1200U, 0) == 1800U, "idle timer subtracts time spent in the core round");
@@ -351,7 +578,7 @@ static void TestOneShotPollDelay(void)
     CHECK(UkeBattNextPollDelayMs(12000U, 0) == 1U, "long work round schedules the next sample immediately");
 }
 
-int main(void)
+static void TestBatteryAndPmic(int *assertCount)
 {
     uke_u8 raw2[2] = { 0, 0 };
     uke_u32 mv = 0;
@@ -800,14 +1027,63 @@ int main(void)
         ucsiMsg[12] = 0x02U; ucsiMsg[15] = 0x80U;
         CHECK(UkePmicIsUcsiNotify(ucsiMsg, 24U, &cci) == 1 && cci == 0x80000002U, "UCSI notify parsed");
     }
+}
 
-    TestCapacityFreshness();
-    TestTimedFallbackAndGlinkGeneration();
-    TestWarmBclAfterGlinkStall();
-    TestSharedChannelDispatch();
-    TestCapacityTagAndNotify();
-    TestOneShotPollDelay();
+static void TestModernStandbyDripsPolicy(int *assertCount)
+{
+    /* Valid cached capacities must never expire to BATTERY_UNKNOWN_CAPACITY
+     * (0xFFFFFFFF -> 12930028% in SleepStudy) across Modern Standby DRIPS. */
+    CHECK(UkeBattSelectPublishedCapacity(1, 13619U) == 13619U, "valid cached capacity stays published");
+    CHECK(UkeBattSelectPublishedCapacity(1, 0U) == 0U, "valid zero capacity stays zero");
+    CHECK(UkeBattSelectPublishedCapacity(0, 13619U) == 0xFFFFFFFFU, "cold start without source reports unknown");
+    CHECK(UkeBattSelectPublishedCapacity(1, 0xFFFFFFFFU) == 0xFFFFFFFFU, "explicit unknown stays unknown");
 
-    printf("UKE_BATTERY_HOST_TEST=PASS (%d assertions passed)\n", g_AssertCount);
+    /* Display-off polling stays coalesced at 60 s above 5% regardless of GLINK
+     * hiccups, and switches back to 3 s when screen is on or battery is critical. */
+    CHECK(UkeBattSelectPollIntervalMs(0U, 50U) == UKE_BATT_POLL_INTERVAL_MS, "display on uses 3 s poll");
+    CHECK(UkeBattSelectPollIntervalMs(0U, 5U) == UKE_BATT_POLL_INTERVAL_MS, "display on critical uses 3 s poll");
+    CHECK(UkeBattSelectPollIntervalMs(1U, 50U) == UKE_BATT_DISPLAY_OFF_POLL_MS, "display off uses 60 s DRIPS poll");
+    CHECK(UkeBattSelectPollIntervalMs(1U, 6U) == UKE_BATT_DISPLAY_OFF_POLL_MS, "display off at 6% stays at 60 s");
+    CHECK(UkeBattSelectPollIntervalMs(1U, 5U) == UKE_BATT_POLL_INTERVAL_MS, "display off critical <=5% uses 3 s poll");
+    CHECK(UkeBattSelectPollIntervalMs(1U, 0U) == UKE_BATT_POLL_INTERVAL_MS, "display off at 0% uses 3 s poll");
+
+    CHECK(UkeBattReportingGranularityMwhEx(33217U, 1) == 4U, "Pad 7 fine scale rounds up to 4 mWh");
+    CHECK(UkeBattReportingGranularityMwhEx(33217U, 0) == 333U, "whole percent fallback rounds up to 333 mWh");
+    CHECK(UkeBattReportingGranularityMwhEx(50000U, 1) == 5U &&
+          UkeBattReportingGranularityMwhEx(50000U, 0) == 500U, "exact fine and coarse scales");
+    CHECK(UkeBattReportingGranularityMwhEx(10000U, 1) == 1U &&
+          UkeBattReportingGranularityMwhEx(10001U, 1) == 2U, "fine scale ceiling at 1 mWh");
+    CHECK(UkeBattReportingGranularityMwhEx(1000U, 1) == 1U &&
+          UkeBattReportingGranularityMwhEx(1000U, 0) == 10U, "small pack scale never drops below one mWh");
+    CHECK(UkeBattReportingGranularityMwhEx(0U, 1) == 1U &&
+          UkeBattReportingGranularityMwhEx(0U, 0) == 1U, "zero full capacity still has nonzero granularity");
+    CHECK(UkeBattReportingGranularityMwhEx(UINT32_MAX, 1) == 429497U &&
+          UkeBattReportingGranularityMwhEx(UINT32_MAX, 0) == 42949673U, "scale ceilings cannot overflow");
+
+    /* The original API retains the whole-percent scale. */
+    CHECK(UkeBattReportingGranularityMwh(33217U) == 333U, "33217 mWh reports 333 mWh (1%) granularity");
+    CHECK(UkeBattReportingGranularityMwh(33500U) == 335U, "33500 mWh reports exact 335 mWh granularity");
+    CHECK(UkeBattReportingGranularityMwh(0U) == 1U, "zero full capacity clamps granularity to 1 mWh");
+}
+
+int main(void)
+{
+    int assertCount = 0;
+
+    TestBatteryAndPmic(&assertCount);
+    TestCapacityFreshness(&assertCount);
+    TestTimedFallbackAndGlinkGeneration(&assertCount);
+    TestWarmBclAfterGlinkStall(&assertCount);
+    TestSharedChannelDispatch(&assertCount);
+    TestCoreSocDecimal(&assertCount);
+    TestFineCapacityMwh(&assertCount);
+    TestFineSoc(&assertCount);
+    TestCapacityTagAndNotify(&assertCount);
+    TestOneShotPollDelay(&assertCount);
+    TestFgKickPolicy(&assertCount);
+    TestFgMonitorWire(&assertCount);
+    TestModernStandbyDripsPolicy(&assertCount);
+
+    printf("UKE_BATTERY_HOST_TEST=PASS (%d assertions passed)\n", assertCount);
     return 0;
 }

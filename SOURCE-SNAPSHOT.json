@@ -496,8 +496,8 @@
     },
     {
       "path": "drivers/uke-battery/README.md",
-      "size": 975,
-      "sha256": "caf64b5843ae6a38481b1c5665e0a5b6843c73783f6ca309439f2570cbfc15a5"
+      "size": 2113,
+      "sha256": "2237e843f98beda6fe8bd4e21b19c53acdebcbbf4127eb456c393e8f40b3ccf1"
     },
     {
       "path": "drivers/uke-battery/build.py",
@@ -506,38 +506,38 @@
     },
     {
       "path": "drivers/uke-battery/src/uke_batt_glink.c",
-      "size": 32983,
-      "sha256": "a612e2cb0d12c274a02c901e756b8c00b15e83a605265583441204533858b60f"
+      "size": 33612,
+      "sha256": "00be62eb33b1b3f9bd141c7c6c658b8d33f52bf47981d2571dd64889ccf3206e"
     },
     {
       "path": "drivers/uke-battery/src/uke_batt_glink.h",
-      "size": 19624,
-      "sha256": "775283055dc376bac8c12007971afef58e5ca0571aca7e456202e572d6262c67"
+      "size": 20184,
+      "sha256": "a8ec5e813d4b3202327add4640b86641bf4708629cd064dfe9e6f720b560a964"
     },
     {
       "path": "drivers/uke-battery/src/uke_battery.c",
-      "size": 115580,
-      "sha256": "20eeb4d9b6200f73bf4ae93648e90fb7547150311bbe25bfcd8929d5bfa6d42e"
+      "size": 119883,
+      "sha256": "7afe12ce405a662a8dd818d021a2fcd4c5e3fefb3f2dc19d83a4bc072e1f44ad"
     },
     {
       "path": "drivers/uke-battery/src/uke_battery_hw.c",
-      "size": 19368,
-      "sha256": "daaffe8786529841a226f7432768e9d97041381bf12288f560f7bf3bde581a80"
+      "size": 22036,
+      "sha256": "c798afb8e18a650a457e90e8af35745efe4ff7dc553562cc21dfc61d3046cfe3"
     },
     {
       "path": "drivers/uke-battery/src/uke_battery_hw.h",
-      "size": 8052,
-      "sha256": "68f543be5fb8264515c1a50d73d5b7e765044b5c086b8e5d16c34a0f35ecc53d"
+      "size": 8667,
+      "sha256": "48b65074e77c1c74cde97ef207a462308fc4d06b33169c7575ee982bce581afc"
     },
     {
       "path": "drivers/uke-battery/tests/uke_battery_host_test.c",
-      "size": 50975,
-      "sha256": "afca7f711f606d308950096eb66bdd1a314edca6b616fffd76dfbcf56e256756"
+      "size": 68813,
+      "sha256": "1ad1d808e2318cff36805ee890a8ce96dfca0bcef4fcd2f51b66c438e80f9f86"
     },
     {
       "path": "drivers/uke-battery/uke_battery.inf",
       "size": 1354,
-      "sha256": "e3f209796e4ef3647f5f2a24b5aa81aa0608a1383191e5b4559fc89844082461"
+      "sha256": "e5208b87043cd96ba60a0ee960f9e2fc616dd7b30eda1de0dfb58943403c1146"
     },
     {
       "path": "drivers/uke-bt/README.md",
