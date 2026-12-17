@@ -1,14 +1,37 @@
 // SPDX-License-Identifier: MIT
 #include "uke_ufs.h"
 
-static VOID UkeUfsDelayMs(_In_ ULONG Milliseconds, _In_ BOOLEAN AtPassive) {
-    ULONG ms;
+/* Limit aggregate polling on a failed reset, including nested UIC/NOP retries.
+ * Dump and cold-start timeouts remain independent of the recovery budget. */
+static BOOLEAN UkeUfsStall(_In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG Us) {
+    if (Ext->InReset) {
+        if (Ext->ResetStallUsRemaining < Us) {
+            Ext->ResetStallUsRemaining = 0u;
+            return FALSE;
+        }
+        /* Sample once per millisecond of stalls at DISPATCH_LEVEL. Reserve
+         * the final quarter of either watchdog for shutdown and completions. */
+        if (Ext->ResetStallUsRemaining % 1000u < Us) {
+            STOR_DPC_WATCHDOG_INFORMATION info;
+            if (StorPortQueryDpcWatchdogInformation(Ext, &info) == STOR_STATUS_SUCCESS &&
+                ((info.DpcTimeLimit && info.DpcTimeCount <= info.DpcTimeLimit / 4u) ||
+                 (info.DpcWatchdogLimit && info.DpcWatchdogCount <= info.DpcWatchdogLimit / 4u))) {
+                Ext->WatchdogLow = TRUE;
+                Ext->ResetStallUsRemaining = 0u;
+                return FALSE;
+            }
+        }
+        Ext->ResetStallUsRemaining -= Us;
+    }
+    StorPortStallExecution(Us);
+    return TRUE;
+}
+
+static VOID UkeUfsDelayMs(_In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG Milliseconds) {
     ULONG step;
-    UNREFERENCED_PARAMETER(AtPassive);
-    /* Pure Storport stall (50 us chunks): zero ntoskrnl/HAL imports, safe in dump mode & DIRQL. */
-    for (ms = 0u; ms < Milliseconds; ++ms) {
-        for (step = 0u; step < 20u; ++step) {
-            StorPortStallExecution(50u);
+    for (step = 0u; step < Milliseconds * 20u; ++step) {
+        if (!UkeUfsStall(Ext, 50u)) {
+            break;
         }
     }
 }
@@ -34,13 +57,12 @@ static BOOLEAN UkeUfsPollReg(
             }
             return TRUE;
         }
-        if (elapsedUs >= timeoutUs) {
+        if (elapsedUs >= timeoutUs || !UkeUfsStall(Ext, 50u)) {
             if (OutLast != NULL) {
                 *OutLast = val;
             }
             return FALSE;
         }
-        StorPortStallExecution(50u);
         elapsedUs += 50u;
     }
 }
@@ -185,7 +207,8 @@ BOOLEAN UkeUfsSendUic(
     _In_ BOOLEAN AtPassive
 ) {
     ULONG res = 0xFFFFFFFFu;
-    if (!UkeUfsPollReg(Ext, UFS_REG_HCS, UFS_HCS_UCRDY, UFS_HCS_UCRDY, Ext->Config.TimeoutMs, NULL, AtPassive)) {
+    if ((Ext->InReset && Ext->ResetStallUsRemaining == 0u) || !UkeUfsDisableAhit(Ext) ||
+        !UkeUfsPollReg(Ext, UFS_REG_HCS, UFS_HCS_UCRDY, UFS_HCS_UCRDY, Ext->Config.TimeoutMs, NULL, AtPassive)) {
         if (OutResult != NULL) {
             *OutResult = res;
         }
@@ -228,11 +251,23 @@ BOOLEAN UkeUfsDmePeerGet(_In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG Attr, _In_ ULON
     return UkeUfsSendUic(Ext, UFS_UIC_DME_PEER_GET, arg1, 0u, 0u, NULL, Val, AtPassive);
 }
 
-VOID UkeUfsDisableAhit(_In_ PUKE_UFS_EXTENSION Ext) {
-    if ((UkeUfsRegRead(Ext, UFS_REG_CAP) & UFS_CAP_AH8) != 0u) {
+BOOLEAN UkeUfsDisableAhit(_In_ PUKE_UFS_EXTENSION Ext) {
+    if ((UkeUfsRegRead(Ext, UFS_REG_CAP) & UFS_CAP_AH8) != 0u &&
+        (Ext->AhitActive || UkeUfsRegRead(Ext, UFS_REG_AHIT) != 0u)) {
         UkeUfsRegWrite(Ext, UFS_REG_AHIT, 0u);
-        (VOID)UkeUfsRegRead(Ext, UFS_REG_AHIT);
+        Ext->AhitActive = UkeUfsRegRead(Ext, UFS_REG_AHIT) != 0u;
+        return !Ext->AhitActive;
     }
+    Ext->AhitActive = FALSE;
+    return TRUE;
+}
+
+VOID UkeUfsReadUicErrors(_In_ PUKE_UFS_EXTENSION Ext, _Out_ UKE_UFS_UIC_ERRORS* Errors) {
+    Errors->Uecpa = UkeUfsRegRead(Ext, UFS_REG_UECPA);
+    Errors->Uecdl = UkeUfsRegRead(Ext, UFS_REG_UECDL);
+    Errors->Uecn = UkeUfsRegRead(Ext, UFS_REG_UECN);
+    Errors->Uect = UkeUfsRegRead(Ext, UFS_REG_UECT);
+    Errors->Uecdme = UkeUfsRegRead(Ext, UFS_REG_UECDME);
 }
 
 BOOLEAN UkeUfsWaitDoorbell(_In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG Mask, _In_ ULONG TimeoutUs) {
@@ -250,12 +285,23 @@ BOOLEAN UkeUfsWaitDoorbell(_In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG Mask, _In_ UL
 
 BOOLEAN UkeUfsStopController(_In_ PUKE_UFS_EXTENSION Ext) {
     UkeUfsRegWrite(Ext, UFS_REG_IE, 0u);
-    UkeUfsDisableAhit(Ext);
+    /* Even a wedged AHIT must not prevent shutting down bus mastering. */
+    (VOID)UkeUfsDisableAhit(Ext);
+    if (Ext->InReset && !Ext->ControllerStopped) {
+        /* Cancel DMA before requesting HCE shutdown, including on hardware
+         * that fails to acknowledge HCE. Both list clear registers are W0C. */
+        UkeUfsRegWrite(Ext, UFS_REG_UTRLCLR, 0u);
+        UkeUfsRegWrite(Ext, UFS_REG_UTMRLCLR, 0u);
+        UkeUfsMemBarrier();
+    }
     UkeUfsRegWrite(Ext, UFS_REG_UTRLRSR, 0u);
     UkeUfsRegWrite(Ext, UFS_REG_UTMRLRSR, 0u);
     UkeUfsRegWrite(Ext, UFS_REG_HCE, 0u);
     Ext->ControllerStopped =
         UkeUfsPollReg(Ext, UFS_REG_HCE, UFS_HCE_ENABLE, 0u, 100u, NULL, FALSE);
+    if (Ext->ControllerStopped) {
+        Ext->AhitActive = FALSE;
+    }
     return Ext->ControllerStopped;
 }
 
@@ -267,10 +313,9 @@ static BOOLEAN UkeUfsDrainDoorbell(
 ) {
     ULONG elapsedUs = 0u;
     while ((UkeUfsRegRead(Ext, DbrReg) & Mask) != 0u) {
-        if (elapsedUs >= TimeoutUs) {
+        if (elapsedUs >= TimeoutUs || !UkeUfsStall(Ext, 50u)) {
             return FALSE;
         }
-        StorPortStallExecution(50u);
         elapsedUs += 50u;
     }
     UkeUfsMemBarrier();
@@ -318,6 +363,10 @@ static BOOLEAN UkeUfsWaitNopAndDeviceInit(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOL
     BOOLEAN initOk = FALSE;
 
     for (tries = 0; tries < 30u; ++tries) {
+        if ((Ext->InReset && Ext->ResetStallUsRemaining == 0u) ||
+            (UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & (1u << intSlot)) != 0u) {
+            break;
+        }
         UkeUfsEncodeNopOut(slot, (uint8_t)(0xE0u + (tries & 0x0Fu)));
         UkeUfsEncodeUtrd(
             utrd,
@@ -335,7 +384,7 @@ static BOOLEAN UkeUfsWaitNopAndDeviceInit(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOL
                 break;
             }
         }
-        UkeUfsDelayMs(5u, AtPassive);
+        UkeUfsDelayMs(Ext, 5u);
     }
     Ext->Telemetry.NopResult = nopOk ? 1u : 2u;
     if (!nopOk) {
@@ -380,7 +429,7 @@ static BOOLEAN UkeUfsWaitNopAndDeviceInit(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOL
             initOk = TRUE;
             break;
         }
-        UkeUfsDelayMs(5u, AtPassive);
+        UkeUfsDelayMs(Ext, 5u);
     }
     Ext->Telemetry.DeviceInitResult = initOk ? 1u : 5u;
     return initOk;
@@ -394,7 +443,8 @@ BOOLEAN UkeUfsSyncCacheLun(_In_ PUKE_UFS_EXTENSION Ext, _In_ UCHAR Lun) {
     uint8_t cdb[10];
     BOOLEAN submitted;
 
-    if (Ext->ControllerStopped || Ext->MmioBase == NULL || Ext->Ucds == NULL || Ext->Utrl == NULL || Lun >= 8u) {
+    if (Ext->ControllerStopped || Ext->RecoveryPending || Ext->MmioBase == NULL ||
+        Ext->Ucds == NULL || Ext->Utrl == NULL || Lun >= 8u) {
         return FALSE;
     }
     intSlot = Ext->InternalSlot;
@@ -450,7 +500,8 @@ BOOLEAN UkeUfsSendTaskMgmt(
     uint8_t svc = 0xFFu;
     UCHAR tag;
 
-    if (!Ext->AdapterReady || Ext->MmioBase == NULL || Ext->Utmrl == NULL || Lun >= 8u) {
+    if (!Ext->AdapterReady || Ext->InReset || Ext->ControllerStopped || Ext->RecoveryPending ||
+        Ext->MmioBase == NULL || Ext->Utmrl == NULL || Lun >= 8u) {
         return FALSE;
     }
     if ((UkeUfsRegRead(Ext, UFS_REG_UTMRLDBR) & 1u) != 0u) {
@@ -458,6 +509,8 @@ BOOLEAN UkeUfsSendTaskMgmt(
     }
     tag = (UCHAR)(0xC0u | (Ext->NextTaskTag++ & 0x1Fu));
     UkeUfsEncodeTmRequest(&Ext->Utmrl[0], tag, Lun, TmFunc, TargetTaskTag);
+    /* Only the polled TM completion belongs to this path. Never echo IS. */
+    UkeUfsRegWrite(Ext, UFS_REG_IS, UFS_IS_UTMRCS);
     UkeUfsMemBarrier();
     UkeUfsRegWrite(Ext, UFS_REG_UTMRLDBR, 1u);
     if (!UkeUfsPollReg(Ext, UFS_REG_UTMRLDBR, 1u, 0u, 100u, NULL, FALSE)) {
@@ -605,11 +658,11 @@ static VOID UkeUfsNegotiateHs(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN AtPassiv
                 ULONG tries;
                 for (tries = 0u; tries < 3u; ++tries) {
                     (VOID)UkeUfsSendUic(Ext, UFS_UIC_DME_LINKSTARTUP, 0u, 0u, 0u, NULL, NULL, AtPassive);
-                    UkeUfsDelayMs(2u, AtPassive);
+                    UkeUfsDelayMs(Ext, 2u);
                     if ((UkeUfsRegRead(Ext, UFS_REG_HCS) & UFS_HCS_DP) != 0u) {
                         break;
                     }
-                    UkeUfsDelayMs(10u, AtPassive);
+                    UkeUfsDelayMs(Ext, 10u);
                 }
             }
             UkeUfsConfigureVendorClocks(Ext, AtPassive);
@@ -633,6 +686,8 @@ BOOLEAN UkeUfsInitController(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN AtPassive
     ULONG hcs;
     ULONG tries;
     ULONG pwr = 0u, txG = 0u, rxG = 0u, ser = 0u, txL = 0u, rxL = 0u;
+    ULONG ahit;
+    UKE_UFS_UIC_ERRORS uic;
 
     Ext->WriteGeometryValid = FALSE;
     UkeUfsMemZero(&Ext->Telemetry, sizeof(Ext->Telemetry));
@@ -667,12 +722,13 @@ BOOLEAN UkeUfsInitController(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN AtPassive
     Ext->ControllerStopped = FALSE;
     if (!UkeUfsPollReg(Ext, UFS_REG_HCE, UFS_HCE_ENABLE, UFS_HCE_ENABLE, 100u, NULL, AtPassive)) {
         Ext->Telemetry.Reserved = 1002u;
+        (VOID)UkeUfsStopController(Ext);
         UkeUfsSaveTelemetry(Ext, AtPassive);
         return FALSE;
     }
 
-    UkeUfsDisableAhit(Ext);
-    if (UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) != 0u ||
+    UkeUfsRegWrite(Ext, UFS_REG_UTRIACR, 0u);
+    if (!UkeUfsDisableAhit(Ext) || UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) != 0u ||
         UkeUfsRegRead(Ext, UFS_REG_UTMRLDBR) != 0u) {
         Ext->Telemetry.Reserved = 1003u;
         (VOID)UkeUfsStopController(Ext);
@@ -696,13 +752,13 @@ BOOLEAN UkeUfsInitController(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN AtPassive
     for (tries = 1u; tries <= 3u; ++tries) {
         Ext->Telemetry.LinkStartupTries = tries;
         BOOLEAN started = UkeUfsSendUic(Ext, UFS_UIC_DME_LINKSTARTUP, 0u, 0u, 0u, NULL, NULL, AtPassive);
-        UkeUfsDelayMs(2u, AtPassive);
+        UkeUfsDelayMs(Ext, 2u);
         hcs = UkeUfsRegRead(Ext, UFS_REG_HCS);
         Ext->Telemetry.LinkHcs = hcs;
         if (started && (hcs & UFS_HCS_DP) != 0u) {
             break;
         }
-        UkeUfsDelayMs(10u, AtPassive);
+        UkeUfsDelayMs(Ext, 10u);
     }
     if (tries > 3u) {
         (VOID)UkeUfsStopController(Ext);
@@ -728,12 +784,21 @@ BOOLEAN UkeUfsInitController(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN AtPassive
     }
 
     UkeUfsNegotiateHs(Ext, AtPassive);
+    if ((Ext->InReset && Ext->Telemetry.HsInitStatus >= 10u) ||
+        (UkeUfsRegRead(Ext, UFS_REG_HCS) & UFS_HCS_DP) == 0u) {
+        (VOID)UkeUfsStopController(Ext);
+        UkeUfsSaveTelemetry(Ext, AtPassive);
+        return FALSE;
+    }
     if (Ext->Config.ReadOnlyMode == 0u || Ext->DumpMode != 0u) {
         UCHAR unit[0x23];
         ULONG actual = 0u;
-        Ext->WriteGeometryValid =
-            UkeUfsReadDescriptorRuntime(Ext, 0x02u, UFS_UKE_WINDOWS_LUN, unit, sizeof(unit), &actual) &&
-            UkeUfsUnitHasWriteGeometry(unit, actual, Ext->Config.WriteAllowEndLba);
+        BOOLEAN read = UkeUfsReadDescriptorRuntime(Ext, 0x02u, UFS_UKE_WINDOWS_LUN, unit, sizeof(unit), &actual);
+        if (!read && Ext->InReset) {
+            (VOID)UkeUfsStopController(Ext);
+            return FALSE;
+        }
+        Ext->WriteGeometryValid = read && UkeUfsUnitHasWriteGeometry(unit, actual, Ext->Config.WriteAllowEndLba);
     }
     if (Ext->DumpMode == DUMP_MODE_HIBER && !Ext->WriteGeometryValid) {
         Ext->Telemetry.Reserved = 1004u;
@@ -753,21 +818,30 @@ BOOLEAN UkeUfsInitController(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN AtPassive
     Ext->Telemetry.NegotiatedSeries = ser;
     Ext->Telemetry.ActiveTxLanes = txL;
     Ext->Telemetry.ActiveRxLanes = rxL;
-    Ext->Telemetry.Uecpa = UkeUfsRegRead(Ext, UFS_REG_UECPA);
+    UkeUfsReadUicErrors(Ext, &uic);
+    Ext->Telemetry.Uecpa = uic.Uecpa;
 
-    /* Clear sticky interrupt status bits; keep GIC IRQs masked in dump mode (polled). */
-    UkeUfsRegWrite(Ext, UFS_REG_IS, UkeUfsRegRead(Ext, UFS_REG_IS));
-    if (Ext->DumpMode == 0u) {
-        if ((Ext->Telemetry.Cap & UFS_CAP_AH8) != 0u) {
-            ULONG ahit = UkeUfsEncodeAhit(Ext->Telemetry.Cap, Ext->Config.AutoHibern8IdleMs);
-            UkeUfsRegWrite(Ext, UFS_REG_AHIT, ahit);
-            if (UkeUfsRegRead(Ext, UFS_REG_AHIT) != ahit) {
-                UkeUfsDisableAhit(Ext);
-            }
+    /* Leave IE masked until the caller publishes readiness under InterruptLock. */
+    {
+        ULONG status = UkeUfsRegRead(Ext, UFS_REG_IS);
+        if ((status & (UFS_IS_FATAL_ERRORS | UFS_IS_UTPES)) != 0u ||
+            (UkeUfsRegRead(Ext, UFS_REG_HCS) & UFS_HCS_DP) == 0u ||
+            (Ext->InReset && Ext->ResetStallUsRemaining == 0u)) {
+            (VOID)UkeUfsStopController(Ext);
+            UkeUfsSaveTelemetry(Ext, AtPassive);
+            return FALSE;
         }
-        Ext->InReset = FALSE;
-        UkeUfsMemBarrier();
-        UkeUfsRegWrite(Ext, UFS_REG_IE, UFS_IE_RUNTIME_MASK);
+        UkeUfsRegWrite(Ext, UFS_REG_IS, status);
+    }
+    ahit = UkeUfsRuntimeAhit(Ext->Telemetry.Cap, Ext->Config.AutoHibern8IdleMs,
+                             Ext->DumpMode, Ext->AhitFallbackDisabled);
+    if (ahit != 0u) {
+        UkeUfsRegWrite(Ext, UFS_REG_AHIT, ahit);
+        Ext->AhitActive = UkeUfsRegRead(Ext, UFS_REG_AHIT) == ahit;
+        if (!Ext->AhitActive && !UkeUfsDisableAhit(Ext)) {
+            (VOID)UkeUfsStopController(Ext);
+            return FALSE;
+        }
     }
     UkeUfsSaveTelemetry(Ext, AtPassive);
     return TRUE;
@@ -787,7 +861,7 @@ static BOOLEAN UkeUfsSubmitInternalRuntime(
     }
     /* Track the internal slot separately from ActiveSlotMask so HwStartIo never
      * performs a non-atomic RMW on ActiveSlotMask racing with UkeUfsInterrupt. */
-    if (Ext->InternalSlotBusy || (UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & bit) != 0u) {
+    if (Ext->RecoveryPending || Ext->InternalSlotBusy || (UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & bit) != 0u) {
         return FALSE;
     }
     Ext->InternalSlotBusy = TRUE;
@@ -798,13 +872,12 @@ static BOOLEAN UkeUfsSubmitInternalRuntime(
     UkeUfsRegWrite(Ext, UFS_REG_UTRLDBR, bit);
 
     while ((UkeUfsRegRead(Ext, UFS_REG_UTRLDBR) & bit) != 0u) {
-        if (elapsedUs >= TimeoutUs) {
+        if (elapsedUs >= TimeoutUs || !UkeUfsStall(Ext, 25u)) {
             UkeUfsRegWrite(Ext, UFS_REG_UTRLCLR, ~bit);
             (VOID)UkeUfsDrainDoorbell(Ext, UFS_REG_UTRLDBR, bit, 5000u);
             Ext->InternalSlotBusy = FALSE;
             return FALSE;
         }
-        StorPortStallExecution(25u);
         elapsedUs += 25u;
     }
     UkeUfsMemBarrier();

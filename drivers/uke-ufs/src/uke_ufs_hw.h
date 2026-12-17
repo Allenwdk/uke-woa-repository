@@ -68,7 +68,13 @@ extern "C" {
 #define UFS_IS_CEFES   (1u << 18)
 
 #define UFS_IS_FATAL_ERRORS (UFS_IS_DFES | UFS_IS_HCFES | UFS_IS_SBFES | UFS_IS_CEFES)
-#define UFS_IE_RUNTIME_MASK (UFS_IS_UTRCS | UFS_IS_UTPES | UFS_IS_DFES | UFS_IS_HCFES | UFS_IS_SBFES | UFS_IS_CEFES)
+#define UFS_IE_RUNTIME_MASK (UFS_IS_UTRCS | UFS_IS_UE | UFS_IS_UTPES | UFS_IS_FATAL_ERRORS)
+#define UFS_IS_DUMP_MASK    (UFS_IS_UTRCS | UFS_IS_UTPES | UFS_IS_FATAL_ERRORS)
+
+/* JESD223E UIC error registers are read-to-clear. ERR qualifies the layer code. */
+#define UFS_UIC_ERR            (1u << 31)
+#define UFS_UECPA_LANES        0x000Fu
+#define UFS_UECDL_CODE_MASK    0xFFFFu
 
 /* HCS register bits */
 #define UFS_HCS_DP            (1u << 0)
@@ -197,6 +203,7 @@ extern "C" {
 
 #define UFS_UCD_RESP_OFFSET_BYTES 0x0080u
 #define UFS_UCD_RESP_MAX_BYTES    0x0080u
+#define UFS_MAX_SENSE_BYTES       64u
 #define UFS_UCD_PRDT_OFFSET_BYTES 0x0100u
 #define UFS_UCD_SLOT_STRIDE_BYTES 0x1000u /* 4096 B per slot: > 256 + 128 * 16 = 2304 B */
 

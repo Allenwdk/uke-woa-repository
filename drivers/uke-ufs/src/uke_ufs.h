@@ -36,6 +36,7 @@ FORCEINLINE VOID UkeUfsMemBarrier(VOID) {
 
 #include "uke_ufs_hw.h"
 #include "uke_ufs_codec.h"
+#include "uke_ufs_diag.h"
 #include "../../common/tier0_hdr/uke_ufs_rpmb_if.h"
 
 #ifdef __cplusplus
@@ -79,6 +80,8 @@ typedef struct _UKE_UFS_TELEMETRY {
 
 #define UKE_UFS_TELEMETRY_MAGIC   0x5346554Bu /* 'KUFS' */
 #define UKE_UFS_TELEMETRY_VERSION 2u
+C_ASSERT(sizeof(UKE_UFS_TELEMETRY) == 128u);
+C_ASSERT(sizeof(UKE_UFS_RUNTIME_DIAG) == 216u);
 
 typedef struct _UKE_UFS_SRB_EXT {
     UCHAR   Slot;
@@ -97,7 +100,19 @@ typedef struct _UKE_UFS_EXTENSION {
     BOOLEAN             InReset;
     UCHAR               DumpMode;        /* 0=normal, non-zero=crash/hiber/mark/resume */
     BOOLEAN             ControllerStopped;
+    BOOLEAN             AdapterStopped; /* Intentional stop, distinct from HCE off after failed init */
     BOOLEAN             WriteGeometryValid;
+    BOOLEAN             AhitActive;
+    BOOLEAN             AhitFallbackDisabled;
+    BOOLEAN             RecoveryDpcReady;
+    volatile BOOLEAN    RecoveryPending;
+    volatile BOOLEAN    RecoverOnStartIo;
+    BOOLEAN             FaultAhitActive;
+    BOOLEAN             WatchdogLow;
+    ULONG               ResetStallUsRemaining;
+    STOR_DPC            RecoveryDpc;
+    UKE_UFS_UIC_WINDOW  UicWindow;
+    UKE_UFS_RUNTIME_DIAG Diag;
 
     ULONG               MaxScsiSlots;    /* 31 in normal mode, 1 in dump mode */
     ULONG               InternalSlot;    /* 31 in normal mode, 0 in dump mode */
@@ -122,8 +137,8 @@ typedef struct _UKE_UFS_EXTENSION {
     PUCHAR              RpmbBounceVirt;  /* 16 KiB normal-mode-only RPMB bounce (NULL in dump mode) */
     UINT64              RpmbBouncePhys;
 
-    /* Active SCSI slots (0..MaxScsiSlots - 1) synchronized by StorPort StartIo/ISR */
-    volatile ULONG      ActiveSlotMask;
+    /* Normal mode slot ownership is shared with the ISR under InterruptLock. */
+    volatile uint32_t   ActiveSlotMask;
     volatile BOOLEAN    InternalSlotBusy;
     UCHAR               NextTaskTag;
     UCHAR               Reserved2[2];
@@ -143,7 +158,8 @@ VOID UkeUfsSanitizeConfig(_In_ PUKE_UFS_EXTENSION Ext);
 VOID UkeUfsReadConfig(_In_ PUKE_UFS_EXTENSION Ext);
 VOID UkeUfsSaveTelemetry(_In_ PUKE_UFS_EXTENSION Ext, _In_ BOOLEAN AtPassive);
 BOOLEAN UkeUfsCanWriteLun(_In_ PUKE_UFS_EXTENSION Ext, _In_ UCHAR Lun);
-VOID UkeUfsDisableAhit(_In_ PUKE_UFS_EXTENSION Ext);
+BOOLEAN UkeUfsDisableAhit(_In_ PUKE_UFS_EXTENSION Ext);
+VOID UkeUfsReadUicErrors(_In_ PUKE_UFS_EXTENSION Ext, _Out_ UKE_UFS_UIC_ERRORS* Errors);
 BOOLEAN UkeUfsWaitDoorbell(_In_ PUKE_UFS_EXTENSION Ext, _In_ ULONG Mask, _In_ ULONG TimeoutUs);
 BOOLEAN UkeUfsStopController(_In_ PUKE_UFS_EXTENSION Ext);
 BOOLEAN UkeUfsSyncCacheLun(_In_ PUKE_UFS_EXTENSION Ext, _In_ UCHAR Lun);
