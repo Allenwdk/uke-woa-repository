@@ -9,7 +9,7 @@ Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/14/2026,1.0.0.7
+DriverVer   = 12/15/2026,1.0.0.8
 CatalogFile = uke_backlight.cat
 PnpLockdown = 1
 
@@ -37,6 +37,12 @@ CopyFiles = UkeBklt_CopyFiles
 [UkeBklt_CopyFiles]
 uke_backlight.sys,,,0x00000100
 
+[UkeBklt_Inst.NT.HW]
+AddReg = DirectedPower
+
+[DirectedPower]
+HKR,"WDF","WdfDirectedPowerTransitionEnable",0x00010001,1
+
 [UkeBklt_Inst.NT.Services]
 AddService = uke_backlight, 0x00000002, UkeBklt_Service_Inst
 
@@ -46,6 +52,12 @@ ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
 StartType      = 3 ; SERVICE_DEMAND_START
 ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %13%\uke_backlight.sys
+
+AddReg = UkeBklt_Power
+
+[UkeBklt_Power]
+; Enable only when the panel's SLPIN ordering has been validated.
+HKR,Parameters,EnablePowerSave,0x00010003,0
 
 [UkeBklt_Inst.NT.Wdf]
 KmdfService = uke_backlight, UkeBklt_WdfSect

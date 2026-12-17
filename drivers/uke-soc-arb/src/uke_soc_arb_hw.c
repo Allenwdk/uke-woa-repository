@@ -356,33 +356,33 @@ static uke_bool SetNonAmcMask(const UKE_ARB_MMIO_OPS *ops, uke_u32 base, uke_u32
     return ops->Read32(ops->Ctx, base + UKE_ARB_RSC_TCS_CMD_EN) == mask;
 }
 
-#define SLEEP_BASE (UKE_ARB_RSC_TCS_BASE + UKE_ARB_RSC_SLEEP_TCS * UKE_ARB_RSC_TCS_STRIDE)
-#define WAKE_BASE  (UKE_ARB_RSC_TCS_BASE + UKE_ARB_RSC_WAKE_TCS * UKE_ARB_RSC_TCS_STRIDE)
+static uke_u32 TcsBase(uke_u32 id)
+{
+    return UKE_ARB_RSC_TCS_BASE + id * UKE_ARB_RSC_TCS_STRIDE;
+}
 
 UKE_STATUS UkeArbRscClearSleepSet(const UKE_ARB_MMIO_OPS *ops, UKE_ARB_SLEEP_TCS *set)
 {
     if (ops == NULL || ops->Read32 == NULL || ops->Write32 == NULL || set == NULL) {
         return UKE_STATUS_INVALID_PARAM;
     }
-    if (set->SleepMask != 0U) {
-        uke_u32 current = ops->Read32(ops->Ctx, SLEEP_BASE + UKE_ARB_RSC_TCS_CMD_EN);
-        if (!TcsIsIdle(ops, SLEEP_BASE) || (current != 0U && current != set->SleepMask)) {
+    /* Ascending order disables all sleep commands before touching wake. */
+    for (uke_u32 id = 0; id < 7U; ++id) {
+        uke_u32 base = TcsBase(id);
+        uke_u32 current;
+        if (!set->Commands[id]) {
+            continue;
+        }
+        current = ops->Read32(ops->Ctx, base + UKE_ARB_RSC_TCS_CMD_EN);
+        if (!TcsIsIdle(ops, base) || (current && current != set->Commands[id])) {
             return UKE_STATUS_BUSY;
         }
-        if (current != 0U && !SetNonAmcMask(ops, SLEEP_BASE, 0U)) {
+        if (current && !SetNonAmcMask(ops, base, 0U)) {
             return UKE_STATUS_HW_FAULT;
         }
-        set->SleepMask = 0U;
-    }
-    if (set->WakeMask != 0U) {
-        uke_u32 current = ops->Read32(ops->Ctx, WAKE_BASE + UKE_ARB_RSC_TCS_CMD_EN);
-        if (!TcsIsIdle(ops, WAKE_BASE) || (current != 0U && current != set->WakeMask)) {
-            return UKE_STATUS_BUSY;
-        }
-        if (current != 0U && !SetNonAmcMask(ops, WAKE_BASE, 0U)) {
-            return UKE_STATUS_HW_FAULT;
-        }
-        set->WakeMask = 0U;
+        set->Commands[id] = 0U;
+        set->SleepMask &= ~(1U << id);
+        set->WakeMask &= ~(1U << id);
     }
     return UKE_STATUS_OK;
 }
@@ -391,61 +391,129 @@ UKE_STATUS UkeArbRscProgramSleepSet(
     const UKE_ARB_MMIO_OPS *ops, UKE_ARB_SLEEP_TCS *set,
     const UKE_RPMH_CMD *sleep, const UKE_RPMH_CMD *wake, uke_u32 count)
 {
-    uke_u32 mask;
-
-    if (ops == NULL || ops->Read32 == NULL || ops->Write32 == NULL || set == NULL ||
-        sleep == NULL || wake == NULL || count == 0U || count > UKE_ARB_RSC_TCS_COMMANDS) {
+    uke_u32 slots[7] = {0};
+    uke_u32 width, config;
+    if (!ops || !ops->Read32 || !ops->Write32 || !set || !sleep || !wake ||
+        !count || count > 2U * UKE_ARB_RSC_TCS_COMMANDS) {
         return UKE_STATUS_INVALID_PARAM;
     }
+    if (set->SleepMask || set->WakeMask) {
+        return UKE_STATUS_BUSY;
+    }
+    /* DRV_PRNT_CHLD_CONFIG: NCPT[31:27], drv-2 TCS count[17:12].
+     * Both sets must fit, so two wake slots bound the paired capacity. */
+    config = ops->Read32(ops->Ctx, UKE_ARB_RSC_CONFIG);
+    width = config >> 27U;
+    if (((ops->Read32(ops->Ctx, UKE_ARB_RSC_DRV_ID) >> 16U) & 0xFFU) != 3U ||
+        ((config >> 12U) & 0x3FU) < 7U || !width || width > UKE_ARB_RSC_TCS_COMMANDS) {
+        return UKE_STATUS_NOT_SUPPORTED;
+    }
+    if (count > 2U * width) {
+        return UKE_STATUS_NO_RESOURCES;
+    }
     for (uke_u32 i = 0U; i < count; ++i) {
-        if (sleep[i].Addr == 0U || sleep[i].Addr != wake[i].Addr) {
+        if (!sleep[i].Addr || sleep[i].Addr != wake[i].Addr) {
             return UKE_STATUS_INVALID_PARAM;
         }
     }
-    if (((ops->Read32(ops->Ctx, UKE_ARB_RSC_DRV_ID) >> 16U) & 0xFFU) != 3U) {
-        return UKE_STATUS_NOT_SUPPORTED;
-    }
-    if (set->SleepMask != 0U || set->WakeMask != 0U ||
-        !TcsIsIdle(ops, SLEEP_BASE) || !TcsIsIdle(ops, WAKE_BASE) ||
-        ops->Read32(ops->Ctx, SLEEP_BASE + UKE_ARB_RSC_TCS_CMD_EN) != 0U ||
-        ops->Read32(ops->Ctx, WAKE_BASE + UKE_ARB_RSC_TCS_CMD_EN) != 0U ||
-        ops->Read32(ops->Ctx, SLEEP_BASE + UKE_ARB_RSC_TCS_WAIT) != 0U ||
-        ops->Read32(ops->Ctx, WAKE_BASE + UKE_ARB_RSC_TCS_WAIT) != 0U) {
-        return UKE_STATUS_BUSY;
-    }
-
-    if (!WriteNonAmcCommands(ops, WAKE_BASE, wake, count) ||
-        !WriteNonAmcCommands(ops, SLEEP_BASE, sleep, count)) {
-        return UKE_STATUS_HW_FAULT;
-    }
-    /* Publish wake first so sleep can never be enabled without its partner. */
-    mask = (1U << count) - 1U;
-    set->WakeMask = mask;
-    if (SetNonAmcMask(ops, WAKE_BASE, mask)) {
-        set->SleepMask = mask;
-        if (SetNonAmcMask(ops, SLEEP_BASE, mask)) {
-            return UKE_STATUS_OK;
+    /* Inspect both groups in full, including spare firmware-owned slots.
+     * A second command for the same resource would race at the HW trigger. */
+    for (uke_u32 group = 0U; group < 2U; ++group) {
+        uke_u32 remaining = count;
+        for (uke_u32 id = group ? UKE_ARB_RSC_WAKE_TCS : UKE_ARB_RSC_SLEEP_TCS;
+             id < (group ? 7U : 3U); ++id) {
+            uke_u32 base = TcsBase(id);
+            uke_u32 mask = ops->Read32(ops->Ctx, base + UKE_ARB_RSC_TCS_CMD_EN);
+            if (mask >> width) return UKE_STATUS_BUSY;
+            for (uke_u32 j = 0U; (mask >> j) != 0U; ++j) {
+                if (mask & (1U << j)) {
+                    uke_u32 addr = ops->Read32(ops->Ctx, base + j * UKE_ARB_RSC_CMD_STRIDE + UKE_ARB_RSC_CMD_ADDR);
+                    for (uke_u32 i = 0U; i < count; ++i) {
+                        if (addr == sleep[i].Addr) return UKE_STATUS_BUSY;
+                    }
+                }
+            }
+            if (mask || !remaining || !TcsIsIdle(ops, base) ||
+                ops->Read32(ops->Ctx, base + UKE_ARB_RSC_TCS_WAIT)) {
+                continue;
+            }
+            slots[id] = remaining < width ? remaining : width;
+            remaining -= slots[id];
+        }
+        if (remaining) {
+            return UKE_STATUS_BUSY;
         }
     }
-    (void)UkeArbRscClearSleepSet(ops, set);
-    return UKE_STATUS_HW_FAULT;
+    for (uke_u32 id = 0U, offset = 0U; id < 7U; ++id) {
+        if (id == UKE_ARB_RSC_WAKE_TCS) {
+            offset = 0U;
+        }
+        if (slots[id] && !WriteNonAmcCommands(ops, TcsBase(id),
+                (id < UKE_ARB_RSC_WAKE_TCS ? sleep : wake) + offset, slots[id])) {
+            return UKE_STATUS_HW_FAULT;
+        }
+        offset += slots[id];
+    }
+    /* Publish every wake mask first. Preserve ownership on failed cleanup. */
+    for (uke_u32 n = 7U; n > 0U; --n) {
+        uke_u32 id = n - 1U;
+        if (slots[id]) {
+            uke_u32 *owned = id < UKE_ARB_RSC_WAKE_TCS ? &set->SleepMask : &set->WakeMask;
+            *owned |= 1U << id;
+            set->Commands[id] = (1U << slots[id]) - 1U;
+            if (!SetNonAmcMask(ops, TcsBase(id), set->Commands[id])) {
+                UKE_STATUS st = UkeArbRscClearSleepSet(ops, set);
+                return st == UKE_STATUS_OK ? UKE_STATUS_HW_FAULT : st;
+            }
+        }
+    }
+    return UKE_STATUS_OK;
 }
 
-uke_u32 UkeArbBuildRetainedVotes(const UKE_RPMH_AGG *agg, UKE_RPMH_CMD cmds[UKE_RPMH_MAX_ARC_RAILS])
+UKE_STATUS UkeArbBuildSleepVotes(const UKE_RPMH_AGG *agg, const uke_u32 levels[3],
+                                 UKE_ARB_SLEEP_VOTES *votes)
 {
     uke_u32 count = 0U;
+    votes->Count = 0U;
     for (uke_u32 i = 0U; i < UKE_RPMH_MAX_ARC_RAILS; ++i) {
         const UKE_RPMH_ARC_STATE *arc = &agg->Arc[i];
-        const UKE_RPMH_ARC_SPEC *spec = UkeRpmhGetArcSpec(i);
-        if (arc->Resolved && spec->AlwaysOnFloorVlvl != 0U &&
-            arc->HwVlvl >= spec->AlwaysOnFloorVlvl && arc->HwHlvl < arc->AuxLevelCount &&
-            arc->AuxVlvlLut[arc->HwHlvl] >= arc->HwVlvl) {
-            cmds[count].Addr = arc->CmdDbAddr;
-            cmds[count].Data = arc->HwHlvl;
-            ++count;
+        uke_u32 target = i < 3U ? levels[i] : 0U;
+        uke_u32 hlvl = 0U;
+        if (!arc->HwVlvl) {
+            continue;
         }
+        if (!arc->Resolved || !arc->CmdDbAddr || arc->AuxLevelCount > 16U ||
+            arc->HwHlvl >= arc->AuxLevelCount || arc->AuxVlvlLut[0] != 0U ||
+            arc->AuxVlvlLut[arc->HwHlvl] < arc->HwVlvl) {
+            return UKE_STATUS_NOT_READY;
+        }
+        while (hlvl < arc->HwHlvl && arc->AuxVlvlLut[hlvl] < target) {
+            ++hlvl;
+        }
+        if (arc->AuxVlvlLut[hlvl] < target) {
+            return UKE_STATUS_OUT_OF_RANGE;
+        }
+        votes->Sleep[count].Addr = votes->Wake[count].Addr = arc->CmdDbAddr;
+        votes->Sleep[count].Data = hlvl;
+        votes->Wake[count].Data = arc->HwHlvl;
+        ++count;
     }
-    return count;
+    for (uke_u32 i = 0U; i < UKE_RPMH_MAX_BCM_NODES; ++i) {
+        const UKE_RPMH_BCM_STATE *bcm = &agg->Bcm[i];
+        if (!bcm->HwVoteX && !bcm->HwVoteY) {
+            continue;
+        }
+        if (!bcm->Resolved || !bcm->CmdDbAddr) {
+            return UKE_STATUS_NOT_READY;
+        }
+        votes->Sleep[count].Addr = votes->Wake[count].Addr = bcm->CmdDbAddr;
+        /* Zero bandwidth still needs COMMIT. VALID marks a nonzero vote. */
+        votes->Sleep[count].Data = 1U << 30;
+        votes->Wake[count].Data = (3U << 29) | (bcm->HwVoteX << 14) | bcm->HwVoteY;
+        ++count;
+    }
+    votes->Count = count;
+    return count ? UKE_STATUS_OK : UKE_STATUS_NOT_READY;
 }
 
 UKE_STATUS UkeArbQmpSendJson(

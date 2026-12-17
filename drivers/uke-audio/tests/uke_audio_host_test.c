@@ -1137,8 +1137,43 @@ static void CheckPowerTransitions(void)
     CHECK(UkeAudioNextPowerState(state, UkeAudioDrained) == state, "late drain cannot clear failure");
 }
 
+#include "../../common/tier1_proto/uke_rail_group.h"
+
+typedef struct {
+    uint32_t Fail;
+    uint32_t Calls;
+    uint32_t Live;
+} TEST_RAILS;
+
+static int32_t TestVote(void *context, uint32_t index, uint32_t enable)
+{
+    TEST_RAILS *rails = (TEST_RAILS *)context;
+    uint32_t bit = 1U << index;
+    ++rails->Calls;
+    if (rails->Fail == bit) { return 0x102; }
+    if (((rails->Live & bit) != 0U) == (enable != 0U)) { return -1; }
+    rails->Live ^= bit;
+    return 0;
+}
+
 int main(void)
 {
+    {
+        const uint32_t railCount = 2U, all = (1U << railCount) - 1U;
+        uint32_t held = 0U;
+        TEST_RAILS rails = {1U << (railCount - 1U), 0U, 0U};
+        CHECK(UkeRailAcquire(&rails, TestVote, railCount, &held) == 0x102 && !held && !rails.Live, "D3 rail transition 1");
+        rails.Fail = 0U;
+        CHECK(UkeRailAcquire(&rails, TestVote, railCount, &held) == 0 && held == all, "D3 rail transition 2");
+        rails.Fail = 1U;
+        CHECK(UkeRailDrop(&rails, TestVote, railCount, &held, all) == 0x102 && held == 1U && rails.Live == 1U, "D3 rail transition 3");
+        uint32_t before = rails.Calls;
+        rails.Fail = 0U;
+        CHECK(UkeRailDrop(&rails, TestVote, railCount, &held, all) == 0 && !held && !rails.Live, "D3 rail transition 4");
+        CHECK(UkeRailDrop(&rails, TestVote, railCount, &held, all) == 0 && rails.Calls == before + 1U, "D3 rail transition 5");
+        CHECK(UkeRailAcquire(&rails, TestVote, railCount, &held) == 0 && held == all && rails.Live == all, "D3 rail transition 6");
+    }
+
     CheckPowerTransitions();
     CheckGraphTransactions();
     FILE *f = fopen("../../firmware/fs19xx.fsm", "rb");

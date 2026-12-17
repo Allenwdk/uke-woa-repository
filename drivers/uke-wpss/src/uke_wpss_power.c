@@ -83,22 +83,11 @@ static UINT32 UkePwrKickIpcc(UKE_POWER_CTX *ctx, UINT16 clientId, UINT16 signalI
     return UKE_PWR_OK;
 }
 
-static void UkePwrSyncDiagMasks(UKE_POWER_CTX *ctx)
-{
-    ctx->Diag.VrmVotedMask =
-        (ctx->Smpb3Voted ? (1U << 0) : 0U) |
-        (ctx->Smpb1Voted ? (1U << 1) : 0U) |
-        (ctx->Smpb2Voted ? (1U << 2) : 0U);
-    ctx->Diag.ProxyVotedMask = ctx->ProxyArcVoted ? 0x7U : 0U;
-    ctx->Diag.QmpLoadStateOn = ctx->QmpLoadStateOn;
-}
-
 static UINT32 UkePwrFail(UKE_POWER_CTX *ctx, UINT32 step, UINT32 err)
 {
     if (ctx != 0) {
         ctx->Diag.LastStep  = step;
         ctx->Diag.LastError = err;
-        UkePwrSyncDiagMasks(ctx);
     }
     return err;
 }
@@ -155,7 +144,8 @@ UINT32 UkePowerLookupArcHlvl(
         maxEntries = UKE_CMDDB_AUX_MAX_BYTES;
     }
     maxEntries /= 2U;
-    if (maxEntries == 0U) {
+    /* HLVL 0 must remove our request when translated by the arbiter. */
+    if (maxEntries == 0U || entry->AuxData[0] != 0U || entry->AuxData[1] != 0U) {
         return UKE_PWR_ERR_ARC_VLVL_NOT_FOUND;
     }
 
@@ -547,6 +537,8 @@ UINT32 UkePowerRscSendAmcBatch(
 #endif
 }
 
+#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
+_IRQL_requires_(PASSIVE_LEVEL)
 UINT32 UkePowerRscVoteVrm(
     UKE_POWER_CTX *ctx,
     UINT32 vrmBaseAddr,
@@ -556,7 +548,6 @@ UINT32 UkePowerRscVoteVrm(
     UINT32 enable
 )
 {
-#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
     PUKE_ARB_CLIENT_SESSION arb;
     NTSTATUS st;
     if (ctx == 0 || ctx->ArbSession == 0 || vrmBaseAddr == 0U) {
@@ -564,31 +555,20 @@ UINT32 UkePowerRscVoteVrm(
     }
     arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
     st = UkeArbVoteVrmByAddr(arb, vrmBaseAddr, mv, (UINT8)(hasMode ? 1U : 0U), (UINT8)mode, (UINT8)(enable ? 1U : 0U));
-    if (!NT_SUCCESS(st)) {
+    if (st != STATUS_SUCCESS) {
         return UkePwrFail(ctx, 20U, UKE_PWR_ERR_RSC_TIMEOUT);
     }
     ctx->Diag.LastError = UKE_PWR_OK;
     return UKE_PWR_OK;
-#else
-    UKE_RSC_CMD cmds[3];
-    UINT32 count = 0U;
-    UINT32 err;
-
-    err = UkePowerBuildVrmBatch(vrmBaseAddr, mv, hasMode, mode, enable, cmds, &count);
-    if (err != UKE_PWR_OK) {
-        return UkePwrFail(ctx, 20U, err);
-    }
-    return UkePowerRscSendAmcBatch(ctx, cmds, count);
-#endif
 }
 
+_IRQL_requires_(PASSIVE_LEVEL)
 UINT32 UkePowerRscVoteArc(
     UKE_POWER_CTX *ctx,
     UINT32 arcBaseAddr,
     UINT32 hlvl
 )
 {
-#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
     PUKE_ARB_CLIENT_SESSION arb;
     NTSTATUS st;
     if (ctx == 0 || ctx->ArbSession == 0 || arcBaseAddr == 0U) {
@@ -596,194 +576,114 @@ UINT32 UkePowerRscVoteArc(
     }
     arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
     st = UkeArbVoteArcHlvlByAddr(arb, arcBaseAddr, hlvl);
-    if (!NT_SUCCESS(st)) {
+    if (st != STATUS_SUCCESS) {
         return UkePwrFail(ctx, 21U, UKE_PWR_ERR_RSC_TIMEOUT);
     }
     ctx->Diag.LastError = UKE_PWR_OK;
     return UKE_PWR_OK;
-#else
-    UKE_RSC_CMD cmd;
-
-    if (arcBaseAddr == 0U) {
-        return UkePwrFail(ctx, 21U, UKE_PWR_ERR_INVALID_PARAM);
-    }
-    cmd.Addr = arcBaseAddr;
-    cmd.Data = hlvl;
-    return UkePowerRscSendAmcBatch(ctx, &cmd, 1U);
-#endif
 }
 
-UINT32 UkePowerVrmWcnOn(UKE_POWER_CTX *ctx)
+#endif
+
+/* The driver wait lock serializes these transitions at PASSIVE_LEVEL.
+ * A bit records a successful client vote, never the physical rail level.
+ * The arbiter rolls back a failed transaction, so preserve that bit for retry. */
+static UINT32 UkePowerVrmWcnOn(UKE_POWER_CTX *ctx)
 {
     UINT32 err;
 
-    if (ctx == 0) {
-        return UKE_PWR_ERR_INVALID_PARAM;
-    }
-    if (ctx->CmdDbResolved == 0U) {
-        err = UkePowerInitFromCmdDb(ctx);
-        if (err != UKE_PWR_OK) {
-            return err;
-        }
-    }
-
-    /* Exact icnss_hw_power_on order (Spec 01 Sec 4.4 Step 2): smpb3 -> smpb1 -> smpb2 */
     err = UkePowerRscVoteVrm(ctx, ctx->Smpb3Addr, UKE_VRM_SMPB3_MV, 0U, 0U, 1U);
     if (err != UKE_PWR_OK) {
         return UkePwrFail(ctx, 30U, err);
     }
-    ctx->Smpb3Voted = 1U;
+    ctx->VrmVotedMask |= UKE_PWR_VRM_SMPB3;
 
     err = UkePowerRscVoteVrm(ctx, ctx->Smpb1Addr, UKE_VRM_SMPB1_MV, 0U, 0U, 1U);
     if (err != UKE_PWR_OK) {
-        /* H2: never EN=0 shared smpb3 (Wi-Fi/BT) on partial error until Phase 2 Arbiter refcounting */
-        ctx->Smpb3Voted = 0U;
         return UkePwrFail(ctx, 31U, err);
     }
-    ctx->Smpb1Voted = 1U;
+    ctx->VrmVotedMask |= UKE_PWR_VRM_SMPB1;
 
-    err = UkePowerRscVoteVrm(
-        ctx,
-        ctx->Smpb2Addr,
-        UKE_VRM_SMPB2_MV,
-        1U,
-        UKE_VRM_SMPB2_MODE_HPM,
-        1U
-    );
+    err = UkePowerRscVoteVrm(ctx, ctx->Smpb2Addr, UKE_VRM_SMPB2_MV, 1U, UKE_VRM_SMPB2_MODE_HPM, 1U);
     if (err != UKE_PWR_OK) {
-        /* H2: never EN=0 shared smpb1/smpb3 on partial error until Phase 2 Arbiter refcounting */
-        ctx->Smpb1Voted = 0U;
-        ctx->Smpb3Voted = 0U;
         return UkePwrFail(ctx, 32U, err);
     }
-    ctx->Smpb2Voted = 1U;
-
-    UkePwrSyncDiagMasks(ctx);
+    ctx->VrmVotedMask |= UKE_PWR_VRM_SMPB2;
     return UKE_PWR_OK;
 }
 
-UINT32 UkePowerUnvoteSmpb3(UKE_POWER_CTX *ctx)
+typedef struct _UKE_POWER_RAIL {
+    UINT32 Bit;
+    UINT32 Address;
+} UKE_POWER_RAIL;
+
+/* Only after a confirmed stop or pre-PAS failure. All three WCN supplies
+ * are AlwaysOnProxy rails. Withdrawing our vote must never issue raw EN=0. */
+static UINT32 UkePowerVrmWcnOff(UKE_POWER_CTX *ctx)
 {
-    if (ctx == 0) {
-        return UKE_PWR_ERR_INVALID_PARAM;
-    }
-    /* H2: smpb3 is shared with Bluetooth (WCN6750); keep rail enabled until Phase 2 uke-soc-arb.sys */
-    ctx->Smpb3Voted = 0U;
-    UkePwrSyncDiagMasks(ctx);
-    return UKE_PWR_OK;
-}
-
-UINT32 UkePowerVrmWcnOff(UKE_POWER_CTX *ctx)
-{
-    if (ctx == 0) {
-        return UKE_PWR_ERR_INVALID_PARAM;
-    }
-
-    /*
-     * H2 SAFETY FIX: smpb2 (1.256 V) powers UFS + Wi-Fi + BT + Camera; smpb1 (1.856 V)
-     * and smpb3 (0.984 V) are shared with Bluetooth. Never write EN=0 on shared PMIC
-     * VRM rails from an individual driver; full refcounted release moves to Phase 2
-     * uke-soc-arb.sys.
-     */
-    ctx->Smpb2Voted = 0U;
-    ctx->Smpb1Voted = 0U;
-    ctx->Smpb3Voted = 0U;
-
-    UkePwrSyncDiagMasks(ctx);
-    return UKE_PWR_OK;
-}
-
-UINT32 UkePowerProxyArcOn(UKE_POWER_CTX *ctx)
-{
-    UINT32 err;
-
-    if (ctx == 0) {
-        return UKE_PWR_ERR_INVALID_PARAM;
-    }
-    if (ctx->CmdDbResolved == 0U) {
-        err = UkePowerInitFromCmdDb(ctx);
-        if (err != UKE_PWR_OK) {
-            return err;
+    const UKE_POWER_RAIL rails[] = {
+        { UKE_PWR_VRM_SMPB2, ctx->Smpb2Addr },
+        { UKE_PWR_VRM_SMPB1, ctx->Smpb1Addr },
+        { UKE_PWR_VRM_SMPB3, ctx->Smpb3Addr }
+    };
+    UINT32 firstErr = UKE_PWR_OK;
+    for (UINT32 i = 0U; i < sizeof(rails) / sizeof(rails[0]); ++i) {
+        if ((ctx->VrmVotedMask & rails[i].Bit) != 0U) {
+            UINT32 err = UkePowerRscVoteVrm(ctx, rails[i].Address, 0U, 0U, 0U, 0U);
+            if (err == UKE_PWR_OK) {
+                ctx->VrmVotedMask &= ~rails[i].Bit;
+            } else if (firstErr == UKE_PWR_OK) {
+                firstErr = err;
+            }
         }
     }
+    return firstErr;
+}
 
-    /* Exact adsp_start proxy order (Spec 01 Sec 4.4 Step 4): xo.lvl -> cx.lvl -> mx.lvl */
-    err = UkePowerRscVoteArc(ctx, ctx->XoAddr, ctx->XoOnHlvl);
-    if (err != UKE_PWR_OK) {
-        return UkePwrFail(ctx, 40U, err);
+static UINT32 UkePowerProxyArcOn(UKE_POWER_CTX *ctx)
+{
+    const UKE_POWER_RAIL rails[] = {
+        { UKE_PWR_ARC_XO, ctx->XoAddr },
+        { UKE_PWR_ARC_CX, ctx->CxAddr },
+        { UKE_PWR_ARC_MX, ctx->MxAddr }
+    };
+    const UINT32 levels[] = { ctx->XoOnHlvl, ctx->CxTurboHlvl, ctx->MxTurboHlvl };
+    for (UINT32 i = 0U; i < sizeof(rails) / sizeof(rails[0]); ++i) {
+        UINT32 err = UkePowerRscVoteArc(ctx, rails[i].Address, levels[i]);
+        if (err != UKE_PWR_OK) {
+            return UkePwrFail(ctx, 40U + i, err);
+        }
+        ctx->ProxyVotedMask |= rails[i].Bit;
     }
-
-    err = UkePowerRscVoteArc(ctx, ctx->CxAddr, ctx->CxTurboHlvl);
-    if (err != UKE_PWR_OK) {
-#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
-        (void)UkePowerRscVoteArc(ctx, ctx->XoAddr, 0U);
-#endif
-        return UkePwrFail(ctx, 41U, err);
-    }
-
-    err = UkePowerRscVoteArc(ctx, ctx->MxAddr, ctx->MxTurboHlvl);
-    if (err != UKE_PWR_OK) {
-#if !defined(_KERNEL_MODE) && !defined(UKE_KERNEL_BUILD)
-        (void)UkePowerRscVoteArc(ctx, ctx->CxAddr, 0U);
-        (void)UkePowerRscVoteArc(ctx, ctx->XoAddr, 0U);
-#endif
-        return UkePwrFail(ctx, 42U, err);
-    }
-
-    ctx->ProxyArcVoted = 1U;
-    UkePwrSyncDiagMasks(ctx);
     return UKE_PWR_OK;
 }
 
+/* Handover retires only WPSS's PAS proxies in CX, MX, XO order. HLVL 0
+ * goes through uke-soc-arb, which retains other clients and floors CX/MX
+ * at VLVL 0x40 and XO at 0x80 (the ON level used during boot). */
 UINT32 UkePowerProxyArcOff(UKE_POWER_CTX *ctx)
 {
     UINT32 firstErr = UKE_PWR_OK;
-    UINT32 err;
-
     if (ctx == 0) {
         return UKE_PWR_ERR_INVALID_PARAM;
     }
-    if (ctx->ProxyArcVoted == 0U) {
-        return UKE_PWR_OK;
-    }
 
-#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
-    /*
-     * Windows on Pad 7 has no OS-level rpmhpd/icc aggregator on apps_rsc drv-2.
-     * Voting cx.lvl=0 / mx.lvl=0 / xo.lvl=0 collapses the shared APPS rails and
-     * breaks QUPv3 I2C3 (pogo keyboard) and USB RNDIS. Keep them voted ON!
-     */
-    UNREFERENCED_PARAMETER(err);
-    ctx->ProxyArcVoted = 0U;
-    UkePwrSyncDiagMasks(ctx);
-    return firstErr;
-#else
-    /* Drop cx.lvl -> mx.lvl -> xo.lvl on handover or shutdown (host unit tests) */
-    if (ctx->CxAddr != 0U) {
-        err = UkePowerRscVoteArc(ctx, ctx->CxAddr, 0U);
-        if (err != UKE_PWR_OK && firstErr == UKE_PWR_OK) {
-            firstErr = err;
+    const UKE_POWER_RAIL rails[] = {
+        { UKE_PWR_ARC_CX, ctx->CxAddr },
+        { UKE_PWR_ARC_MX, ctx->MxAddr },
+        { UKE_PWR_ARC_XO, ctx->XoAddr }
+    };
+    for (UINT32 i = 0U; i < sizeof(rails) / sizeof(rails[0]); ++i) {
+        if ((ctx->ProxyVotedMask & rails[i].Bit) != 0U) {
+            UINT32 err = UkePowerRscVoteArc(ctx, rails[i].Address, 0U);
+            if (err == UKE_PWR_OK) {
+                ctx->ProxyVotedMask &= ~rails[i].Bit;
+            } else if (firstErr == UKE_PWR_OK) {
+                firstErr = err;
+            }
         }
     }
-    if (ctx->MxAddr != 0U) {
-        err = UkePowerRscVoteArc(ctx, ctx->MxAddr, 0U);
-        if (err != UKE_PWR_OK && firstErr == UKE_PWR_OK) {
-            firstErr = err;
-        }
-    }
-    if (ctx->XoAddr != 0U) {
-        err = UkePowerRscVoteArc(ctx, ctx->XoAddr, 0U);
-        if (err != UKE_PWR_OK && firstErr == UKE_PWR_OK) {
-            firstErr = err;
-        }
-    }
-
-    if (firstErr == UKE_PWR_OK) {
-        ctx->ProxyArcVoted = 0U;
-    }
-    UkePwrSyncDiagMasks(ctx);
-    return firstErr;
-#endif
+    return firstErr == UKE_PWR_OK ? UKE_PWR_OK : UkePwrFail(ctx, 43U, firstErr);
 }
 
 static UINT32 UkePwrQmpPollEq(
@@ -1019,14 +919,14 @@ UINT32 UkePowerQmpSendJson(UKE_POWER_CTX *ctx, const char *jsonStr)
         return UkePwrFail(ctx, 60U, UKE_PWR_ERR_QMP_NOT_MAPPED);
     }
     arb = (PUKE_ARB_CLIENT_SESSION)ctx->ArbSession;
-    while (jsonStr[len] != '\0' && len < UKE_QMP_MSG_LEN_BYTES) {
+    while (len < UKE_QMP_MSG_LEN_BYTES && jsonStr[len] != '\0') {
         ++len;
     }
     if (len == 0U || len >= UKE_QMP_MSG_LEN_BYTES) {
         return UkePwrFail(ctx, 61U, UKE_PWR_ERR_QMP_BAD_JSON);
     }
     st = UkeArbQmpSend(arb, jsonStr, len, (ctx->QmpTimeoutMs != 0U) ? ctx->QmpTimeoutMs : UKE_PWR_QMP_TIMEOUT_MS);
-    if (!NT_SUCCESS(st)) {
+    if (st != STATUS_SUCCESS) {
         return UkePwrFail(ctx, 64U, UKE_PWR_ERR_QMP_TX_TIMEOUT);
     }
     ctx->Diag.LastError = UKE_PWR_OK;
@@ -1045,7 +945,6 @@ UINT32 UkePowerQmpLoadState(UKE_POWER_CTX *ctx, UINT32 enableOn)
     err = UkePowerQmpSendJson(ctx, (enableOn != 0U) ? kLoadStateOn : kLoadStateOff);
     if (err == UKE_PWR_OK && ctx != 0) {
         ctx->QmpLoadStateOn = (enableOn != 0U) ? 1U : 0U;
-        UkePwrSyncDiagMasks(ctx);
     }
     return err;
 }
@@ -1115,105 +1014,61 @@ UINT32 UkePowerQmpUpdateCpr(
     return err;
 }
 
-UINT32 UkePowerApplyCprAndUnvoteSmpb3(
-    UKE_POWER_CTX *ctx,
-    UINT32 fwCprMv,
-    UINT32 *outEffectiveMv
-)
-{
-    UINT32 err = UKE_PWR_OK;
-
-    if (ctx == 0) {
-        return UKE_PWR_ERR_INVALID_PARAM;
-    }
-    if (fwCprMv != 0U) {
-        err = UkePowerQmpUpdateCpr(ctx, fwCprMv, outEffectiveMv);
-        if (err != UKE_PWR_OK) {
-            return err;
-        }
-    } else if (outEffectiveMv != 0) {
-        *outEffectiveMv = 0U;
-    }
-#if defined(_KERNEL_MODE) || defined(UKE_KERNEL_BUILD)
-    /* Keep smpb3 (vdd-cx-mx) voted ON matching live Android regulator.32=enabled 968mV */
-    return UKE_PWR_OK;
-#else
-    return UkePowerUnvoteSmpb3(ctx);
-#endif
-}
-
 UINT32 UkePowerWpssOn(UKE_POWER_CTX *ctx)
 {
     UINT32 err;
-
+    UINT32 step;
+    UINT32 cleanup;
     if (ctx == 0) {
         return UKE_PWR_ERR_INVALID_PARAM;
     }
+    if (UkePowerHasVotes(ctx)) {
+        return UKE_PWR_ERR_BUSY;
+    }
 
-    /* Step 1: Dynamic CmdDb lookup */
     err = UkePowerInitFromCmdDb(ctx);
     if (err != UKE_PWR_OK) {
         return err;
     }
-
-    /* Step 2: Vote WCN6750 PMIC VRM rails ON (smpb3, smpb1, smpb2) */
     err = UkePowerVrmWcnOn(ctx);
-    if (err != UKE_PWR_OK) {
-        return err;
+    if (err == UKE_PWR_OK) {
+        err = UkePowerQmpOpen(ctx);
+    }
+    if (err == UKE_PWR_OK) {
+        err = UkePowerQmpLoadState(ctx, 1U);
+    }
+    if (err == UKE_PWR_OK) {
+        err = UkePowerProxyArcOn(ctx);
+    }
+    if (err == UKE_PWR_OK) {
+        return UKE_PWR_OK;
     }
 
-    /* Step 3: Open AOSS QMP channel & assert load_state=on */
-    err = UkePowerQmpOpen(ctx);
-    if (err != UKE_PWR_OK) {
-        (void)UkePowerVrmWcnOff(ctx);
-        return err;
-    }
-    err = UkePowerQmpLoadState(ctx, 1U);
-    if (err != UKE_PWR_OK) {
-        (void)UkePowerVrmWcnOff(ctx);
-        return err;
-    }
-
-    /* Step 4: Vote WPSS PIL proxy ARC rails ON (xo.lvl, cx.lvl, mx.lvl) */
-    err = UkePowerProxyArcOn(ctx);
-    if (err != UKE_PWR_OK) {
-        (void)UkePowerQmpLoadState(ctx, 0U);
-        (void)UkePowerVrmWcnOff(ctx);
-        return err;
-    }
-
-    UkePwrSyncDiagMasks(ctx);
-    return UKE_PWR_OK;
+    /* No firmware has started. Unwind every acquired resource. A failed
+     * release leaves the exact outstanding mask for the shutdown owner. */
+    step = ctx->Diag.LastStep;
+    cleanup = UkePowerWpssOff(ctx);
+    return cleanup != UKE_PWR_OK ? cleanup : UkePwrFail(ctx, step, err);
 }
 
 UINT32 UkePowerWpssOff(UKE_POWER_CTX *ctx)
 {
     UINT32 firstErr = UKE_PWR_OK;
     UINT32 err;
-
     if (ctx == 0) {
         return UKE_PWR_ERR_INVALID_PARAM;
     }
 
     if (ctx->QmpLoadStateOn != 0U) {
-        err = UkePowerQmpLoadState(ctx, 0U);
-        if (err != UKE_PWR_OK && firstErr == UKE_PWR_OK) {
-            firstErr = err;
-        }
+        firstErr = UkePowerQmpLoadState(ctx, 0U);
     }
-
-    if (ctx->ProxyArcVoted != 0U) {
-        err = UkePowerProxyArcOff(ctx);
-        if (err != UKE_PWR_OK && firstErr == UKE_PWR_OK) {
-            firstErr = err;
-        }
-    }
-
-    err = UkePowerVrmWcnOff(ctx);
-    if (err != UKE_PWR_OK && firstErr == UKE_PWR_OK) {
+    err = UkePowerProxyArcOff(ctx);
+    if (firstErr == UKE_PWR_OK) {
         firstErr = err;
     }
-
-    UkePwrSyncDiagMasks(ctx);
-    return firstErr;
+    err = UkePowerVrmWcnOff(ctx);
+    if (firstErr == UKE_PWR_OK) {
+        firstErr = err;
+    }
+    return firstErr == UKE_PWR_OK ? UKE_PWR_OK : UkePwrFail(ctx, 71U, firstErr);
 }

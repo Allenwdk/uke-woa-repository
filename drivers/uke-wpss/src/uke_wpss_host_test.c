@@ -5,6 +5,7 @@
 
 #include "uke_wpss_hw.h"
 #include "uke_wpss_power.h"
+#include "../tests/uke_wpss_test.h"
 #include "uke_wpss_pil.h"
 #include "uke_wpss_qmi.h"
 #include "uke_wpss_smmu.h"
@@ -13,15 +14,7 @@
 #include "uke_wpss_wmi.h"
 #include "uke_wpss_wifi_util.h"
 
-static int g_AssertCount = 0;
-
-#define CHECK(cond, msg) do { \
-    g_AssertCount++; \
-    if (!(cond)) { \
-        fprintf(stderr, "FAIL (%d): %s\n", __LINE__, (msg)); \
-        exit(1); \
-    } \
-} while (0)
+int g_AssertCount = 0;
 
 static UINT32 ReadLe32(const UINT8 *buf, UINT32 off)
 {
@@ -635,13 +628,16 @@ static void MockPowerIpccKick(void *userCtx, UINT16 clientId, UINT16 signalId)
     }
 }
 
-static void TestF2bPower(void)
+static void TestF2bPil(UKE_POWER_CTX *power);
+
+static void TestF2bPowerAndPil(void)
 {
     UINT8 *cmdDb = (UINT8 *)malloc(0x2000U);
     UINT8 *rsc   = (UINT8 *)calloc(1, 0x2000U);
     UINT8 *qmp   = (UINT8 *)calloc(1, 0x1000U);
     UINT8 *ipcc  = (UINT8 *)calloc(1, 0x1000U);
     MOCK_POWER_HW hw;
+    UKE_TEST_ARBITER arb;
     UKE_POWER_OPS ops;
     UKE_POWER_CTX pwr;
     UKE_RSC_CMD cmds[3];
@@ -674,7 +670,7 @@ static void TestF2bPower(void)
           strcmp(cprBuf, "{class: wlan_pdc, res: s3b.v, upval: 1012}") == 0,
           "CPR 1012 mV JSON exact");
 
-    /* 3. Full UkePowerWpssOn -> CPR+unvote smpb3 -> UkePowerWpssOff on live Pad 7 QMP/RSC layout */
+    /* 3. Full UkePowerWpssOn -> handover + CPR -> UkePowerWpssOff on live Pad 7 QMP/RSC layout */
     WriteLe32(rsc, UKE_RSC_REG_DRV_ID, 0x00030200U); /* v3.2.0 */
     WriteLe32(rsc, UKE_RSC_TCS_BASE_OFFSET + 3U * UKE_RSC_TCS_STRIDE + UKE_RSC_V3_TCS_STATUS, 1U);
     WriteLe32(rsc, UKE_RSC_TCS_BASE_OFFSET + 4U * UKE_RSC_TCS_STRIDE + UKE_RSC_V3_TCS_STATUS, 1U);
@@ -701,23 +697,34 @@ static void TestF2bPower(void)
     ops.UserCtx = &hw;
 
     UkePowerCtxInit(&pwr, cmdDb, 0x2000U, rsc, 0x2000U, qmp, 0x1000U, ipcc, 0x1000U, &ops);
+    UkeTestAttachArbiter(&pwr, &arb);
     err = UkePowerWpssOn(&pwr);
     CHECK(err == UKE_PWR_OK, "UkePowerWpssOn succeeds");
     CHECK(pwr.CxTurboHlvl == 7U && pwr.MxTurboHlvl == 8U && pwr.XoOnHlvl == 3U, "ARC hlvls resolved dynamically");
-    CHECK(pwr.Smpb1Voted == 1U && pwr.Smpb2Voted == 1U && pwr.Smpb3Voted == 1U, "all 3 VRM rails voted");
-    CHECK(pwr.ProxyArcVoted == 1U && pwr.QmpOpened == 1U && pwr.QmpLoadStateOn == 1U, "QMP load_state=on & proxy ARC on");
+    CHECK(pwr.VrmVotedMask == UKE_PWR_VRM_ALL, "all 3 VRM rails voted");
+    CHECK(pwr.ProxyVotedMask == UKE_PWR_ARC_ALL && pwr.QmpOpened == 1U && pwr.QmpLoadStateOn == 1U, "QMP load_state=on & proxy ARC on");
     CHECK(strcmp(hw.LastJson, "{class: image, res: load_state, name: wpss, val: on}") == 0, "QMP load_state on JSON exact");
 
-    err = UkePowerApplyCprAndUnvoteSmpb3(&pwr, 984U, &effMv);
-    CHECK(err == UKE_PWR_OK && effMv == 984U && pwr.Smpb3Voted == 0U && pwr.Smpb1Voted == 1U,
-          "CPR update + smpb3 unvote preserves smpb1/smpb2");
+    CHECK(UkePowerProxyArcOff(&pwr) == UKE_PWR_OK && !pwr.ProxyVotedMask && arb.ReleaseCalls == 3U,
+          "handover drops only the PAS proxies");
+    err = UkePowerQmpUpdateCpr(&pwr, 984U, &effMv);
+    CHECK(err == UKE_PWR_OK && effMv == 984U && pwr.VrmVotedMask == UKE_PWR_VRM_ALL &&
+          arb.Agg.Vrm[2].Votes[arb.Client].VoltageMv == 968U,
+          "CPR update preserves all three runtime WCN supplies");
     CHECK(strcmp(hw.LastJson, "{class: wlan_pdc, res: s3b.v, upval: 984}") == 0, "QMP CPR JSON exact");
 
     err = UkePowerWpssOff(&pwr);
-    CHECK(err == UKE_PWR_OK && pwr.Smpb1Voted == 0U && pwr.Smpb2Voted == 0U && pwr.ProxyArcVoted == 0U && pwr.QmpLoadStateOn == 0U,
+    CHECK(err == UKE_PWR_OK && !UkePowerHasVotes(&pwr) && arb.ReleaseCalls == 6U,
           "UkePowerWpssOff cleans all votes");
     CHECK(strcmp(hw.LastJson, "{class: image, res: load_state, name: wpss, val: off}") == 0, "QMP load_state off JSON exact");
 
+    UkeTestPowerLifecycle(&pwr);
+    WriteLe16(cmdDb, 0x90U + 0x200U, 0x40U);
+    CHECK(UkePowerWpssOn(&pwr) == UKE_PWR_ERR_ARC_VLVL_NOT_FOUND && !UkePowerHasVotes(&pwr),
+          "invalid off level rejected before taking any votes");
+    WriteLe16(cmdDb, 0x90U + 0x200U, 0U);
+
+    TestF2bPil(&pwr);
     free(cmdDb); free(rsc); free(qmp); free(ipcc);
 }
 
@@ -732,6 +739,8 @@ typedef struct _MOCK_PIL_ENV {
     int    UnmappedBeforeAuth;
     int    MetaPinnedAtAuth;
     int    HandoverCallbackRan;
+    UINT32 SuppressHandover;
+    UKE_POWER_CTX *Power;
     int    Seg11Opened;
     int    AuthEbusyLeft;
     int    SuppressStopAck;
@@ -832,10 +841,14 @@ static UINT32 MockPilReadSeg(void *ctx, UINT32 segIdx, UINT8 *dst, UINT32 expect
     return 0U;
 }
 
-static void MockPilOnHandover(void *ctx)
+static UINT32 MockPilOnHandover(void *ctx)
 {
-    CHECK(!((MOCK_PIL_ENV *)ctx)->GateOwned, "handover never blocks other PAS clients");
-    ((MOCK_PIL_ENV *)ctx)->HandoverCallbackRan = 1;
+    MOCK_PIL_ENV *env = (MOCK_PIL_ENV *)ctx;
+    CHECK(!env->GateOwned, "handover never blocks other PAS clients");
+    CHECK(env->Power->VrmVotedMask == UKE_PWR_VRM_ALL && env->Power->QmpLoadStateOn,
+          "WCN supplies and load state remain active at handover");
+    ++env->HandoverCallbackRan;
+    return UkePowerProxyArcOff(env->Power);
 }
 
 static UINT32 MockAcquirePas(void *user, UINT32 timeoutMs)
@@ -941,7 +954,8 @@ normal:
             WriteLe32(e->Smem, e->In269Offset + 0x0CU, 16U | (1U << 16U));
             memset(e->Smem + e->In269Offset + 0x14U, 0, 16U);
             memcpy(e->Smem + e->In269Offset + 0x14U, "slave-kernel", 12U);
-            WriteLe32(e->Smem, e->In269Offset + 0x24U, UKE_SMP2P_IN_BIT_READY | UKE_SMP2P_IN_BIT_HANDOVER);
+            WriteLe32(e->Smem, e->In269Offset + 0x24U, UKE_SMP2P_IN_BIT_READY |
+                      (e->SuppressHandover ? 0U : UKE_SMP2P_IN_BIT_HANDOVER));
         }
     }
 }
@@ -1025,8 +1039,9 @@ static UINT32 MockPilCheckWdog(void *context)
     return ((const MOCK_PIL_ENV *)context)->WatchdogFired;
 }
 
-static void TestF2bPil(void)
+static void TestF2bPil(UKE_POWER_CTX *power)
 {
+    UKE_TEST_ARBITER *arb = (UKE_TEST_ARBITER *)power->ArbSession;
     UINT8 *smem   = (UINT8 *)malloc(UKE_WPSS_SMEM_SPAN);
     UINT8 *tcsr   = (UINT8 *)calloc(1, 0x1000U);
     UINT8 *ipcc   = (UINT8 *)calloc(1, 0x1000U);
@@ -1049,6 +1064,7 @@ static void TestF2bPil(void)
     WriteLe32(smem, 0x00100000U + 0x10U, 0x00010000U);
 
     memset(&env, 0, sizeof(env));
+    env.Power = power;
     env.Smem = smem;
     env.PilRam = pilRam;
     env.MetaBuf = meta;
@@ -1085,9 +1101,12 @@ static void TestF2bPil(void)
     CHECK(plan.Segments[1].Index == 11U && plan.Segments[1].NeedsFile == 0U, "seg 11 marked BSS no-file");
 
     UkePilCtxInit(&pil, smem, UKE_WPSS_SMEM_SPAN, tcsr, 0x1000U, ipcc, 0x1000U, &ops);
+    CHECK(UkePowerWpssOn(power) == UKE_PWR_OK && power->ProxyVotedMask == UKE_PWR_ARC_ALL,
+          "cold PAS boot owns all proxies");
     env.GateBusy = 1U;
     CHECK(UkePilBoot(&pil, mdt, mdtSz) == UKE_PIL_ERR_PAS_GATE && !env.GateEntries &&
           !env.MetaPinned && env.AuthEbusyLeft == 2, "busy GPU prevents PAS and metadata allocation");
+    CHECK(power->ProxyVotedMask == UKE_PWR_ARC_ALL, "busy gate cannot trigger handover");
     env.GateBusy = 0U;
     err = UkePilBoot(&pil, mdt, mdtSz);
     CHECK(!env.GateOwned && env.GateEntries == 1U, "one gate per firmware image");
@@ -1099,6 +1118,8 @@ static void TestF2bPil(void)
     CHECK(pil.Diag.SmcEbusyRetries == 2U, "SMC -12 EBUSY retried twice");
     CHECK(pil.Diag.ReadyReceived == 1U && pil.Diag.HandoverReceived == 1U && env.HandoverCallbackRan == 1,
           "SMP2P ready + handover + proxy drop callback ran");
+    CHECK(!power->ProxyVotedMask && power->VrmVotedMask == UKE_PWR_VRM_ALL,
+          "cold boot handover removed ARC proxies only");
     CHECK(pilRam[0] == 0xA1U && pilRam[0x1000] == 0x00U && pilRam[0x16DE000U] == 0x00U,
           "seg 1 copied & BSS tail + seg 11 zero-filled");
 
@@ -1132,6 +1153,11 @@ static void TestF2bPil(void)
 
     CHECK(pil.FirmwareRunning == 0U, "successful PAS shutdown releases firmware ownership");
 
+    CHECK(UkePowerWpssOff(power) == UKE_PWR_OK && !UkePowerHasVotes(power),
+          "D0 exit releases runtime votes after secure stop");
+    CHECK(UkePowerWpssOn(power) == UKE_PWR_OK && power->ProxyVotedMask == UKE_PWR_ARC_ALL,
+          "D0 entry re-arms each proxy for fresh firmware");
+
     /* Re-enumeration replaces the host context but retains SMEM, including
      * the previous READY, HANDOVER, STOP_ACK and both FIFO positions. */
     err = UkeSmemGetItem(smem, UKE_WPSS_SMEM_SPAN, UKE_SMEM_ITEM_GLINK_DESC,
@@ -1150,7 +1176,46 @@ static void TestF2bPil(void)
     CHECK(env.CursorsReadyAtAuth, "only APSS FIFO cursors reset before AUTH_AND_RESET");
     CHECK(pil.Diag.RestartWaitPolls == 3U && pil.Diag.PreviousTxTail == 0x300U &&
           pil.Diag.PreviousRxHead == 0x800U, "peer TX tail must reset even after STOP_ACK clears");
+    CHECK(!power->ProxyVotedMask, "warm firmware handover released the new proxies");
     CHECK(UkePilShutdown(&pil) == UKE_PIL_OK, "warm boot can stop again");
+    CHECK(UkePowerWpssOff(power) == UKE_PWR_OK && UkePowerWpssOn(power) == UKE_PWR_OK,
+          "recovery re-arms votes after stop");
+
+    env.HandoverCallbackRan = 0;
+    env.SuppressHandover = 1U;
+    CHECK(UkePilBoot(&pil, mdt, mdtSz) == UKE_PIL_OK && pil.Diag.ReadyReceived &&
+          !pil.HandoverDelivered && !env.HandoverCallbackRan &&
+          power->ProxyVotedMask == UKE_PWR_ARC_ALL, "READY alone retains PAS votes");
+    CHECK(UkePilPollHandover(&pil) == UKE_PIL_OK && !env.HandoverCallbackRan,
+          "no release on missing handover");
+    WriteLe32(smem, inOff + 0x24U, UKE_SMP2P_IN_BIT_HANDOVER | UKE_SMP2P_IN_BIT_STOP_ACK);
+    CHECK(UkePilPollHandover(&pil) == UKE_PIL_OK && !env.HandoverCallbackRan,
+          "no late handover on stale stop acknowledgement");
+    WriteLe32(smem, inOff + 0x24U, UKE_SMP2P_IN_BIT_READY | UKE_SMP2P_IN_BIT_HANDOVER);
+    memcpy(smem + inOff + 0x14U, "slave-kernelxxxx", 16U);
+    CHECK(UkePilPollHandover(&pil) == UKE_PIL_OK && !env.HandoverCallbackRan &&
+          power->ProxyVotedMask == UKE_PWR_ARC_ALL, "unterminated name cannot grant handover");
+    memset(smem + inOff + 0x14U + 12U, 0, 4U);
+    arb->FailAddress = power->MxAddr;
+    CHECK(UkePilPollHandover(&pil) == UKE_PIL_ERR_HANDOVER && pil.Diag.HandoverReceived &&
+          !pil.HandoverDelivered && env.HandoverCallbackRan == 1, "late release failure stays pending");
+    CHECK(power->ProxyVotedMask == UKE_PWR_ARC_MX, "only MX awaits late retry");
+    CHECK(UkePilPollHandover(&pil) == UKE_PIL_OK && pil.HandoverDelivered &&
+          !power->ProxyVotedMask && env.HandoverCallbackRan == 2, "retry completes late handover");
+    CHECK(UkePilPollHandover(&pil) == UKE_PIL_OK && env.HandoverCallbackRan == 2,
+          "no duplicate late callback");
+    CHECK(UkePilShutdown(&pil) == UKE_PIL_OK, "late handover permits clean shutdown");
+
+    CHECK(UkePowerWpssOff(power) == UKE_PWR_OK && UkePowerWpssOn(power) == UKE_PWR_OK,
+          "new boot after delayed handover");
+    env.SuppressHandover = 0U;
+    arb->FailAddress = power->MxAddr;
+    CHECK(UkePilBoot(&pil, mdt, mdtSz) == UKE_PIL_ERR_HANDOVER &&
+          pil.FirmwareRunning && !pil.HandoverDelivered, "handover error requires cooperative rollback");
+    CHECK(UkePilShutdown(&pil) == UKE_PIL_OK, "failed handover can stop safely");
+    CHECK(power->ProxyVotedMask == UKE_PWR_ARC_MX && UkePowerWpssOff(power) == UKE_PWR_OK &&
+          !UkePowerHasVotes(power), "rollback retires outstanding MX after secure stop");
+    CHECK(UkePowerWpssOn(power) == UKE_PWR_OK, "restart after partial release");
 
     env.WatchdogFired = 1U;
     err = UkePilBoot(&pil, mdt, mdtSz);
@@ -1265,6 +1330,11 @@ static void TestF2bPil(void)
           "visible 0->1 stop-ack edge accepted after the stale bit cleared");
     CHECK(env.PasShutdownCount == 1, "PAS_SHUTDOWN issued exactly once for a valid edge");
     CHECK(pil.FirmwareRunning == 0U, "a confirmed retry releases firmware ownership");
+
+    CHECK(power->ProxyVotedMask == UKE_PWR_ARC_ALL && power->VrmVotedMask == UKE_PWR_VRM_ALL,
+          "watchdog before handover retained all votes through stop retries");
+    CHECK(UkePowerWpssOff(power) == UKE_PWR_OK && !UkePowerHasVotes(power),
+          "confirmed shutdown can retire watchdog boot votes");
 
     /* PIL auth/reset failure: NO PAS_SHUTDOWN on the failure path (it would be
      * an SMC issued under the caller's ctx->Lock). The caller marks the PIL
@@ -7072,8 +7142,7 @@ int main(void)
     TestSmmuRo();
 
     /* 8. Gate F2b: RSC/QMP Power, SMEM/SMP2P/ELF32/PAS PIL, GLINK/QRTR/QMI, SMMU LPAE, CE SRNG */
-    TestF2bPower();
-    TestF2bPil();
+    TestF2bPowerAndPil();
     TestF2bQmiAndQrtr();
     TestF2bSmmuLpae();
     TestF2bCeSrng();
@@ -7094,23 +7163,10 @@ int main(void)
     TestStage7Wpa3EapAndBssAging();
     TestStage8DfsCsaAndAntiDisconnect();
 
-    /* 12. P1-W4: Shared VRM rail protection (H2) & EL2 sticky CBAR reclamation (H3) */
+    /* 12. P1-W4: H2 is exercised through the arbiter in UkeTestPowerLifecycle. */
     {
-        UKE_POWER_CTX pwr;
         UKE_WPSS_SMMU_RO_REPORT ro;
         UINT32 i;
-        memset(&pwr, 0, sizeof(pwr));
-        pwr.Smpb1Addr = 0x30100U; pwr.Smpb1Voted = 1U;
-        pwr.Smpb2Addr = 0x30200U; pwr.Smpb2Voted = 1U;
-        pwr.Smpb3Addr = 0x30300U; pwr.Smpb3Voted = 1U;
-        /* RscBase is NULL: if UkePowerVrmWcnOff or UkePowerUnvoteSmpb3 tried to write EN=0 via RSC, it would fail! */
-        CHECK(UkePowerUnvoteSmpb3(&pwr) == UKE_PWR_OK && pwr.Smpb3Voted == 0U,
-              "P1-W4 H2: UkePowerUnvoteSmpb3 never issues EN=0 on shared smpb3");
-        pwr.Smpb3Voted = 1U;
-        CHECK(UkePowerVrmWcnOff(&pwr) == UKE_PWR_OK &&
-              pwr.Smpb1Voted == 0U && pwr.Smpb2Voted == 0U && pwr.Smpb3Voted == 0U,
-              "P1-W4 H2: UkePowerVrmWcnOff never issues EN=0 on shared smpb2/smpb1/smpb3");
-
         memset(&ro, 0, sizeof(ro));
         ro.SmmuValid = 1U;
         ro.NumSmrg = 4U; ro.SmrCount = 4U;
@@ -7142,6 +7198,16 @@ int main(void)
               "data work gets prompt follow-up");
         CHECK(UkeWpssPollDelay(&empty, 0, 0, 0, 0, 0) == 0U, "healthy disconnected parks");
         CHECK(UkeWpssPollDelay(&empty, 0, 0, 0, 0, 1) == 100000U, "disconnected error retries");
+        empty = 24U;
+        CHECK(UkeWpssPollDelayEx(&empty, 1, 0, 0, 0, 0, 1) == UKE_WPSS_POLL_DISPLAY_OFF,
+              "display-off connected idle backs off to coalescable 2 s poll");
+        CHECK(UkeWpssPollDelayEx(&empty, 1, 0, 1, 0, 0, 1) == UKE_WPSS_POLL_ACTIVE && empty == 0U,
+              "display-off activity restores fast poll");
+        empty = 24U;
+        CHECK(UkeWpssPollDelayEx(&empty, 1, 1, 0, 0, 0, 1) == UKE_WPSS_POLL_IMMEDIATE && empty == 0U,
+              "display-off data work stays immediate");
+        CHECK(UkeWpssPollDelayEx(&empty, 0, 0, 0, 0, 0, 1) == 0U,
+              "display-off disconnected still parks");
     }
 
     free(smem);

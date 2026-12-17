@@ -1135,11 +1135,20 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
 
     /* Drain the SPB section of any request admitted before DeviceReady cleared. */
     WdfWaitLockAcquire(ctx->IoLock, NULL);
-    /* Bias gating remains a device-D3 experiment. Console Off alone uses LED gating. */
-    if (ctx->EnablePowerSave && TargetState == WdfPowerDeviceD3 && ctx->ProbedOnce &&
-        InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0) == KTZ8866_DISPLAY_OFF) {
-        (void)UkeBkltApplyLevelLocked(ctx, 0U);
-        (void)UkeBkltTogglePowerReg09Locked(ctx, FALSE);
+    /* Panel SLPIN is not signalled by this BSP. Keep bias gating opt-in
+     * and require both a completed LED-off transition and runtime D3. */
+    if (ctx->ProbedOnce && Ktz8866MayGateBias(ctx->EnablePowerSave,
+            TargetState == WdfPowerDeviceD3 && WdfDeviceGetSystemPowerAction(Device) == PowerActionNone,
+            ctx->DisplayState, (ULONG)InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0))) {
+        NTSTATUS status = UkeBkltApplyLevelLocked(ctx, 0U);
+        if (NT_SUCCESS(status)) {
+            status = UkeBkltTogglePowerReg09Locked(ctx, FALSE);
+        }
+        if (!NT_SUCCESS(status) ||
+            InterlockedCompareExchange(&ctx->PendingDisplayState, 0, 0) != KTZ8866_DISPLAY_OFF) {
+            NTSTATUS restore = UkeBkltTogglePowerReg09Locked(ctx, TRUE);
+            UkeBkltWriteParamDword(L"BkltBiasStatus", (ULONG)(NT_SUCCESS(restore) ? status : restore));
+        }
     }
     WdfWaitLockRelease(ctx->IoLock);
     return STATUS_SUCCESS;

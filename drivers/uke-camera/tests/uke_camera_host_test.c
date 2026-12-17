@@ -88,6 +88,8 @@ typedef struct _MOCK_PLATFORM {
 
     /* Fault-injection toggles */
     int StallRsc;
+    uke_u32 VrmOn, VrmOff, QupOn, QupOff, BcmCount;
+    int FailBcm;
     int BusyTcs4;
     int FailGdsc;
     int FailPll0;
@@ -1840,6 +1842,86 @@ static void TestMultiResolutionAndContrastAf(void)
     CHECK_EQ(UkeAfStep(&af, 1000ULL, &code), 0);
 }
 
+static uke_u32 MockVoteVrm(void *user, uke_u32 addr, uke_u32 mv, uke_u32 mode, uke_u32 enable)
+{
+    MOCK_PLATFORM *m = (MOCK_PLATFORM *)user;
+    CHECK_EQ(mode, addr == 0x40300U ? 2U : 7U);
+    if (addr == 0x40100U) CHECK_EQ(mv, 1256U);
+    if (enable) {
+        ++m->VrmOn;
+    } else {
+        CHECK_EQ(addr, 0x42600U);
+        ++m->VrmOff;
+    }
+    return UKE_CAM_HW_OK;
+}
+
+static uke_u32 MockVoteArc(void *user, uke_u32 addr, uke_u32 level)
+{
+    MOCK_PLATFORM *m = (MOCK_PLATFORM *)user;
+    CHECK_EQ(level, 5U);
+    if (addr == 0x30100U) m->MmCxVotedOn = 1;
+    else if (addr == 0x30200U) m->MxcVotedOn = 1;
+    else return UKE_CAM_HW_ERR_ARB_VOTE;
+    return UKE_CAM_HW_OK;
+}
+
+static uke_u32 MockVoteBcm(void *user, uke_u32 addr, uke_u32 voteY)
+{
+    MOCK_PLATFORM *m = (MOCK_PLATFORM *)user;
+    CHECK_EQ(addr, 0x50000U);
+    CHECK_EQ(voteY, 512U);
+    ++m->BcmCount;
+    return m->FailBcm ? UKE_CAM_HW_ERR_ARB_VOTE : UKE_CAM_HW_OK;
+}
+
+static uke_u32 MockVoteQup(void *user, uke_u32 enable)
+{
+    MOCK_PLATFORM *m = (MOCK_PLATFORM *)user;
+    if (enable) ++m->QupOn;
+    else ++m->QupOff;
+    /* Pretend another client owns the complete mask throughout. */
+    return UKE_CAM_HW_OK;
+}
+
+static void TestArbTransport(void)
+{
+    MOCK_PLATFORM m;
+    UKE_CAM_HW_CTX hw;
+    UKE_CAM_FRONT_PROBE_RESULT res;
+    uke_u32 entry = UKE_CAM_CMDDB_HDR_SIZE + 0x200U;
+    MockPlatformInit(&m, &hw);
+    hw.Mmio.RscBase = NULL;
+    hw.Mmio.RscSize = 0U;
+    hw.Ops.VoteVrm = MockVoteVrm;
+    hw.Ops.VoteArc = MockVoteArc;
+    hw.Ops.VoteBcm = MockVoteBcm;
+    hw.Ops.VoteQup = MockVoteQup;
+    WrLe16(m.CmdDb, 0x28U, UKE_CAM_CMDDB_SLV_BCM);
+    WrLe16(m.CmdDb, 0x2AU, 0x200U);
+    WrLe16(m.CmdDb, 0x2EU, 1U);
+    memcpy(m.CmdDb + entry, "MM0", 3U);
+    WrLe32(m.CmdDb, entry + 16U, 0x50000U);
+    WrLe32(m.GccVote, UKE_GCC_APCS_VOTE2_OFF, UKE_GCC_QUP1_SE0_VOTE_MASK);
+    m.FailBcm = 1;
+    CHECK_EQ(UkeCamHwProbeFrontOv08d10(&hw, &res), UKE_CAM_HW_ERR_ARB_VOTE);
+    CHECK_EQ(hw.MmCxPinned, 0U);
+    CHECK_EQ(m.QupOn, 0U);
+    CHECK_EQ(m.VrmOff, 1U);
+    m.FailBcm = 0;
+    CHECK_EQ(UkeCamHwProbeFrontOv08d10(&hw, &res), UKE_CAM_HW_OK);
+    CHECK_EQ(hw.MmCxPinned, 1U);
+    CHECK_EQ(m.SawGdscBeforeMmCx, 0);
+    CHECK_EQ(m.BcmCount, 2U);
+    CHECK_EQ(m.QupOn, 1U);
+    CHECK_EQ(m.QupOff, 1U);
+    CHECK_EQ(m.VrmOn, 8U);
+    CHECK_EQ(m.VrmOff, 2U);
+    CHECK_EQ(res.QupVoteAfterUnw, UKE_GCC_QUP1_SE0_VOTE_MASK);
+    CHECK_EQ(m.RscLogCount, 0U);
+    MockPlatformFree(&m);
+}
+
 int main(void)
 {
     TestCciEncoding();
@@ -1847,6 +1929,7 @@ int main(void)
     TestPowerModelAndRails();
     TestFrameGeometrySmmuDescriptors();
     TestCmdDbAndSharedRailGuards();
+    TestArbTransport();
     TestTlmmBitLayoutAndReservedGuard();
     TestFullRearOv13b10HappyPath();
     TestAltSidFallbackAndFaultInjection();

@@ -151,14 +151,28 @@ static void TestRpmhAggregator(void)
     CHECK(UkeRpmhVoteVrm(&agg, cBt, "ldob7", 1800U, 1U, 7U, 1U) == UKE_STATUS_HW_FAULT, "Simulated HW fault");
     CHECK(agg.Vrm[7].Votes[cBt].Active == 0U, "Failed vote rolled back cleanly");
 
-    /* ARC floors: xo.lvl AlwaysOnFloor=0x80 (hlvl 2), mmcx.lvl sticky floor=0x100 (hlvl 3) */
+    /* ARC floors: xo.lvl AlwaysOnFloor=0x80 (hlvl 2), mmcx.lvl active floor=0x100 (hlvl 3) */
     hw.LogCount = 0U;
     CHECK(UkeRpmhVoteArc(&agg, cWifi, "xo.lvl", 0x0040U) == UKE_STATUS_OK, "xo.lvl below floor");
     CHECK(hw.Log[0].Data == 2U, "xo.lvl clamped to AlwaysOnFloor 0x80 (hlvl 2)");
     CHECK(UkeRpmhVoteArc(&agg, cCam, "mmcx.lvl", 0x0100U) == UKE_STATUS_OK, "mmcx.lvl active");
     hw.LogCount = 0U;
     CHECK(UkeRpmhVoteArc(&agg, cCam, "mmcx.lvl", 0U) == UKE_STATUS_OK, "mmcx.lvl drop request");
-    CHECK(hw.Log[0].Data == 3U, "mmcx.lvl preserves sticky 0x100 floor");
+    CHECK(hw.Log[0].Data == 0U, "last mmcx vote collapses");
+    CHECK(UkeRpmhBindArcAddr(&agg, "mxc.lvl", 0x31200U, arcLut, 4U) == UKE_STATUS_OK, "bind mxc");
+    for (uke_u32 i = 3U; i <= 4U; ++i) {
+        const char *name = UkeRpmhGetArcSpec(i)->Name;
+        CHECK(UkeRpmhVoteArc(&agg, cCam, name, 0x40U) == UKE_STATUS_OK &&
+              agg.Arc[i].HwHlvl == 3U, "NOM while multimedia client active");
+        CHECK(UkeRpmhVoteArc(&agg, cAud, name, 0x80U) == UKE_STATUS_OK, "second client");
+        CHECK(UkeRpmhVoteArc(&agg, cCam, name, 0U) == UKE_STATUS_OK &&
+              agg.Arc[i].HwVlvl == 0x100U, "remaining client retains NOM");
+        hw.FailNext = UKE_TRUE;
+        CHECK(UkeRpmhVoteArc(&agg, cAud, name, 0U) == UKE_STATUS_HW_FAULT &&
+              agg.Arc[i].ClientVlvl[cAud] == 0x80U && agg.Arc[i].HwHlvl == 3U, "failed release retained");
+    }
+    CHECK(UkeRpmhUnregisterClient(&agg, cAud) == UKE_STATUS_OK &&
+          !agg.Arc[3].HwHlvl && !agg.Arc[4].HwHlvl, "unregister retires both NOM floors");
 
     /* BCM component-wise MAX(x), MAX(y) */
     CHECK(UkeRpmhVoteBcm(&agg, cCam, "MM0", 100U, 50U) == UKE_STATUS_OK, "MM0 client1");

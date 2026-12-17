@@ -38,15 +38,14 @@ static uke_u16 ToUpperAscii16(uke_u16 ch)
 static uke_bool MatchPrefixAscii16(
     const uke_u16 *chars,
     uke_size charCount,
-    uke_size offset,
     const char *ascii)
 {
     uke_size i = 0U;
     while (ascii[i] != '\0') {
-        if (offset + i >= charCount) {
+        if (i >= charCount) {
             return UKE_FALSE;
         }
-        if (ToUpperAscii16(chars[offset + i]) != (uke_u16)(uke_u8)ascii[i]) {
+        if (ToUpperAscii16(chars[i]) != (uke_u16)(uke_u8)ascii[i]) {
             return UKE_FALSE;
         }
         ++i;
@@ -96,61 +95,68 @@ uke_u32 UkeEpssMemberCountForDomain(uke_u32 domainId)
     }
 }
 
+static uke_bool MatchProcessorPrefix(const uke_u16 *chars, uke_size len)
+{
+    static const char flat[] = "\\_SB.CPU";
+    static const char cluster[] = "\\_SB.CLUS.CPU";
+    static const char processor[] = "ACPI\\ACPI0007\\";
+    static const char qualcomm[] = "ACPI\\QUALCOMM_-_ARMV8_";
+    const uke_size modelStart = sizeof(qualcomm) - 1U;
+
+    if ((len == sizeof(flat) - 1U && MatchPrefixAscii16(chars, len, flat)) ||
+        (len == sizeof(cluster) - 1U && MatchPrefixAscii16(chars, len, cluster)) ||
+        (len == sizeof(processor) - 1U && MatchPrefixAscii16(chars, len, processor))) {
+        return UKE_TRUE;
+    }
+
+    /* Qualcomm IDs have one nonempty model/revision component before the UID. */
+    if (len < modelStart + 2U || chars[len - 1U] != '\\' ||
+        !MatchPrefixAscii16(chars, len, qualcomm)) {
+        return UKE_FALSE;
+    }
+    for (uke_size pos = modelStart; pos < len - 1U; ++pos) {
+        if (chars[pos] == 0U || chars[pos] == '\\') {
+            return UKE_FALSE;
+        }
+    }
+    return UKE_TRUE;
+}
+
 uke_bool UkeEpssParseDeviceIdCpuIndex(
     const uke_u16 *chars,
     uke_size charCount,
     uke_u32 *outCpuIndex)
 {
-    static const char kAcpiSbCpu[] = "\\_SB.CPU";
-    static const char kPnpPrefix[] = "ACPI\\QUALCOMM_-_ARMV8_";
-    uke_size effectiveLen;
-    uke_size pos;
+    uke_size prefixLen;
+    uke_u16 digit;
 
     if (outCpuIndex == NULL) {
         return UKE_FALSE;
     }
     *outCpuIndex = UKE_U32_MAX;
-
-    if (chars == NULL || charCount == 0U) {
+    if (chars == NULL) {
+        return UKE_FALSE;
+    }
+    while (charCount != 0U && chars[charCount - 1U] == 0U) {
+        --charCount;
+    }
+    if (charCount == 0U) {
         return UKE_FALSE;
     }
 
-    effectiveLen = charCount;
-    while (effectiveLen > 0U && chars[effectiveLen - 1U] == 0U) {
-        --effectiveLen;
-    }
-    if (effectiveLen == 0U) {
+    /* Every supported form ends in exactly one ASCII CPU index. */
+    prefixLen = charCount - 1U;
+    digit = chars[prefixLen];
+    if (digit < '0' || digit >= '0' + UKE_EPSS_CPU_COUNT) {
         return UKE_FALSE;
     }
 
-    /* Form 1: \_SB.CPU0 .. \_SB.CPU7 */
-    if (effectiveLen == 9U && MatchPrefixAscii16(chars, effectiveLen, 0U, kAcpiSbCpu)) {
-        uke_u16 digit = chars[8];
-        if (digit >= (uke_u16)'0' && digit <= (uke_u16)'7') {
-            *outCpuIndex = (uke_u32)(digit - (uke_u16)'0');
-            return UKE_TRUE;
-        }
+    if (!MatchProcessorPrefix(chars, prefixLen)) {
         return UKE_FALSE;
     }
 
-    /* Form 2: ACPI\QUALCOMM_-_ARMV8_...\<0..7> */
-    if (MatchPrefixAscii16(chars, effectiveLen, 0U, kPnpPrefix)) {
-        uke_size lastSlash = UKE_SIZE_MAX;
-        for (pos = 0U; pos < effectiveLen; ++pos) {
-            if (chars[pos] == (uke_u16)'\\') {
-                lastSlash = pos;
-            }
-        }
-        if (lastSlash != UKE_SIZE_MAX && lastSlash + 2U == effectiveLen) {
-            uke_u16 digit = chars[lastSlash + 1U];
-            if (digit >= (uke_u16)'0' && digit <= (uke_u16)'7') {
-                *outCpuIndex = (uke_u32)(digit - (uke_u16)'0');
-                return UKE_TRUE;
-            }
-        }
-    }
-
-    return UKE_FALSE;
+    *outCpuIndex = (uke_u32)(digit - '0');
+    return UKE_TRUE;
 }
 
 uke_u32 UkeEpssDecodeLutFreqMhz(uke_u32 rawEntry)

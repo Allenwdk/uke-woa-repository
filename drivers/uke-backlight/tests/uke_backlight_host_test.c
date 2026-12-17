@@ -88,6 +88,11 @@ int main(void)
     assert(Ktz8866ComputeDisplayTargetLevel(4095U, KTZ8866_DISPLAY_ON) == KTZ8866_MAX_RAW_LEVEL);
     assert(Ktz8866ComputeDisplayTargetLevel(1390U, 99U) == 1390U);
 
-    printf("UKE_BACKLIGHT_HOST_TEST=PASS (40 assertion blocks, 101 roundtrip levels passed)\n");
+    assert(!Ktz8866MayGateBias(0, 1, 0, 0));
+    assert(!Ktz8866MayGateBias(1, 0, 0, 0));
+    assert(!Ktz8866MayGateBias(1, 1, 1, 0));
+    assert(!Ktz8866MayGateBias(1, 1, 0, 2));
+    assert(Ktz8866MayGateBias(1, 1, 0, 0));
+    printf("UKE_BACKLIGHT_HOST_TEST=PASS (45 assertion blocks, 101 roundtrip levels passed)\n");
     return 0;
 }

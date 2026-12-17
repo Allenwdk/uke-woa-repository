@@ -4,7 +4,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Ports
 ClassGuid   = {4D36E978-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
-DriverVer   = 12/14/2026,1.0.0.4
+DriverVer   = 12/15/2026,1.0.0.5
 CatalogFile = uke_qup_uart.cat
 PnpLockdown = 1
 
@@ -32,6 +32,13 @@ uke_qup_uart.sys
 
 [UkeUart_PortAddReg]
 HKR,,PortSubClass,1,01
+
+[UkeUart_Inst.NTARM64.HW]
+AddReg = DirectedPower
+
+[DirectedPower]
+HKR,"WDF","WdfDirectedPowerTransitionEnable",0x00010001,1
+HKR,"WDF","WdfDirectedPowerTransitionChildrenOptional",0x00010001,1
 
 [UkeUart_Inst.NTARM64.Services]
 AddService = UkeQupUart, 0x00000002, UkeUart_Service_Inst

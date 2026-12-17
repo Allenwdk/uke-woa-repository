@@ -954,6 +954,9 @@ int main(void)
         CHECK(UkeAdspIdleWaitMs(25U, 2000ULL, 0, 1) == 250U, "idle display-on first backoff");
         CHECK(UkeAdspIdleWaitMs(25U, 2000ULL, 1, 1) == 1000U, "idle screen-off safety net");
         CHECK(UkeAdspIdleWaitMs(25U, 10000ULL, 0, 1) == 1000U, "sustained quiet safety net");
+        CHECK(UkeAdspIdleWaitMs(50U, 2000ULL, 1, 0) == 1000U, "screen-off D3 provider offline backs off to 1000 ms");
+        CHECK(UkeAdspIdleWaitMs(50U, 1999ULL, 1, 0) == 50U, "recent activity with provider offline retains 50 ms");
+        CHECK(UkeAdspIdleWaitMs(50U, 20000ULL, 0, 1) == 50U, "display-on with provider offline retains 50 ms");
         CHECK(UkeAdspPmicUnsolicited(battery, sizeof(battery)) == 32778U, "battery callback route");
         CHECK(UkeAdspPmicUnsolicited(ucsi, sizeof(ucsi)) == 32779U, "UCSI callback route");
         CHECK(UkeAdspPmicUnsolicited(pan, sizeof(pan)) == 32780U, "PAN callback route");

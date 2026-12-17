@@ -245,6 +245,11 @@ static void TestDwc3HostQuirkEvaluation(void)
 
 int main(void)
 {
+    CHECK(UkeUsbTypecNeedsPoll(0, 1, 0U));
+    CHECK(!UkeUsbTypecNeedsPoll(1, 1, UKE_USB_SCPQ_TYPEC_CC_ORIENT_BIT));
+    CHECK(UkeUsbTypecNeedsPoll(1, 1, UKE_USB_SCPQ_TYPEC_CC_ATTACHED_BIT));
+    CHECK(UkeUsbTypecNeedsPoll(1, 0, 0U));
+
     TestSmmuGeometryAndSid40();
     TestSpmiAndEusb2Repeater();
     TestWcd939xSwitchSequence();

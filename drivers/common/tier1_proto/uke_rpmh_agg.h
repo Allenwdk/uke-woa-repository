@@ -50,7 +50,7 @@ typedef struct _UKE_RPMH_VRM_SPEC {
 typedef struct _UKE_RPMH_ARC_SPEC {
     const char *Name;
     uke_u32     AlwaysOnFloorVlvl;
-    uke_u32     StickyActiveFloorVlvl;
+    uke_u32     ActiveFloorVlvl;
 } UKE_RPMH_ARC_SPEC;
 
 typedef struct _UKE_RPMH_BCM_SPEC {
@@ -97,8 +97,7 @@ typedef struct _UKE_RPMH_VRM_STATE {
 typedef struct _UKE_RPMH_ARC_STATE {
     uke_u32 CmdDbAddr;
     uke_u8  Resolved;
-    uke_u8  StickyEngaged;
-    uke_u16 Reserved;
+    uke_u8  Reserved[3];
     uke_u32 HwVlvl;
     uke_u32 HwHlvl;
     uke_u32 AuxLevelCount;

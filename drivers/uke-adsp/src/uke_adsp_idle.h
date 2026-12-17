@@ -8,6 +8,12 @@ static inline unsigned int UkeAdspIdleWaitMs(unsigned int normalMs,
                                             unsigned long long quietMs,
                                             int displayOff, int eventSeen)
 {
+    /* When uke_wpss enters Modern Standby D3, LPASS IPCC provider drops offline
+     * (normalMs == 50U). Back off to 1000 ms while screen is off and quiet so
+     * uke_adsp does not replace Wi-Fi as a 50 ms/128 ms DRIPS wakeup source. */
+    if (normalMs == 50U && displayOff && quietMs >= 2000ULL) {
+        return 1000U;
+    }
     if (normalMs != 25U || !eventSeen || quietMs < 2000ULL) {
         return normalMs;
     }
