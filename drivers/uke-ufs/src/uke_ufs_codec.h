@@ -20,8 +20,52 @@ typedef struct _UKE_UFS_DECODED_RESULT {
     uint8_t  ScsiStatus;
     uint32_t ResidualCount;
     uint16_t SenseLength;
-    uint8_t  SenseData[18];
+    uint8_t  SenseData[UFS_MAX_SENSE_BYTES];
 } UKE_UFS_DECODED_RESULT;
+
+typedef struct _UKE_UFS_UIC_ERRORS {
+    uint32_t Uecpa;
+    uint32_t Uecdl;
+    uint32_t Uecn;
+    uint32_t Uect;
+    uint32_t Uecdme;
+} UKE_UFS_UIC_ERRORS;
+
+typedef enum _UKE_UFS_ERROR_CLASS {
+    UkeUfsNoError,
+    UkeUfsRecoverable,
+    UkeUfsFatal
+} UKE_UFS_ERROR_CLASS;
+
+#define UFS_UIC_STORM_THRESHOLD 4u
+#define UFS_UIC_WINDOW_100NS    10000000ull
+
+typedef struct _UKE_UFS_UIC_WINDOW {
+    uint64_t Start;
+    uint32_t Count;
+} UKE_UFS_UIC_WINDOW;
+
+uint32_t UkeUfsRecordUicEvent(UKE_UFS_UIC_WINDOW* window, uint64_t now);
+UKE_UFS_ERROR_CLASS UkeUfsClassifyRuntimeErrors(uint32_t status, uint32_t hcs,
+                                              const UKE_UFS_UIC_ERRORS* uic, uint32_t eventCount);
+
+#define UFS_RECOVERY_ATTEMPTS 3u
+
+typedef struct _UKE_UFS_RECOVERY_STEP {
+    uint8_t DisableAhit;
+    uint8_t SkipHsInit;
+} UKE_UFS_RECOVERY_STEP;
+
+UKE_UFS_RECOVERY_STEP UkeUfsRecoveryStep(uint32_t attempt, uint32_t configuredSkipHs, uint8_t fallbackDisabled);
+uint32_t UkeUfsRuntimeAhit(uint32_t cap, uint32_t idleMs, uint8_t dumpMode, uint8_t fallbackDisabled);
+
+typedef struct _UKE_UFS_CAPTURED_SRBS {
+    void* Srbs[UFS_MAX_TRD_SLOTS];
+    uint32_t Count;
+} UKE_UFS_CAPTURED_SRBS;
+
+void UkeUfsCaptureResetSlots(void* slots[UFS_MAX_TRD_SLOTS], volatile uint32_t* activeMask,
+                             volatile uint8_t* internalBusy, UKE_UFS_CAPTURED_SRBS* captured);
 
 void UkeUfsEncodeUtrd(
     UKE_UFSHCI_UTRD* utrd,

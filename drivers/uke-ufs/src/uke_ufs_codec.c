@@ -394,29 +394,121 @@ uint8_t UkeUfsParseDumpArgumentString(const char* argString) {
     return 0u;
 }
 
+uint32_t UkeUfsRecordUicEvent(UKE_UFS_UIC_WINDOW* window, uint64_t now) {
+    /* Unsigned subtraction also expires the window on a backwards clock step. */
+    if (window->Count == 0u || now - window->Start >= UFS_UIC_WINDOW_100NS) {
+        window->Start = now;
+        window->Count = 0u;
+    }
+    return ++window->Count;
+}
+
+UKE_UFS_ERROR_CLASS UkeUfsClassifyRuntimeErrors(uint32_t status, uint32_t hcs,
+                                              const UKE_UFS_UIC_ERRORS* uic, uint32_t eventCount) {
+    uint32_t lanes;
+    if ((status & (UFS_IS_FATAL_ERRORS | UFS_IS_UTPES)) != 0u) {
+        return UkeUfsFatal;
+    }
+    if ((status & UFS_IS_UE) == 0u) {
+        return UkeUfsNoError;
+    }
+    /* Every defined DL code (including PA_INIT) and any upper layer ERR
+     * warrant recovery. Ignore stale codes without the layer's ERR bit. */
+    if ((hcs & UFS_HCS_DP) == 0u ||
+        ((uic->Uecdl & UFS_UIC_ERR) != 0u && (uic->Uecdl & UFS_UECDL_CODE_MASK) != 0u) ||
+        ((uic->Uecn | uic->Uect | uic->Uecdme) & UFS_UIC_ERR) != 0u) {
+        return UkeUfsFatal;
+    }
+    /* Local policy: simultaneous lane failures are severe. Tolerate isolated
+     * single-lane, generic PA and empty UE reports on a live link. Bound even
+     * empty reports so a continuously asserted UE cannot livelock the ISR. */
+    lanes = uic->Uecpa & UFS_UECPA_LANES;
+    if (((uic->Uecpa & UFS_UIC_ERR) != 0u && (lanes & (lanes - 1u)) != 0u) ||
+        eventCount >= UFS_UIC_STORM_THRESHOLD) {
+        return UkeUfsFatal;
+    }
+    return UkeUfsRecoverable;
+}
+
+UKE_UFS_RECOVERY_STEP UkeUfsRecoveryStep(uint32_t attempt, uint32_t configuredSkipHs, uint8_t fallbackDisabled) {
+    UKE_UFS_RECOVERY_STEP step;
+    step.DisableAhit = fallbackDisabled || attempt >= 2u;
+    step.SkipHsInit = configuredSkipHs != 0u || attempt == UFS_RECOVERY_ATTEMPTS;
+    return step;
+}
+
+uint32_t UkeUfsRuntimeAhit(uint32_t cap, uint32_t idleMs, uint8_t dumpMode, uint8_t fallbackDisabled) {
+    return dumpMode || fallbackDisabled ? 0u : UkeUfsEncodeAhit(cap, idleMs);
+}
+
+void UkeUfsCaptureResetSlots(void* slots[UFS_MAX_TRD_SLOTS], volatile uint32_t* activeMask,
+                             volatile uint8_t* internalBusy, UKE_UFS_CAPTURED_SRBS* captured) {
+    uint32_t i;
+    /* Ownership is the pointer, independent of the doorbell, mask or HCE. */
+    captured->Count = 0u;
+    for (i = 0u; i < UFS_MAX_TRD_SLOTS; ++i) {
+        if (slots[i] != NULL) {
+            captured->Srbs[captured->Count++] = slots[i];
+            slots[i] = NULL;
+        }
+    }
+    *activeMask = 0u;
+    *internalBusy = 0u;
+}
+
 void UkeUfsDecodeResponse(
     const UKE_UFSHCI_UTRD* utrd,
     const UKE_UFS_UCD_SLOT* slot,
     UKE_UFS_DECODED_RESULT* outResult
 ) {
     const UKE_UFSHCI_RESPONSE_UPIU* resp = (const UKE_UFSHCI_RESPONSE_UPIU*)slot->RespBytes;
+    const uint32_t senseOffset = (uint32_t)offsetof(UKE_UFSHCI_RESPONSE_UPIU, SenseData);
+    uint32_t responseBytes = (uint32_t)utrd->RuL * 4u;
+    uint32_t available;
+    uint16_t segmentLen;
     uint16_t senseLen;
     uke_zero(outResult, sizeof(*outResult));
     outResult->Ocs = (uint8_t)(utrd->Dw2 & 0xFFu);
+    if (responseBytes < sizeof(UKE_UFSHCI_UPIU_HEADER)) {
+        return;
+    }
     outResult->UpiuTransType = (uint8_t)(resp->Hdr.TransType & 0x3Fu);
     outResult->UpiuFlags = resp->Hdr.Flags;
     outResult->UpiuResponse = resp->Hdr.Response;
     outResult->ScsiStatus = resp->Hdr.Status;
-    if ((resp->Hdr.Flags & (UFS_UPIU_RSP_FLAG_OVERFLOW | UFS_UPIU_RSP_FLAG_UNDERFLOW)) != 0u) {
+    if (responseBytes >= 16u &&
+        (resp->Hdr.Flags & (UFS_UPIU_RSP_FLAG_OVERFLOW | UFS_UPIU_RSP_FLAG_UNDERFLOW)) != 0u) {
         outResult->ResidualCount = UkeSwap32(resp->ResidualTranCountBe);
     }
+    if (responseBytes <= senseOffset || resp->Hdr.EhsLen != 0u) {
+        return;
+    }
+    if (responseBytes > UFS_UCD_RESP_MAX_BYTES) {
+        responseBytes = UFS_UCD_RESP_MAX_BYTES;
+    }
+    available = responseBytes - senseOffset;
+    segmentLen = UkeSwap16(resp->Hdr.DataSegLenBe);
+    /* A nonzero data segment includes the two-byte sense length. Preserve
+     * legacy fixed-format sense when the device omits the segment length. */
+    if (segmentLen == 0u) {
+        segmentLen = (uint16_t)(sizeof(resp->SenseData) + 2u);
+    }
+    if (segmentLen <= 2u) {
+        return;
+    }
+    if (available > segmentLen - 2u) {
+        available = segmentLen - 2u;
+    }
     senseLen = UkeSwap16(resp->SenseDataLenBe);
+    if (senseLen > available) {
+        senseLen = (uint16_t)available;
+    }
     if (senseLen > sizeof(outResult->SenseData)) {
         senseLen = (uint16_t)sizeof(outResult->SenseData);
     }
     outResult->SenseLength = senseLen;
     if (senseLen > 0u) {
-        uke_copy(outResult->SenseData, resp->SenseData, senseLen);
+        uke_copy(outResult->SenseData, slot->RespBytes + senseOffset, senseLen);
     }
 }
 
