@@ -23,6 +23,7 @@ typedef uint32_t uke_u32;
 /* Software debounce coalescing window (ms) for mechanical magnet chatter */
 #define UKE_HALL_DEFAULT_DEBOUNCE_MS    15U
 #define UKE_HALL_MAX_DEBOUNCE_MS        200U
+#define UKE_HALL_INLINE_CONFIRM_MAX_RETRIES 3U
 
 /* VHF HID descriptor & report geometry */
 #define UKE_HALL_HID_DESC_LEN           82U
@@ -56,7 +57,7 @@ typedef uint32_t uke_u32;
 #define UKE_SYS_BUTTON_LID_INITIAL      0x00040000U
 #define UKE_SYS_BUTTON_LID_CHANGED      0x00080000U
 
-/* Consecutive identical poll samples required before committing a state transition */
+/* Consecutive identical samples required before committing a state transition */
 #define UKE_HALL_STABLE_SAMPLES         2U
 
 typedef struct _UKE_HALL_DEBOUNCE {
@@ -149,13 +150,39 @@ int UkeHallDebounceSample(
     uke_u8 requiredSamples
 );
 
-/* Delay after starting or sampling. Zero means the timer stays stopped. */
-static inline uke_u32 UkeHallPollDelay(int inD0, int timerEnabled, int displayOff, int lidDebouncing)
+static inline int UkeHallHasValidLidSample(int initialSampled, uke_u32 liveFailures, int lidValid)
+{
+    return initialSampled && liveFailures == 0U && lidValid;
+}
+
+/* Only a valid, error-free sample can qualify stableOpen or hasWakeIrq.
+ * Zero means the one-shot timer must be stopped. */
+static inline uke_u32 UkeHallPollDelay(int inD0, int timerEnabled, int displayOff, int lidDebouncing,
+                                        int stableOpen, int hasWakeIrq)
 {
     if (!inD0 || !timerEnabled) {
         return 0U;
     }
-    return displayOff && !lidDebouncing ? 500U : 100U;
+    if (!displayOff || lidDebouncing) {
+        return 100U;
+    }
+    if (hasWakeIrq) {
+        return 0U;
+    }
+    return stableOpen ? 2000U : 500U;
+}
+
+static inline int UkeHallShouldConfirmInline(int wakeTriggered, int displayOff, int lidDebouncing)
+{
+    return lidDebouncing && (wakeTriggered || displayOff);
+}
+
+static inline uke_u32 UkeHallClampInlineDebounceMs(uke_u32 debounceMs)
+{
+    if (debounceMs < 1U) {
+        return 1U;
+    }
+    return debounceMs > 50U ? 50U : debounceMs;
 }
 
 static inline int UkeHallD0NeedsSample(int initialized, int timerEnabled, int initialSamplePending)

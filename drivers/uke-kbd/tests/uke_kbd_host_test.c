@@ -4,6 +4,260 @@
 #include <string.h>
 #include "uke_kbd_proto.h"
 
+static void TestDisplayPower(void)
+{
+    static const struct {
+        int off, initialized, sleeping;
+        int withoutIrq, withIrq;
+    } actions[] = {
+        { 0, 0, 0, UkeKbdPowerKeep,  UkeKbdPowerKeep },
+        { 0, 0, 1, UkeKbdPowerWake,  UkeKbdPowerWake },
+        { 0, 1, 0, UkeKbdPowerKeep,  UkeKbdPowerKeep },
+        { 0, 1, 1, UkeKbdPowerWake,  UkeKbdPowerWake },
+        { 1, 0, 0, UkeKbdPowerKeep,  UkeKbdPowerKeep },
+        { 1, 0, 1, UkeKbdPowerKeep,  UkeKbdPowerWake },
+        { 1, 1, 0, UkeKbdPowerSleep, UkeKbdPowerKeep },
+        { 1, 1, 1, UkeKbdPowerKeep,  UkeKbdPowerWake }
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+        int off = actions[i].off;
+        int sleeping = actions[i].sleeping;
+        int initialized = actions[i].initialized;
+        assert(UkeKbdPowerAction(off, initialized, sleeping, 0) == actions[i].withoutIrq);
+        assert(UkeKbdPowerAction(off, initialized, sleeping, 1) == actions[i].withIrq);
+        assert(!UkeKbdTimersAllowed(0, off, sleeping));
+        assert(UkeKbdTimersAllowed(1, off, sleeping) == (off == 0 && sleeping == 0));
+    }
+    assert(UkeKbdTimersAllowed(-1, 0, 0));
+    assert(!UkeKbdTimersAllowed(1, 2, 0));
+    assert(!UkeKbdTimersAllowed(1, 0, -1));
+
+    /* Stop immediately, before the passive worker finishes sending 0x25=0. */
+    assert(!UkeKbdTimersAllowed(1, 1, 0));
+    assert(UkeKbdPowerAction(1, 1, 0, 0) == UkeKbdPowerSleep);
+    assert(!UkeKbdTimersAllowed(1, 1, 1));
+
+    /* A key, sleep ACK or vendor IRQ wakes the panel. AwakeUntilDisplayChange
+     * prevents another sleep command after the worker consumes IrqPending. */
+    assert(UkeKbdPowerAction(1, 1, 1, 1) == UkeKbdPowerWake);
+    assert(UkeKbdPowerAction(1, 1, 0, 1) == UkeKbdPowerKeep);
+    assert(!UkeKbdTimersAllowed(1, 1, 0));
+    assert(UkeKbdTimersAllowed(1, 0, 0));
+
+    /* On the next off/on cycle without an IRQ, wait for the panel to wake. */
+    assert(UkeKbdPowerAction(1, 1, 0, 0) == UkeKbdPowerSleep);
+    assert(UkeKbdPowerAction(1, 1, 1, 0) == UkeKbdPowerKeep);
+    assert(UkeKbdPowerAction(0, 1, 1, 0) == UkeKbdPowerWake);
+    assert(!UkeKbdTimersAllowed(1, 0, 1));
+    assert(UkeKbdTimersAllowed(1, 0, 0));
+}
+
+static UKE_KBD_VENDOR_INFO ParseAccessoryReply(uke_u8 opcode, uke_u8 length, uke_u8 first, uke_u8 second)
+{
+    uke_u8 frame[UKE_KBD_I2C_READ_LEN] = {
+        0x57U, 0x40U, 0x39U, 0x22U, 0x31U, 0x38U, 0x80U, opcode, length, first, second
+    };
+    uke_u32 offset = UKE_KBD_I2C_FRAME_HDR_LEN;
+    UKE_KBD_PARSED_REPORT rep;
+    UKE_KBD_VENDOR_INFO info = { 0 };
+
+    assert(!UkeKbdParseI2cFrameNext(frame, sizeof(frame), &offset, &rep, &info));
+    assert(!info.HasAuthRequest && !info.HasReauthRequest);
+    assert(!info.AuthStartRsp.Valid && !info.AuthStep3Rsp.Valid && !info.HasStep5Reply);
+    return info;
+}
+
+static void TestAccessoryReplies(void)
+{
+    UKE_KBD_VENDOR_INFO info;
+    uke_u8 sleep = UKE_KBD_SLEEP_UNKNOWN;
+    uke_u8 applied = 35U;
+    unsigned i;
+    static const struct {
+        uke_u8 value, asleep, resync;
+    } reports[] = {
+        { 1U, 0U, 0U }, { 1U, 0U, 0U }, { 0U, 1U, 0U }, { 0U, 1U, 0U },
+        { 1U, 0U, 1U }, { 1U, 0U, 0U }, { 0U, 1U, 0U }, { 0xFFU, 0U, 1U }
+    };
+
+    for (i = 0U; i < sizeof(reports) / sizeof(reports[0]); ++i) {
+        int restore;
+        info = ParseAccessoryReply(0x28U, 1U, reports[i].value, 0x34U);
+        assert(UkeKbdHasKnownVendor(&info) && info.HasSleepStatus);
+        assert(info.AccessoryAsleep == reports[i].asleep);
+        restore = UkeKbdHandleAccessorySleep(info.AccessoryAsleep, &sleep);
+        assert(restore == reports[i].resync && sleep == reports[i].asleep);
+        if (restore) {
+            applied = UKE_KBD_OUTPUT_UNAPPLIED;
+        }
+        assert(UkeKbdShouldWriteOutput(35U, applied) == restore);
+        applied = 35U;
+    }
+    sleep = UKE_KBD_SLEEP_UNKNOWN;
+    assert(!UkeKbdHandleAccessorySleep(1U, &sleep) && sleep == 1U);
+    assert(UkeKbdHandleAccessorySleep(0U, &sleep) && sleep == 0U);
+    assert(!UkeKbdHandleAccessorySleep(0U, &sleep));
+
+    for (i = 0U; i <= UKE_KBD_BL_MAX_LEVEL; ++i) {
+        info = ParseAccessoryReply(0x23U, 1U, (uke_u8)i, 0xFFU);
+        assert(UkeKbdHasKnownVendor(&info) && info.HasBacklightLevel && info.ReportedBacklight == i);
+        assert(!UkeKbdShouldWriteOutput((uke_u8)i, (uke_u8)i));
+        assert(UkeKbdShouldWriteOutput((uke_u8)i, UKE_KBD_OUTPUT_UNAPPLIED));
+    }
+    assert(UkeKbdShouldWriteOutput(0U, 35U));
+    assert(!UkeKbdShouldWriteOutput(0U, 0U));
+    assert(UkeKbdShouldWriteOutput(35U, 0U));
+    assert(!UkeKbdShouldWriteOutput(UKE_KBD_CAPS_LED_ON, UKE_KBD_CAPS_LED_ON));
+    assert(UkeKbdShouldWriteOutput(UKE_KBD_CAPS_LED_OFF, UKE_KBD_CAPS_LED_ON));
+
+    info = ParseAccessoryReply(0x25U, 1U, 1U, 0U);
+    assert(UkeKbdHasKnownVendor(&info) && info.HasPowerAck && info.PowerAckVal == 1U);
+    info = ParseAccessoryReply(0x25U, 1U, 0U, 1U);
+    assert(UkeKbdHasKnownVendor(&info) && info.HasPowerAck && info.PowerAckVal == 0U);
+    info = ParseAccessoryReply(0x21U, 1U, 1U, 0x2EU);
+    assert(UkeKbdHasKnownVendor(&info) && info.HasTouchpadAck && info.TouchpadAckVal == 1U);
+    info = ParseAccessoryReply(0x21U, 1U, 0U, 0x2DU);
+    assert(UkeKbdHasKnownVendor(&info) && info.HasTouchpadAck && info.TouchpadAckVal == 0U);
+
+    info = ParseAccessoryReply(0x23U, 1U, 101U, 0U);
+    assert(!UkeKbdHasKnownVendor(&info));
+    info = ParseAccessoryReply(0x23U, 2U, 35U, 0U);
+    assert(!UkeKbdHasKnownVendor(&info));
+    info = ParseAccessoryReply(0x25U, 0U, 1U, 0U);
+    assert(!UkeKbdHasKnownVendor(&info));
+    info = ParseAccessoryReply(0x28U, 2U, 0U, 1U);
+    assert(!UkeKbdHasKnownVendor(&info));
+}
+
+static void TestCommandResults(void)
+{
+    static const struct {
+        uke_u8 op, status;
+    } commands[] = {
+        { 0x25U, 0x00U }, { 0x21U, 0x01U }, { 0x2EU, 0x02U },
+        { 0x23U, 0x05U }, { 0x25U, 0x23U }
+    };
+    UKE_KBD_VENDOR_INFO info;
+    size_t i;
+
+    for (i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
+        uke_u8 op = commands[i].op;
+        info = ParseAccessoryReply(0xF0U, 2U, op, commands[i].status);
+        assert(UkeKbdHasKnownVendor(&info) && info.HasCmdResult);
+        assert(info.CmdResultOp == op && info.CmdResultStatus == commands[i].status);
+        assert(!info.HasPowerAck && !info.HasLedAck && !info.HasBacklightLevel);
+        assert(info.HasBacklightResult == (op == 0x23U));
+        if (op == 0x23U) {
+            assert(info.BacklightResult == 0x05U);
+        }
+
+        /* An opcode-only echo leaves the checksum in the status position. */
+        info = ParseAccessoryReply(0xF0U, 1U, op, 0xA5U);
+        assert(UkeKbdHasKnownVendor(&info) && info.HasCmdResult);
+        assert(info.CmdResultOp == op && info.CmdResultStatus == 0xFFU);
+        assert(info.HasBacklightResult == (op == 0x23U));
+        if (op == 0x23U) {
+            assert(info.BacklightResult == 0xFFU);
+        }
+    }
+
+    info = ParseAccessoryReply(0xF0U, 0U, 0x23U, 1U);
+    assert(!info.HasCmdResult && !UkeKbdHasKnownVendor(&info));
+    info = ParseAccessoryReply(0xF0U, 0x23U, 0x23U, 1U);
+    assert(!info.HasCmdResult && !UkeKbdHasKnownVendor(&info));
+}
+
+static void TestPackedCommandResults(void)
+{
+    /* The Pad 7 wake ACK can follow a backlight result in the same read. */
+    uke_u8 frame[UKE_KBD_I2C_READ_LEN] = {
+        0x57U, 0x40U, 0x39U, 0x22U, 0x31U, 0x38U, 0x80U, 0xF0U, 2U, 0x23U, 0x05U, 0x25U
+    };
+    const uke_u8 wakeAck[] = { 0x22U, 0x31U, 0x38U, 0x80U, 0xF0U, 2U, 0x25U, 0x00U, 0x22U };
+    uke_u32 offset = UKE_KBD_I2C_FRAME_HDR_LEN;
+    UKE_KBD_PARSED_REPORT rep;
+    UKE_KBD_VENDOR_INFO info = { 0 };
+
+    memcpy(frame + offset + UKE_KBD_WIRE_LEN_V16, wakeAck, sizeof(wakeAck));
+    assert(!UkeKbdParseI2cFrameNext(frame, sizeof(frame), &offset, &rep, &info));
+    assert(UkeKbdHasKnownVendor(&info) && info.HasCmdResult);
+    assert(info.CmdResultOp == 0x25U && info.CmdResultStatus == 0x00U);
+    assert(info.HasBacklightResult && info.BacklightResult == 0x05U);
+    assert(!info.HasPowerAck && !info.HasBacklightLevel);
+}
+
+static void TestPackedSleepReports(void)
+{
+    uke_u8 frame[UKE_KBD_I2C_READ_LEN] = { 0x57U, 0x40U, 0x39U };
+    const uke_u8 asleep[] = { 0x22U, 0x31U, 0x38U, 0x80U, 0x28U, 1U, 0U };
+    const uke_u8 awake[] = { 0x22U, 0x31U, 0x38U, 0x80U, 0x28U, 1U, 1U };
+    uke_u8 sleep = 0U;
+    uke_u32 offset = UKE_KBD_I2C_FRAME_HDR_LEN;
+    UKE_KBD_PARSED_REPORT rep;
+    UKE_KBD_VENDOR_INFO info = { 0 };
+
+    memcpy(frame + 3U, asleep, sizeof(asleep));
+    memcpy(frame + 19U, awake, sizeof(awake));
+    memcpy(frame + 35U, awake, sizeof(awake));
+    assert(!UkeKbdParseI2cFrameNext(frame, sizeof(frame), &offset, &rep, &info));
+    assert(info.HasSleepStatus && !info.HasAuthRequest && !info.HasReauthRequest);
+    assert(info.SleepReports == 1U && info.WakeReports == 2U);
+    assert(UkeKbdHandleSleepReports(&info, &sleep) && sleep == 0U);
+    assert(!UkeKbdHandleAccessorySleep(0U, &sleep));
+
+    memcpy(frame + 51U, asleep, sizeof(asleep));
+    memset(&info, 0, sizeof(info));
+    offset = UKE_KBD_I2C_FRAME_HDR_LEN;
+    assert(!UkeKbdParseI2cFrameNext(frame, sizeof(frame), &offset, &rep, &info));
+    assert(info.SleepReports == 2U && info.WakeReports == 2U);
+    assert(!UkeKbdHandleSleepReports(&info, &sleep) && sleep == 1U);
+    assert(UkeKbdHandleAccessorySleep(0U, &sleep));
+}
+
+static void TestWakeIrq(void)
+{
+    uke_u32 ticks;
+    uke_u32 i;
+    int stuckLow;
+
+    /* The PDC ISR claims every edge, so a shared, level or MSI resource is unsafe. */
+    assert(UkeKbdIrqResourceValid(1, 1, 0, 1));
+    assert(!UkeKbdIrqResourceValid(1, 0, 0, 1));
+    assert(!UkeKbdIrqResourceValid(1, 1, 1, 1));
+    assert(!UkeKbdIrqResourceValid(1, 1, 0, 0));
+    assert(UkeKbdIrqResourceValid(0, 1, 0, 1));
+    assert(UkeKbdIrqResourceValid(0, 0, 0, 0));
+
+    /* No TLMM latch on the PDC path. A failed read or persistent low IO
+     * level still warrants a bounded retry while the screen is on. */
+    assert(!UkeKbdIrqCheckNeeded(1, 0, 1, 0));
+    assert(UkeKbdIrqCheckNeeded(1, 0, 1, 1));
+    stuckLow = UkeKbdIrqCheckNeeded(1, 0, 0, 0);
+    assert(stuckLow);
+    ticks = UKE_KBD_IRQ_CONFIRM_TICKS;
+    for (i = 1U; i < UKE_KBD_IRQ_CONFIRM_TICKS; ++i) {
+        assert(UkeKbdIrqGuardStep(&ticks, 1, stuckLow) == UKE_KBD_IRQ_GUARD_AGAIN);
+        assert(ticks == UKE_KBD_IRQ_CONFIRM_TICKS - i);
+    }
+    assert(UkeKbdIrqGuardStep(&ticks, 1, stuckLow) == UKE_KBD_IRQ_GUARD_READ);
+    assert(ticks == 0U);
+
+    /* A late callback after display-off, a new ISR or a recovered line stops polling. */
+    assert(UkeKbdIrqGuardStep(&ticks, 1, stuckLow) == UKE_KBD_IRQ_GUARD_STOP);
+    ticks = UKE_KBD_IRQ_FALLBACK_TICKS;
+    assert(UkeKbdIrqGuardStep(&ticks, 0, stuckLow) == UKE_KBD_IRQ_GUARD_STOP);
+    assert(ticks == 0U);
+    ticks = UKE_KBD_IRQ_CONFIRM_TICKS;
+    assert(UkeKbdIrqGuardStep(&ticks, 1, 0) == UKE_KBD_IRQ_GUARD_STOP);
+    assert(ticks == 0U);
+
+    /* A legacy GpioInt latch can independently require a read on a high line. */
+    assert(UkeKbdIrqCheckNeeded(1, 1, 1, 0));
+    assert(!UkeKbdIrqCheckNeeded(0, 1, 0, 1));
+}
+
 static void TestFirmwareRestart(void)
 {
     assert(UkeKbdRunningFirmwareAction(0, 100, 0) == UkeKbdFwRunning);
@@ -1089,6 +1343,12 @@ int main(void)
     uke_u8 feat[UKE_KBD_TP_FEATURE_LEN];
     uke_u32 featLen = 0U;
 
+    TestDisplayPower();
+    TestAccessoryReplies();
+    TestCommandResults();
+    TestPackedCommandResults();
+    TestPackedSleepReports();
+    TestWakeIrq();
     assert(sizeof(g_UkeKbdHidDescriptor) == UKE_KBD_HID_DESC_LEN);
     assert(g_UkeKbdHidDescriptor[0] == 0x05U && g_UkeKbdHidDescriptor[UKE_KBD_HID_DESC_LEN - 1U] == 0xC0U);
 
@@ -1142,7 +1402,7 @@ int main(void)
     assert(featLen == 258U && feat[0] == 0x19U && feat[1] == 3U);
 
     {
-        /* 7. Clean-room mutual-auth wire builders & parsers (Steps 1, 3, 5 + 0x28 pulse) */
+        /* 7. Clean-room mutual-auth wire builders & parsers (Steps 1, 3, 5) */
         uke_u8 cmdBuf[UKE_KBD_I2C_CMD_WRITE_LEN];
         uke_u8 authFrame[UKE_KBD_I2C_READ_LEN];
         uke_u8 km[4] = { 0x11U, 0x22U, 0x33U, 0x44U };
@@ -1199,7 +1459,7 @@ int main(void)
         assert(vi.AuthStep3Rsp.Valid == 1U && vi.AuthStep3Rsp.HasKbdChallenge == 1U);
         assert(memcmp(vi.AuthStep3Rsp.KbdToken, tok, 16U) == 0 && memcmp(vi.AuthStep3Rsp.KbdChallenge, chal, 16U) == 0);
 
-        /* Parse 0x38 0x80 0x28 unsolicited auth/keepalive pulse */
+        /* Accessory sleep must never request a new handshake. */
         memset(authFrame, 0, sizeof(authFrame));
         memset(&vi, 0, sizeof(vi));
         authFrame[0] = 0x57U; authFrame[1] = 0x69U; authFrame[2] = 0x39U;
@@ -1207,7 +1467,7 @@ int main(void)
         authFrame[7] = 0x28U; authFrame[8] = 0x01U; authFrame[9] = 0x00U; authFrame[10] = 0x34U;
         offAuth = UKE_KBD_I2C_FRAME_HDR_LEN;
         assert(UkeKbdParseI2cFrameNext(authFrame, sizeof(authFrame), &offAuth, &tmpRep, &vi) == 0);
-        assert(vi.HasAuthRequest == 1U);
+        assert(vi.HasSleepStatus && vi.AccessoryAsleep && !vi.HasAuthRequest && !vi.HasReauthRequest);
 
         /* Parse 0x38 0x80 0x33 Step 5 reply and 0x38 0x80 0x64 vendor heartbeat */
         memset(authFrame, 0, sizeof(authFrame));
@@ -1246,7 +1506,7 @@ int main(void)
             printf("UKE_KBD_HOST_TEST=FAIL (extPass=%d extFail=%d)\n", extPass, extFail);
             return 1;
         }
-        printf("UKE_KBD_HOST_TEST=PASS (%d assertions passed)\n", 36 + 11 + extPass);
+        printf("UKE_KBD_HOST_TEST=PASS (power, IRQ, protocol and %d extended checks)\n", extPass);
     }
     return 0;
 }

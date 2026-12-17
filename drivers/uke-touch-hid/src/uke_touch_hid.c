@@ -47,6 +47,11 @@ typedef struct _UKE_TOUCH_CTX {
     volatile ULONG *TlmmPin54;
     LONG            LastPollIsrCount;
     ULONG           StuckIrqTicks;
+    ULONG           SilentIrqTicks;
+    ULONG           WakeRecoveryRetries;
+    volatile LONG   WakeDelayPending;
+    volatile LONG   ProbeInProgress;
+    volatile LONG   PostProbeFrameSeen;
     ULONG           PollTriggerCount;
     BOOLEAN         PollFallbackActive;
     ULONGLONG       LastTelemetryFlushTime;
@@ -2124,6 +2129,7 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         if (resetCode != 0U) {
             ctx->WatchdogResets++;
             InterlockedExchange(&ctx->ScanReady, 0);
+            InterlockedExchange(&ctx->PostProbeFrameSeen, 0);
             ctx->FwScanning = FALSE;
             UkeTouchResetTrackingAndLift(ctx);
             UkeTouchPenPublishInvalid(ctx);
@@ -2209,6 +2215,12 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
                 if (ctx->TrialBaselineFrames < 2U) ++ctx->TrialBaselineFrames;
             }
             ctx->ThpFramesValid++;
+            if (InterlockedExchange(&ctx->PostProbeFrameSeen, 1) == 0 && ctx->PollLock != NULL) {
+                WdfSpinLockAcquire(ctx->PollLock);
+                ctx->SilentIrqTicks = 0U;
+                ctx->WakeRecoveryRetries = 0U;
+                WdfSpinLockRelease(ctx->PollLock);
+            }
             ctx->ThpLastCounter = (ULONG)fCnt;
             ctx->ThpLastType = (ULONG)fType;
             ctx->ScanTicks += 80U;
@@ -2270,31 +2282,51 @@ static VOID EvtProbeWorkItem(_In_ WDFWORKITEM WorkItem)
     ULONG step = UKE_TOUCH_PROBE_ENTER;
     NTSTATUS status;
 
+    /* After display-off or D3 resume, give Adreno732 SLPOUT and KTZ8866 panel
+     * bias restore time to settle before resetting and loading the TDDI SRAM. */
+    InterlockedExchange(&ctx->ProbeInProgress, 1);
+    if (InterlockedExchange(&ctx->WakeDelayPending, 0) != 0 &&
+        InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
+        !ctx->DisplayPaused) {
+        UkeTouchDelayMs(150U);
+    }
+
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
     if (!ctx->DeviceReady || ctx->DisplayPaused || ctx->ScanReady || ctx->SpbTarget == NULL) {
         WdfWaitLockRelease(ctx->ReadLock);
+        InterlockedExchange(&ctx->ProbeInProgress, 0);
         return;
     }
 
     UkeTouchRecordProbeStep(step);
+    InterlockedExchange(&ctx->PostProbeFrameSeen, 0);
     RtlZeroMemory(&ctx->ThpState, sizeof(ctx->ThpState));
     UkeTouchResetTrackingAndLift(ctx);
     ctx->TrialBaselineFrames = 0U;
     ctx->ProbeAttempts = 0U;
     do {
+        if (ctx->ProbeAttempts > 0U) {
+            UkeTouchDelayMs(120U);
+            if (!ctx->DeviceReady || ctx->DisplayPaused) {
+                status = STATUS_CANCELLED;
+                break;
+            }
+        }
         ++ctx->ProbeAttempts;
         status = UkeTouchProbePanel(ctx, &step);
-        if (!ctx->DeviceReady) status = STATUS_CANCELLED;
+        if (!ctx->DeviceReady || ctx->DisplayPaused) status = STATUS_CANCELLED;
         if (NT_SUCCESS(status) || status == STATUS_CANCELLED) break;
         UkeTouchRecordProbeFailure(step, status);
-        /* Retry a transient startup fault once from a fresh controller
-         * reset. Never repeat the firmware loader's own retry loop. */
-    } while (ctx->ProbeAttempts < 2U && step != UKE_TOUCH_PROBE_FIRMWARE &&
-             (status == STATUS_IO_TIMEOUT || status == STATUS_DEVICE_NOT_READY ||
-              status == STATUS_IO_DEVICE_ERROR || status == STATUS_DEVICE_POWER_FAILURE));
+    } while (ctx->ProbeAttempts < 3U && UkeTouchIsRetryableProbeFailure((uke_u32)status));
 
     ctx->LastProbeStatus = status;
     if (NT_SUCCESS(status)) {
+        if (ctx->PollLock != NULL) {
+            WdfSpinLockAcquire(ctx->PollLock);
+            ctx->SilentIrqTicks = 0U;
+            ctx->LastPollIsrCount = InterlockedCompareExchange(&ctx->IsrCount, 0, 0);
+            WdfSpinLockRelease(ctx->PollLock);
+        }
         InterlockedExchange(&ctx->ScanReady, 1);
         UkeTouchRecordProbeStep(UKE_TOUCH_PROBE_DONE);
         /* Cover an edge received before the panel was ready. */
@@ -2302,6 +2334,7 @@ static VOID EvtProbeWorkItem(_In_ WDFWORKITEM WorkItem)
     }
     UkeTouchRecordTelemetry(ctx);
     WdfWaitLockRelease(ctx->ReadLock);
+    InterlockedExchange(&ctx->ProbeInProgress, 0);
 }
 
 static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
@@ -2333,23 +2366,35 @@ static VOID EvtPollTimer(_In_ WDFTIMER Timer)
     ULONG sts;
     ULONG nextMs = UKE_TOUCH_POLL_IDLE_MS;
     BOOLEAN enqueueRead = FALSE;
+    BOOLEAN enqueueProbe = FALSE;
+    int canScan;
 
     if (ctx == NULL || ctx->PollLock == NULL) {
         return;
     }
 
     WdfSpinLockAcquire(ctx->PollLock);
-    if (ctx->DisplayPaused || ctx->PollStopping || InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0) {
+    canScan = UkeTouchCanScan(InterlockedCompareExchange(&ctx->DeviceReady, 0, 0), ctx->DisplayPaused, ctx->PollStopping);
+    if (!canScan) {
         WdfSpinLockRelease(ctx->PollLock);
         return;
     }
 
-    if (ctx->TlmmPin54 != NULL &&
-        InterlockedCompareExchange(&ctx->ScanReady, 0, 0) != 0) {
+    if (InterlockedCompareExchange(&ctx->ScanReady, 0, 0) == 0) {
+        if (InterlockedCompareExchange(&ctx->ProbeInProgress, 0, 0) == 0) {
+            ctx->SilentIrqTicks++;
+            if (UkeTouchShouldReprobeOnSilence(canScan, 0, 0, ctx->SilentIrqTicks, 6U, ctx->WakeRecoveryRetries, 3U)) {
+                ctx->SilentIrqTicks = 0U;
+                ctx->WakeRecoveryRetries++;
+                enqueueProbe = TRUE;
+            }
+        }
+    } else if (ctx->TlmmPin54 != NULL) {
         curIsr = InterlockedCompareExchange(&ctx->IsrCount, 0, 0);
         if (curIsr != ctx->LastPollIsrCount) {
             ctx->LastPollIsrCount = curIsr;
             ctx->StuckIrqTicks = 0U;
+            ctx->SilentIrqTicks = 0U;
             ctx->PollFallbackActive = FALSE;
             nextMs = UKE_TOUCH_POLL_IDLE_MS;
         } else {
@@ -2358,10 +2403,27 @@ static VOID EvtPollTimer(_In_ WDFTIMER Timer)
              * 4 ms (~250 Hz) high-resolution passive drain until ISRs resume. */
             sts = READ_REGISTER_ULONG(&ctx->TlmmPin54[0x0CU / 4U]);
             if ((sts & 1U) == 0U) {
+                int postProbeSeen = InterlockedCompareExchange(&ctx->PostProbeFrameSeen, 0, 0) != 0 ? 1 : 0;
                 ctx->StuckIrqTicks = 0U;
                 ctx->PollFallbackActive = FALSE;
+                if (postProbeSeen) {
+                    /* Normal NT36532 Doze mode silence; never trigger a reprobe. */
+                    ctx->SilentIrqTicks = 0U;
+                } else {
+                    ctx->SilentIrqTicks++;
+                    /* No valid THP frame has arrived since probe completed: if
+                     * panel SLPOUT/bias reset the TDDI IC right after probe,
+                     * recover once with bounded retries. */
+                    if (UkeTouchShouldReprobeOnSilence(canScan, 1, 0, ctx->SilentIrqTicks, 10U, ctx->WakeRecoveryRetries, 3U)) {
+                        ctx->SilentIrqTicks = 0U;
+                        ctx->WakeRecoveryRetries++;
+                        InterlockedExchange(&ctx->ScanReady, 0);
+                        enqueueProbe = TRUE;
+                    }
+                }
                 nextMs = UKE_TOUCH_POLL_IDLE_MS;
             } else {
+                ctx->SilentIrqTicks = 0U;
                 if (!ctx->PollFallbackActive) {
                     ctx->StuckIrqTicks++;
                     if (ctx->StuckIrqTicks >= 2U) {
@@ -2379,12 +2441,14 @@ static VOID EvtPollTimer(_In_ WDFTIMER Timer)
         }
     }
 
-    if (!ctx->PollStopping && InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
+    if (UkeTouchCanScan(InterlockedCompareExchange(&ctx->DeviceReady, 0, 0), ctx->DisplayPaused, ctx->PollStopping)) {
         (void)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(nextMs));
     }
     WdfSpinLockRelease(ctx->PollLock);
 
-    if (enqueueRead && ctx->ReadWorkItem != NULL) {
+    if (enqueueProbe && ctx->ProbeWorkItem != NULL) {
+        WdfWorkItemEnqueue(ctx->ProbeWorkItem);
+    } else if (enqueueRead && ctx->ReadWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->ReadWorkItem);
     }
 }
@@ -2444,12 +2508,28 @@ static NTSTATUS UkeTouchDisplayChanged(LPCGUID Guid, PVOID Value, ULONG Length, 
                 (void)WdfTimerStop(ctx->PollTimer, FALSE);
             } else {
                 ctx->StuckIrqTicks = 0U;
+                ctx->SilentIrqTicks = 0U;
+                ctx->WakeRecoveryRetries = 0U;
                 ctx->PollFallbackActive = FALSE;
                 ctx->LastPollIsrCount = ctx->IsrCount;
                 (void)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(UKE_TOUCH_POLL_IDLE_MS));
             }
         }
         WdfSpinLockRelease(ctx->PollLock);
+
+        if (paused) {
+            /* Display-off triggers panel SLPIN and optional KTZ8866 bias gating,
+             * which resets the RAM-based NT36532 TDDI touch engine even if the
+             * touch FDO remains in D0. Force a clean reprobe on display-on. */
+            InterlockedExchange(&ctx->ScanReady, 0);
+            InterlockedExchange(&ctx->PostProbeFrameSeen, 0);
+            ctx->FwScanning = FALSE;
+            InterlockedExchange(&ctx->WakeDelayPending, 1);
+            WdfSpinLockAcquire(ctx->PenLock);
+            ctx->PenModeApplied = FALSE;
+            ctx->PenModeAppliedState = 0U;
+            WdfSpinLockRelease(ctx->PenLock);
+        }
 
         if (ctx->DeviceReady) {
             UkeTouchResetTrackingAndLift(ctx);
@@ -2641,6 +2721,7 @@ static NTSTATUS EvtDeviceReleaseHardware(
      * readiness check must finish under ReadLock before targets/timers drain. */
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
     InterlockedExchange(&ctx->ScanReady, 0);
+    InterlockedExchange(&ctx->PostProbeFrameSeen, 0);
     ctx->FwScanning = FALSE;
     UkeTouchEndPenTrial(ctx);
     WdfWaitLockRelease(ctx->ReadLock);
@@ -2701,6 +2782,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         ctx->PenPalmSuppressing = FALSE;
         WdfSpinLockRelease(ctx->PenLock);
     } else {
+        InterlockedExchange(&ctx->WakeDelayPending, 1);
         WdfSpinLockAcquire(ctx->PenLock);
         ctx->PenModeApplied = FALSE;
         ctx->PenModeAppliedState = 0U;
@@ -2712,6 +2794,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     /* A new power session starts with no published capture. */
     UkeTouchPenPublishInvalid(ctx);
     InterlockedExchange(&ctx->ScanReady, 0);
+    InterlockedExchange(&ctx->PostProbeFrameSeen, 0);
 
     if (ctx->SpbTarget == NULL && ctx->HasSpb) {
         UkeTouchRecordStep(UKE_TOUCH_STEP_OPEN_SPB);
@@ -2737,6 +2820,8 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         WdfSpinLockAcquire(ctx->PollLock);
         ctx->PollStopping = FALSE;
         ctx->StuckIrqTicks = 0U;
+        ctx->SilentIrqTicks = 0U;
+        ctx->WakeRecoveryRetries = 0U;
         ctx->PollFallbackActive = FALSE;
         ctx->LastPollIsrCount = InterlockedCompareExchange(&ctx->IsrCount, 0, 0);
         if (!ctx->DisplayPaused && ctx->PollTimer != NULL) {
@@ -2744,7 +2829,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         }
         WdfSpinLockRelease(ctx->PollLock);
     }
-    if (ctx->ProbeWorkItem != NULL) {
+    if (!ctx->DisplayPaused && ctx->ProbeWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->ProbeWorkItem);
     }
     UkeTouchRecordStep(UKE_TOUCH_STEP_D0_ENTRY_OK);
@@ -2762,8 +2847,15 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
      * Lift any active touch contacts so none remain stuck across suspend. */
     WdfWaitLockAcquire(ctx->ReadLock, NULL);
     InterlockedExchange(&ctx->ScanReady, 0);
+    InterlockedExchange(&ctx->PostProbeFrameSeen, 0);
     ctx->FwScanning = FALSE;
+    /* No verified NT36532 deep-sleep opcode. Fence SPI and invalidate the
+     * applied mode. D0 probe reapplies the configured P81C/M80P selection. */
     UkeTouchEndPenTrial(ctx);
+    WdfSpinLockAcquire(ctx->PenLock);
+    ctx->PenModeApplied = FALSE;
+    ctx->PenModeAppliedState = 0U;
+    WdfSpinLockRelease(ctx->PenLock);
     UkeTouchReleaseActiveContacts(ctx);
     WdfWaitLockRelease(ctx->ReadLock);
     if (ctx->PollLock != NULL) {
