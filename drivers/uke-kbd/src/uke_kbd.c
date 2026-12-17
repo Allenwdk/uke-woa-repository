@@ -45,6 +45,8 @@
  */
 #define UKE_KBD_ACTIVATION_RETRY_INTERVAL_100NS (2ULL * 10000000ULL)
 #define UKE_KBD_ACTIVATION_RETRY_MAX          10L
+#define UKE_KBD_OUTPUT_RETRY_INTERVAL_100NS   2500000ULL
+#define UKE_KBD_OUTPUT_RETRY_MAX              3U
 
 /* Distinct internal status: a 0x5C ROM-bootloader frame, not a 0x57 HID frame. */
 #define UKE_KBD_STATUS_BOOTLOADER_FRAME ((NTSTATUS)0xE0000101L)
@@ -77,17 +79,21 @@ static const GUID GUID_UKE_DEVICE_INTERFACE_ARRIVAL = {
 typedef struct _UKE_KBD_CTX {
     WDFDEVICE       Device;
     WDFINTERRUPT    Interrupt;
+    BOOLEAN         IrqDirectPdc;
+    BOOLEAN         IrqWakeHint;
     WDFWORKITEM     ReadWorkItem;
     WDFWORKITEM     LedWorkItem;
     WDFWORKITEM     DiagWorkItem;
     WDFWORKITEM     SlateWorkItem;
     PVOID           SlatePnpNotifEntry;
     WDFTIMER        DiagTimer;
-    WDFTIMER        LedRetryTimer;
     PEX_TIMER       HrPollTimer;
     KSPIN_LOCK      TimerLock;
     ULONGLONG       DiagDue;
     ULONGLONG       DiagDirtyDue;
+    ULONGLONG       LedRetryDue;
+    ULONGLONG       OutputRetryDue;
+    ULONG           OutputRetryCount;
     ULONGLONG       SlateRetryDue;
     ULONGLONG       TabletPollDue;
     volatile LONG   DeadlineReadPending;
@@ -123,17 +129,24 @@ typedef struct _UKE_KBD_CTX {
     volatile LONG   VersionQueried;
     volatile LONG   HostInitDone;
     volatile LONG   NeedReactivate;
-    volatile LONG   PendingLedState;
+    volatile LONG   OutputSyncPending;
     volatile LONG   DesiredCapsLed;
     volatile LONG   LedAcked;
     volatile LONG   ForceLedResync;
-    volatile LONG   PendingBacklightLevel;
+    volatile LONG   BacklightLevel;
     volatile LONG   BacklightHostControlled;
     volatile LONG   BacklightFeatGetCount;
     volatile LONG   BacklightHostWriteCount;
     volatile LONG   BacklightBtnSubmitCount;
     volatile LONG   HotkeyOwnerCount;
-    ULONG           LastBacklightHostLevel;
+    volatile LONG   LastBacklightHostLevel;
+    volatile LONG   AccessorySleepCount;
+    volatile LONG   AccessoryWakeCount;
+    volatile LONG   BacklightWriteCount;
+    volatile LONG   BacklightSkipCount;
+    volatile LONG   ReportedBacklight;
+    volatile LONG   LastPowerAck;
+    volatile LONG   LastBacklightResult;
     volatile LONG   TpInputMode;
     volatile LONG   TpSelectiveFlags;
     volatile LONG   TpGetFeatCount;
@@ -192,6 +205,8 @@ typedef struct _UKE_KBD_CTX {
     volatile LONG64 LastProbeSentTick;     /* completed-write time of the outstanding probe */
     PVOID           DisplayStateRegistration;
     volatile LONG   DisplayOff;
+    volatile LONG   PanelSleeping;
+    volatile LONG   AwakeUntilDisplayChange;
     volatile LONG64 DisplayWakeTick;
     volatile LONG64 LastLinkActivityTick; /* 100 ns interrupt time of the newest frame or ISR */
     volatile LONG64 IdleAuthLostSince;    /* first missing Auth bit, in interrupt time */
@@ -209,7 +224,15 @@ typedef struct _UKE_KBD_CTX {
 
     BOOLEAN         InHostInit;
     BOOLEAN         LastConnected;
-    uke_u8          BacklightLevel;
+    /* ReadLock owns the wire state. TimerLock also protects the backlight
+     * snapshot shared with VHF, which cannot acquire a wait lock. */
+    BOOLEAN         CachedInputEnabled;
+    uke_u8          AppliedTouchpad;
+    uke_u8          AppliedCapsLed;
+    uke_u8          AppliedBacklight;
+    uke_u8          ReportedAccessorySleep;
+    BOOLEAN         BacklightInFlight;
+    BOOLEAN         BacklightRequested;
     ULONG           DiagReadCount;
     ULONG           LastLoggedI2cStatus;
     ULONG           FirstLoggedPktHdr;
@@ -295,6 +318,9 @@ typedef struct _UKE_KBD_CTX {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_KBD_CTX, UkeKbdGetCtx);
 
+static EVT_WDF_INTERRUPT_ISR EvtDirectInterruptIsr;
+static EVT_WDF_INTERRUPT_DPC EvtDirectInterruptDpc;
+
 static VOID UkeKbdFormatResHubPath(LARGE_INTEGER ConnId, WCHAR *OutChars, UNICODE_STRING *OutStr)
 {
     static const WCHAR prefix[] = L"\\Device\\RESOURCE_HUB\\";
@@ -372,6 +398,89 @@ static VOID UkeKbdInitTelemetryPath(_In_opt_ PUNICODE_STRING RegistryPath)
 
 static VOID UkeKbdScheduleDeadlines(_In_ PUKE_KBD_CTX Ctx);
 static VOID UkeKbdArmIrqGuard(_In_ PUKE_KBD_CTX Ctx, BOOLEAN Confirm, BOOLEAN Failed);
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID UkeKbdSyncOutputStateLocked(_Inout_ PUKE_KBD_CTX Ctx);
+
+static BOOLEAN UkeKbdInputEnabled(_In_ PUKE_KBD_CTX Ctx)
+{
+    return !Ctx->TabletHallActive && !Ctx->HallNearState && !Ctx->DisplayOff;
+}
+
+static BOOLEAN UkeKbdOutputsReady(_In_ PUKE_KBD_CTX Ctx)
+{
+    /* Allow the initial off writes before panel sleep. A subsequent wake
+     * IRQ only drains input until the console display comes back. */
+    return Ctx->DeviceReady && Ctx->HostInitDone && Ctx->PogoConnected && !Ctx->PanelSleeping &&
+           !(Ctx->DisplayOff && Ctx->AwakeUntilDisplayChange);
+}
+
+/* TimerLock. A new request supersedes a failed snapshot and its retry budget. */
+static VOID UkeKbdRequestOutputSyncLocked(_Inout_ PUKE_KBD_CTX Ctx)
+{
+    Ctx->OutputRetryDue = 0;
+    Ctx->OutputRetryCount = 0U;
+    InterlockedExchange(&Ctx->OutputSyncPending, 1);
+}
+
+/* ReadLock (or quiesced D0 transition) and TimerLock, in that order. */
+static VOID UkeKbdInvalidateOutputCacheLocked(_Inout_ PUKE_KBD_CTX Ctx)
+{
+    Ctx->AppliedTouchpad = UKE_KBD_OUTPUT_UNAPPLIED;
+    Ctx->AppliedCapsLed = UKE_KBD_OUTPUT_UNAPPLIED;
+    Ctx->AppliedBacklight = UKE_KBD_OUTPUT_UNAPPLIED;
+}
+
+/* ReadLock and TimerLock. Only a change in the combined input state
+ * invalidates the cache. A display change during I/O can put the PWM
+ * write in the new state before the touchpad and LED get their next pass. */
+static BOOLEAN UkeKbdRefreshInputStateLocked(_Inout_ PUKE_KBD_CTX Ctx)
+{
+    BOOLEAN enabled = UkeKbdInputEnabled(Ctx);
+    if (enabled != Ctx->CachedInputEnabled) {
+        UkeKbdInvalidateOutputCacheLocked(Ctx);
+        Ctx->CachedInputEnabled = enabled;
+    }
+    return enabled;
+}
+
+static VOID UkeKbdResetAccessoryLocked(_Inout_ PUKE_KBD_CTX Ctx)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&Ctx->TimerLock, &irql);
+    UkeKbdInvalidateOutputCacheLocked(Ctx);
+    Ctx->ReportedAccessorySleep = UKE_KBD_SLEEP_UNKNOWN;
+    Ctx->BacklightRequested = FALSE;
+    Ctx->LedRetryDue = 0;
+    Ctx->OutputRetryDue = 0;
+    Ctx->OutputRetryCount = 0U;
+    InterlockedExchange(&Ctx->ForceLedResync, 0);
+    InterlockedExchange(&Ctx->OutputSyncPending, 0);
+    KeReleaseSpinLock(&Ctx->TimerLock, irql);
+}
+
+/* ReadLock. Invalidate immediately on controller state loss. The writer
+ * checks the combined Hall and display state before applying a posture change. */
+static VOID UkeKbdRefreshOutputsLocked(_Inout_ PUKE_KBD_CTX Ctx, _In_ BOOLEAN Invalidate)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&Ctx->TimerLock, &irql);
+    if (Invalidate) {
+        UkeKbdInvalidateOutputCacheLocked(Ctx);
+    }
+    UkeKbdRequestOutputSyncLocked(Ctx);
+    KeReleaseSpinLock(&Ctx->TimerLock, irql);
+}
+
+static VOID UkeKbdScheduleLedRetry(_In_ PUKE_KBD_CTX Ctx, _In_ ULONG DelayMs)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&Ctx->TimerLock, &irql);
+    if (Ctx->DeviceReady != 0) {
+        Ctx->LedRetryDue = KeQueryInterruptTime() + DelayMs * 10000ULL;
+    }
+    KeReleaseSpinLock(&Ctx->TimerLock, irql);
+    UkeKbdScheduleDeadlines(Ctx);
+}
 
 static VOID UkeKbdMarkDiagDirty(_In_ PUKE_KBD_CTX Ctx)
 {
@@ -665,23 +774,46 @@ static VOID UkeKbdSubmitBacklightButton(_In_ PUKE_KBD_CTX Ctx, _In_ uke_u8 BtnMa
     (void)UkeKbdSubmitInput(Ctx, &blPkt);
 }
 
+/* TimerLock protects the handoff from local stepping to BacklightServer.
+ * A write in flight can still replace the currently applied level. */
+static BOOLEAN UkeKbdSetBacklightLocked(_Inout_ PUKE_KBD_CTX Ctx, _In_ uke_u8 Level)
+{
+    LONG previous = InterlockedExchange(&Ctx->BacklightLevel, (LONG)Level);
+    if (UkeKbdInputEnabled(Ctx) && !Ctx->BacklightInFlight &&
+        !UkeKbdShouldWriteOutput(Level, Ctx->AppliedBacklight)) {
+        InterlockedIncrement(&Ctx->BacklightSkipCount);
+        return FALSE;
+    }
+    Ctx->BacklightRequested = TRUE;
+    if (previous == (LONG)Level && Ctx->OutputRetryDue != 0) {
+        return FALSE; /* A duplicate request cannot shorten the retry delay. */
+    }
+    UkeKbdRequestOutputSyncLocked(Ctx);
+    return UkeKbdOutputsReady(Ctx);
+}
+
 static VOID UkeKbdTriggerBacklightAction(_In_ PUKE_KBD_CTX Ctx, _In_ uke_u8 BtnMask)
 {
+    KIRQL irql;
+    BOOLEAN enqueue;
+
     if (Ctx == NULL || BtnMask == 0U) {
         return;
     }
 
-    if (InterlockedCompareExchange(&Ctx->BacklightHostControlled, 0, 0) != 0) {
+    KeAcquireSpinLock(&Ctx->TimerLock, &irql);
+    if (Ctx->BacklightHostControlled) {
+        KeReleaseSpinLock(&Ctx->TimerLock, irql);
         UkeKbdSubmitBacklightButton(Ctx, BtnMask);
-    } else {
-        int dir = ((BtnMask & UKE_KBD_BL_BTN_INC) != 0U)
-            ? 1
-            : (((BtnMask & UKE_KBD_BL_BTN_DEC) != 0U) ? -1 : 0);
-        Ctx->BacklightLevel = UkeKbdStepBacklightLevel(Ctx->BacklightLevel, dir);
-        InterlockedExchange(&Ctx->PendingBacklightLevel, (LONG)Ctx->BacklightLevel);
-        if (Ctx->LedWorkItem != NULL) {
-            WdfWorkItemEnqueue(Ctx->LedWorkItem);
-        }
+        return;
+    }
+    int dir = ((BtnMask & UKE_KBD_BL_BTN_INC) != 0U)
+        ? 1
+        : (((BtnMask & UKE_KBD_BL_BTN_DEC) != 0U) ? -1 : 0);
+    enqueue = UkeKbdSetBacklightLocked(Ctx, UkeKbdStepBacklightLevel((uke_u8)Ctx->BacklightLevel, dir));
+    KeReleaseSpinLock(&Ctx->TimerLock, irql);
+    if (enqueue) {
+        WdfWorkItemEnqueue(Ctx->LedWorkItem);
     }
 }
 
@@ -949,12 +1081,10 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
                 Ctx->FnState.PrevBlUpAction = 0U;
                 Ctx->FnState.PrevBlDownAction = 0U;
             }
-            if (capsReleased != 0U &&
-                InterlockedCompareExchange(&Ctx->DesiredCapsLed, 0, 0) != 0 &&
-                Ctx->LedRetryTimer != NULL) {
+            if (capsReleased != 0U && InterlockedCompareExchange(&Ctx->DesiredCapsLed, 0, 0) != 0) {
                 /* Re-assert Caps Lock LED right after Caps Lock key-up so it never drops on release. */
                 InterlockedExchange(&Ctx->ForceLedResync, 1);
-                WdfTimerStart(Ctx->LedRetryTimer, WDF_REL_TIMEOUT_IN_MS(40U));
+                UkeKbdScheduleLedRetry(Ctx, 40U);
             }
 
             pkt.reportBuffer = Ctx->ParsedRep.Data;
@@ -987,16 +1117,7 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
                     Ctx->VhfConsCount++;
                     Ctx->LastConsUsage = usage;
                     UkeKbdRecordConsHist(Ctx, usage);
-                    if (InterlockedCompareExchange(&Ctx->BacklightHostControlled, 0, 0) != 0) {
-                        UkeKbdSubmitBacklightButton(Ctx, blBtn);
-                    } else {
-                        int dir = (usage == 0x0079U) ? 1 : ((usage == 0x007AU) ? -1 : 0);
-                        Ctx->BacklightLevel = UkeKbdStepBacklightLevel(Ctx->BacklightLevel, dir);
-                        InterlockedExchange(&Ctx->PendingBacklightLevel, (LONG)Ctx->BacklightLevel);
-                        if (Ctx->LedWorkItem != NULL) {
-                            WdfWorkItemEnqueue(Ctx->LedWorkItem);
-                        }
-                    }
+                    UkeKbdTriggerBacklightAction(Ctx, blBtn);
                     UkeKbdMarkDiagDirty(Ctx);
                     continue;
                 }
@@ -1076,6 +1197,9 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
         }
         Ctx->LastConnected = nowConn;
         InterlockedExchange(&Ctx->PogoConnected, nowConn ? 1L : 0L);
+        if (!nowConn) {
+            UkeKbdResetAccessoryLocked(Ctx);
+        }
         UkeKbdArmIrqGuard(Ctx, newAttach, FALSE);
         UkeKbdScheduleSlateSync(Ctx, FALSE);
     }
@@ -1084,9 +1208,35 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
         InterlockedExchange(&Ctx->LedAcked, 1);
         UkeKbdMarkDiagDirty(Ctx);
     }
+    if (vendorInfo.HasSleepStatus) {
+        InterlockedAdd(&Ctx->AccessorySleepCount, (LONG)vendorInfo.SleepReports);
+        InterlockedAdd(&Ctx->AccessoryWakeCount, (LONG)vendorInfo.WakeReports);
+        if (Ctx->PogoConnected && UkeKbdHandleSleepReports(&vendorInfo, &Ctx->ReportedAccessorySleep)) {
+            /* The read worker applies this after draining the FIFO. During
+             * MiAuth, leave the command stream to the handshake. */
+            UkeKbdRefreshOutputsLocked(Ctx, TRUE);
+        }
+        UkeKbdMarkDiagDirty(Ctx);
+    }
+    if (vendorInfo.HasBacklightLevel) {
+        /* An idle-dim report must never change the requested or applied PWM. */
+        InterlockedExchange(&Ctx->ReportedBacklight, (LONG)vendorInfo.ReportedBacklight);
+        UkeKbdMarkDiagDirty(Ctx);
+    }
+    if (vendorInfo.HasPowerAck) {
+        InterlockedExchange(&Ctx->LastPowerAck, (LONG)vendorInfo.PowerAckVal);
+        UkeKbdMarkDiagDirty(Ctx);
+    }
+    if (vendorInfo.HasBacklightResult) {
+        InterlockedExchange(&Ctx->LastBacklightResult, (LONG)vendorInfo.BacklightResult);
+        UkeKbdMarkDiagDirty(Ctx);
+    }
     if (vendorInfo.HasHallStatus) {
+        LONG hallNear = (LONG)vendorInfo.HallNear;
+        if (InterlockedExchange(&Ctx->HallNearState, hallNear) != hallNear) {
+            UkeKbdRefreshOutputsLocked(Ctx, FALSE);
+        }
         UkeKbdWriteParamDword(L"HallNear", (ULONG)vendorInfo.HallNear);
-        InterlockedExchange(&Ctx->HallNearState, (vendorInfo.HallNear != 0U) ? 1L : 0L);
         if (InterlockedCompareExchange(&Ctx->SlateDesired, -1L, -1L) >= 0L) {
             UkeKbdScheduleSlateSync(Ctx, FALSE);
         }
@@ -1116,7 +1266,6 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
     }
     if (vendorInfo.HasAuthRequest != 0U) {
         InterlockedIncrement(&Ctx->AuthRequestCount);
-        /* 0x38 0x80 0x28 also arrives as routine keepalive; only trigger auth if not yet authenticated. */
         if (InterlockedCompareExchange(&Ctx->AuthCompleted, 0, 0) == 0) {
             InterlockedExchange(&Ctx->AuthPending, 1);
         }
@@ -1139,13 +1288,8 @@ static NTSTATUS UkeKbdReadAndDispatchOnce(_In_ PUKE_KBD_CTX Ctx)
     if (parsedReports > 0U) {
         InterlockedExchange(&Ctx->NonHidBurstStreak, 0);
         Ctx->PowerCyclesSinceInput = 0U;
-    } else if (validHdr && !vendorInfo.HasPogoStatus && !vendorInfo.HasLedAck &&
-               !vendorInfo.HasHallStatus && !vendorInfo.HasFwVersion &&
-               !vendorInfo.HasKbdVersion && !vendorInfo.HasAuthRequest &&
-               !vendorInfo.HasReauthRequest &&
-               !vendorInfo.HasStep5Reply && !vendorInfo.HasVendorHeartbeat &&
-               !vendorInfo.AuthStartRsp.Valid && !vendorInfo.AuthStep3Rsp.Valid) {
-        /* Pure telemetry for unrecognized valid 0x57 frames (e.g. 0x38 0x80 0x28 vendor acks). */
+    } else if (validHdr && !UkeKbdHasKnownVendor(&vendorInfo)) {
+        /* Pure telemetry for unrecognized valid 0x57 frames. */
         InterlockedIncrement(&Ctx->NonHidBurstStreak);
         InterlockedIncrement(&Ctx->NoHidFrameCount);
         Ctx->LastNoHidDw0 = ((ULONG)Ctx->RawReadBuf[0]) |
@@ -1583,11 +1727,13 @@ Confirm:
     Ctx->LastAuthStatus = STATUS_SUCCESS;
     InterlockedExchange(&Ctx->AuthCompleted, 1);
     /* The reader owns all explicit 0x24 requests. Only a coalesced timer
-     * retry or keepalive can still be pending on this successful path. */
+     * retry can still be pending on this successful path. */
     InterlockedExchange(&Ctx->AuthPending, 0);
     InterlockedExchange64(&Ctx->IdleAuthLostSince, 0);
     InterlockedExchange(&Ctx->AuthRetryCount, 0);
     InterlockedIncrement(&Ctx->AuthSuccessCount);
+    UkeKbdRefreshOutputsLocked(Ctx, TRUE);
+    UkeKbdSyncOutputStateLocked(Ctx);
     UkeKbdMarkDiagDirty(Ctx);
     return TRUE;
 
@@ -1627,9 +1773,112 @@ static NTSTATUS UkeKbdSendHostCmd1(
         ? STATUS_DEVICE_DATA_ERROR : status;
 }
 
+/* TimerLock. Leave an exhausted request pending until a new output or
+ * power event. Ordinary input IRQs must not bypass the retry limit. */
+static VOID UkeKbdRetryOutputLocked(_Inout_ PUKE_KBD_CTX Ctx)
+{
+    InterlockedExchange(&Ctx->OutputSyncPending, 1);
+    if (Ctx->OutputRetryDue != 0 || Ctx->OutputRetryCount > UKE_KBD_OUTPUT_RETRY_MAX) {
+        return;
+    }
+    if (++Ctx->OutputRetryCount <= UKE_KBD_OUTPUT_RETRY_MAX &&
+        UkeKbdTimersAllowed(Ctx->DeviceReady, Ctx->DisplayOff, Ctx->PanelSleeping)) {
+        Ctx->OutputRetryDue = KeQueryInterruptTime() + UKE_KBD_OUTPUT_RETRY_INTERVAL_100NS;
+    }
+}
+
+/* ReadLock serializes the writes. Consume the request before I/O so a
+ * concurrent VHF report or display change always gets another pass. */
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID UkeKbdSyncOutputStateLocked(_Inout_ PUKE_KBD_CTX Ctx)
+{
+    KIRQL irql;
+    BOOLEAN enabled, forceCaps, writeBl;
+    BOOLEAN failed = FALSE;
+    uke_u8 desiredTp, desiredCaps, desiredBl;
+    NTSTATUS st;
+
+    KeAcquireSpinLock(&Ctx->TimerLock, &irql);
+    if (!UkeKbdOutputsReady(Ctx) || Ctx->SpbTarget == NULL || Ctx->OutputRetryDue != 0 ||
+        Ctx->OutputRetryCount > UKE_KBD_OUTPUT_RETRY_MAX || (Ctx->DisplayOff && Ctx->OutputRetryCount) ||
+        !InterlockedExchange(&Ctx->OutputSyncPending, 0)) {
+        KeReleaseSpinLock(&Ctx->TimerLock, irql);
+        return;
+    }
+    enabled = UkeKbdRefreshInputStateLocked(Ctx);
+    desiredTp = enabled ? 1U : 0U;
+    desiredCaps = enabled && Ctx->DesiredCapsLed ? UKE_KBD_CAPS_LED_ON : UKE_KBD_CAPS_LED_OFF;
+    forceCaps = InterlockedExchange(&Ctx->ForceLedResync, 0) != 0;
+    KeReleaseSpinLock(&Ctx->TimerLock, irql);
+
+    if (UkeKbdShouldWriteOutput(desiredTp, Ctx->AppliedTouchpad)) {
+        st = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x21U, desiredTp);
+        UkeKbdWriteParamDword(L"TpEnableWriteSt", (ULONG)st);
+        if (NT_SUCCESS(st)) {
+            Ctx->AppliedTouchpad = desiredTp;
+        } else {
+            failed = TRUE;
+        }
+        if (!InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0)) {
+            return; /* D0 exit started during the synchronous write. */
+        }
+    }
+    if (forceCaps || UkeKbdShouldWriteOutput(desiredCaps, Ctx->AppliedCapsLed)) {
+        st = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, UKE_KBD_CAPS_LED_CMD, desiredCaps);
+        Ctx->LedWriteCount++;
+        Ctx->LastLedCapsOn = desiredCaps == UKE_KBD_CAPS_LED_ON;
+        Ctx->LastLedI2cStatus = (ULONG)st;
+        if (NT_SUCCESS(st)) {
+            Ctx->AppliedCapsLed = desiredCaps;
+        } else {
+            failed = TRUE;
+            if (forceCaps) {
+                InterlockedExchange(&Ctx->ForceLedResync, 1);
+            }
+        }
+    }
+
+    /* Recheck display and brightness immediately before the PWM write.
+     * Even a same-level nonzero 0x23 restarts the accessory's idle timer. */
+    KeAcquireSpinLock(&Ctx->TimerLock, &irql);
+    if (!Ctx->DeviceReady) {
+        KeReleaseSpinLock(&Ctx->TimerLock, irql);
+        return;
+    }
+    desiredBl = UkeKbdRefreshInputStateLocked(Ctx) ? (uke_u8)Ctx->BacklightLevel : 0U;
+    writeBl = UkeKbdShouldWriteOutput(desiredBl, Ctx->AppliedBacklight) != 0;
+    Ctx->BacklightInFlight = writeBl;
+    if (!writeBl && Ctx->BacklightRequested) {
+        InterlockedIncrement(&Ctx->BacklightSkipCount);
+    }
+    Ctx->BacklightRequested = FALSE;
+    KeReleaseSpinLock(&Ctx->TimerLock, irql);
+    if (writeBl) {
+        st = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x23U, desiredBl);
+        InterlockedIncrement(&Ctx->BacklightWriteCount);
+        KeAcquireSpinLock(&Ctx->TimerLock, &irql);
+        Ctx->BacklightInFlight = FALSE;
+        if (NT_SUCCESS(st)) {
+            Ctx->AppliedBacklight = desiredBl;
+        } else {
+            failed = TRUE;
+        }
+        KeReleaseSpinLock(&Ctx->TimerLock, irql);
+        UkeKbdWriteParamDword(L"BacklightWriteSt", (ULONG)st);
+    }
+    if (failed) {
+        KeAcquireSpinLock(&Ctx->TimerLock, &irql);
+        if (!Ctx->OutputSyncPending) {
+            UkeKbdRetryOutputLocked(Ctx);
+        }
+        KeReleaseSpinLock(&Ctx->TimerLock, irql);
+    }
+    UkeKbdMarkDiagDirty(Ctx);
+}
+
 /*
  * One lightweight health probe: the same 0xA1 MCU/pogo status query that the
- * activation sequence sends as its step 3, but without power-on, touchpad
+ * activation sequence sends, but without power-on, touchpad
  * enable, version queries, backlight or LED writes. Executed at PASSIVE_LEVEL
  * by EvtReadWorkItem under ReadLock.
  *
@@ -1706,7 +1955,7 @@ static VOID UkeKbdActivateKeyboardAndTouchpad(_In_ PUKE_KBD_CTX Ctx)
     }
     Ctx->InHostInit = TRUE;
 
-    /* 1. Screen ON / Set keyboard power on (0x25 = 0x01) */
+    /* 1. Wake WN8012 once. Repeating 0x25 = 1 restarts its backlight idle timer. */
     st = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x25U, 0x01U);
     UkeKbdWriteParamDword(L"PowerOnWriteSt", (ULONG)st);
     if (!NT_SUCCESS(st)) {
@@ -1722,19 +1971,7 @@ static VOID UkeKbdActivateKeyboardAndTouchpad(_In_ PUKE_KBD_CTX Ctx)
         goto HostInitEnd;
     }
 
-    /* 2. Enable Precision Touchpad HID reporting (0x21 = 0x01) */
-    st = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x21U, 0x01U);
-    UkeKbdWriteParamDword(L"TpEnableWriteSt", (ULONG)st);
-    if (!NT_SUCCESS(st)) {
-        goto HostInitEnd;
-    }
-    UkeKbdSleepMs(20U);
-    readSt = UkeKbdReadAndDispatchOnce(Ctx);
-    if (!NT_SUCCESS(readSt)) {
-        goto HostInitEnd;
-    }
-
-    /* 3. Query MCU / Pogo status (0xA1 = 0x01 -> expects A2 reply). The health
+    /* 2. Query MCU / Pogo status (0xA1 = 0x01 -> expects A2 reply). The health
      *    watchdog sends this same query on its own, without re-activation. */
     st = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0xA1U, 0x01U);
     UkeKbdWriteParamDword(L"StatusQueryWriteSt", (ULONG)st);
@@ -1744,7 +1981,7 @@ static VOID UkeKbdActivateKeyboardAndTouchpad(_In_ PUKE_KBD_CTX Ctx)
         goto HostInitEnd;
     }
 
-    /* 4. Query Keyboard & Touchpad firmware versions (dst=0x30, target=0x38, cmd=0x01, val=0x00) */
+    /* 3. Query Keyboard & Touchpad firmware versions (dst=0x30, target=0x38, cmd=0x01, val=0x00) */
     st = UkeKbdSendHostCmd1(Ctx, 0x30U, 0x38U, 0x01U, 0x00U);
     UkeKbdWriteParamDword(L"KbdVerQueryWriteSt", (ULONG)st);
     UkeKbdSleepMs(20U);
@@ -1753,30 +1990,10 @@ static VOID UkeKbdActivateKeyboardAndTouchpad(_In_ PUKE_KBD_CTX Ctx)
         goto HostInitEnd;
     }
 
-    /* 5. Set keyboard backlight level (default 60% = 0x3C on initial boot; preserve on reattach) */
-    st = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x23U, Ctx->BacklightLevel);
-    UkeKbdWriteParamDword(L"BacklightWriteSt", (ULONG)st);
-    UkeKbdSleepMs(15U);
-    readSt = UkeKbdReadAndDispatchOnce(Ctx);
-    if (readSt == UKE_KBD_STATUS_BOOTLOADER_FRAME) {
-        goto HostInitEnd;
-    }
-
-    /* 6. Sync Caps Lock LED preserving DesiredCapsLed (0x2E = 0xFD ON / 0xFC OFF) */
-    {
-        LONG pend = InterlockedExchange(&Ctx->PendingLedState, -1L);
-        LONG desired = (pend >= 0L) ? pend : InterlockedCompareExchange(&Ctx->DesiredCapsLed, 0, 0);
-        uke_u8 ledVal = (desired != 0L) ? UKE_KBD_CAPS_LED_ON : UKE_KBD_CAPS_LED_OFF;
-        (void)UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, UKE_KBD_CAPS_LED_CMD, ledVal);
-        Ctx->LastLedCapsOn = (ULONG)(desired != 0L ? 1U : 0U);
-        UkeKbdMarkDiagDirty(Ctx);
-    }
-
     completed = TRUE;
 HostInitEnd:
     Ctx->InHostInit = FALSE;
     if (completed && InterlockedCompareExchange(&Ctx->DeviceReady, 0, 0) != 0) {
-        Ctx->LastConnected = TRUE;
         InterlockedExchange(&Ctx->HostInitDone, 1);
         /*
          * Consume the one-shot version query only now that activation actually
@@ -1792,9 +2009,12 @@ HostInitEnd:
         InterlockedExchange(&Ctx->AuthCompleted, 0);
         InterlockedExchange(&Ctx->AuthRetryCount, 0);
         InterlockedExchange(&Ctx->AuthPending, 1);
+        UkeKbdRefreshOutputsLocked(Ctx, TRUE);
+        UkeKbdSyncOutputStateLocked(Ctx);
     } else {
         /* Retry required SPB transactions or a ROM reply while still in D0. */
         InterlockedExchange(&Ctx->HostInitDone, 0);
+        UkeKbdResetAccessoryLocked(Ctx);
         UkeKbdWriteParamDword(L"HostInitDone", 0U);
         InterlockedExchange(&Ctx->VersionQueried, 0);
         InterlockedExchange(&Ctx->ActivationRetryPending,
@@ -2173,6 +2393,7 @@ static BOOLEAN UkeKbdEnsureFirmware(_In_ PUKE_KBD_CTX Ctx)
      * A failed pulse uses the same error handling as a failed ROM transfer. */
     InterlockedExchange64(&Ctx->FwRetryDue, 0);
     InterlockedExchange(&Ctx->HostInitDone, 0);
+    UkeKbdResetAccessoryLocked(Ctx);
     UkeKbdClearIdleState(Ctx);
     UkeKbdResetHealthProbeState(Ctx);
     UkeKbdClearBootloaderFrameStreak(&Ctx->BootloaderFrameStreak, &Ctx->LastBootloaderFrameTick);
@@ -2307,6 +2528,51 @@ static VOID UkeKbdRunPendingReactivation(_In_ PUKE_KBD_CTX Ctx)
     UkeKbdActivateKeyboardAndTouchpad(Ctx);
 }
 
+/* ReadLock serializes these transfers with activation, authentication and
+ * LED writes. Display and interrupt callbacks only request work. */
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS UkeKbdSetPanelSleep(_Inout_ PUKE_KBD_CTX Ctx, _In_ BOOLEAN Sleep)
+{
+    KIRQL irql;
+    NTSTATUS status;
+    if (Sleep) {
+        /* Claim the display-off epoch before issuing the sleep command. A
+         * concurrent display-on cannot rearm timers until wake completes. */
+        KeAcquireSpinLock(&Ctx->TimerLock, &irql);
+        if (!Ctx->DisplayOff || !Ctx->DeviceReady) {
+            KeReleaseSpinLock(&Ctx->TimerLock, irql);
+            return STATUS_CANCELLED;
+        }
+        /* A timed-out write may have reached the target. Always restore
+         * both the pin and the host command on the next wake. */
+        InterlockedExchange(&Ctx->PanelSleeping, 1);
+        KeReleaseSpinLock(&Ctx->TimerLock, irql);
+        UkeKbdReleaseLostInput(Ctx);
+        status = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x25U, 0U);
+        if (NT_SUCCESS(status)) {
+            status = UkeKbdWriteGpioOutPins(Ctx, 0x02U);
+        }
+    } else {
+        status = UkeKbdWriteGpioOutPins(Ctx, 0x03U);
+        if (NT_SUCCESS(status)) {
+            UkeKbdSleepMs(20U);
+            status = UkeKbdSendHostCmd1(Ctx, 0x31U, 0x38U, 0x25U, 1U);
+        }
+        if (NT_SUCCESS(status)) {
+            UkeKbdSleepMs(30U);
+            KeAcquireSpinLock(&Ctx->TimerLock, &irql);
+            InterlockedExchange(&Ctx->PanelSleeping, 0);
+            UkeKbdInvalidateOutputCacheLocked(Ctx);
+            UkeKbdRequestOutputSyncLocked(Ctx);
+            KeReleaseSpinLock(&Ctx->TimerLock, irql);
+            InterlockedExchange(&Ctx->IrqPending, 1);
+            InterlockedExchange64(&Ctx->LastLinkActivityTick, (LONG64)KeQueryInterruptTime());
+        }
+    }
+    UkeKbdWriteParamDword(L"PanelPowerStatus", (ULONG)status);
+    return status;
+}
+
 static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfWorkItemGetParentObject(WorkItem));
@@ -2324,6 +2590,18 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         goto Done;
     }
 
+    if (!ctx->DeviceReady) { goto Unlock; }
+    if (ctx->PanelSleeping) {
+        int action = UkeKbdPowerAction(ctx->DisplayOff, ctx->HostInitDone, TRUE,
+            InterlockedCompareExchange(&ctx->IrqPending, 0, 0));
+        if (action != UkeKbdPowerWake) { goto Unlock; }
+        /* A reply to the sleep command can itself raise the interrupt. Drain
+         * the FIFO on wake and avoid a sleep / IRQ loop in this off epoch. */
+        InterlockedExchange(&ctx->AwakeUntilDisplayChange, ctx->DisplayOff);
+        if (!NT_SUCCESS(UkeKbdSetPanelSleep(ctx, FALSE))) {
+            goto Unlock;
+        }
+    }
     if (!UkeKbdEnsureFirmware(ctx)) {
         goto Unlock;
     }
@@ -2409,7 +2687,18 @@ static VOID EvtReadWorkItem(_In_ WDFWORKITEM WorkItem)
         requeue = TRUE;
     }
 
+    if (InterlockedCompareExchange(&ctx->OutputSyncPending, 0, 0)) {
+        UkeKbdSyncOutputStateLocked(ctx);
+    }
+
 Unlock:
+    if (!requeue && ctx->DeviceReady && ctx->GpioOutTarget && ctx->SpbTarget &&
+        UkeKbdPowerAction(ctx->DisplayOff, ctx->HostInitDone, ctx->PanelSleeping,
+            ctx->IrqPending || ctx->AwakeUntilDisplayChange)
+            == UkeKbdPowerSleep) {
+        (void)UkeKbdSetPanelSleep(ctx, TRUE);
+        if (!ctx->DisplayOff || ctx->IrqPending) { requeue = TRUE; }
+    }
     if (ctx->ReadLock != NULL) {
         WdfWaitLockRelease(ctx->ReadLock);
     }
@@ -2455,6 +2744,30 @@ static BOOLEAN EvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID
         WdfWorkItemEnqueue(ctx->ReadWorkItem);
     }
     return TRUE;
+}
+
+static BOOLEAN EvtDirectInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
+{
+    PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfInterruptGetDevice(Interrupt));
+    UNREFERENCED_PARAMETER(MessageID);
+
+    /* The GIC acknowledges the exclusive PDC edge. Defer signaling to DISPATCH_LEVEL. */
+    InterlockedIncrement(&ctx->IsrCount);
+    (void)WdfInterruptQueueDpcForIsr(Interrupt);
+    return TRUE;
+}
+
+static VOID EvtDirectInterruptDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
+{
+    PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfInterruptGetDevice(Interrupt));
+    UNREFERENCED_PARAMETER(AssociatedObject);
+
+    InterlockedExchange64(&ctx->LastLinkActivityTick, (LONG64)KeQueryInterruptTime());
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
+        InterlockedExchange(&ctx->IrqPending, 1);
+        KeSetEvent(&ctx->AuthRxEvent, IO_NO_INCREMENT, FALSE);
+        WdfWorkItemEnqueue(ctx->ReadWorkItem);
+    }
 }
 
 static VOID UkeKbdAdjustScreenBrightness(_In_ LONG DeltaPct)
@@ -2521,8 +2834,7 @@ static VOID UkeKbdAdjustScreenBrightness(_In_ LONG DeltaPct)
 static VOID EvtLedWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfWorkItemGetParentObject(WorkItem));
-    LONG capsOn;
-    LONG blLevel;
+    KIRQL irql;
     LONG screenDelta;
 
     UkeKbdWorkItemEnter(ctx);
@@ -2536,35 +2848,19 @@ static VOID EvtLedWorkItem(_In_ WDFWORKITEM WorkItem)
         UkeKbdAdjustScreenBrightness(screenDelta);
     }
 
-    if (InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) == 0) {
+    if (!InterlockedCompareExchange(&ctx->OutputSyncPending, 0, 0)) {
         goto Done;
     }
-
     if (!UkeKbdAcquireReadLock(ctx)) {
-        /* Bounded 2 s wait expired: leave LED/backlight pending for the retry timer. */
+        KeAcquireSpinLock(&ctx->TimerLock, &irql);
+        if (ctx->OutputSyncPending) {
+            UkeKbdRetryOutputLocked(ctx);
+        }
+        KeReleaseSpinLock(&ctx->TimerLock, irql);
+        UkeKbdScheduleDeadlines(ctx);
         goto Done;
     }
-
-    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 && ctx->SpbTarget != NULL &&
-        ctx->HostInitDone != 0) {
-        capsOn = InterlockedExchange(&ctx->PendingLedState, -1L);
-        if (capsOn >= 0L) {
-            uke_u8 val = (capsOn != 0L) ? UKE_KBD_CAPS_LED_ON : UKE_KBD_CAPS_LED_OFF;
-            NTSTATUS st = UkeKbdSendHostCmd1(ctx, 0x31U, 0x38U, UKE_KBD_CAPS_LED_CMD, val);
-            ctx->LedWriteCount++;
-            ctx->LastLedCapsOn = (ULONG)(capsOn != 0L ? 1U : 0U);
-            ctx->LastLedI2cStatus = (ULONG)st;
-            UkeKbdMarkDiagDirty(ctx);
-        }
-
-        blLevel = InterlockedExchange(&ctx->PendingBacklightLevel, -1L);
-        if (blLevel >= 0L) {
-            NTSTATUS st = UkeKbdSendHostCmd1(ctx, 0x31U, 0x38U, 0x23U, (uke_u8)(blLevel & 0xFFL));
-            UkeKbdWriteParamDword(L"BacklightWriteSt", (ULONG)st);
-            UkeKbdMarkDiagDirty(ctx);
-        }
-    }
-
+    UkeKbdSyncOutputStateLocked(ctx);
     if (ctx->ReadLock != NULL) {
         WdfWaitLockRelease(ctx->ReadLock);
     }
@@ -2596,9 +2892,8 @@ static VOID UkeKbdScheduleSlateSync(_In_ PUKE_KBD_CTX Ctx, _In_ BOOLEAN Force)
 
 static VOID UkeKbdRefreshTabletHall(_In_ PUKE_KBD_CTX Ctx)
 {
-    UNICODE_STRING path = RTL_CONSTANT_STRING(
-        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\uke_hall\\Parameters\\Live");
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"HallTabletMode");
+    UNICODE_STRING path;
+    UNICODE_STRING name;
     OBJECT_ATTRIBUTES attributes;
     HANDLE key;
     KEY_VALUE_PARTIAL_INFORMATION data;
@@ -2608,6 +2903,9 @@ static VOID UkeKbdRefreshTabletHall(_In_ PUKE_KBD_CTX Ctx)
     NTSTATUS status;
 
     /* Reuse the debounced GPIO 100 state published by uke-hall. */
+    RtlInitUnicodeString(&path,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\uke_hall\\Parameters\\Live");
+    RtlInitUnicodeString(&name, L"HallTabletMode");
     InitializeObjectAttributes(&attributes, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     status = ZwOpenKey(&key, KEY_QUERY_VALUE, &attributes);
     if (NT_SUCCESS(status)) {
@@ -2624,12 +2922,14 @@ static VOID UkeKbdRefreshTabletHall(_In_ PUKE_KBD_CTX Ctx)
     }
     if (Ctx->DeviceReady != 0) {
         InterlockedExchange(&Ctx->TabletHallActive, (LONG)active);
+        UkeKbdRefreshOutputsLocked(Ctx, FALSE);
         if (active != 0U) {
             UkeKbdReleaseLostInput(Ctx);
         }
         UkeKbdClearIdleState(Ctx);
         InterlockedExchange64(&Ctx->LastLinkActivityTick, (LONG64)KeQueryInterruptTime());
         UkeKbdUpdateSlateDesired(Ctx, FALSE, FALSE);
+        UkeKbdSyncOutputStateLocked(Ctx);
         UkeKbdWriteParamDword(L"TabletHallActive", active);
     }
     if (Ctx->ReadLock != NULL) {
@@ -2806,6 +3106,26 @@ static NTSTATUS UkeKbdSlatePnpNotifyCallback(
     return STATUS_SUCCESS;
 }
 
+static VOID UkeKbdWriteIrqParams(_In_ PUKE_KBD_CTX Ctx)
+{
+    UkeKbdWriteParamDword(L"IrqDirectPdc", Ctx->IrqDirectPdc);
+    UkeKbdWriteParamDword(L"IrqWakeHint", Ctx->IrqWakeHint);
+}
+
+/* The direct PDC route leaves TLMM interrupt detection disabled. GPIO IO
+ * still reports the live active-low Nanosic line on both firmware versions. */
+static BOOLEAN UkeKbdIrqLatched(_In_ PUKE_KBD_CTX Ctx)
+{
+    return !Ctx->IrqDirectPdc && (READ_REGISTER_ULONG(&Ctx->TlmmPin116[3U]) & 1U) != 0U;
+}
+
+static BOOLEAN UkeKbdIrqNeedsRead(_In_ PUKE_KBD_CTX Ctx, _In_ BOOLEAN Failed)
+{
+    BOOLEAN latched = UkeKbdIrqLatched(Ctx);
+    BOOLEAN high = (READ_REGISTER_ULONG(&Ctx->TlmmPin116[1U]) & 1U) != 0U;
+    return UkeKbdIrqCheckNeeded(TRUE, latched, high, Failed) != 0;
+}
+
 static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfWorkItemGetParentObject(WorkItem));
@@ -2824,6 +3144,7 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
         UkeKbdRecordDiagSubStep(UKE_KBD_DIAG_SUB_HEALTH_STALL, STATUS_IO_TIMEOUT);
     }
 
+    UkeKbdWriteIrqParams(ctx);
     UkeKbdWriteParamDword(L"IsrCount", (ULONG)InterlockedCompareExchange(&ctx->IsrCount, 0, 0));
     UkeKbdWriteParamDword(L"InterruptEnableCount", (ULONG)InterlockedCompareExchange(&ctx->InterruptEnableCount, 0, 0));
     UkeKbdWriteParamDword(L"InterruptDisableCount", (ULONG)InterlockedCompareExchange(&ctx->InterruptDisableCount, 0, 0));
@@ -2853,7 +3174,14 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
     UkeKbdWriteParamDword(L"KbdKeyHist0", ctx->KbdKeyHist0);
     UkeKbdWriteParamDword(L"KbdKeyHist1", ctx->KbdKeyHist1);
     UkeKbdWriteParamDword(L"FnComboCount", ctx->FnComboCount);
-    UkeKbdWriteParamDword(L"BacklightLevel", (ULONG)ctx->BacklightLevel);
+    UkeKbdWriteParamDword(L"BacklightLevel", (ULONG)InterlockedCompareExchange(&ctx->BacklightLevel, 0, 0));
+    UkeKbdWriteParamDword(L"AccessorySleepCount", (ULONG)InterlockedCompareExchange(&ctx->AccessorySleepCount, 0, 0));
+    UkeKbdWriteParamDword(L"AccessoryWakeCount", (ULONG)InterlockedCompareExchange(&ctx->AccessoryWakeCount, 0, 0));
+    UkeKbdWriteParamDword(L"BacklightWriteCount", (ULONG)InterlockedCompareExchange(&ctx->BacklightWriteCount, 0, 0));
+    UkeKbdWriteParamDword(L"BacklightSkipCount", (ULONG)InterlockedCompareExchange(&ctx->BacklightSkipCount, 0, 0));
+    UkeKbdWriteParamDword(L"ReportedBacklight", (ULONG)InterlockedCompareExchange(&ctx->ReportedBacklight, 0, 0));
+    UkeKbdWriteParamDword(L"LastPowerAck", (ULONG)InterlockedCompareExchange(&ctx->LastPowerAck, 0, 0));
+    UkeKbdWriteParamDword(L"LastBacklightResult", (ULONG)InterlockedCompareExchange(&ctx->LastBacklightResult, 0, 0));
     UkeKbdWriteParamDword(L"PogoRawStatus", ctx->LastPogoRawStatus);
     UkeKbdWriteParamDword(L"ReactivateCount", ctx->ReactivateCount);
     UkeKbdWriteParamDword(L"LedWriteCount", ctx->LedWriteCount);
@@ -2889,7 +3217,7 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
     if (ctx->TlmmPin116 != NULL) {
         UkeKbdWriteParamDword(L"IrqPinLevel", READ_REGISTER_ULONG(&ctx->TlmmPin116[1U]) & 1U);
         UkeKbdWriteParamDword(L"IrqPinConfig", READ_REGISTER_ULONG(&ctx->TlmmPin116[2U]));
-        UkeKbdWriteParamDword(L"IrqPinLatched", READ_REGISTER_ULONG(&ctx->TlmmPin116[3U]) & 1U);
+        UkeKbdWriteParamDword(L"IrqPinLatched", UkeKbdIrqLatched(ctx));
     }
     UkeKbdWriteParamDword(L"ProbeCount", (ULONG)InterlockedCompareExchange(&ctx->ProbeCount, 0, 0));
     UkeKbdWriteParamDword(L"IdleRecoveryCount", ctx->IdleRecoveryCount);
@@ -2940,7 +3268,7 @@ static VOID EvtDiagWorkItem(_In_ WDFWORKITEM WorkItem)
     UkeKbdWriteParamDword(L"BacklightHostWriteCount", (ULONG)InterlockedCompareExchange(&ctx->BacklightHostWriteCount, 0L, 0L));
     UkeKbdWriteParamDword(L"BacklightBtnSubmitCount", (ULONG)InterlockedCompareExchange(&ctx->BacklightBtnSubmitCount, 0L, 0L));
     UkeKbdWriteParamDword(L"HotkeyOwnerCount", (ULONG)InterlockedCompareExchange(&ctx->HotkeyOwnerCount, 0L, 0L));
-    UkeKbdWriteParamDword(L"LastBacklightHostLevel", ctx->LastBacklightHostLevel);
+    UkeKbdWriteParamDword(L"LastBacklightHostLevel", (ULONG)InterlockedCompareExchange(&ctx->LastBacklightHostLevel, 0, 0));
 
 Done:
     UkeKbdWorkItemExit(ctx);
@@ -2953,17 +3281,13 @@ static VOID UkeKbdArmIrqGuard(_In_ PUKE_KBD_CTX Ctx, BOOLEAN Confirm, BOOLEAN Fa
     KIRQL irql;
 
     KeAcquireSpinLock(&Ctx->TimerLock, &irql);
-    if (Ctx->HrPollTimer != NULL && Ctx->DeviceReady != 0 && Ctx->TlmmPin116 != NULL) {
-        LONG generation = Ctx->IsrCount;
-        BOOLEAN latched = (READ_REGISTER_ULONG(&Ctx->TlmmPin116[3U]) & 1U) != 0U;
-        BOOLEAN high = (READ_REGISTER_ULONG(&Ctx->TlmmPin116[1U]) & 1U) != 0U;
-
+    if (UkeKbdTimersAllowed(Ctx->DeviceReady, Ctx->DisplayOff, Ctx->PanelSleeping) &&
+        Ctx->HrPollTimer != NULL && Ctx->TlmmPin116 != NULL) {
+        LONG generation = InterlockedCompareExchange(&Ctx->IsrCount, 0, 0);
         if (Ctx->PogoConnected == 0) {
             Ctx->IrqGuardTicks = 0;
             (void)ExCancelTimer(Ctx->HrPollTimer, NULL);
-        } else if (Confirm ||
-                   (Ctx->IrqGuardTicks == 0U &&
-                    UkeKbdIrqCheckNeeded(TRUE, latched, high, Failed))) {
+        } else if (Confirm || (Ctx->IrqGuardTicks == 0U && UkeKbdIrqNeedsRead(Ctx, Failed))) {
             BOOLEAN sameGen = (generation == Ctx->IrqGuardGeneration);
             Ctx->IrqGuardGeneration = generation;
             Ctx->IrqGuardReadFailed = Failed;
@@ -2983,13 +3307,12 @@ static VOID UkeKbdHrPollTimerCb(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
     KIRQL irql;
 
     KeAcquireSpinLock(&ctx->TimerLock, &irql);
-    if (ctx->IrqGuardTicks != 0 && ctx->DeviceReady != 0 && ctx->PogoConnected != 0 &&
+    if (UkeKbdTimersAllowed(ctx->DeviceReady, ctx->DisplayOff, ctx->PanelSleeping) &&
+        ctx->IrqGuardTicks != 0 && ctx->PogoConnected != 0 &&
         ctx->HostInitDone != 0 && ctx->TlmmPin116 != NULL) {
-        int action = UkeKbdIrqGuardStep(
-            &ctx->IrqGuardTicks, ctx->IrqGuardGeneration == ctx->IsrCount,
-            UkeKbdIrqCheckNeeded(TRUE, (READ_REGISTER_ULONG(&ctx->TlmmPin116[3U]) & 1U) != 0U,
-                                (READ_REGISTER_ULONG(&ctx->TlmmPin116[1U]) & 1U) != 0U,
-                                ctx->IrqGuardReadFailed));
+        BOOLEAN unhealthy = UkeKbdIrqNeedsRead(ctx, ctx->IrqGuardReadFailed);
+        LONG generation = InterlockedCompareExchange(&ctx->IsrCount, 0, 0);
+        int action = UkeKbdIrqGuardStep(&ctx->IrqGuardTicks, ctx->IrqGuardGeneration == generation, unhealthy);
         if (action == UKE_KBD_IRQ_GUARD_READ) {
             ctx->PollTriggerCount++;
             enqueue = InterlockedExchange(&ctx->IrqPending, 1) == 0;
@@ -3006,7 +3329,7 @@ static VOID UkeKbdHrPollTimerCb(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
     }
 }
 
-static VOID UkeKbdDumpGicdAndTlmmDiag(VOID)
+static VOID UkeKbdDumpGicdAndTlmmDiag(_In_ BOOLEAN IrqDirectPdc)
 {
     PHYSICAL_ADDRESS pa;
     volatile ULONG *gic;
@@ -3042,7 +3365,7 @@ static VOID UkeKbdDumpGicdAndTlmmDiag(VOID)
             base = (pin * 0x1000U) / 4U;
             io = READ_REGISTER_ULONG(&tlmm[base + 1U]);
             cfg = READ_REGISTER_ULONG(&tlmm[base + 2U]);
-            sts = READ_REGISTER_ULONG(&tlmm[base + 3U]);
+            sts = pin == 116U && IrqDirectPdc ? 0U : READ_REGISTER_ULONG(&tlmm[base + 3U]);
             if (pin == 54U) {
                 UkeKbdWriteParamDword(L"Pin54Io", io);
                 UkeKbdWriteParamDword(L"Pin54Cfg", cfg);
@@ -3203,12 +3526,8 @@ static BOOLEAN UkeKbdHealthWatchdog(_In_ PUKE_KBD_CTX Ctx)
     if (lastInput != 0LL && now >= (ULONGLONG)lastInput &&
         (now - (ULONGLONG)lastInput) >= UKE_KBD_HEALTH_INPUT_ARM_WINDOW_100NS) {
         InterlockedExchange(&Ctx->ReleaseLostInputPending, 1);
-        if (Ctx->TlmmPin116 != NULL) {
-            BOOLEAN latched = (READ_REGISTER_ULONG(&Ctx->TlmmPin116[3U]) & 1U) != 0U;
-            BOOLEAN high = (READ_REGISTER_ULONG(&Ctx->TlmmPin116[1U]) & 1U) != 0U;
-            if (UkeKbdIrqCheckNeeded(TRUE, latched, high, FALSE)) {
-                InterlockedExchange(&Ctx->IrqPending, 1);
-            }
+        if (Ctx->TlmmPin116 != NULL && UkeKbdIrqNeedsRead(Ctx, FALSE)) {
+            InterlockedExchange(&Ctx->IrqPending, 1);
         }
         return TRUE;
     }
@@ -3230,11 +3549,14 @@ static VOID UkeKbdScheduleDeadlines(_In_ PUKE_KBD_CTX Ctx)
     LONG64 last;
 
     KeAcquireSpinLock(&Ctx->TimerLock, &irql);
-    if (Ctx->DeviceReady == 0 || Ctx->DiagTimer == NULL) {
+    if (!UkeKbdTimersAllowed(Ctx->DeviceReady, Ctx->DisplayOff, Ctx->PanelSleeping) ||
+        Ctx->DiagTimer == NULL) {
         KeReleaseSpinLock(&Ctx->TimerLock, irql);
         return;
     }
     UkeKbdConsiderDeadline(&deadline, Ctx->DiagDirtyDue);
+    UkeKbdConsiderDeadline(&deadline, Ctx->LedRetryDue);
+    UkeKbdConsiderDeadline(&deadline, Ctx->OutputRetryDue);
     UkeKbdConsiderDeadline(&deadline, Ctx->SlateRetryDue);
     UkeKbdConsiderDeadline(&deadline, Ctx->TabletPollDue);
     if (Ctx->DeadlineReadPending == 0) {
@@ -3309,18 +3631,35 @@ static VOID EvtDiagTimer(_In_ WDFTIMER Timer)
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfTimerGetParentObject(Timer));
     ULONGLONG now = KeQueryInterruptTime();
     LONG64 last;
-    BOOLEAN read = FALSE, diag = FALSE, slate = FALSE, tabletPoll = FALSE;
+    BOOLEAN read;
+    BOOLEAN diag = FALSE, slate = FALSE, tabletPoll = FALSE, led = FALSE;
     KIRQL irql;
 
     KeAcquireSpinLock(&ctx->TimerLock, &irql);
     ctx->DiagDue = 0;
-    if (ctx->DeviceReady == 0) {
+    if (!UkeKbdTimersAllowed(ctx->DeviceReady, ctx->DisplayOff, ctx->PanelSleeping)) {
         KeReleaseSpinLock(&ctx->TimerLock, irql);
         return;
     }
     if (ctx->DiagDirtyDue != 0 && now >= ctx->DiagDirtyDue) {
         ctx->DiagDirtyDue = 0;
         diag = InterlockedExchange(&ctx->DiagDirty, 0) != 0;
+    }
+    if (ctx->LedRetryDue != 0 && now >= ctx->LedRetryDue) {
+        ctx->LedRetryDue = 0;
+        if (ctx->HostInitDone && ctx->PogoConnected && (ctx->ForceLedResync || !ctx->LedAcked)) {
+            InterlockedExchange(&ctx->ForceLedResync, 1);
+            /* A failed transfer already has a bounded retry. A missing
+             * Caps ACK must not move that deadline or reset its budget. */
+            if (ctx->OutputRetryDue == 0) {
+                UkeKbdRequestOutputSyncLocked(ctx);
+                led = TRUE;
+            }
+        }
+    }
+    if (ctx->OutputRetryDue != 0 && now >= ctx->OutputRetryDue) {
+        ctx->OutputRetryDue = 0;
+        led = TRUE;
     }
     if (ctx->TabletPollDue != 0 && now >= ctx->TabletPollDue) {
         ctx->TabletPollDue = now + 2500000ULL;
@@ -3356,6 +3695,9 @@ static VOID EvtDiagTimer(_In_ WDFTIMER Timer)
     if (diag && ctx->DiagWorkItem != NULL) {
         WdfWorkItemEnqueue(ctx->DiagWorkItem);
     }
+    if (led) {
+        WdfWorkItemEnqueue(ctx->LedWorkItem);
+    }
     if (ctx->SlateWorkItem != NULL &&
         (tabletPoll || (slate && ctx->SlateSyncRetryCount < UKE_KBD_SLATE_SYNC_RETRY_MAX))) {
         WdfWorkItemEnqueue(ctx->SlateWorkItem);
@@ -3365,25 +3707,6 @@ static VOID EvtDiagTimer(_In_ WDFTIMER Timer)
         WdfWorkItemEnqueue(ctx->ReadWorkItem);
     }
     UkeKbdScheduleDeadlines(ctx);
-}
-
-static VOID EvtLedRetryTimer(_In_ WDFTIMER Timer)
-{
-    PUKE_KBD_CTX ctx = UkeKbdGetCtx(WdfTimerGetParentObject(Timer));
-
-    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) == 0 ||
-        InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) == 0) {
-        return;
-    }
-
-    if (InterlockedExchange(&ctx->ForceLedResync, 0) != 0 ||
-        InterlockedCompareExchange(&ctx->LedAcked, 0, 0) == 0) {
-        LONG desired = InterlockedCompareExchange(&ctx->DesiredCapsLed, 0, 0);
-        InterlockedExchange(&ctx->PendingLedState, desired);
-        if (ctx->LedWorkItem != NULL) {
-            WdfWorkItemEnqueue(ctx->LedWorkItem);
-        }
-    }
 }
 
 static VOID EvtVhfGetFeature(
@@ -3403,7 +3726,7 @@ static VOID EvtVhfGetFeature(
     UNREFERENCED_PARAMETER(VhfOperationContext);
 
     if (ctx != NULL) {
-        curBl = ctx->BacklightLevel;
+        curBl = (uke_u8)InterlockedCompareExchange(&ctx->BacklightLevel, 0, 0);
     }
 
     if (HidTransferPacket != NULL &&
@@ -3475,6 +3798,8 @@ static VOID EvtVhfWriteReport(
     PUKE_KBD_CTX ctx = (PUKE_KBD_CTX)VhfClientContext;
     uke_u8 capsOn = 0U;
     uke_u8 blLevel = 0U;
+    KIRQL irql;
+    BOOLEAN enqueue = FALSE;
 
     UNREFERENCED_PARAMETER(VhfOperationContext);
 
@@ -3496,33 +3821,32 @@ static VOID EvtVhfWriteReport(
             ULONG nib = (((ULONG)HidTransferPacket->reportBufferLen & 0x03U) << 2U) |
                         ((capsOn != 0U) ? 2U : 0U) | 1U;
             ctx->LedHist = (ctx->LedHist << 4U) | nib;
-            InterlockedExchange(&ctx->DesiredCapsLed, (LONG)capsOn);
-            InterlockedExchange(&ctx->PendingLedState, (LONG)capsOn);
-            InterlockedExchange(&ctx->LedAcked, 0);
-            UkeKbdMarkDiagDirty(ctx);
-            if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
-                if (ctx->LedWorkItem != NULL) {
-                    WdfWorkItemEnqueue(ctx->LedWorkItem);
-                }
-                if (ctx->LedRetryTimer != NULL) {
-                    WdfTimerStart(ctx->LedRetryTimer, WDF_REL_TIMEOUT_IN_MS(80U));
+            KeAcquireSpinLock(&ctx->TimerLock, &irql);
+            if (InterlockedExchange(&ctx->DesiredCapsLed, (LONG)capsOn) != (LONG)capsOn) {
+                UkeKbdRequestOutputSyncLocked(ctx);
+                enqueue = UkeKbdOutputsReady(ctx);
+                if (enqueue && UkeKbdInputEnabled(ctx)) {
+                    InterlockedExchange(&ctx->LedAcked, 0);
+                    ctx->LedRetryDue = KeQueryInterruptTime() + 800000ULL;
                 }
             }
+            KeReleaseSpinLock(&ctx->TimerLock, irql);
+            UkeKbdMarkDiagDirty(ctx);
         } else if (UkeKbdParseBacklightOutputReport(
                 HidTransferPacket->reportId,
                 HidTransferPacket->reportBuffer,
                 HidTransferPacket->reportBufferLen,
                 &blLevel)) {
+            KeAcquireSpinLock(&ctx->TimerLock, &irql);
             InterlockedExchange(&ctx->BacklightHostControlled, 1L);
             InterlockedIncrement(&ctx->BacklightHostWriteCount);
-            ctx->LastBacklightHostLevel = (ULONG)blLevel;
-            ctx->BacklightLevel = blLevel;
-            InterlockedExchange(&ctx->PendingBacklightLevel, (LONG)blLevel);
+            InterlockedExchange(&ctx->LastBacklightHostLevel, (LONG)blLevel);
+            enqueue = UkeKbdSetBacklightLocked(ctx, blLevel);
+            KeReleaseSpinLock(&ctx->TimerLock, irql);
             UkeKbdMarkDiagDirty(ctx);
-            if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0 &&
-                ctx->LedWorkItem != NULL) {
-                WdfWorkItemEnqueue(ctx->LedWorkItem);
-            }
+        }
+        if (enqueue) {
+            WdfWorkItemEnqueue(ctx->LedWorkItem);
         }
     }
     (void)VhfAsyncOperationComplete(VhfOperationHandle, STATUS_SUCCESS);
@@ -3561,21 +3885,136 @@ static NTSTATUS UkeKbdDisplayChanged(_In_ LPCGUID Setting, _In_reads_bytes_(Leng
 {
     PUKE_KBD_CTX ctx = (PUKE_KBD_CTX)Context;
     ULONG state;
-    LONG wasOff;
+    BOOLEAN off;
+    KIRQL irql;
 
     UNREFERENCED_PARAMETER(Setting);
     if (ctx == NULL || Value == NULL || Length != sizeof(state)) {
         return STATUS_INVALID_PARAMETER;
     }
     RtlCopyMemory(&state, Value, sizeof(state));
-    wasOff = InterlockedExchange(&ctx->DisplayOff, state == 0U);
-    if (state == 0U) {
+    if (state > 2U) { return STATUS_INVALID_PARAMETER; }
+    off = state == 0U;
+
+    /* Serialize the transition with every timer start and rearm. The new
+     * display state supersedes any pending output retry. */
+    KeAcquireSpinLock(&ctx->TimerLock, &irql);
+    if (InterlockedExchange(&ctx->DisplayOff, off) == off) {
+        KeReleaseSpinLock(&ctx->TimerLock, irql);
+        return STATUS_SUCCESS;
+    }
+    InterlockedExchange(&ctx->AwakeUntilDisplayChange, 0);
+    UkeKbdRequestOutputSyncLocked(ctx);
+    if (off) {
         InterlockedExchange64(&ctx->DisplayWakeTick, 0);
-    } else if (wasOff && ctx->DeviceReady && ctx->HostInitDone &&
-               ctx->PogoConnected && !ctx->TabletHallActive) {
+        ctx->DiagDue = 0;
+        ctx->IrqGuardTicks = 0;
+        /* D0 exit owns the synchronous stop once it clears DeviceReady. */
+        if (ctx->DeviceReady) {
+            (void)WdfTimerStop(ctx->DiagTimer, FALSE);
+            if (ctx->HrPollTimer != NULL) {
+                (void)ExCancelTimer(ctx->HrPollTimer, NULL);
+            }
+        }
+    } else if (ctx->DeviceReady && ctx->HostInitDone && ctx->PogoConnected && !ctx->TabletHallActive) {
         InterlockedExchange64(&ctx->DisplayWakeTick, (LONG64)KeQueryInterruptTime());
+    }
+    KeReleaseSpinLock(&ctx->TimerLock, irql);
+
+    if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
+        WdfWorkItemEnqueue(ctx->ReadWorkItem);
+    }
+    if (!off) {
         UkeKbdScheduleDeadlines(ctx);
     }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS UkeKbdPrepareResources(
+    _Inout_ PUKE_KBD_CTX Ctx,
+    _In_ WDFCMRESLIST ResourcesRaw,
+    _In_ WDFCMRESLIST ResourcesTranslated
+)
+{
+    ULONG i, count = WdfCmResourceListGetCount(ResourcesTranslated);
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR rawDesc = NULL;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR irqDesc = NULL;
+    WDF_INTERRUPT_CONFIG irqCfg;
+    BOOLEAN isDirectPdc;
+    NTSTATUS status;
+
+    Ctx->HasSpb = FALSE;
+    Ctx->HasGpioOut = FALSE;
+    Ctx->HasGpioStatus = FALSE;
+
+    for (i = 0U; i < count; ++i) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        if (desc == NULL) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        if (desc->Type == CmResourceTypeConnection &&
+            desc->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_SERIAL &&
+            desc->u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C &&
+            !Ctx->HasSpb) {
+            Ctx->SpbConnId.LowPart = desc->u.Connection.IdLowPart;
+            Ctx->SpbConnId.HighPart = desc->u.Connection.IdHighPart;
+            Ctx->HasSpb = TRUE;
+        } else if (desc->Type == CmResourceTypeConnection &&
+                   desc->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_GPIO &&
+                   desc->u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_GPIO_IO) {
+            if (!Ctx->HasGpioOut) {
+                Ctx->GpioOutConnId.LowPart = desc->u.Connection.IdLowPart;
+                Ctx->GpioOutConnId.HighPart = desc->u.Connection.IdHighPart;
+                Ctx->HasGpioOut = TRUE;
+            } else if (!Ctx->HasGpioStatus) {
+                Ctx->GpioStatusConnId.LowPart = desc->u.Connection.IdLowPart;
+                Ctx->GpioStatusConnId.HighPart = desc->u.Connection.IdHighPart;
+                Ctx->HasGpioStatus = TRUE;
+            }
+        } else if (desc->Type == CmResourceTypeInterrupt) {
+            if (irqDesc != NULL) {
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            rawDesc = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
+            irqDesc = desc;
+        }
+    }
+
+    if (!Ctx->HasSpb || rawDesc == NULL || rawDesc->Type != CmResourceTypeInterrupt) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    /* GPIO 116 -> PDC 145 -> GIC SPI 0xF6 (GSIV 0x116). The wake hint is
+     * diagnostic only. The raw secondary bit distinguishes legacy GpioInt. */
+    isDirectPdc = (rawDesc->Flags & CM_RESOURCE_INTERRUPT_SECONDARY_INTERRUPT) == 0U;
+    if (!UkeKbdIrqResourceValid(isDirectPdc,
+            (rawDesc->Flags & CM_RESOURCE_INTERRUPT_LATCHED) != 0U,
+            (rawDesc->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) != 0U,
+            rawDesc->ShareDisposition == CmResourceShareDeviceExclusive ||
+            rawDesc->ShareDisposition == CmResourceShareDriverExclusive)) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    if (isDirectPdc) {
+        WDF_INTERRUPT_CONFIG_INIT(&irqCfg, EvtDirectInterruptIsr, EvtDirectInterruptDpc);
+        irqCfg.PassiveHandling = FALSE;
+    } else {
+        WDF_INTERRUPT_CONFIG_INIT(&irqCfg, EvtInterruptIsr, NULL);
+        irqCfg.PassiveHandling = TRUE;
+    }
+    irqCfg.InterruptRaw = rawDesc;
+    irqCfg.InterruptTranslated = irqDesc;
+    irqCfg.EvtInterruptEnable = EvtInterruptEnable;
+    irqCfg.EvtInterruptDisable = EvtInterruptDisable;
+    if (Ctx->Interrupt != NULL) {
+        WdfObjectDelete(Ctx->Interrupt);
+        Ctx->Interrupt = NULL;
+    }
+    status = WdfInterruptCreate(Ctx->Device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->Interrupt);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    Ctx->IrqDirectPdc = isDirectPdc;
+    Ctx->IrqWakeHint = (rawDesc->Flags & CM_RESOURCE_INTERRUPT_WAKE_HINT) != 0U;
     return STATUS_SUCCESS;
 }
 
@@ -3586,64 +4025,15 @@ static NTSTATUS EvtDevicePrepareHardware(
 )
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(Device);
-    ULONG i, count = WdfCmResourceListGetCount(ResourcesTranslated);
-    WDFINTERRUPT interrupt = NULL;
     NTSTATUS status;
 
     UkeKbdRecordStep(UKE_KBD_STEP_PREPARE_HW);
-    ctx->HasSpb = FALSE;
-    ctx->HasGpioOut = FALSE;
-    ctx->HasGpioStatus = FALSE;
-
-    for (i = 0U; i < count; ++i) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (desc == NULL) {
-            continue;
-        }
-        if (desc->Type == CmResourceTypeConnection &&
-            desc->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_SERIAL &&
-            desc->u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C &&
-            !ctx->HasSpb) {
-            ctx->SpbConnId.LowPart = desc->u.Connection.IdLowPart;
-            ctx->SpbConnId.HighPart = desc->u.Connection.IdHighPart;
-            ctx->HasSpb = TRUE;
-        } else if (desc->Type == CmResourceTypeConnection &&
-                   desc->u.Connection.Class == CM_RESOURCE_CONNECTION_CLASS_GPIO &&
-                   desc->u.Connection.Type == CM_RESOURCE_CONNECTION_TYPE_GPIO_IO) {
-            if (!ctx->HasGpioOut) {
-                ctx->GpioOutConnId.LowPart = desc->u.Connection.IdLowPart;
-                ctx->GpioOutConnId.HighPart = desc->u.Connection.IdHighPart;
-                ctx->HasGpioOut = TRUE;
-            } else if (!ctx->HasGpioStatus) {
-                ctx->GpioStatusConnId.LowPart = desc->u.Connection.IdLowPart;
-                ctx->GpioStatusConnId.HighPart = desc->u.Connection.IdHighPart;
-                ctx->HasGpioStatus = TRUE;
-            }
-        } else if (desc->Type == CmResourceTypeInterrupt && interrupt == NULL) {
-            WDF_INTERRUPT_CONFIG irqCfg;
-            if (ctx->Interrupt != NULL) {
-                WdfObjectDelete(ctx->Interrupt);
-                ctx->Interrupt = NULL;
-            }
-            WDF_INTERRUPT_CONFIG_INIT(&irqCfg, EvtInterruptIsr, NULL);
-            irqCfg.InterruptRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
-            irqCfg.InterruptTranslated = desc;
-            irqCfg.PassiveHandling = TRUE;
-            irqCfg.EvtInterruptEnable = EvtInterruptEnable;
-            irqCfg.EvtInterruptDisable = EvtInterruptDisable;
-            status = WdfInterruptCreate(Device, &irqCfg, WDF_NO_OBJECT_ATTRIBUTES, &interrupt);
-            if (!NT_SUCCESS(status)) {
-                UkeKbdRecordFailure(UKE_KBD_STEP_PREPARE_HW, status);
-                return status;
-            }
-            ctx->Interrupt = interrupt;
-        }
+    status = UkeKbdPrepareResources(ctx, ResourcesRaw, ResourcesTranslated);
+    if (!NT_SUCCESS(status)) {
+        UkeKbdRecordFailure(UKE_KBD_STEP_PREPARE_HW, status);
+        return status;
     }
-
-    if (!ctx->HasSpb || interrupt == NULL) {
-        UkeKbdRecordFailure(UKE_KBD_STEP_PREPARE_HW, STATUS_DEVICE_CONFIGURATION_ERROR);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
+    UkeKbdWriteIrqParams(ctx);
 
     if (ctx->ReadWorkItem == NULL) {
         WDF_WORKITEM_CONFIG wiCfg;
@@ -3720,19 +4110,6 @@ static NTSTATUS EvtDevicePrepareHardware(
         }
     }
 
-    if (ctx->LedRetryTimer == NULL) {
-        WDF_TIMER_CONFIG tCfg;
-        WDF_OBJECT_ATTRIBUTES tAttrs;
-        WDF_TIMER_CONFIG_INIT(&tCfg, EvtLedRetryTimer);
-        tCfg.AutomaticSerialization = FALSE;
-        WDF_OBJECT_ATTRIBUTES_INIT(&tAttrs);
-        tAttrs.ParentObject = Device;
-        status = WdfTimerCreate(&tCfg, &tAttrs, &ctx->LedRetryTimer);
-        if (!NT_SUCCESS(status)) {
-            return status;
-        }
-    }
-
     if (ctx->HrPollTimer == NULL) {
         ctx->HrPollTimer = ExAllocateTimer(UkeKbdHrPollTimerCb, ctx, EX_TIMER_HIGH_RESOLUTION);
     }
@@ -3781,9 +4158,6 @@ static NTSTATUS EvtDeviceReleaseHardware(
     if (ctx->DiagTimer != NULL) {
         WdfTimerStop(ctx->DiagTimer, TRUE);
     }
-    if (ctx->LedRetryTimer != NULL) {
-        WdfTimerStop(ctx->LedRetryTimer, TRUE);
-    }
     if (ctx->HrPollTimer != NULL) {
         EXT_DELETE_PARAMETERS delParams;
         ExInitializeDeleteTimerParameters(&delParams);
@@ -3827,6 +4201,7 @@ static NTSTATUS EvtDeviceReleaseHardware(
 static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PUKE_KBD_CTX ctx = UkeKbdGetCtx(Device);
+    KIRQL irql;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(PreviousState);
@@ -3835,6 +4210,8 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     if (!UkeKbdWaitForWorkItems(ctx)) {
         return STATUS_IO_TIMEOUT;
     }
+    InterlockedExchange(&ctx->PanelSleeping, 0);
+    InterlockedExchange(&ctx->AwakeUntilDisplayChange, 0);
     ctx->FwPhase = UkeKbdFwProbe;
     ctx->FwAttempts = 0U;
     ctx->LastFwRetryTick = 0ULL;
@@ -3843,6 +4220,7 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     InterlockedExchange(&ctx->AuthPending, 0);
     InterlockedExchange(&ctx->VersionQueried, 0);
     InterlockedExchange(&ctx->HostInitDone, 0);
+    UkeKbdResetAccessoryLocked(ctx);
     InterlockedExchange(&ctx->NeedReactivate, 0);
     InterlockedExchange(&ctx->AuthCompleted, 0);
     InterlockedExchange(&ctx->AuthRetryCount, 0);
@@ -3893,9 +4271,11 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     }
 
     UkeKbdReleaseLostInput(ctx);
+    KeAcquireSpinLock(&ctx->TimerLock, &irql);
     ctx->IrqGuardGeneration = -1;
     ctx->TabletPollDue = KeQueryInterruptTime();
     InterlockedExchange(&ctx->DeviceReady, 1);
+    KeReleaseSpinLock(&ctx->TimerLock, irql);
     UkeKbdMarkDiagDirty(ctx);
     UkeKbdRecordStep(UKE_KBD_STEP_D0_ENTRY_OK);
     return STATUS_SUCCESS;
@@ -3912,6 +4292,8 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     KeSetEvent(&ctx->AuthRxEvent, IO_NO_INCREMENT, FALSE);
     ctx->DiagDue = 0;
     ctx->DiagDirtyDue = 0;
+    ctx->LedRetryDue = 0;
+    ctx->OutputRetryDue = 0;
     ctx->SlateRetryDue = 0;
     ctx->TabletPollDue = 0;
     InterlockedExchange(&ctx->DeadlineReadPending, 0);
@@ -3920,9 +4302,6 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
     if (ctx->DiagTimer != NULL) {
         WdfTimerStop(ctx->DiagTimer, TRUE);
     }
-    if (ctx->LedRetryTimer != NULL) {
-        WdfTimerStop(ctx->LedRetryTimer, TRUE);
-    }
     if (ctx->HrPollTimer != NULL) {
         (void)ExCancelTimer(ctx->HrPollTimer, NULL);
     }
@@ -3930,8 +4309,9 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
         /* A work item may still own the SPB/GPIO targets; skip the sleep writes. */
         return STATUS_SUCCESS;
     }
+    UkeKbdResetAccessoryLocked(ctx);
     UkeKbdReleaseLostInput(ctx);
-    if (ctx->SpbTarget != NULL && InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) != 0) {
+    if (!ctx->PanelSleeping && ctx->SpbTarget != NULL && InterlockedCompareExchange(&ctx->HostInitDone, 0, 0) != 0) {
         /* Set keyboard power low (0x25 = 0x00) cleanly before driving sleep_pin = 0. */
         (void)UkeKbdSendHostCmd1(ctx, 0x31U, 0x38U, 0x25U, 0x00U);
     }
@@ -3948,7 +4328,7 @@ static NTSTATUS EvtDeviceSelfManagedIoInit(_In_ WDFDEVICE Device)
 
     UkeKbdWriteParamDword(L"FailStep", 0);
     UkeKbdWriteParamDword(L"LastError", 0);
-    UkeKbdDumpGicdAndTlmmDiag();
+    UkeKbdDumpGicdAndTlmmDiag(ctx->IrqDirectPdc);
     UkeKbdRecordStep(UKE_KBD_STEP_SELF_MANAGED_OK);
     /* Probe I2C3 @ 0x4C once after wake/interrupt setup to verify Nanosic ACK & drain any latched boot packet. */
     if (InterlockedCompareExchange(&ctx->DeviceReady, 0, 0) != 0) {
@@ -4149,8 +4529,10 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     ctx->Device = device;
     KeInitializeEvent(&ctx->WorkItemsIdleEvent, NotificationEvent, TRUE);
     KeInitializeEvent(&ctx->AuthRxEvent, NotificationEvent, FALSE);
-    ctx->PendingLedState = -1L;
-    ctx->PendingBacklightLevel = -1L;
+    UkeKbdResetAccessoryLocked(ctx);
+    ctx->ReportedBacklight = UKE_KBD_OUTPUT_UNAPPLIED;
+    ctx->LastPowerAck = -1L;
+    ctx->LastBacklightResult = -1L;
     ctx->BacklightHostControlled = 0L;
     ctx->SlateDesired = -1L;
     ctx->SlateSynced = -1L;

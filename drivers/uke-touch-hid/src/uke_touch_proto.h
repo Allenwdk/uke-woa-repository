@@ -411,3 +411,38 @@ int UkeTouchIsPenHandFrameTorn(
     const uke_u8 *frame5432,
     uke_u32 frameLen
 );
+
+static inline int UkeTouchCanScan(int inD0, int displayPaused, int stopping)
+{
+    return inD0 && !displayPaused && !stopping;
+}
+
+static inline int UkeTouchShouldReprobeOnSilence(
+    int canScan,
+    int scanReady,
+    int postProbeFrameSeen,
+    uke_u32 silentTicks,
+    uke_u32 thresholdTicks,
+    uke_u32 retriesUsed,
+    uke_u32 maxRetries
+)
+{
+    if (scanReady && postProbeFrameSeen) {
+        /* Once a post-probe THP frame has been received, IRQ silence is
+         * normal NT36532 Doze mode rather than a post-wake SRAM reset. */
+        return 0;
+    }
+    return canScan && thresholdTicks > 0U &&
+           silentTicks >= thresholdTicks &&
+           retriesUsed < maxRetries;
+}
+
+static inline int UkeTouchIsRetryableProbeFailure(uke_u32 ntStatus)
+{
+    return ntStatus == 0xC00000B5U || /* STATUS_IO_TIMEOUT */
+           ntStatus == 0xC00000A3U || /* STATUS_DEVICE_NOT_READY */
+           ntStatus == 0xC0000185U || /* STATUS_IO_DEVICE_ERROR */
+           ntStatus == 0xC000009EU || /* STATUS_DEVICE_POWER_FAILURE */
+           ntStatus == 0xC000009CU || /* STATUS_DEVICE_DATA_ERROR */
+           ntStatus == 0xC000003EU;   /* STATUS_DATA_ERROR */
+}

@@ -10,7 +10,7 @@ Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/14/2026,1.0.0.15
+DriverVer   = 12/15/2026,1.0.0.16
 CatalogFile = uke_usb_phy.cat
 PnpLockdown = 1
 
@@ -42,6 +42,7 @@ uke_usb_phy.sys,,,0x00000100
 AddReg = UkeUsbPhy_Security_AddReg
 
 [UkeUsbPhy_Security_AddReg]
+HKR,"WDF","WdfDirectedPowerTransitionEnable",0x00010001,1
 HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 
 [UkeUsbPhy_Inst.NT.Services]

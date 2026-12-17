@@ -319,3 +319,8 @@ int UkeUsbIsXhciIrqWedged(
     uke_u32 gicdActWord,
     uke_u32 intId
 );
+
+static inline int UkeUsbTypecNeedsPoll(int displayOff, int valid, uke_u32 misc)
+{
+    return !displayOff || !valid || (misc & UKE_USB_SCPQ_TYPEC_CC_ATTACHED_BIT) != 0U;
+}

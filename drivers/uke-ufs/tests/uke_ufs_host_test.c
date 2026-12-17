@@ -4,9 +4,179 @@
 #include <string.h>
 #include "../src/uke_ufs_hw.h"
 #include "../src/uke_ufs_codec.h"
+#include "../src/uke_ufs_diag.h"
 
 static unsigned int checks;
 #define CHECK(condition) do { assert(condition); ++checks; } while (0)
+
+static void test_runtime_errors(void) {
+    const uint32_t fatal[] = {UFS_IS_DFES, UFS_IS_HCFES, UFS_IS_SBFES, UFS_IS_CEFES, UFS_IS_UTPES};
+    const uint32_t ue = UFS_IS_UE;
+    const uint32_t dp = UFS_HCS_DP;
+    const uint32_t err = UFS_UIC_ERR;
+    UKE_UFS_UIC_ERRORS uic = {0};
+    UKE_UFS_UIC_WINDOW window = {0};
+    uint32_t i;
+
+    CHECK(UFS_IE_RUNTIME_MASK == (UFS_IS_UTRCS | ue | UFS_IS_UTPES | UFS_IS_DFES |
+                                  UFS_IS_HCFES | UFS_IS_SBFES | UFS_IS_CEFES));
+    CHECK(UkeUfsClassifyRuntimeErrors(0u, 0u, &uic, 0u) == UkeUfsNoError);
+    CHECK(UkeUfsClassifyRuntimeErrors(UFS_IS_UTRCS, dp, &uic, 0u) == UkeUfsNoError);
+    CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsRecoverable);
+    CHECK(UkeUfsClassifyRuntimeErrors(ue, 0u, &uic, 1u) == UkeUfsFatal);
+    for (i = 0u; i < sizeof(fatal) / sizeof(fatal[0]); ++i) {
+        CHECK(UkeUfsClassifyRuntimeErrors(fatal[i], dp, &uic, 0u) == UkeUfsFatal);
+        CHECK(UkeUfsClassifyRuntimeErrors(fatal[i] | ue | UFS_IS_UTRCS, dp, &uic, 1u) == UkeUfsFatal);
+    }
+    uic.Uecpa = err;
+    CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsRecoverable);
+    for (i = 0u; i < 5u; ++i) {
+        uic.Uecpa = err | (1u << i);
+        CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsRecoverable);
+        CHECK(UkeUfsClassifyRuntimeErrors(ue, UFS_HCS_UCRDY, &uic, 1u) == UkeUfsFatal);
+    }
+    uic.Uecpa = err | 3u;
+    CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsFatal);
+    uic.Uecpa = 3u;
+    CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsRecoverable);
+    uic.Uecpa = err | 1u;
+    for (i = 1u; i <= UFS_UIC_STORM_THRESHOLD; ++i) {
+        uint32_t count = UkeUfsRecordUicEvent(&window, 1000u + i);
+        CHECK(count == i);
+        CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, count) ==
+              (i < UFS_UIC_STORM_THRESHOLD ? UkeUfsRecoverable : UkeUfsFatal));
+    }
+    CHECK(UkeUfsRecordUicEvent(&window, 1001u + UFS_UIC_WINDOW_100NS) == 1u);
+    CHECK(UkeUfsRecordUicEvent(&window, 1u) == 1u);
+    CHECK(UkeUfsRecordUicEvent(&window, UFS_UIC_WINDOW_100NS) == 2u);
+
+    uic.Uecdl = err;
+    CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsRecoverable);
+    uic.Uecdl = err | 0x7FFF0000u;
+    CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsRecoverable);
+    for (i = 0u; i < 16u; ++i) {
+        uic.Uecdl = 1u << i;
+        CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsRecoverable);
+        uic.Uecdl |= err;
+        CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsFatal);
+    }
+    uic.Uecdl = 0u;
+    uic.Uecn = err;
+    CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsFatal);
+    uic.Uecn = 1u;
+    uic.Uect = err;
+    CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsFatal);
+    uic.Uect = 1u;
+    uic.Uecdme = err;
+    CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsFatal);
+    CHECK(UkeUfsClassifyRuntimeErrors(UFS_IS_UTMRCS, 0u, &uic, 4u) == UkeUfsNoError);
+    uic.Uecdme = 1u;
+    CHECK(UkeUfsClassifyRuntimeErrors(ue, dp, &uic, 1u) == UkeUfsRecoverable);
+}
+
+static void test_sense_bounds(void) {
+    /* Segment and advertised sense lengths are independent big-endian fields.
+     * RuL is the DMA response capacity in DWORDs. */
+    static const struct {
+        uint16_t Words;
+        uint16_t Segment;
+        uint16_t Sense;
+        uint16_t Expected;
+    } cases[] = {
+        {32u, 20u, 18u, 18u}, {32u, 34u, 32u, 32u}, {32u, 66u, 64u, 64u},
+        {32u, 20u, 64u, 18u}, {32u, 66u, 0u, 0u}, {32u, 1u, 64u, 0u},
+        {32u, 2u, 64u, 0u}, {32u, 3u, 64u, 1u}, {32u, 0u, 64u, 18u},
+        {0u, 66u, 64u, 0u}, {8u, 66u, 64u, 0u}, {9u, 66u, 64u, 2u},
+        {16u, 66u, 64u, 30u}, {32u, 96u, 94u, 64u}, {65535u, 65535u, 65535u, 64u}
+    };
+    UKE_UFS_UCD_SLOT slot = {0};
+    UKE_UFSHCI_UTRD utrd = {0};
+    UKE_UFS_DECODED_RESULT decoded;
+    UKE_UFSHCI_RESPONSE_UPIU* resp = (UKE_UFSHCI_RESPONSE_UPIU*)slot.RespBytes;
+    uint8_t* sense = slot.RespBytes + offsetof(UKE_UFSHCI_RESPONSE_UPIU, SenseData);
+    uint32_t i;
+    CHECK(offsetof(UKE_UFSHCI_RESPONSE_UPIU, SenseData) == 34u);
+    CHECK(sizeof(decoded.SenseData) == 64u);
+    resp->Hdr.TransType = UFS_UPIU_TX_RESPONSE;
+    resp->Hdr.Status = 2u;
+    for (i = 0u; i < UFS_MAX_SENSE_BYTES; ++i) {
+        sense[i] = (uint8_t)(i + 1u);
+    }
+    for (i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        utrd.RuL = cases[i].Words;
+        resp->Hdr.DataSegLenBe = UkeSwap16(cases[i].Segment);
+        resp->SenseDataLenBe = UkeSwap16(cases[i].Sense);
+        sense[0] = cases[i].Sense == 18u ? 0x70u : 0x72u;
+        UkeUfsDecodeResponse(&utrd, &slot, &decoded);
+        CHECK(decoded.SenseLength == cases[i].Expected);
+        CHECK(memcmp(decoded.SenseData, sense, decoded.SenseLength) == 0);
+        if (decoded.SenseLength < UFS_MAX_SENSE_BYTES) {
+            CHECK(decoded.SenseData[decoded.SenseLength] == 0u);
+        }
+    }
+    resp->Hdr.EhsLen = 1u;
+    UkeUfsDecodeResponse(&utrd, &slot, &decoded);
+    CHECK(decoded.SenseLength == 0u);
+    utrd.RuL = 3u; /* Only the basic header, no residual count or sense. */
+    resp->Hdr.EhsLen = 0u;
+    resp->Hdr.Flags = UFS_UPIU_RSP_FLAG_UNDERFLOW;
+    resp->ResidualTranCountBe = UkeSwap32(4096u);
+    UkeUfsDecodeResponse(&utrd, &slot, &decoded);
+    CHECK(decoded.ResidualCount == 0u && decoded.SenseLength == 0u);
+}
+
+static void test_recovery_policy(void) {
+    UKE_UFS_RECOVERY_STEP step;
+    uint32_t i;
+    CHECK(UFS_RECOVERY_ATTEMPTS == 3u);
+    for (i = 1u; i <= UFS_RECOVERY_ATTEMPTS; ++i) {
+        step = UkeUfsRecoveryStep(i, 0u, 0u);
+        CHECK(step.DisableAhit == (i >= 2u));
+        CHECK(step.SkipHsInit == (i == 3u));
+        step = UkeUfsRecoveryStep(i, 0u, 1u);
+        CHECK(step.DisableAhit && step.SkipHsInit == (i == 3u));
+        step = UkeUfsRecoveryStep(i, 1u, 1u);
+        CHECK(step.DisableAhit && step.SkipHsInit);
+    }
+    step = UkeUfsRecoveryStep(1u, 0u, step.DisableAhit);
+    CHECK(step.DisableAhit && !step.SkipHsInit);
+    CHECK(UkeUfsRuntimeAhit(UFS_CAP_AH8, 150u, 0u, 0u) == UkeUfsEncodeAhit(UFS_CAP_AH8, 150u));
+    CHECK(!UkeUfsRuntimeAhit(UFS_CAP_AH8, 150u, 0u, step.DisableAhit));
+    CHECK(!UkeUfsRuntimeAhit(UFS_CAP_AH8, 0u, 0u, 0u));
+    CHECK(!UkeUfsRuntimeAhit(0u, 150u, 0u, 0u));
+    for (i = 1u; i <= 4u; ++i) {
+        CHECK(!UkeUfsRuntimeAhit(UFS_CAP_AH8, 150u, (uint8_t)i, 0u));
+    }
+}
+
+static void test_reset_capture(void) {
+    uint32_t tokens[UFS_MAX_TRD_SLOTS];
+    void* slots[UFS_MAX_TRD_SLOTS] = {0};
+    UKE_UFS_CAPTURED_SRBS captured;
+    uint32_t active = 1u << 5;
+    uint8_t busy = 1u;
+    uint32_t i;
+    /* Even a stale mask and a failed controller stop cannot hide a pointer. */
+    slots[0] = &tokens[0];
+    slots[30] = &tokens[30];
+    UkeUfsCaptureResetSlots(slots, &active, &busy, &captured);
+    CHECK(captured.Count == 2u && captured.Srbs[0] == &tokens[0] && captured.Srbs[1] == &tokens[30]);
+    CHECK(!active && !busy && slots[0] == NULL && slots[30] == NULL);
+    UkeUfsCaptureResetSlots(slots, &active, &busy, &captured);
+    CHECK(captured.Count == 0u);
+    for (i = 0u; i < UFS_MAX_TRD_SLOTS; ++i) {
+        slots[i] = &tokens[i];
+    }
+    active = UINT32_MAX;
+    busy = 1u;
+    UkeUfsCaptureResetSlots(slots, &active, &busy, &captured);
+    CHECK(captured.Count == UFS_MAX_TRD_SLOTS && !active && !busy);
+    for (i = 0u; i < UFS_MAX_TRD_SLOTS; ++i) {
+        CHECK(slots[i] == NULL && captured.Srbs[i] == &tokens[i]);
+    }
+    UkeUfsCaptureResetSlots(slots, &active, &busy, &captured);
+    CHECK(captured.Count == 0u);
+}
 
 int main(void) {
     UKE_UFS_UCD_SLOT slot;
@@ -483,6 +653,15 @@ int main(void) {
     CHECK(!UkeUfsAppendPrdtSegment(slot.Prdt, UFS_DUMP_MAX_PRDT_ENTRIES, 0u, 0x1000u, 4095u));
     CHECK(!UkeUfsIsWriteAllowed(0u, 0u, (const uint8_t[]){0x7Fu}, 1u, 0u,
                                 UFS_UKE_WINDOWS_FIRST, UFS_UKE_WINDOWS_LAST));
+    test_runtime_errors();
+    test_sense_bounds();
+    test_recovery_policy();
+    test_reset_capture();
+    CHECK(sizeof(UKE_UFS_RUNTIME_DIAG) == 216u);
+    CHECK((UFS_IS_DUMP_MASK & UFS_IS_UE) == 0u);
+    CHECK(offsetof(UKE_UFS_RUNTIME_DIAG, SubmitCount) == 64u);
+    CHECK(offsetof(UKE_UFS_RUNTIME_DIAG, LastFatalIs) == 184u);
+    CHECK(UKE_UFS_DIAG_MAGIC == 0x30474455u && UKE_UFS_DIAG_VERSION == 1u);
     printf("UKE_UFS_HOST_TEST=PASS (%u assertions passed)\n", checks);
     return 0;
 }

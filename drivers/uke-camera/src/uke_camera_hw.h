@@ -8,9 +8,8 @@
  * Implements the 100% live-proven rear OV13B10 sequence natively in Windows
  * without UEFI pre-init:
  *   1. AOP CmdDb (0x81C60000) dynamic lookup for 5 VRM rails + mmcx.lvl + mxc.lvl
- *   2. APPS RSC drv-2 (0x17A20000, TCS 4/3) synchronous AMC writes with strict
- *      PMIC5 VRM modes (7 NPM / 2 AUTO), EN=1 last, NEVER EN=0 on shared smpb2/bobb1,
- *      and MMCX/MXC NOM (0x100) display-safety floor (NEVER dropped on unwind!)
+ *   2. Stream-scoped uke-soc-arb votes for PMIC5 VRM, MMCX/MXC NOM and BCM.
+ *      Only the host test emulates the raw AMC transport.
  *   3. Direct GCC (0x00126000) + CAMCC (0x0ADE0000) clock bring-up matching
  *      ClockDxe_rev57.pe32 & camcc-cliffs.ko:
  *        gcc_camera_ahb_clk -> cam_cc_titan_top_gdsc -> cam_cc_pll0 (Lucid OLE 1200/600 MHz)
@@ -222,6 +221,7 @@ extern "C" {
 #define UKE_CAM_HW_ERR_SENSOR_WR      32U
 #define UKE_CAM_HW_ERR_CESTA_TIMEOUT  33U
 #define UKE_CAM_HW_ERR_CPAS_QCH_TO    34U
+#define UKE_CAM_HW_ERR_ARB_VOTE       35U
 
 /* GCC QUPv3_1 pages (verified from ClockDxe_rev57.pe32 & uke_qup_i2c_hw.h) */
 /* Page 0x0011E000: gcc_qupv3_wrap1_s0_clk CBCR + RCG2 */
@@ -551,6 +551,10 @@ typedef struct _UKE_CAM_HW_OPS {
     uke_u32 (*FrontWrite8)(void *UserCtx, uke_u8 Register, uke_u8 Value);
     uke_u32 (*FrontRead8)(void *UserCtx, uke_u8 Register, uke_u8 *Result, uke_u32 Bytes);
     uke_u32 (*WriteGpio)(void *UserCtx, UKE_CAM_GPIO_OUTPUT Output, uke_u8 Level);
+    uke_u32 (*VoteVrm)(void *UserCtx, uke_u32 Addr, uke_u32 Mv, uke_u32 Mode, uke_u32 Enable);
+    uke_u32 (*VoteArc)(void *UserCtx, uke_u32 Addr, uke_u32 Hlvl);
+    uke_u32 (*VoteBcm)(void *UserCtx, uke_u32 Addr, uke_u32 Y);
+    uke_u32 (*VoteQup)(void *UserCtx, uke_u32 Enable);
 } UKE_CAM_HW_OPS;
 
 typedef struct _UKE_CAM_HW_MMIO {
@@ -593,7 +597,7 @@ typedef struct _UKE_CAM_HW_MMIO {
 typedef struct _UKE_CAM_HW_CTX {
     UKE_CAM_HW_MMIO Mmio;
     UKE_CAM_HW_OPS  Ops;
-    uke_u32         PreferredTcsIdx;        /* 4 default (disjoint from uke-wpss TCS 3) */
+    uke_u32         PreferredTcsIdx;        /* Host AMC simulation only */
     uke_u32         CmdDbResolved;          /* Rear 5 rails + mmcx/mxc resolved */
     uke_u32         FrontCmdDbResolved;     /* Front 4 rails + mmcx/mxc resolved */
     uke_u32         RailAddrs[UKE_CAM_REAR_RAIL_COUNT];
@@ -602,7 +606,7 @@ typedef struct _UKE_CAM_HW_CTX {
     uke_u32         MxcAddr;
     uke_u32         MmCxNomHlvl;
     uke_u32         MxcNomHlvl;
-    uke_u32         MmCxPinned;             /* Sticky: NEVER dropped once voted ON */
+    uke_u32         MmCxPinned;             /* Valid only for the current stream client */
     uke_u32         RscId;
 } UKE_CAM_HW_CTX;
 

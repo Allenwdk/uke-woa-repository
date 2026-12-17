@@ -10,7 +10,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Camera
 ClassGuid   = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider    = %ProviderName%
-DriverVer   = 12/10/2026,2.0.0.16
+DriverVer   = 12/15/2026,2.0.0.17
 CatalogFile = uke_camera.cat
 PnpLockdown = 1
 

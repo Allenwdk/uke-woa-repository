@@ -261,9 +261,10 @@ static VOID FlushTelemetry(_In_ WDFDEVICE Device, _In_ const UKE_SENSOR_TELEMETR
  * lock while doing disk or registry I/O. */
 static VOID QueueTelemetryLocked(_Inout_ PUKE_DEV_CTX Dev, _In_ BOOLEAN Urgent)
 {
+    int signal = UkeSensorTelemetrySignal(Dev->TelemetryDirty, Dev->TelemetryUrgent, Urgent);
     Dev->TelemetryDirty = TRUE;
-    if (Urgent && !Dev->TelemetryUrgent) {
-        Dev->TelemetryUrgent = TRUE;
+    if (Urgent) Dev->TelemetryUrgent = TRUE;
+    if (signal) {
         SetEvent(Dev->TelemetryEvent);
     }
 }
@@ -345,18 +346,18 @@ static DWORD WINAPI TelemetryWorkerThread(_In_ LPVOID Param)
     for (;;) {
         UKE_SENSOR_TELEMETRY snapshot;
         BOOLEAN stopping, flush = FALSE;
-        ULONGLONG now;
+        DWORD waitMs;
 
         EnterCriticalSection(&dev->TelemetryLock);
         stopping = dev->TelemetryStopping;
-        if (UkeSensorTelemetryDue(&nextCheckMs, GetTickCount64(), dev->TelemetryUrgent || stopping)) {
-            flush = dev->TelemetryDirty;
-            if (flush) {
-                snapshot = dev->Telemetry;
-            }
+        if (dev->TelemetryDirty &&
+            UkeSensorTelemetryDue(&nextCheckMs, GetTickCount64(), dev->TelemetryUrgent || stopping)) {
+            flush = TRUE;
+            snapshot = dev->Telemetry;
             dev->TelemetryDirty = FALSE;
             dev->TelemetryUrgent = FALSE;
         }
+        waitMs = UkeSensorTelemetryWait(dev->TelemetryDirty, GetTickCount64(), nextCheckMs);
         LeaveCriticalSection(&dev->TelemetryLock);
         if (flush) {
             FlushTelemetry(dev->Device, &snapshot);
@@ -364,8 +365,7 @@ static DWORD WINAPI TelemetryWorkerThread(_In_ LPVOID Param)
         if (stopping) {
             return 0;
         }
-        now = GetTickCount64();
-        (void)WaitForSingleObject(dev->TelemetryEvent, now < nextCheckMs ? (DWORD)(nextCheckMs - now) : 0U);
+        (void)WaitForSingleObject(dev->TelemetryEvent, waitMs);
     }
 }
 

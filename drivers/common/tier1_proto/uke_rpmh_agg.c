@@ -23,11 +23,11 @@ static const UKE_RPMH_VRM_SPEC kSm7675VrmSpecs[UKE_RPMH_MAX_VRM_RAILS] = {
 };
 
 static const UKE_RPMH_ARC_SPEC kSm7675ArcSpecs[UKE_RPMH_MAX_ARC_RAILS] = {
-    /* Name,       AlwaysOnFloorVlvl, StickyActiveFloorVlvl */
+    /* Name,       AlwaysOnFloorVlvl, ActiveFloorVlvl */
     { "xo.lvl",   0x0080U, 0x0080U },
     { "cx.lvl",   0x0040U, 0x0040U },
     { "mx.lvl",   0x0040U, 0x0040U },
-    { "mmcx.lvl", 0x0000U, 0x0100U }, /* Sticky NOM floor once Camera/Display active */
+    { "mmcx.lvl", 0x0000U, 0x0100U }, /* NOM while any multimedia client is active */
     { "mxc.lvl",  0x0000U, 0x0100U },
     { "lcx.lvl",  0x0000U, 0x0000U }, /* LPASS ADSP proxy rail (dropped on handover) */
     { "lmx.lvl",  0x0000U, 0x0000U }  /* LPASS ADSP proxy rail (dropped on handover) */
@@ -307,16 +307,17 @@ static UKE_STATUS RecomputeAndEmitArc(UKE_RPMH_AGG *agg, uke_u32 idx)
         return UKE_STATUS_NOT_READY;
     }
 
-    if (st->StickyEngaged != 0U && spec->StickyActiveFloorVlvl > maxVlvl) {
-        maxVlvl = spec->StickyActiveFloorVlvl;
-    }
-
     for (c = 0U; c < UKE_RPMH_MAX_CLIENTS; ++c) {
         if (st->ClientVlvl[c] > maxVlvl) {
             maxVlvl = st->ClientVlvl[c];
         }
     }
 
+    /* Apply the NOM floor only to live requests. The last release, including
+     * client teardown, must reach HLVL zero on rails with no always-on floor. */
+    if (maxVlvl != 0U && maxVlvl < spec->ActiveFloorVlvl) {
+        maxVlvl = spec->ActiveFloorVlvl;
+    }
     hlvl = ResolveArcHlvl(st, maxVlvl);
     cmd.Addr = st->CmdDbAddr;
     cmd.Data = hlvl;
@@ -443,7 +444,6 @@ UKE_STATUS UkeRpmhVoteArc(
 {
     uke_i32 idx;
     uke_u32 prevVlvl;
-    uke_u8 prevSticky;
     UKE_STATUS err;
 
     if (agg == NULL || arcName == NULL || clientId >= UKE_RPMH_MAX_CLIENTS ||
@@ -457,17 +457,12 @@ UKE_STATUS UkeRpmhVoteArc(
     }
 
     prevVlvl = agg->Arc[idx].ClientVlvl[clientId];
-    prevSticky = agg->Arc[idx].StickyEngaged;
 
     agg->Arc[idx].ClientVlvl[clientId] = minVlvl;
-    if (minVlvl > 0U && kSm7675ArcSpecs[idx].StickyActiveFloorVlvl > 0U) {
-        agg->Arc[idx].StickyEngaged = 1U;
-    }
 
     err = RecomputeAndEmitArc(agg, (uke_u32)idx);
     if (err != UKE_STATUS_OK) {
         agg->Arc[idx].ClientVlvl[clientId] = prevVlvl;
-        agg->Arc[idx].StickyEngaged = prevSticky;
         return err;
     }
     agg->ArcVoteOps++;
@@ -666,7 +661,7 @@ UKE_STATUS UkeRpmhReplay(UKE_RPMH_AGG *agg)
     }
 
     for (i = 0U; i < UKE_RPMH_MAX_ARC_RAILS; ++i) {
-        uke_bool hasActive = (agg->Arc[i].HwVlvl != 0U || agg->Arc[i].StickyEngaged != 0U)
+        uke_bool hasActive = (agg->Arc[i].HwVlvl != 0U)
                              ? UKE_TRUE : UKE_FALSE;
         if (agg->Arc[i].Resolved == 0U) {
             continue;

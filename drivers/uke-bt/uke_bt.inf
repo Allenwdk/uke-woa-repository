@@ -5,7 +5,7 @@ Class       = System
 ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider    = %ManufacturerName%
 CatalogFile = uke_bt.cat
-DriverVer   = 12/14/2026,1.0.0.28
+DriverVer   = 12/15/2026,1.0.0.29
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -35,6 +35,12 @@ uke_bt.sys
 msbtfw12.mbn
 msbtfw12.tlv
 msnv12.bin
+
+[UkeBt_Device.NT.HW]
+AddReg = DirectedPower
+
+[DirectedPower]
+HKR,"WDF","WdfDirectedPowerTransitionEnable",0x00010001,1
 
 [UkeBt_Device.NT.Services]
 AddService = uke_bt, 0x00000002, UkeBt_Service_Inst

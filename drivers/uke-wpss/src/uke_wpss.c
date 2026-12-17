@@ -304,10 +304,8 @@ typedef struct _UKE_WPSS_CTX {
 
     UKE_WPSS_FIRMWARE       Firmware;
 
-    /* Transient per-IOCTL diagnostics */
-    UINT32                  HandoverProxyDropped;
+    UINT64                  HandoverRetryAfter; /* Interrupt time, protected by Lock */
     UINT32                  LastCprEffectiveMv;
-    UINT32                  LastSmpb3Unvoted;
 
     /* WiFiCx 1.2 + NetAdapterCx 2.5 data-path spinlock & upper-layer callbacks */
     KSPIN_LOCK                DpTxLock;
@@ -1547,14 +1545,14 @@ static UINT32 UkeKernelReadPilSegment(
     return 1U;
 }
 
-static void UkeKernelOnPilHandover(_In_opt_ void *UserCtx)
+_IRQL_requires_(PASSIVE_LEVEL)
+static UINT32 UkeKernelOnPilHandover(_In_ void *UserCtx)
 {
     PUKE_WPSS_CTX ctx = (PUKE_WPSS_CTX)UserCtx;
-    if (ctx != NULL && ctx->PowerActive) {
-        if (UkePowerProxyArcOff(&ctx->PowerCtx) == UKE_PWR_OK) {
-            ctx->HandoverProxyDropped = 1U;
-        }
-    }
+    UINT32 err = UkePowerProxyArcOff(&ctx->PowerCtx);
+    UkeWpssWifiWriteDiag(L"WifiBootProxyMask", ctx->PowerCtx.ProxyVotedMask);
+    UkeWpssWifiWriteDiag(L"WifiBootProxyError", err);
+    return err;
 }
 
 static UINT32 UkeKernelCheckWdogFired(_In_opt_ void *UserCtx)
@@ -2119,6 +2117,7 @@ static VOID UkeWpssExecuteSmmuRoProbeLocked(
  * Gate F2b Passive-Level IOCTL Handlers (0x805..0x809)
  * ========================================================================= */
 
+_IRQL_requires_(PASSIVE_LEVEL)
 static VOID UkeWpssExecuteF2bPowerOnLocked(
     _Inout_ PUKE_WPSS_CTX Ctx,
     _Out_ UKE_WPSS_F2B_POWER_REPORT *Report
@@ -2130,6 +2129,13 @@ static VOID UkeWpssExecuteF2bPowerOnLocked(
     RtlZeroMemory(Report, sizeof(*Report));
     Report->Version    = UKE_WPSS_IOCTL_VERSION;
     Report->StructSize = (UINT32)sizeof(*Report);
+
+    /* The diagnostic IOCTL shares the WiFiCx owner. A repeated power-on
+     * must not clear outstanding masks or reassert TURBO after handover. */
+    if (Ctx->PowerActive || UkePowerHasVotes(&Ctx->PowerCtx)) {
+        Report->ErrorCode = UKE_PWR_ERR_BUSY;
+        return;
+    }
 
     if (!UkeWpssEnsureF2bPowerMmioLocked(Ctx)) {
         Report->ErrorCode = UKE_PWR_ERR_RSC_NOT_MAPPED;
@@ -2157,6 +2163,8 @@ static VOID UkeWpssExecuteF2bPowerOnLocked(
     err = UkePowerWpssOn(&Ctx->PowerCtx);
     if (err == UKE_PWR_OK) {
         Ctx->PowerActive = TRUE;
+    } else if (UkePowerHasVotes(&Ctx->PowerCtx)) {
+        InterlockedExchange(&Ctx->ShutdownIncomplete, 1L);
     }
 
     Report->ErrorCode        = err;
@@ -2177,8 +2185,8 @@ static VOID UkeWpssExecuteF2bPowerOnLocked(
     Report->Smpb1Addr        = Ctx->PowerCtx.Smpb1Addr;
     Report->Smpb2Addr        = Ctx->PowerCtx.Smpb2Addr;
     Report->Smpb3Addr        = Ctx->PowerCtx.Smpb3Addr;
-    Report->VrmVotedMask     = Ctx->PowerCtx.Diag.VrmVotedMask;
-    Report->ProxyVotedMask   = Ctx->PowerCtx.Diag.ProxyVotedMask;
+    Report->VrmVotedMask     = Ctx->PowerCtx.VrmVotedMask;
+    Report->ProxyVotedMask   = Ctx->PowerCtx.ProxyVotedMask;
     Report->QmpOpened        = Ctx->PowerCtx.QmpOpened;
     Report->QmpLoadStateOn   = Ctx->PowerCtx.QmpLoadStateOn;
     Report->QmpMboxOffset    = Ctx->PowerCtx.Diag.QmpMboxOffset;
@@ -2192,10 +2200,10 @@ static VOID UkeWpssExecuteF2bPowerOnLocked(
 
     if (Ctx->PowerCtx.CmdDbResolved != 0U)  { Report->Flags |= UKE_F2B_PWR_FLAG_CMDDB_OK; }
     if (Report->RscId != 0U)                { Report->Flags |= UKE_F2B_PWR_FLAG_RSC_OK; }
-    if (Report->VrmVotedMask == 0x7U)       { Report->Flags |= UKE_F2B_PWR_FLAG_VRM_ON; }
+    if (Report->VrmVotedMask == UKE_PWR_VRM_ALL)   { Report->Flags |= UKE_F2B_PWR_FLAG_VRM_ON; }
     if (Report->QmpOpened != 0U)            { Report->Flags |= UKE_F2B_PWR_FLAG_QMP_OPEN; }
     if (Report->QmpLoadStateOn != 0U)       { Report->Flags |= UKE_F2B_PWR_FLAG_LOAD_STATE_ON; }
-    if (Report->ProxyVotedMask == 0x7U)     { Report->Flags |= UKE_F2B_PWR_FLAG_PROXY_ARC_ON; }
+    if (Report->ProxyVotedMask == UKE_PWR_ARC_ALL) { Report->Flags |= UKE_F2B_PWR_FLAG_PROXY_ARC_ON; }
 }
 
 /*
@@ -2316,6 +2324,7 @@ done:
  * held. Moving PIL boot outside ctx->Lock (like PAS_SHUTDOWN already is) is
  * the next hardening step and is NOT attempted in this revision.
  */
+_IRQL_requires_(PASSIVE_LEVEL)
 static VOID UkeWpssExecuteF2bPilBootLocked(
     _Inout_ PUKE_WPSS_CTX Ctx,
     _Out_ UKE_WPSS_F2B_PIL_REPORT *Report
@@ -2336,7 +2345,11 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
         return;
     }
 
-    Ctx->HandoverProxyDropped = 0U;
+    if (!Ctx->PowerActive || Ctx->PowerCtx.ProxyVotedMask != UKE_PWR_ARC_ALL) {
+        Report->ErrorCode = (UINT32)STATUS_DEVICE_NOT_READY;
+        return;
+    }
+    Ctx->HandoverRetryAfter   = 0U;
     Ctx->Smp2pActive          = FALSE;
     Ctx->Smp2pWlanSeq         = 0U;
     Ctx->Smp2pEpPsSeq         = 0U;
@@ -2391,6 +2404,8 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
         InterlockedExchange(&Ctx->WdogBootBaseline, baseline);
         UkeWpssWifiWriteDiag(L"WifiBootWdogBaseline", (ULONG)baseline);
     }
+    UkeWpssWifiWriteDiag(L"WifiBootProxyMask", Ctx->PowerCtx.ProxyVotedMask);
+    UkeWpssWifiWriteDiag(L"WifiBootProxyError", UKE_PWR_OK);
     err = UkePilBoot(&Ctx->PilCtx, fw->Mdt, fw->MdtSize);
     UkeWpssWifiWriteDiag(L"WifiBootPasWaitUs", Ctx->PasWaitUs);
     UkeWpssWifiWriteDiag(L"WifiBootPasGate", (ULONG)Ctx->PasGateStatus);
@@ -2433,7 +2448,7 @@ static VOID UkeWpssExecuteF2bPilBootLocked(
     Report->Smp2pInOffset        = Ctx->PilCtx.Diag.Smp2pInOffset;
     Report->ReadyReceived        = Ctx->PilCtx.Diag.ReadyReceived;
     Report->HandoverReceived     = Ctx->PilCtx.Diag.HandoverReceived;
-    Report->HandoverProxyDropped = Ctx->HandoverProxyDropped;
+    Report->HandoverProxyDropped = Ctx->PilCtx.HandoverDelivered;
     Report->WdogIrqCount         = (UINT32)InterlockedCompareExchange(&Ctx->WdogIrqCount, 0L, 0L);
     Report->IpccWpssIrqCount     = (UINT32)InterlockedCompareExchange(&Ctx->IpccWpssIrqCount, 0L, 0L);
     Report->SmcEbusyRetries      = Ctx->PilCtx.Diag.SmcEbusyRetries;
@@ -2705,10 +2720,11 @@ static UINT32 UkeWpssQmiHookOnCap(_In_opt_ void *HookCtx, _In_ const UKE_QMI_CAP
     }
 
     UkeWpssRecord(ctx->Device, UkeLogQmiProgress, UKE_QMI_WLFW_CAP, ctx->QmiCtx->Diag.LastTxnId);
-    if (ctx->PowerActive) {
-        UINT32 rc = UkePowerApplyCprAndUnvoteSmpb3(&ctx->PowerCtx, CapInfo->CprVoltageMv, &effMv);
+    /* CPR programs wlan_pdc. Keep the shared WCN supplies, including
+     * smpb3 at the board's 968 mV request, through PAS shutdown. */
+    if (ctx->PowerActive && CapInfo->CprVoltageMv != 0U) {
+        UINT32 rc = UkePowerQmpUpdateCpr(&ctx->PowerCtx, CapInfo->CprVoltageMv, &effMv);
         ctx->LastCprEffectiveMv = effMv;
-        ctx->LastSmpb3Unvoted   = (ctx->PowerCtx.Smpb3Voted == 0U) ? 1U : 0U;
         if (rc != UKE_PWR_OK) {
             return rc;
         }
@@ -2797,7 +2813,6 @@ static VOID UkeWpssExecuteF2bQmiMissionLocked(
     Report->IrqConnectedCount = Ctx->IrqConnectedCount;
 
     Ctx->LastCprEffectiveMv = 0U;
-    Ctx->LastSmpb3Unvoted   = 0U;
 
     (VOID)UkeWpssEnsureF2bPowerMmioLocked(Ctx);
     if (Ctx->SmemVa == NULL || Ctx->IpccVa == NULL || Ctx->TcsrLock3Va == NULL) {
@@ -2910,7 +2925,7 @@ static VOID UkeWpssExecuteF2bQmiMissionLocked(
     Report->FwVersion          = Ctx->QmiCtx->CapInfo.FwVersion;
     Report->CprVoltageMv       = Ctx->QmiCtx->CapInfo.CprVoltageMv;
     Report->CprEffectiveMv     = Ctx->LastCprEffectiveMv;
-    Report->Smpb3Unvoted       = Ctx->LastSmpb3Unvoted;
+    Report->Smpb3Unvoted       = (Ctx->PowerCtx.VrmVotedMask & UKE_PWR_VRM_SMPB3) == 0U;
     Report->BarAddr            = Ctx->QmiCtx->DeviceInfo.BarAddr;
     Report->BarSize            = Ctx->QmiCtx->DeviceInfo.BarSize;
     Report->BarMapped          = (Ctx->BarVa != NULL) ? 1U : 0U;
@@ -3779,6 +3794,7 @@ static VOID UkeWpssExecuteF2bShutdownPreLocked(
 }
 
 /* Steps 5..6 of F2B shutdown, executed with ctx->Lock held after the PIL SMC. */
+_IRQL_requires_(PASSIVE_LEVEL)
 static VOID UkeWpssExecuteF2bShutdownPostLocked(
     _Inout_ PUKE_WPSS_CTX Ctx,
     _Inout_ UKE_WPSS_F2B_SHUTDOWN_REPORT *Report
@@ -3798,7 +3814,7 @@ static VOID UkeWpssExecuteF2bShutdownPostLocked(
     }
 
     /* 5. Send AOSS load_state=off and withdraw the power votes. */
-    if (Ctx->PowerActive) {
+    if (Ctx->PowerActive || UkePowerHasVotes(&Ctx->PowerCtx)) {
         Report->PowerOffError = UkePowerWpssOff(&Ctx->PowerCtx);
         if (Report->PowerOffError != UKE_PWR_OK) {
             return;
@@ -4439,7 +4455,7 @@ static NTSTATUS UkeWpssEvtReleaseHardware(
     if (ctx->CeState.Initialized != 0U ||
         ctx->SmmuState.Initialized != 0U ||
         ctx->PilCtx.FirmwareRunning != 0U ||
-        ctx->PowerActive ||
+        ctx->PowerActive || UkePowerHasVotes(&ctx->PowerCtx) ||
         ctx->QmiCtx != NULL ||
         ctx->WmiCtx != NULL ||
         ctx->DpState != NULL ||
@@ -4493,6 +4509,10 @@ static NTSTATUS UkeWpssEvtReleaseHardware(
     UkeWpssWifiWriteDiag(L"WifiArbDisconnect", (ULONG)releaseStatus);
     if (releaseStatus != STATUS_SUCCESS) {
         dmaUnconfirmed = TRUE;
+    } else {
+        /* UnregisterClient has retired this session's outstanding votes. */
+        ctx->PowerActive = FALSE;
+        RtlZeroMemory(&ctx->PowerCtx, sizeof(ctx->PowerCtx));
     }
     UkeWpssFreeF2bMappingsAndDmaEx(ctx, dmaUnconfirmed);
     UkeWpssReleaseFirmware(&ctx->Firmware);
@@ -5102,6 +5122,21 @@ static NTSTATUS UkeWpssEvtDeviceAdd(
         return status;
     }
 
+    /* Enable Modern Standby S0Idle D3 (PoFx-managed). A symmetric display-on
+     * power reference keeps WPSS in D0 while the screen is on; releasing it on
+     * display-off allows Disconnected Standby to power-gate QCA6750 to D3. */
+    {
+        WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS idle;
+        WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&idle, IdleCannotWakeFromS0);
+        idle.DxState = PowerDeviceD3;
+        idle.IdleTimeoutType = SystemManagedIdleTimeoutWithHint;
+        idle.IdleTimeout = 5000U;
+        status = WdfDeviceAssignS0IdleSettings(device, &idle);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
     /* Passive-level sequential IOCTL queue (METHOD_BUFFERED) for Gate F1/F2/F3 diagnostics */
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchSequential);
     queueCfg.EvtIoDeviceControl = UkeWpssEvtIoDeviceControl;
@@ -5211,7 +5246,7 @@ NTSTATUS UkeWpssWifiBootStack(_In_ WDFDEVICE Device)
 
     {
         const UKE_WPSS_DIAG_DWORD fresh[] = {
-            { L"WifiDriverVer", 0x0200250AU },
+            { L"WifiDriverVer", 0x0200250CU },
             { L"WifiInstanceLo", (ULONG)ctx->Instance },
             { L"WifiInstanceHi", (ULONG)(ctx->Instance >> 32U) },
             { L"WifiD0Number", ctx->Life.D0 },
@@ -5610,6 +5645,16 @@ UINT32 UkeWpssWifiPollOnce(_In_ WDFDEVICE Device, _Out_ BOOLEAN *TxOutstanding)
     if (!UkeWpssStackReadyLocked(ctx) || UkeWpssWifiRuntimeBlocked(ctx)) {
         WdfWaitLockRelease(ctx->Lock);
         return 0U;
+    }
+
+    /* READY may precede HANDOVER by more than the boot grace interval.
+     * Reuse the passive WiFi poller without adding a periodic wake source. */
+    if (!ctx->PilCtx.HandoverDelivered && KeQueryInterruptTime() >= ctx->HandoverRetryAfter) {
+        UINT32 rc = UkePilPollHandover(&ctx->PilCtx);
+        if (rc != UKE_PIL_OK) {
+            ctx->HandoverRetryAfter = UkeWpssF2bDeadlineFromNowMs(1000U);
+            UkeWpssRecord(Device, UkeLogPil, ctx->PilCtx.PrevSlaveKernelVal, rc);
+        }
     }
 
     /* Bound one iteration: 16 WMI pumps are individually non-blocking, but a

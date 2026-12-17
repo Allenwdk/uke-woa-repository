@@ -84,7 +84,7 @@ extern "C" {
 #define UKE_PMIC_BATT_PROP_HEALTH           1U
 #define UKE_PMIC_BATT_PROP_PRESENT          2U
 #define UKE_PMIC_BATT_PROP_CHARGE_TYPE      3U      /* 1=None, 2=Trickle, 3=Fast, 4=Standard, 5=Adaptive */
-#define UKE_PMIC_BATT_PROP_CAPACITY         4U      /* 0..10000 (0.01% OEM UI SoC) */
+#define UKE_PMIC_BATT_PROP_CAPACITY         4U      /* 0..10000, whole-percent steps on Pad 7 */
 #define UKE_PMIC_BATT_PROP_SOH              5U      /* 0..100 (%) */
 #define UKE_PMIC_BATT_PROP_VOLTAGE_OCV      6U      /* uV */
 #define UKE_PMIC_BATT_PROP_VOLTAGE_NOW      7U      /* uV */
@@ -137,6 +137,7 @@ extern "C" {
 #define UKE_PMIC_XM_PROP_SHUTDOWN_DELAY     0x6EU   /* OEM ADSP shutdown-delay state */
 #define UKE_PMIC_XM_PROP_THERMAL_REMOVE     0x70U
 #define UKE_PMIC_XM_PROP_BATT_TEMP          0x73U   /* 0.1 C */
+#define UKE_PMIC_XM_PROP_FB_BLANK           0x74U   /* 0 = screen ON (unblank), 1 = screen OFF (blank) */
 #define UKE_PMIC_XM_PROP_FG1_FASTCHARGE     0xBBU   /* FFC high-voltage fast-charge active */
 #define UKE_PMIC_XM_PROP_FG1_RSOC           0xC2U   /* raw fuel-gauge RSOC (0.01%) */
 
@@ -205,13 +206,24 @@ extern "C" {
 #define UKE_PMIC_VALID_FULL         (1U << 9)
 #define UKE_PMIC_VALID_USB_ONLINE   (1U << 12)
 #define UKE_PMIC_VALID_OCV          (1U << 17)
+#define UKE_PMIC_VALID_SOC_DECIMAL  (1U << 29)
 #define UKE_PMIC_CORE_MASK          (UKE_PMIC_VALID_STATUS | UKE_PMIC_VALID_CAPACITY | \
     UKE_PMIC_VALID_VOLTAGE | UKE_PMIC_VALID_CURRENT | UKE_PMIC_VALID_TEMP | \
-    UKE_PMIC_VALID_DESIGN | UKE_PMIC_VALID_FULL | UKE_PMIC_VALID_USB_ONLINE | UKE_PMIC_VALID_OCV)
+    UKE_PMIC_VALID_DESIGN | UKE_PMIC_VALID_FULL | UKE_PMIC_VALID_USB_ONLINE | \
+    UKE_PMIC_VALID_OCV | UKE_PMIC_VALID_SOC_DECIMAL)
 
 #define UKE_PMIC_CAPACITY_GRACE_ROUNDS 3U
 #define UKE_PMIC_CAPACITY_GRACE_MS     15000U
 #define UKE_SOC_AGE_UNKNOWN            0xFFFFFFFFU
+
+#define UKE_PMIC_FG_KICK_ACTIVE_MS     10000U
+#define UKE_PMIC_FG_KICK_IDLE_MS       30000U
+#define UKE_PMIC_FG_KICK_LOW_SOC_PCT   10U
+
+uke_u32 UkePmicFgKickIntervalMs(uke_u32 displayOff, uke_u32 socPct);
+int UkePmicShouldKickFgMonitor(
+    uke_u32 usbOnline, uke_u32 usbValid, uke_u64 nowMs, uke_u64 lastKickMs,
+    uke_u32 displayOff, uke_u32 socPct);
 
 typedef struct _UKE_PMIC_PROBE_BACKOFF {
     uke_u64 ProbeAfterMs;
@@ -260,7 +272,7 @@ typedef struct _UKE_PMIC_BATT_DATA {
     uke_u32 Present;
     uke_u32 ChargeType;         /* 1=None, 2=Trickle, 3=Fast */
     uke_u32 SocPercent;         /* 0..100 exact OEM truncated UI SoC with 3200 mV guard */
-    uke_u32 SocCentiPct;        /* 0..10000 exact 0.01% OEM UI SoC */
+    uke_u32 SocCentiPct;        /* Raw BATT_PROP_CAPACITY in 0.01% units */
     uke_u32 LastNonZeroSoc;     /* cached >0% OEM UI SoC for shutdown-voltage guard */
     uke_u32 SohPercent;         /* 0..100% battery state of health */
     uke_u32 OcvMv;              /* open-circuit voltage mV */

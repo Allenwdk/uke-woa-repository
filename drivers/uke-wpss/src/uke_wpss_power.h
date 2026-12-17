@@ -83,6 +83,17 @@ extern "C" {
 #define UKE_PWR_ERR_QMP_TX_TIMEOUT      15U
 #define UKE_PWR_ERR_QMP_BAD_JSON        16U
 #define UKE_PWR_ERR_IPCC_NOT_MAPPED     17U
+#define UKE_PWR_ERR_BUSY                18U
+
+/* Bit positions match UKE_WPSS_F2B_POWER_REPORT. */
+#define UKE_PWR_ARC_XO                  (1U << 0)
+#define UKE_PWR_ARC_CX                  (1U << 1)
+#define UKE_PWR_ARC_MX                  (1U << 2)
+#define UKE_PWR_ARC_ALL                 (UKE_PWR_ARC_XO | UKE_PWR_ARC_CX | UKE_PWR_ARC_MX)
+#define UKE_PWR_VRM_SMPB3               (1U << 0)
+#define UKE_PWR_VRM_SMPB1               (1U << 1)
+#define UKE_PWR_VRM_SMPB2               (1U << 2)
+#define UKE_PWR_VRM_ALL                 (UKE_PWR_VRM_SMPB3 | UKE_PWR_VRM_SMPB1 | UKE_PWR_VRM_SMPB2)
 
 typedef struct _UKE_RSC_CMD {
     UINT32 Addr;
@@ -121,9 +132,6 @@ typedef struct _UKE_POWER_DIAG {
     UINT32 QmpUcoreCh;
     UINT32 QmpUcoreChAck;
     UINT32 CprEffectiveMv;
-    UINT32 VrmVotedMask;        /* bit0=smpb3, bit1=smpb1, bit2=smpb2 */
-    UINT32 ProxyVotedMask;      /* bit0=xo.lvl, bit1=cx.lvl, bit2=mx.lvl */
-    UINT32 QmpLoadStateOn;      /* 1 if load_state=on active */
 } UKE_POWER_DIAG;
 
 typedef struct _UKE_POWER_CTX {
@@ -159,10 +167,8 @@ typedef struct _UKE_POWER_CTX {
     UINT32                QmpMboxSize;
 
     /* Live vote tracking for safe unwind/handover/shutdown */
-    UINT32                Smpb1Voted;
-    UINT32                Smpb2Voted;
-    UINT32                Smpb3Voted;
-    UINT32                ProxyArcVoted;
+    UINT32                VrmVotedMask;
+    UINT32                ProxyVotedMask;
     UINT32                QmpLoadStateOn;
 
     void                 *ArbSession; /* Kernel-mode PUKE_ARB_CLIENT_SESSION */
@@ -216,7 +222,8 @@ UINT32 UkePowerRscSendAmcBatch(
     UINT32 cmdCount
 );
 
-/* Vote a single VRM rail ON or OFF with strict en-ordering */
+/* Synchronous arbiter transport. The host suite links the same RPMh
+ * aggregator as uke-soc-arb to exercise vote withdrawal and rollback. */
 UINT32 UkePowerRscVoteVrm(
     UKE_POWER_CTX *ctx,
     UINT32 vrmBaseAddr,
@@ -233,13 +240,12 @@ UINT32 UkePowerRscVoteArc(
     UINT32 hlvl
 );
 
-/* WCN6750 PMIC VRM sequences (smpb3=968mV, smpb1=1856mV, smpb2=1256mV mode=3) */
-UINT32 UkePowerVrmWcnOn(UKE_POWER_CTX *ctx);
-UINT32 UkePowerUnvoteSmpb3(UKE_POWER_CTX *ctx);
-UINT32 UkePowerVrmWcnOff(UKE_POWER_CTX *ctx);
+static inline int UkePowerHasVotes(const UKE_POWER_CTX *ctx)
+{
+    return ctx->ProxyVotedMask != 0U || ctx->VrmVotedMask != 0U || ctx->QmpLoadStateOn != 0U;
+}
 
-/* WPSS PIL proxy ARC sequences (xo.lvl, cx.lvl, mx.lvl) */
-UINT32 UkePowerProxyArcOn(UKE_POWER_CTX *ctx);
+/* Release PAS proxy votes at confirmed handover or during shutdown. */
 UINT32 UkePowerProxyArcOff(UKE_POWER_CTX *ctx);
 
 /* AOSS QMP channel open & 64-byte zero-padded JSON TX */
@@ -256,13 +262,6 @@ UINT32 UkePowerFormatCprJson(
 
 /* Send AOSS QMP wlan_pdc s3b.v CPR update (clamping to >= 950 mV) */
 UINT32 UkePowerQmpUpdateCpr(
-    UKE_POWER_CTX *ctx,
-    UINT32 fwCprMv,
-    UINT32 *outEffectiveMv
-);
-
-/* Post-QMI WLFW_CAP CPR handoff: send s3b.v QMP update (if fwCprMv!=0) and unvote smpb3 */
-UINT32 UkePowerApplyCprAndUnvoteSmpb3(
     UKE_POWER_CTX *ctx,
     UINT32 fwCprMv,
     UINT32 *outEffectiveMv

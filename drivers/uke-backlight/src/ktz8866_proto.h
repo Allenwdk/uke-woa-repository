@@ -67,3 +67,10 @@ int Ktz8866BuildSupportedLevels(uke_u8 *outBuf, uke_u32 bufCap, uke_u32 *outCoun
 void Ktz8866ComputeEnableReg08(uke_u8 curReg08, int enable, uke_u8 *outReg08);
 void Ktz8866ComputePowerReg09(uke_u8 curReg09, int enable, uke_u8 *outReg09);
 const KTZ8866_REG_VAL *Ktz8866GetUefiInitTable(uke_u32 *outCount);
+
+/* A dim, an unapplied Off request and a system sleep transition are not
+ * evidence that the panel can tolerate removing its bias supply. */
+static inline int Ktz8866MayGateBias(int enabled, int runtimeD3, uke_u32 applied, uke_u32 pending)
+{
+    return enabled && runtimeD3 && applied == KTZ8866_DISPLAY_OFF && pending == KTZ8866_DISPLAY_OFF;
+}

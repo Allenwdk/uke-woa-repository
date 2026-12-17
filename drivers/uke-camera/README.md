@@ -5,6 +5,20 @@
 **Role:** Dual camera AVStream (ks.sys) driver (Rear OV13B10 + Front OV08D10)  
 **Device IDs:** `ACPI\UKEC0001`
 
+## Standby and vote ownership
+
+Version 2.0.0.17 requires a running `uke-soc-arb` when capture starts.
+`StreamLock` serializes the two pins. The owning pin registers before the
+first hardware vote and unregisters after the worker and hardware stop,
+including rollback of an unsuccessful start. Unconfirmed DMA keeps the
+client in quarantine until device teardown.
+
+The arbiter serializes RPMh commands and shared QUP1 APCS votes across
+drivers. The camera driver never maps APPS RSC. It retains control of the
+camera-specific RCGs, CAMCC and local branch gates. The raw TCS simulator
+is compiled only in the host build. Validate both sensors, failed starts
+and suspend/resume on the target before relying on the new power path.
+
 ## Verification
 
 Host tests pass (1,505 assertions including pure-C RAW10->NV12 ISP and AE/AWB); PnP Class=Camera status 0 (2.0.0.4); live Windows 11 FrameServer / Media Foundation streaming verified at 29.93 fps for both Rear OV13B10 (1024x576 NV12, 297 ms startup) and Front OV08D10 (1600x1200 NV12, 328 ms startup) with seamless Rear/Front switching and zero timeouts.

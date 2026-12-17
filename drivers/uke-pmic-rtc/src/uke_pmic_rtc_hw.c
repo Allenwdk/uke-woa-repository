@@ -51,3 +51,52 @@ int UkePmicRtcIsEnabled(uke_u8 ctrlReg)
 {
     return ((ctrlReg & UKE_RTC_CTRL_ENABLE_BIT) != 0U) ? 1 : 0;
 }
+
+int UkePmicRtcComputeOffset(uke_i64 sysUtc100ns, uke_u32 rawSeconds, uke_i64 *outOffset100ns)
+{
+    if (outOffset100ns == 0 || sysUtc100ns < UKE_RTC_MIN_VALID_FILETIME ||
+        sysUtc100ns > UKE_RTC_MAX_VALID_FILETIME) {
+        return 0;
+    }
+
+    *outOffset100ns = sysUtc100ns - (uke_i64)rawSeconds * UKE_RTC_TICKS_PER_SEC;
+    return 1;
+}
+
+int UkePmicRtcComputeSyncTarget(
+    int offsetValid,
+    uke_i64 offset100ns,
+    uke_u32 anchorRawSec,
+    uke_u32 rawSeconds,
+    uke_i64 curSysUtc100ns,
+    uke_i64 *outTargetUtc100ns,
+    uke_i64 *outDeltaSec
+)
+{
+    uke_i64 rawTicks, target, seconds;
+    uke_u64 magnitude;
+
+    if (!offsetValid || outTargetUtc100ns == 0 || outDeltaSec == 0 ||
+        rawSeconds < anchorRawSec ||
+        (uke_u64)(rawSeconds - anchorRawSec) > UKE_RTC_MAX_ELAPSED_SEC) {
+        return 0;
+    }
+
+    /* Bound the registry value before adding. Even UINT32_MAX seconds fit. */
+    rawTicks = (uke_i64)rawSeconds * UKE_RTC_TICKS_PER_SEC;
+    if (offset100ns < UKE_RTC_MIN_VALID_FILETIME - rawTicks ||
+        offset100ns > UKE_RTC_MAX_VALID_FILETIME - rawTicks) {
+        return 0;
+    }
+    target = offset100ns + rawTicks;
+
+    /* The current Windows time can be invalid. Divide before restoring the
+     * sign so even the distance from INT64_MIN is representable. */
+    magnitude = target >= curSysUtc100ns
+        ? (uke_u64)target - (uke_u64)curSysUtc100ns
+        : (uke_u64)curSysUtc100ns - (uke_u64)target;
+    seconds = (uke_i64)(magnitude / (uke_u64)UKE_RTC_TICKS_PER_SEC);
+    *outTargetUtc100ns = target;
+    *outDeltaSec = target >= curSysUtc100ns ? seconds : -seconds;
+    return magnitude >= (uke_u64)UKE_RTC_SYNC_THRESHOLD_100NS;
+}

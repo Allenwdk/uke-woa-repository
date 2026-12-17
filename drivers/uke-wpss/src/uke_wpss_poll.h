@@ -18,13 +18,15 @@ static inline unsigned int UkeWpssIpccRoute(unsigned int id, int lpassArmed)
 }
 
 /* 100 ns units. DP has no MSI; even the deepest idle tier remains timed. */
-#define UKE_WPSS_POLL_IMMEDIATE 2000U
-#define UKE_WPSS_POLL_ACTIVE    15000U
+#define UKE_WPSS_POLL_IMMEDIATE    2000U
+#define UKE_WPSS_POLL_ACTIVE       15000U
+#define UKE_WPSS_POLL_DISPLAY_OFF  20000000U /* 2000 ms coalescable DRIPS fallback */
 
-static inline unsigned int UkeWpssPollDelay(unsigned int *empty,
-                                          int connected, int work,
-                                          int activity, int outstanding,
-                                          int disconnectedRetry)
+static inline unsigned int UkeWpssPollDelayEx(unsigned int *empty,
+                                              int connected, int work,
+                                              int activity, int outstanding,
+                                              int disconnectedRetry,
+                                              int displayOff)
 {
     if (work || activity || outstanding || !connected) {
         *empty = 0U;
@@ -47,5 +49,14 @@ static inline unsigned int UkeWpssPollDelay(unsigned int *empty,
     if (*empty < 24U) {
         return 100000U;
     }
-    return 200000U;
+    return displayOff ? UKE_WPSS_POLL_DISPLAY_OFF : 200000U;
+}
+
+static inline unsigned int UkeWpssPollDelay(unsigned int *empty,
+                                          int connected, int work,
+                                          int activity, int outstanding,
+                                          int disconnectedRetry)
+{
+    return UkeWpssPollDelayEx(empty, connected, work, activity, outstanding,
+                              disconnectedRetry, 0);
 }

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Build, test, verify, and package uke_wpss.sys for ARM64 WinPE/WoA."""
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import os
@@ -549,6 +550,9 @@ def check_baseline_bss_semantics() -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-catalog", action="store_true", help="Check signability without generating a catalog")
+    args = parser.parse_args()
     check_no_readme()
     check_ro_boundaries()
     check_lock_status_semantics()
@@ -584,6 +588,8 @@ def main() -> None:
             "/nologo", "/std:c11", "/O2", "/W4", "/WX",
             *[str(ROOT / "src" / s) for s in portable_sources],
             str(ROOT / "src/uke_wpss_host_test.c"),
+            str(ROOT / "tests/uke_wpss_power_test.c"),
+            str(ROOT.parent / "common/tier1_proto/uke_rpmh_agg.c"),
             f"/Fo:{OUT_X64}/",
             f"/Fe:{host_exe}",
         ],
@@ -726,18 +732,22 @@ def main() -> None:
     infverif_out = run_step([infverif_exe, "/v", "/w", str(pkg_inf)], cwd=OUT_PKG, env=os.environ.copy(), log_path=OUT_PKG / "infverif.log")
     if "valid" not in infverif_out.lower():
         raise RuntimeError(f"infverif did not report VALID:\n{infverif_out}")
-    inf2cat_out = run_step([inf2cat_exe, f"/driver:{OUT_PKG}", "/os:10_VB_ARM64"], cwd=OUT_PKG, env=os.environ.copy(), log_path=OUT_PKG / "inf2cat.log")
+    catalog_args = ["/nocat"] if args.no_catalog else []
+    inf2cat_out = run_step([inf2cat_exe, f"/driver:{OUT_PKG}", "/os:10_VB_ARM64", *catalog_args],
+                           cwd=OUT_PKG, env=os.environ.copy(), log_path=OUT_PKG / "inf2cat.log")
     if "signability test complete" not in inf2cat_out.lower() or "errors:\nnone" not in inf2cat_out.lower().replace("\r\n", "\n"):
         raise RuntimeError(f"Inf2Cat reported errors:\n{inf2cat_out}")
     if "warnings:\nnone" not in inf2cat_out.lower().replace("\r\n", "\n"):
         raise RuntimeError(f"Inf2Cat reported warnings:\n{inf2cat_out}")
 
     pkg_cat = OUT_PKG / "uke_wpss.cat"
-    if not pkg_cat.exists():
+    if not args.no_catalog and not pkg_cat.exists():
         raise RuntimeError("uke_wpss.cat was not generated")
 
+    extensions = ("sys", "inf") if args.no_catalog else ("sys", "inf", "cat")
     manifest = {
         "driver": "uke_wpss",
+        "catalog_generated": not args.no_catalog,
         "hardware_id": "ACPI\\UKEW6750",
         "kmdf_version": KMDF_VER,
         "prepare_hardware_no_smc_check": "PASS",
@@ -755,11 +765,11 @@ def main() -> None:
                 "size": (OUT_PKG / f"uke_wpss.{ext}").stat().st_size,
                 "sha256": sha256_file(OUT_PKG / f"uke_wpss.{ext}"),
             }
-            for ext in ("sys", "inf", "cat")
+            for ext in extensions
         },
     }
     (OUT / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    for ext in ("sys", "inf", "cat"):
+    for ext in extensions:
         a = manifest["artifacts"][ext]
         print(f"uke_wpss.{ext}: {a['size']} B, sha256={a['sha256']}")
     check_no_readme()
