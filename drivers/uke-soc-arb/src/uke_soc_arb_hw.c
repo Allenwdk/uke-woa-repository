@@ -478,6 +478,7 @@ UKE_STATUS UkeArbBuildSleepVotes(const UKE_RPMH_AGG *agg, const uke_u32 levels[3
     for (uke_u32 i = 0U; i < UKE_RPMH_MAX_ARC_RAILS; ++i) {
         const UKE_RPMH_ARC_STATE *arc = &agg->Arc[i];
         uke_u32 target = i < 3U ? levels[i] : 0U;
+        uke_u16 targetVlvl = 0U;
         uke_u32 hlvl = 0U;
         if (!arc->HwVlvl) {
             continue;
@@ -487,10 +488,14 @@ UKE_STATUS UkeArbBuildSleepVotes(const UKE_RPMH_AGG *agg, const uke_u32 levels[3
             arc->AuxVlvlLut[arc->HwHlvl] < arc->HwVlvl) {
             return UKE_STATUS_NOT_READY;
         }
-        while (hlvl < arc->HwHlvl && arc->AuxVlvlLut[hlvl] < target) {
+        if (target > 0xFFFFU) {
+            return UKE_STATUS_OUT_OF_RANGE;
+        }
+        targetVlvl = (uke_u16)target;
+        while (hlvl < arc->HwHlvl && arc->AuxVlvlLut[hlvl] < targetVlvl) {
             ++hlvl;
         }
-        if (arc->AuxVlvlLut[hlvl] < target) {
+        if (arc->AuxVlvlLut[hlvl] < targetVlvl) {
             return UKE_STATUS_OUT_OF_RANGE;
         }
         votes->Sleep[count].Addr = votes->Wake[count].Addr = arc->CmdDbAddr;

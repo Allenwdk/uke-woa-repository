@@ -2629,6 +2629,7 @@ static NTSTATUS UkePpmDispatchCreateClose(
     return STATUS_SUCCESS;
 }
 
+_Dispatch_type_(IRP_MJ_DEVICE_CONTROL)
 static DRIVER_DISPATCH UkePpmDispatchDeviceControl;
 static NTSTATUS UkePpmDispatchDeviceControl(
     _In_ PDEVICE_OBJECT DeviceObject,

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-17T20:26:47",
+  "generated_at": "2026-12-17T21:04:47",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 427,
@@ -1311,8 +1311,8 @@
     },
     {
       "path": "drivers/uke-ppm-pep/src/uke_ppm_pep.c",
-      "size": 119458,
-      "sha256": "7f19036748f71525feb18cdaa41db1a8928a9d5f1a92b164f3fad09864331866"
+      "size": 119497,
+      "sha256": "cf464f19064961f9851c7ae3ad3160fec7e82479e02c7619a7d222b124dd8fe6"
     },
     {
       "path": "drivers/uke-ppm-pep/src/uke_ppm_probe_if.h",
@@ -1556,8 +1556,8 @@
     },
     {
       "path": "drivers/uke-soc-arb/src/uke_soc_arb_hw.c",
-      "size": 22532,
-      "sha256": "936b232b823d73a8b90d1611baa9798ad0b15118b884fc6f828d7a9053f0cdf9"
+      "size": 22697,
+      "sha256": "483be8624207d41e45b45b9c72a477975b3a9def7b40b5eca3f2369c5bcb7cf8"
     },
     {
       "path": "drivers/uke-soc-arb/src/uke_soc_arb_hw.h",
