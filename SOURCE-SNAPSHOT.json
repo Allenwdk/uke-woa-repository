@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-17T05:59:44",
+  "generated_at": "2026-12-17T16:14:01",
   "woa_root": "redacted-local-workspace",
   "repo_root": "redacted-local-workspace",
   "file_count": 426,
@@ -1246,8 +1246,8 @@
     },
     {
       "path": "drivers/uke-pmic-rtc/README.md",
-      "size": 1022,
-      "sha256": "7288867b7ae7cc97d13c584e644f88b640cdc86e41f6765dc3c63add7abcb5ef"
+      "size": 4508,
+      "sha256": "bb5c91404c00d3cf12584274543ca494d7f171dbff6750c900bef6af4083e35f"
     },
     {
       "path": "drivers/uke-pmic-rtc/build.py",
@@ -1256,28 +1256,28 @@
     },
     {
       "path": "drivers/uke-pmic-rtc/src/uke_pmic_rtc.c",
-      "size": 14229,
-      "sha256": "c0f0b6896fca9262034f8539bab609b0b0ff8aa1842e5e130fd1596ed52cf320"
+      "size": 23509,
+      "sha256": "a2ffe4f32dd31d8e58da4c2dcebb09771816ec8e696b62e09ed45cd740f3b73c"
     },
     {
       "path": "drivers/uke-pmic-rtc/src/uke_pmic_rtc_hw.c",
-      "size": 1263,
-      "sha256": "9ee1e813a01f3d07130531250724f522ba38f5f9fa464618dad851af40948478"
+      "size": 2948,
+      "sha256": "6ec8d357f007b16d37ac851765cd12a55f29bffc1ed6d0f3e271d284fcb69c93"
     },
     {
       "path": "drivers/uke-pmic-rtc/src/uke_pmic_rtc_hw.h",
-      "size": 2545,
-      "sha256": "d0642a5fc0a1421b7c50c94e9dc6bae1fec4909fdbc814ccdac4d8428c72ffc5"
+      "size": 3296,
+      "sha256": "49e4b761e07c0f073ab854481f1a308722f505d521f94ab938e179d726591f0f"
     },
     {
       "path": "drivers/uke-pmic-rtc/tests/uke_pmic_rtc_host_test.c",
-      "size": 2783,
-      "sha256": "4b457701194b41127de0400f80cc1414ec0ab49758ab78752c29f41ce5ab2ee0"
+      "size": 7987,
+      "sha256": "7b0a32f77d00204b2e784651120669bf43edfa84312dfac856538116b1f32979"
     },
     {
       "path": "drivers/uke-pmic-rtc/uke_pmic_rtc.inf",
       "size": 1472,
-      "sha256": "9ad7fd7250a5f479e12fdbcb28fb60a63d23cf78d1a340b2486571c664c850f0"
+      "sha256": "41a285a066e9b46c456a3731d9b4d4d6444454fac070620dd8f5594c6e93c221"
     },
     {
       "path": "drivers/uke-ppm-pep/Install-UkePpmPep.ps1",
