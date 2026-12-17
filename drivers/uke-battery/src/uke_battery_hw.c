@@ -131,20 +131,82 @@ uke_u32 UkeBattOcvToSocPercent(uke_u32 ocvMv)
     return 100U;
 }
 
+uke_u32 UkeBattComposeFineSocCentiPct(
+    uke_u32 socPct,
+    int hasSocDecimal,
+    uke_u32 socDecimal,
+    int hasPrevFine,
+    uke_u32 prevFineCentiPct,
+    uke_u32 powerState
+)
+{
+    uke_u32 candidate, prevPct, prevDec;
+
+    if (socPct == 0U) {
+        return 0U;
+    }
+    if (socPct >= 100U) {
+        return 10000U;
+    }
+    if (!hasSocDecimal || socDecimal > 99U) {
+        return socPct * 100U;
+    }
+    candidate = socPct * 100U + socDecimal;
+    if (!hasPrevFine || prevFineCentiPct == 0U || prevFineCentiPct >= 10000U) {
+        return candidate;
+    }
+
+    /* Separate GLINK replies can straddle a whole-percent transition. Hold
+     * a premature decimal wrap or use the nearest edge of the new percent. */
+    prevPct = prevFineCentiPct / 100U;
+    prevDec = prevFineCentiPct % 100U;
+    if ((powerState & UKE_BATT_CHARGING) != 0U) {
+        if (socPct == prevPct && candidate + 25U < prevFineCentiPct) {
+            return prevFineCentiPct;
+        }
+        if (socPct == prevPct + 1U && prevDec >= 75U && socDecimal >= 75U) {
+            return socPct * 100U;
+        }
+    } else if ((powerState & UKE_BATT_DISCHARGING) != 0U) {
+        if (socPct == prevPct && candidate > prevFineCentiPct + 25U) {
+            return prevFineCentiPct;
+        }
+        if (socPct + 1U == prevPct && prevDec <= 25U && socDecimal <= 25U) {
+            return socPct * 100U + 99U;
+        }
+    }
+    return candidate;
+}
+
 uke_u32 UkeBattCapacityMwh(uke_u32 fullMwh, uke_u32 socCentiPct)
 {
-    uke_u32 clampedSoc = (socCentiPct > 10000U) ? 10000U : socCentiPct;
-    /* Round up at the mWh boundary so Windows' percentage truncation cannot
-     * turn an exact gauge percentage into the preceding whole percent. */
-    return (uke_u32)((((uke_u64)fullMwh * clampedSoc) + 9999ULL) / 10000ULL);
+    uke_u32 capacity;
+
+    if (socCentiPct >= 10000U) {
+        return fullMwh;
+    }
+    /* Rounding up already guarantees ceil(fullMwh * pct / 100). Stay below
+     * the next percent's first mWh so Windows truncates to exactly pct. */
+    capacity = (uke_u32)(((uke_u64)fullMwh * socCentiPct + 9999ULL) / 10000ULL);
+    if (fullMwh >= 100U) {
+        uke_u32 nextPct = socCentiPct / 100U + 1U;
+        uke_u32 maxCapForPct = (uke_u32)(((uke_u64)fullMwh * nextPct + 99ULL) / 100ULL) - 1U;
+        if (capacity > maxCapForPct) {
+            return maxCapForPct;
+        }
+    }
+    return capacity;
+}
+
+uke_u32 UkeBattReportingGranularityMwhEx(uke_u32 fullMwh, int fineCentiPctActive)
+{
+    uke_u32 steps = fineCentiPctActive ? 10000U : 100U;
+    return fullMwh < steps ? 1U : 1U + (fullMwh - 1U) / steps;
 }
 
 uke_u32 UkeBattReportingGranularityMwh(uke_u32 fullMwh)
 {
-    /* CapacityMwh tracks whole-percent UI SOC steps; report the true 1% LSB
-     * granularity so Windows Modern Standby battery budgets do not mistake a
-     * single 1% boundary crossing right after sleep entry for a huge drain. */
-    return fullMwh >= 100U ? (fullMwh + 99U) / 100U : 1U;
+    return UkeBattReportingGranularityMwhEx(fullMwh, 0);
 }
 
 uke_u32 UkeBattSelectPollIntervalMs(uke_u32 displayOff, uke_u32 socPct)
@@ -260,15 +322,16 @@ uke_u32 UkeBattLearnedCapacityMwh(uke_u32 learnedMwh, uke_u32 reportedMah)
     return difference >= (learnedMwh + 99U) / 100U ? reportedMwh : learnedMwh;
 }
 
+uke_u32 UkeBattNextTag(uke_u32 tag)
+{
+    ++tag;
+    return tag == 0U ? 1U : tag;
+}
+
 uke_u32 UkeBattTagForCapacity(
     uke_u32 tag, uke_u32 oldFull, uke_u32 oldDesign, uke_u32 full, uke_u32 design)
 {
-    if (full != oldFull || design != oldDesign) {
-        if (++tag == 0U) {
-            tag = 1U;
-        }
-    }
-    return tag;
+    return full != oldFull || design != oldDesign ? UkeBattNextTag(tag) : tag;
 }
 
 int UkeBattStatusOutsideLimits(

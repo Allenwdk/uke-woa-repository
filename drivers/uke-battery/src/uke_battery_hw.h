@@ -176,7 +176,16 @@ int UkeBclDecodeIbatMa(
 );
 uke_u32 UkeBattEstimateOcvMv(uke_u32 vbatMv, uke_i32 ibatMa);
 uke_u32 UkeBattOcvToSocPercent(uke_u32 ocvMv);
+uke_u32 UkeBattComposeFineSocCentiPct(
+    uke_u32 socPct,
+    int hasSocDecimal,
+    uke_u32 socDecimal,
+    int hasPrevFine,
+    uke_u32 prevFineCentiPct,
+    uke_u32 powerState
+);
 uke_u32 UkeBattCapacityMwh(uke_u32 fullMwh, uke_u32 socCentiPct);
+uke_u32 UkeBattReportingGranularityMwhEx(uke_u32 fullMwh, int fineCentiPctActive);
 uke_u32 UkeBattReportingGranularityMwh(uke_u32 fullMwh);
 uke_u32 UkeBattSelectPollIntervalMs(uke_u32 displayOff, uke_u32 socPct);
 uke_u32 UkeBattSelectPublishedCapacity(int hasValidSource, uke_u32 capacityMwh);
@@ -211,6 +220,7 @@ void UkeBattFilterUpdateElapsed(
     uke_i32 *outRateMw
 );
 uke_u32 UkeBattLearnedCapacityMwh(uke_u32 learnedMwh, uke_u32 reportedMah);
+uke_u32 UkeBattNextTag(uke_u32 tag);
 uke_u32 UkeBattTagForCapacity(
     uke_u32 tag, uke_u32 oldFull, uke_u32 oldDesign, uke_u32 full, uke_u32 design);
 int UkeBattStatusOutsideLimits(

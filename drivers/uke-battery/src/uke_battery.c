@@ -32,6 +32,7 @@ static const GUID kConsoleDisplayState = {
 typedef struct _UKE_BATT_SNAPSHOT {
     UKE_BATTERY_DIAG Diag;
     UKE_SOC_SOURCE SocSource;
+    BOOLEAN GlinkBacked;
     ULONGLONG LastFreshCapacityMs;
     ULONG FullMwh;
     ULONG DesignMwh;
@@ -88,6 +89,8 @@ typedef struct _UKE_BATT_CTX {
     UKE_BATT_FILTER_STATE  FilterState;
     UKE_BATT_COULOMB_STATE CoulombState;
     ULONG                  ReportedSocCentiPct;
+    BOOLEAN                HasPrevFineSoc;
+    BOOLEAN                FineCapacityActive;
     UKE_BATTERY_DIAG       Diag;
 
     /* Stage 5 PMIC GLINK (PMIC_RTR_ADSP_APPS) client & fast-charge handshake state */
@@ -162,7 +165,6 @@ typedef struct _UKE_BATT_CTX {
     uke_u32                LastPubFastchgMode;
     uke_u32                LastPubPdVerified;
     uke_u32                LastPubSocPct;
-    uke_u32                LastPubSocDecimal;
     uke_u32                LastPubAdapterWatts;
     uke_u32                LastPubLimitPaused;
     UKE_PMIC_BATT_DATA     PmicData;
@@ -258,8 +260,11 @@ static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx, _In_ BOOLEAN F
         { L"PollCount",          Ctx->Diag.PollCount },
         { L"SocPercent",         snapshot.Diag.SocPercent },
         { L"SocCentiPct",        Ctx->ReportedSocCentiPct },
+        { L"FineCapacityActive", Ctx->FineCapacityActive ? 1U : 0U },
+        { L"PmicValidMask",      Ctx->PmicData.ValidMask },
         { L"PmicSocPct",         Ctx->PmicData.SocPercent },
         { L"PmicSocCentiPct",    Ctx->PmicData.SocCentiPct },
+        { L"PmicSocDecimal",     Ctx->PmicData.SocDecimal },
         { L"FullCapacityMwh",    Ctx->LearnedFullMwh != 0U ? Ctx->LearnedFullMwh : UKE_BATT_FULL_CAP_MWH },
         { L"BatteryTag",         Ctx->BatteryTag },
         { L"CapacityMwh",        capacity },
@@ -289,7 +294,6 @@ static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx, _In_ BOOLEAN F
         { L"ChgrSts1",         Ctx->Diag.ChgrSts1 },
         { L"UsbPresent",       Ctx->Diag.UsbPresent },
         { L"PmicGlinkOk",        Ctx->PmicGlinkOk ? 1U : 0U },
-        { L"PmicValidMask",      Ctx->PmicData.ValidMask },
         { L"PmicNotifyEnabled",  Ctx->PmicNotifyEnabled ? 1U : 0U },
         { L"PanNotifyEnabled",   Ctx->PanNotifyEnabled ? 1U : 0U },
         { L"PanRxCount",         Ctx->PanRxCount },
@@ -320,7 +324,6 @@ static VOID UkeBattPublishTelemetry(_In_ const UKE_BATT_CTX *Ctx, _In_ BOOLEAN F
         { L"UcsiPartnerSvid1",   Ctx->UcsiPartnerSvid1 },
         { L"UcsiNotifyCount",    Ctx->UcsiNotifyCount },
         { L"UcsiErrors",         Ctx->UcsiErrors },
-        { L"PmicSocDecimal",     Ctx->PmicData.SocDecimal },
         { L"PmicSocDecimalRate", Ctx->PmicData.SocDecimalRate },
         { L"PmicShutdownDelay",  Ctx->PmicData.ShutdownDelay },
         { L"PmicCcOrientation",  Ctx->PmicData.CcOrientation },
@@ -622,6 +625,8 @@ static VOID UkeBattResetGlink(_Inout_ UKE_BATT_CTX *Ctx)
     UkePmicAdvanceGlinkGen(&Ctx->SocCache);
     RtlZeroMemory(&Ctx->CoreData, sizeof(Ctx->CoreData));
     RtlZeroMemory(&Ctx->PmicData, sizeof(Ctx->PmicData));
+    Ctx->HasPrevFineSoc = FALSE;
+    Ctx->FineCapacityActive = FALSE;
     Ctx->LastFgKickMs = 0ULL;
     Ctx->LastAppliedFbBlank = 0xFFFFFFFFU;
     if (Ctx->SocSource != UKE_SOC_SPMI_FALLBACK) {
@@ -1097,6 +1102,7 @@ static VOID UkeBattUpdateCapacityInfoLocked(_Inout_ UKE_BATT_CTX *Ctx)
     uke_u32 previousFull = UkeBattGetEffectiveFullMwh(Ctx);
     uke_u32 previousDesign = UkeBattGetEffectiveDesignMwh(Ctx);
     const UKE_PMIC_BATT_DATA *sample = &Ctx->PmicData;
+    ULONG tag;
 
     if ((sample->ValidMask & UKE_PMIC_VALID_FULL) != 0U) {
         Ctx->LearnedFullMwh = UkeBattLearnedCapacityMwh(Ctx->LearnedFullMwh, sample->FullMah);
@@ -1104,10 +1110,17 @@ static VOID UkeBattUpdateCapacityInfoLocked(_Inout_ UKE_BATT_CTX *Ctx)
     if ((sample->ValidMask & UKE_PMIC_VALID_DESIGN) != 0U) {
         Ctx->LearnedDesignMwh = UkeBattLearnedCapacityMwh(Ctx->LearnedDesignMwh, sample->DesignMah);
     }
-    ULONG tag = UkeBattTagForCapacity(Ctx->BatteryTag, previousFull, previousDesign,
-        UkeBattGetEffectiveFullMwh(Ctx), UkeBattGetEffectiveDesignMwh(Ctx));
+    /* Granularity is static tag data. Promote the initial SPMI tag once,
+     * together with any learned capacity change, even at 0% or 100%.
+     * A missed decimal or a resume does not change the gauge capability. */
+    if (!Ctx->Snapshot.GlinkBacked && (sample->ValidMask & UKE_PMIC_VALID_CAPACITY) != 0U) {
+        Ctx->Snapshot.GlinkBacked = TRUE;
+        tag = UkeBattNextTag(Ctx->BatteryTag);
+    } else {
+        tag = UkeBattTagForCapacity(Ctx->BatteryTag, previousFull, previousDesign,
+            UkeBattGetEffectiveFullMwh(Ctx), UkeBattGetEffectiveDesignMwh(Ctx));
+    }
     if (tag != Ctx->BatteryTag) {
-        /* The battery class caches static capacity information under this tag. */
         Ctx->BatteryTag = tag;
         Ctx->NotifyActive = FALSE;
         Ctx->NotifyPending = FALSE;
@@ -1330,6 +1343,7 @@ static VOID UkeBattPollCore(_Inout_ UKE_BATT_CTX *Ctx, _Out_ UKE_PMIC_BATT_DATA 
 {
     static const struct { ULONG Op; ULONG Prop; } props[] = {
         { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_CAPACITY },
+        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_SOC_DECIMAL },
         { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_STATUS },
         { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_VOLTAGE_NOW },
         { UKE_PMIC_OP_BATTERY_GET, UKE_PMIC_BATT_PROP_VOLTAGE_OCV },
@@ -1349,6 +1363,8 @@ static VOID UkeBattPollCore(_Inout_ UKE_BATT_CTX *Ctx, _Out_ UKE_PMIC_BATT_DATA 
     BOOLEAN probeOnly = !Ctx->PmicGlinkOk &&
         Ctx->SocCache.CapacityMissStreak > UKE_PMIC_CAPACITY_GRACE_ROUNDS;
 
+    /* Every validity bit, including SOC_DECIMAL, belongs to this round. */
+    RtlZeroMemory(Sample, sizeof(*Sample));
     Ctx->CoreRefreshPending = FALSE;
     Ctx->LastCoreStartMs = start;
     if (Ctx->AdspDevObj != NULL && KeReadStateEvent(&Ctx->AdspRemoveEvent) != 0) {
@@ -1411,6 +1427,7 @@ static VOID UkeBattMergeCore(_Inout_ UKE_BATT_CTX *Ctx)
     data->Status = core->Status;
     data->SocPercent = core->SocPercent;
     data->SocCentiPct = core->SocCentiPct;
+    data->SocDecimal = core->SocDecimal;
     data->LastNonZeroSoc = core->LastNonZeroSoc;
     data->OcvMv = core->OcvMv;
     data->VoltageMv = core->VoltageMv;
@@ -1493,7 +1510,6 @@ static VOID UkeBattPollExtended(_Inout_ UKE_BATT_CTX *Ctx)
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_PD_VERIFED },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_FG1_FASTCHARGE },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_FG1_RSOC },
-        { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_SOC_DECIMAL },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_SOC_DECIMAL_RATE },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_SHUTDOWN_DELAY },
         { UKE_PMIC_OP_XM_GET,      UKE_PMIC_XM_PROP_CC_ORIENTATION },
@@ -1691,6 +1707,52 @@ static VOID UkeBattMaintainGlink(_Inout_ UKE_BATT_CTX *Ctx)
     }
 }
 
+static VOID UkeBattApplyCoreStatus(_Inout_ UKE_BATT_CTX *Ctx, _In_ const UKE_PMIC_BATT_DATA *Core)
+{
+    if ((Core->ValidMask & UKE_PMIC_VALID_OCV) != 0U) {
+        Ctx->Diag.OcvMv = Core->OcvMv;
+    }
+    if ((Core->ValidMask & UKE_PMIC_VALID_VOLTAGE) != 0U) {
+        Ctx->Diag.VbatMv = Core->VoltageMv;
+    }
+    if ((Core->ValidMask & UKE_PMIC_VALID_CAPACITY) != 0U) {
+        Ctx->Diag.SocPercent = Core->SocPercent;
+    }
+    if ((Core->ValidMask & (UKE_PMIC_VALID_STATUS | UKE_PMIC_VALID_CURRENT | UKE_PMIC_VALID_USB_ONLINE)) != 0U) {
+        ULONG power = Ctx->Diag.UsbPresent != 0U ? UKE_BATT_POWER_ON_LINE : 0U;
+        const ULONG status = Core->Status;
+        if ((Core->ValidMask & UKE_PMIC_VALID_USB_ONLINE) == 0U && status == 1U) {
+            power |= UKE_BATT_POWER_ON_LINE;
+        }
+        if (power == 0U || status == 2U || Core->CurrentMa < -50) {
+            power |= UKE_BATT_DISCHARGING;
+        } else if ((status == 1U || Core->CurrentMa > 20) && Ctx->Diag.SocPercent < 100U) {
+            power |= UKE_BATT_CHARGING;
+        }
+        Ctx->Diag.PowerState = power;
+    }
+    if ((Core->ValidMask & UKE_PMIC_VALID_CURRENT) != 0U && Ctx->Diag.VbatMv != BATTERY_UNKNOWN_VOLTAGE) {
+        Ctx->Diag.RateMw = (uke_i32)(((uke_i64)Core->CurrentMa * Ctx->Diag.VbatMv) / 1000LL);
+    }
+    Ctx->Diag.PowerState &= ~UKE_BATT_CRITICAL;
+    if ((Ctx->Diag.PowerState & UKE_BATT_DISCHARGING) != 0U &&
+        Ctx->SocSource != UKE_SOC_NONE && Ctx->Diag.SocPercent <= 5U) {
+        Ctx->Diag.PowerState |= UKE_BATT_CRITICAL;
+    }
+
+    if (Ctx->SocSource == UKE_SOC_GLINK_FRESH || Ctx->SocSource == UKE_SOC_GLINK_CACHED) {
+        int hasDecimal = (Core->ValidMask & UKE_PMIC_VALID_SOC_DECIMAL) != 0U;
+
+        /* Only the integer can come from cache. A whole-percent fallback
+         * must not look like a decimal wrap when the next read succeeds. */
+        Ctx->ReportedSocCentiPct = UkeBattComposeFineSocCentiPct(
+            Ctx->Diag.SocPercent, hasDecimal, Core->SocDecimal,
+            Ctx->HasPrevFineSoc && Ctx->FineCapacityActive, Ctx->ReportedSocCentiPct, Ctx->Diag.PowerState);
+        Ctx->HasPrevFineSoc = TRUE;
+        Ctx->FineCapacityActive = hasDecimal && Ctx->Diag.SocPercent > 0U && Ctx->Diag.SocPercent < 100U;
+    }
+}
+
 static VOID UkeBattReadBcl(_Inout_ UKE_BATT_CTX *Ctx, _In_ const UKE_PMIC_BATT_DATA *Core)
 {
     uke_u8 vbatBuf[2] = { 0U, 0U };
@@ -1794,10 +1856,7 @@ static VOID UkeBattReadBcl(_Inout_ UKE_BATT_CTX *Ctx, _In_ const UKE_PMIC_BATT_D
         Ctx->Diag.UsbPresent = hwValid != 0U ? hwUsbPresent : (ibatMa < -UKE_BATT_CHG_THRESHOLD_MA);
         canCharge = hwValid != 0U ? hwUsbPresent != 0U :
             bclCurrentValid && bclIbatMa < -UKE_BATT_CHG_THRESHOLD_MA;
-        if (Ctx->SocSource == UKE_SOC_GLINK_FRESH) {
-            UkeBattCoulombAnchor(&Ctx->CoulombState, Core->SocCentiPct, now,
-                                 bclIbatMa, bclCurrentValid, canCharge);
-        } else if (Ctx->CoulombState.Anchored) {
+        if (Ctx->SocSource != UKE_SOC_GLINK_FRESH && Ctx->CoulombState.Anchored) {
             ULONG fullMah = Ctx->LearnedFullMwh != 0U ?
                 (Ctx->LearnedFullMwh * 1000U + UKE_BATT_NOMINAL_MV / 2U) / UKE_BATT_NOMINAL_MV :
                 UKE_BATT_FALLBACK_FULL_MAH;
@@ -1808,7 +1867,6 @@ static VOID UkeBattReadBcl(_Inout_ UKE_BATT_CTX *Ctx, _In_ const UKE_PMIC_BATT_D
         Ctx->Diag.IbatMa = ibatMa;
         Ctx->Diag.OcvMv = 0U;
         Ctx->Diag.SocPercent = 0U;
-        Ctx->ReportedSocCentiPct = 0U;
         Ctx->Diag.PowerState = Ctx->Diag.UsbPresent != 0U ? UKE_BATT_POWER_ON_LINE : UKE_BATT_DISCHARGING;
         Ctx->Diag.RateMw = BATTERY_UNKNOWN_RATE;
         if (vbatMv != 0U && Ctx->SocSource == UKE_SOC_NONE) {
@@ -1830,6 +1888,9 @@ static VOID UkeBattReadBcl(_Inout_ UKE_BATT_CTX *Ctx, _In_ const UKE_PMIC_BATT_D
             }
         }
         if (Ctx->SocSource == UKE_SOC_NONE) {
+            Ctx->HasPrevFineSoc = FALSE;
+            Ctx->FineCapacityActive = FALSE;
+            Ctx->ReportedSocCentiPct = 0U;
             if (Ctx->CoulombState.Anchored &&
                 now - Ctx->CoulombState.LastValidMs <= UKE_PMIC_CAPACITY_GRACE_MS) {
                 Ctx->ReportedSocCentiPct = chargeSoc;
@@ -1852,49 +1913,24 @@ static VOID UkeBattReadBcl(_Inout_ UKE_BATT_CTX *Ctx, _In_ const UKE_PMIC_BATT_D
         } else if (vbatMv != 0U && Ctx->Diag.RateMw == (uke_i32)BATTERY_UNKNOWN_RATE) {
             Ctx->Diag.RateMw = (uke_i32)((-(uke_i64)ibatMa * vbatMv) / 1000LL);
         }
+        UkeBattApplyCoreStatus(Ctx, Core);
+        if (Ctx->SocSource == UKE_SOC_GLINK_FRESH) {
+            /* Start any subsequent BCL fallback at the published gauge SOC. */
+            UkeBattCoulombAnchor(&Ctx->CoulombState, Ctx->ReportedSocCentiPct, now,
+                                 bclIbatMa, bclCurrentValid, canCharge);
+        }
     }
 }
 
 static VOID UkeBattSampleCore(_Inout_ UKE_BATT_CTX *Ctx)
 {
-    UKE_PMIC_BATT_DATA core = { 0 };
+    UKE_PMIC_BATT_DATA core;
 
     UkeBattPollCore(Ctx, &core);
     if (KeReadStateEvent(&Ctx->StopEvent) != 0) {
         return;
     }
     UkeBattReadBcl(Ctx, &core);
-    if ((core.ValidMask & UKE_PMIC_VALID_OCV) != 0U) {
-        Ctx->Diag.OcvMv = core.OcvMv;
-    }
-    if ((core.ValidMask & UKE_PMIC_VALID_VOLTAGE) != 0U) {
-        Ctx->Diag.VbatMv = core.VoltageMv;
-    }
-    if ((core.ValidMask & UKE_PMIC_VALID_CAPACITY) != 0U) {
-        Ctx->Diag.SocPercent = core.SocPercent;
-        Ctx->ReportedSocCentiPct = core.SocCentiPct;
-    }
-    if ((core.ValidMask & (UKE_PMIC_VALID_STATUS | UKE_PMIC_VALID_CURRENT | UKE_PMIC_VALID_USB_ONLINE)) != 0U) {
-        ULONG power = Ctx->Diag.UsbPresent != 0U ? UKE_BATT_POWER_ON_LINE : 0U;
-        const ULONG status = core.Status;
-        if ((core.ValidMask & UKE_PMIC_VALID_USB_ONLINE) == 0U && status == 1U) {
-            power |= UKE_BATT_POWER_ON_LINE;
-        }
-        if (power == 0U || status == 2U || core.CurrentMa < -50) {
-            power |= UKE_BATT_DISCHARGING;
-        } else if ((status == 1U || core.CurrentMa > 20) && Ctx->Diag.SocPercent < 100U) {
-            power |= UKE_BATT_CHARGING;
-        }
-        Ctx->Diag.PowerState = power;
-    }
-    if ((core.ValidMask & UKE_PMIC_VALID_CURRENT) != 0U && Ctx->Diag.VbatMv != BATTERY_UNKNOWN_VOLTAGE) {
-        Ctx->Diag.RateMw = (uke_i32)(((uke_i64)core.CurrentMa * Ctx->Diag.VbatMv) / 1000LL);
-    }
-    Ctx->Diag.PowerState &= ~UKE_BATT_CRITICAL;
-    if ((Ctx->Diag.PowerState & UKE_BATT_DISCHARGING) != 0U &&
-        Ctx->SocSource != UKE_SOC_NONE && Ctx->Diag.SocPercent <= 5U) {
-        Ctx->Diag.PowerState |= UKE_BATT_CRITICAL;
-    }
 
     WdfWaitLockAcquire(Ctx->DataLock, NULL);
     if (KeReadStateEvent(&Ctx->StopEvent) != 0 ||
@@ -1911,8 +1947,7 @@ static VOID UkeBattSampleCore(_Inout_ UKE_BATT_CTX *Ctx)
     Ctx->Snapshot.FullMwh = UkeBattGetEffectiveFullMwh(Ctx);
     Ctx->Snapshot.DesignMwh = UkeBattGetEffectiveDesignMwh(Ctx);
     Ctx->Diag.CapacityMwh = Ctx->SocSource == UKE_SOC_NONE ? BATTERY_UNKNOWN_CAPACITY :
-        UkeBattCapacityMwh(Ctx->Snapshot.FullMwh, Ctx->SocSource == UKE_SOC_SPMI_FALLBACK &&
-                          Ctx->Diag.SocPercent != 0U ? Ctx->ReportedSocCentiPct : Ctx->Diag.SocPercent * 100U);
+        UkeBattCapacityMwh(Ctx->Snapshot.FullMwh, Ctx->Diag.SocPercent != 0U ? Ctx->ReportedSocCentiPct : 0U);
     Ctx->Diag.PollCount = (ULONG)++Ctx->PollCount;
     Ctx->Snapshot.Diag = Ctx->Diag;
     Ctx->Snapshot.SocSource = Ctx->SocSource;
@@ -2090,7 +2125,7 @@ static NTSTATUS UkeBattQueryInformation(
         if (Buffer == NULL) {
             return STATUS_INVALID_PARAMETER;
         }
-        scale.Granularity = UkeBattReportingGranularityMwh(snapshot.FullMwh);
+        scale.Granularity = UkeBattReportingGranularityMwhEx(snapshot.FullMwh, snapshot.GlinkBacked);
         scale.Capacity = snapshot.FullMwh;
         RtlCopyMemory(Buffer, &scale, sizeof(scale));
         status = STATUS_SUCCESS;
@@ -2533,6 +2568,7 @@ static NTSTATUS UkeBattEvtPrepareHardware(
     WdfWaitLockAcquire(ctx->DataLock, NULL);
     ctx->Snapshot.Diag = ctx->Diag;
     ctx->Snapshot.SocSource = ctx->SocSource;
+    ctx->Snapshot.GlinkBacked = FALSE;
     ctx->Snapshot.FullMwh = UKE_BATT_FULL_CAP_MWH;
     ctx->Snapshot.DesignMwh = UKE_BATT_DESIGN_CAP_MWH;
     ctx->Snapshot.Cycles = UKE_BATT_CYCLE_COUNT;
@@ -2688,6 +2724,8 @@ static NTSTATUS UkeBattEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_S
     ctx->LastAppliedFbBlank = 0xFFFFFFFFU;
     ctx->LastBclSampleMs = 0U;
     ctx->CoulombState.HasCurrent = 0;
+    ctx->HasPrevFineSoc = FALSE;
+    ctx->FineCapacityActive = FALSE;
     if (ctx->FilterState.Initialized != 0U) {
         UkeBattFilterAnchor(&ctx->FilterState, ctx->FilterState.StableSocPercent, ctx->FilterState.StablePowerState);
     }
@@ -2812,7 +2850,6 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
         ctx->PmicData.FastchgMode != ctx->LastPubFastchgMode ||
         ctx->PmicData.PdVerified != ctx->LastPubPdVerified ||
         ctx->PmicData.SocPercent != ctx->LastPubSocPct ||
-        ctx->PmicData.SocDecimal != ctx->LastPubSocDecimal ||
         ctx->ChargeLimitPaused != ctx->LastPubLimitPaused ||
         (ctx->PmicData.UsbOnline != 0U &&
          (ctx->PmicData.AdapterWatts > ctx->LastPubAdapterWatts + 1U ||
@@ -2823,7 +2860,6 @@ static VOID UkeBattEvtPollWorkItem(_In_ WDFWORKITEM WorkItem)
         ctx->LastPubFastchgMode = ctx->PmicData.FastchgMode;
         ctx->LastPubPdVerified = ctx->PmicData.PdVerified;
         ctx->LastPubSocPct = ctx->PmicData.SocPercent;
-        ctx->LastPubSocDecimal = ctx->PmicData.SocDecimal;
         ctx->LastPubAdapterWatts = ctx->PmicData.AdapterWatts;
         ctx->LastPubLimitPaused = ctx->ChargeLimitPaused;
         fastchgChanged = TRUE;

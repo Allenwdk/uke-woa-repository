@@ -5,13 +5,35 @@
 **Role:** PM7550BA BCL battery  
 **Device IDs:** `UKE\SPMI_BATTERY`
 
+## Capacity reporting
+
+Each core GLINK poll reads Xiaomi's `SOC_DECIMAL` immediately after `CAPACITY`.
+The driver combines the current decimal with the fresh or cached UI percentage,
+guards against the two replies crossing a whole-percent boundary, and keeps the
+Windows truncated percentage equal to the UI percentage. At 33,217 mWh, a
+0.01% step averages 3.32 mWh. The existing poll budget and display-off cadence
+are unchanged.
+
+`SocCentiPct` is the reported SOC in hundredths of a percent. `PmicSocCentiPct`
+retains the raw capacity reading. `FineCapacityActive` is 1 for GLINK samples
+with a valid `PmicSocDecimal` (bit 29 of `PmicValidMask`) and a UI percentage
+from 1 through 99. A missing or invalid decimal gives a whole-percent reading.
+Empty and full remain exact.
+
+The initial SPMI battery tag advertises 1% granularity. The first GLINK capacity
+sample establishes a fine reporting scale (4 mWh at 33,217 mWh). Transient
+read failures and resume preserve that scale and do not change the tag.
+
 ## Verification
 
-Host tests pass (314 assertions); PnP status 0 (1.0.0.9); capacity/SOC and magnetic pen-dock charger/MAC/SOC properties verified on device. Independent VBUS/current verification is still open.
+Host tests cover every hundredth from 0% through 100% on nine pack sizes,
+charging and discharging boundary transitions, and notification thresholds.
+Earlier device checks verified PnP status 0 (1.0.0.9), capacity/SOC and magnetic
+pen-dock charger/MAC/SOC properties. Fine reporting still needs a device check.
 
 ## Limits
 
-OCV-to-SOC fallback is board-calibrated; charging-path measurements are not independently verified.
+The OCV-to-SOC fallback is board-calibrated. Independent verification of VBUS and charging current is still open.
 
 ## Build
 

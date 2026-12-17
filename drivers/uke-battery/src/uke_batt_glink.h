@@ -84,7 +84,7 @@ extern "C" {
 #define UKE_PMIC_BATT_PROP_HEALTH           1U
 #define UKE_PMIC_BATT_PROP_PRESENT          2U
 #define UKE_PMIC_BATT_PROP_CHARGE_TYPE      3U      /* 1=None, 2=Trickle, 3=Fast, 4=Standard, 5=Adaptive */
-#define UKE_PMIC_BATT_PROP_CAPACITY         4U      /* 0..10000 (0.01% OEM UI SoC) */
+#define UKE_PMIC_BATT_PROP_CAPACITY         4U      /* 0..10000, whole-percent steps on Pad 7 */
 #define UKE_PMIC_BATT_PROP_SOH              5U      /* 0..100 (%) */
 #define UKE_PMIC_BATT_PROP_VOLTAGE_OCV      6U      /* uV */
 #define UKE_PMIC_BATT_PROP_VOLTAGE_NOW      7U      /* uV */
@@ -206,9 +206,11 @@ extern "C" {
 #define UKE_PMIC_VALID_FULL         (1U << 9)
 #define UKE_PMIC_VALID_USB_ONLINE   (1U << 12)
 #define UKE_PMIC_VALID_OCV          (1U << 17)
+#define UKE_PMIC_VALID_SOC_DECIMAL  (1U << 29)
 #define UKE_PMIC_CORE_MASK          (UKE_PMIC_VALID_STATUS | UKE_PMIC_VALID_CAPACITY | \
     UKE_PMIC_VALID_VOLTAGE | UKE_PMIC_VALID_CURRENT | UKE_PMIC_VALID_TEMP | \
-    UKE_PMIC_VALID_DESIGN | UKE_PMIC_VALID_FULL | UKE_PMIC_VALID_USB_ONLINE | UKE_PMIC_VALID_OCV)
+    UKE_PMIC_VALID_DESIGN | UKE_PMIC_VALID_FULL | UKE_PMIC_VALID_USB_ONLINE | \
+    UKE_PMIC_VALID_OCV | UKE_PMIC_VALID_SOC_DECIMAL)
 
 #define UKE_PMIC_CAPACITY_GRACE_ROUNDS 3U
 #define UKE_PMIC_CAPACITY_GRACE_MS     15000U
@@ -270,7 +272,7 @@ typedef struct _UKE_PMIC_BATT_DATA {
     uke_u32 Present;
     uke_u32 ChargeType;         /* 1=None, 2=Trickle, 3=Fast */
     uke_u32 SocPercent;         /* 0..100 exact OEM truncated UI SoC with 3200 mV guard */
-    uke_u32 SocCentiPct;        /* 0..10000 exact 0.01% OEM UI SoC */
+    uke_u32 SocCentiPct;        /* Raw BATT_PROP_CAPACITY in 0.01% units */
     uke_u32 LastNonZeroSoc;     /* cached >0% OEM UI SoC for shutdown-voltage guard */
     uke_u32 SohPercent;         /* 0..100% battery state of health */
     uke_u32 OcvMv;              /* open-circuit voltage mV */

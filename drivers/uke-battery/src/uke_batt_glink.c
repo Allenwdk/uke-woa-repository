@@ -738,7 +738,10 @@ void UkePmicApplyPropValue(UKE_PMIC_BATT_DATA *d, uke_u32 opcode, uke_u32 propId
             if (val >= 0 && val <= 10000) { d->Fg1RsocCentiPct = (uke_u32)val; d->ValidMask |= (1U << 28); }
             break;
         case UKE_PMIC_XM_PROP_SOC_DECIMAL:
-            if (val >= 0 && val < 100) { d->SocDecimal = (uke_u32)val; d->ValidMask |= (1U << 29); }
+            if (val >= 0 && val < 100) {
+                d->SocDecimal = (uke_u32)val;
+                d->ValidMask |= UKE_PMIC_VALID_SOC_DECIMAL;
+            }
             break;
         case UKE_PMIC_XM_PROP_SOC_DECIMAL_RATE:
             if (val >= 0 && val <= 1000) { d->SocDecimalRate = (uke_u32)val; d->ExtValidMask |= (1U << 0); }
