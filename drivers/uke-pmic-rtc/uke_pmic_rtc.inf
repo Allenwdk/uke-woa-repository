@@ -10,7 +10,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = uke_pmic_rtc.cat
-DriverVer = 12/10/2026,1.0.0.2
+DriverVer = 12/17/2026,1.0.0.4
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -33,6 +33,12 @@ CopyFiles = UkePmicRtc_CopyFiles
 
 [UkePmicRtc_CopyFiles]
 uke_pmic_rtc.sys
+
+[UkePmicRtc_Install.NT.HW]
+AddReg = DirectedPower
+
+[DirectedPower]
+HKR,"WDF","WdfDirectedPowerTransitionEnable",0x00010001,1
 
 [UkePmicRtc_Install.NT.Services]
 AddService = uke_pmic_rtc,0x00000002,UkePmicRtc_Service_Inst

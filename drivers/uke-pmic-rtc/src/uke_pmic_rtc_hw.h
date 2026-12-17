@@ -8,6 +8,7 @@ typedef UINT16 uke_u16;
 typedef UINT32 uke_u32;
 typedef UINT64 uke_u64;
 typedef INT32  uke_i32;
+typedef INT64  uke_i64;
 #else
 #include <stdint.h>
 typedef uint8_t  uke_u8;
@@ -15,6 +16,7 @@ typedef uint16_t uke_u16;
 typedef uint32_t uke_u32;
 typedef uint64_t uke_u64;
 typedef int32_t  uke_i32;
+typedef int64_t  uke_i64;
 #endif
 
 /*
@@ -25,10 +27,16 @@ typedef int32_t  uke_i32;
 #define UKE_RTC_PERIPH              0x61U
 #define UKE_RTC_PPID                0x0061U
 
-#define UKE_RTC_REG_WRITE_DATA      0x40U
 #define UKE_RTC_REG_CTRL            0x46U
 #define UKE_RTC_CTRL_ENABLE_BIT     0x80U
 #define UKE_RTC_REG_READ_DATA       0x48U
+
+/* Windows UTC in 100 ns ticks since 1601-01-01. The PMIC counts whole seconds. */
+#define UKE_RTC_TICKS_PER_SEC        10000000LL
+#define UKE_RTC_MIN_VALID_FILETIME   133485408000000000LL
+#define UKE_RTC_MAX_VALID_FILETIME   157469183990000000LL
+#define UKE_RTC_SYNC_THRESHOLD_100NS 20000000LL
+#define UKE_RTC_MAX_ELAPSED_SEC      315360000ULL
 
 /* Stock uke DTB rtc@6100: PMK8550 SID 0, alarm PID 0x62, IRQ bit 1.
  * These offsets are the standard PMIC peripheral IRQ registers. */
@@ -87,3 +95,21 @@ int UkePmicRtcReadSeconds(
 );
 
 int UkePmicRtcIsEnabled(uke_u8 ctrlReg);
+
+int UkePmicRtcComputeOffset(uke_i64 sysUtc100ns, uke_u32 rawSeconds, uke_i64 *outOffset100ns);
+
+/* A valid sample fills both outputs even if the correction is below threshold. */
+int UkePmicRtcComputeSyncTarget(
+    int offsetValid,
+    uke_i64 offset100ns,
+    uke_u32 anchorRawSec,
+    uke_u32 rawSeconds,
+    uke_i64 curSysUtc100ns,
+    uke_i64 *outTargetUtc100ns,
+    uke_i64 *outDeltaSec
+);
+
+static inline int UkeRtcAccessAllowed(int hasBus, int inD0)
+{
+    return hasBus && inD0;
+}
